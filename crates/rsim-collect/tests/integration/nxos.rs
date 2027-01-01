@@ -1,6 +1,8 @@
 //! Collection cycles of an NX-OS switch on the fake transport, with the
 //! synthetic answers in `tests/fixtures/nxos/`.
 
+mod lifecycle;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -192,6 +194,47 @@ fn blob(e: &Env, section: &str) -> String {
 
 fn v(row: &[&str]) -> Vec<String> {
     row.iter().map(|x| (*x).to_string()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_capture_pairs_the_local_mst_map_with_each_observed_port_state() {
+    use rsim_ingest::{nxos, route_tables::RouteTables};
+    let mut e = env();
+    for (instance, forwarding) in [(1, true), (2, false), (1, true)] {
+        let config = format!(
+            "hostname n1\nspanning-tree mode mst\nspanning-tree mst configuration\n name LAB\n revision 2\n instance {instance} vlan 10\n!\nvlan 10\ninterface Ethernet1/5\n switchport mode trunk\n"
+        );
+        let mut tree = String::new();
+        for (id, role) in [(1, "Desg FWD"), (2, "Altn BLK")] {
+            tree.push_str(&format!("\nMST{id}\n  Spanning tree enabled protocol mstp\nInterface Role Sts Cost Prio.Nbr Type\n----------------\nEth1/5 {role} 4 128.5 P2p\n"));
+        }
+        e.t.clear_log();
+        set(&e.t, "config", &config);
+        set(&e.t, "spanning_tree", &tree);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        for command in ["show running-config", "show spanning-tree"] {
+            assert!(e.t.log().contains(&("n1".into(), command.into())));
+        }
+        let stored = blob(&e, "config");
+        assert_eq!(stored.trim(), config.trim());
+        let doc = nxos::read_text(stored.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        let observed = blob(&e, "spanning_tree");
+        assert_eq!(observed.trim(), tree.trim());
+        let sections = [(
+            "spanning_tree".into(),
+            (observed.into_bytes(), "n1/spanning_tree".into()),
+        )]
+        .into_iter()
+        .collect();
+        let key = ("Ethernet1/5".to_owned(), 10);
+        let state = nxos::lower::state_of(&cfg, &Default::default(), &sections)
+            .stp
+            .unwrap();
+        assert_eq!(state[&key].0, Some(forwarding));
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -504,13 +547,14 @@ fn route_lookup(
     let snap = store.latest().unwrap().unwrap();
     let estate = rsim_ingest::estate::build(&store, &snap).unwrap();
     let twin = estate.builder.build().unwrap();
-    let h = Header::request(
-        "192.0.2.50".parse().unwrap(),
-        dst.parse().unwrap(),
-        PROTO_TCP,
-    )
-    .with_src_port(40000)
-    .with_dst_port(443);
+    let src = if dst.contains(':') {
+        "2001:db8:aa::1"
+    } else {
+        "192.0.2.50"
+    };
+    let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
     let a = Executor::new(&twin)
         .run(
             &Query::path(&twin, &h)
@@ -1436,5 +1480,149 @@ async fn disabled_nxos_discovery_is_absent_and_a_malformed_reply_does_not_replac
         }
         assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
         assert_eq!(rows(&e, &LINKS).len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn channel_database_recovers_members_only_after_a_successful_update() {
+    let mut e = env();
+    assert_eq!(command("bundle_detail"), "show port-channel database");
+    set(
+        &e.t,
+        "bundle_members",
+        "1 Po1(SU) Eth LACP Ethernet1/1(x) Ethernet1/2(P)\n",
+    );
+    for (update, active) in [
+        ("successful", Some(true)),
+        ("failed", None),
+        ("successful", Some(true)),
+    ] {
+        let detail = format!(
+            "port-channel1\n Last membership update is {update}\n Ports: Ethernet1/1 [active ] [up]\n        Ethernet1/2 [active ] [up] *\n"
+        );
+        set(&e.t, "bundle_detail", &detail);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "bundle_detail"), SectionStatus::Fresh);
+        let sections = ["bundle_members", "bundle_detail"]
+            .map(|name| (name.into(), (blob(&e, name).into_bytes(), name.into())))
+            .into_iter()
+            .collect();
+        let state = rsim_ingest::nxos::state::read(&sections, &Default::default());
+        let members = state.bundles.unwrap().unwrap();
+        assert_eq!(members["Ethernet1/1"].bundled, active);
+        assert_eq!(members["Ethernet1/2"].bundled, Some(true));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_capture_keeps_epbr_direction_and_family_on_the_bound_interface() {
+    use rsim_ingest::{nxos, route_tables::RouteTables};
+    let mut e = env();
+    for (binding, v6) in [
+        ("epbr ip policy WEB", false),
+        ("epbr ip policy WEB reverse", false),
+        ("epbr ipv6 policy WEB reverse", true),
+        ("epbr ip policy WEB", false),
+    ] {
+        e.t.clear_log();
+        let config = format!("hostname n1\nfeature epbr\ninterface Vlan10\n  {binding}\n");
+        set(&e.t, "config", &config);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(
+            e.t.log()
+                .contains(&("n1".into(), "show running-config".into()))
+        );
+        assert_eq!(status(&e, "config"), SectionStatus::Fresh);
+        let bytes = blob(&e, "config");
+        assert_eq!(bytes.trim_end(), config.trim_end());
+        let doc = nxos::read_text(bytes.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        let i = &cfg.interfaces[0];
+        assert_eq!(i.name, "Vlan10");
+        assert_eq!(i.epbr.len(), 1);
+        assert!(i.unhandled.is_empty());
+        let policy = &i.epbr[0];
+        assert_eq!(policy.text, binding);
+        assert_eq!(policy.ipv6, v6);
+        assert_eq!((policy.lines.first, policy.lines.last), (4, 4));
+        assert!(nxos::unread(&doc, &table, &cfg.read).is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ordinary_capture_tracks_control_plane_attachments_across_changes() {
+    use rsim_ingest::nxos::state::{CoppPolicy, read};
+    let mut e = env();
+    assert_eq!(command("copp_status"), "show copp status");
+    for (name, policy) in [
+        ("copp-system-p-policy-strict", CoppPolicy::Strict),
+        ("custom", CoppPolicy::Other),
+        ("", CoppPolicy::Unread),
+        ("copp-system-p-policy-strict", CoppPolicy::Strict),
+    ] {
+        let text = format!(
+            "Last Config Operation: None\nLast Config Operation Timestamp: None\nLast Config Operation Status: None\nPolicy-map attached to the control-plane: {name}\n"
+        );
+        set(&e.t, "copp_status", &text);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "copp_status"), SectionStatus::Fresh);
+        let sections = [(
+            "copp_status".into(),
+            (
+                blob(&e, "copp_status").into_bytes(),
+                "n1/copp_status".into(),
+            ),
+        )]
+        .into_iter()
+        .collect();
+        let (observed, span) = read(&sections, &Default::default()).copp.unwrap();
+        assert_eq!(observed, policy);
+        assert_eq!((span.first_line, span.last_line), (4, 4));
+        assert_eq!(status(&e, "interfaces"), SectionStatus::Fresh);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_empty_ipv6_response_has_to_match_the_requested_family() {
+    use rsim_core::ReasonCode;
+    let mut e = env();
+    assert_eq!(command("rib_ipv6"), "show ipv6 route vrf all | json");
+    let empty = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv6","TABLE_prefix":{"ROW_prefix":[]}}]}}]}}"#;
+    let ask = |e: &Env| route_lookup(e, "Vlan10", "2001:db8:bb::2");
+    e.c.run_cycle().await.unwrap();
+    let (reason, detail, _) = ask(&e);
+    assert_eq!(reason, ReasonCode::NotCollected, "{detail}");
+    let baseline = rows(&e, &ROUTES);
+    assert!(!baseline.is_empty());
+    for (response, expected) in [
+        (empty.to_string(), ReasonCode::NoRoute),
+        (empty.replace("ipv6", "ipv4"), ReasonCode::IncompleteTable),
+        (
+            fixture("route.json").replace("ipv4", "ipv6"),
+            ReasonCode::IncompleteTable,
+        ),
+        (empty.to_string(), ReasonCode::NoRoute),
+    ] {
+        set(&e.t, "rib_ipv6", &response);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let report = e.c.run_cycle().await.unwrap();
+        assert!(report.snapshot.is_some(), "{report:?}");
+        assert_eq!(
+            report
+                .extract_errors
+                .iter()
+                .any(|(_, name, _)| name == "rib_ipv6"),
+            expected == ReasonCode::IncompleteTable
+        );
+        let (reason, detail, spans) = ask(&e);
+        assert_eq!(reason, expected, "{detail}");
+        if expected == ReasonCode::IncompleteTable {
+            assert!(spans.iter().any(|s| s.file.contains("/rib_ipv6@")));
+        }
+        assert_eq!(rows(&e, &ROUTES), baseline);
     }
 }

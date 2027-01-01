@@ -319,6 +319,59 @@ pub(crate) fn link_locals(input: &mut RouterInput, observations: &super::DeviceO
     }
 }
 
+/// At least one key must always supply the router's own default.
+/// Every possible source must agree on cost and type and have no
+/// forwarding address. Only redistribution needs agreement on the tag.
+pub(crate) fn collected_default(
+    d: &rsim_routing::ospf::Database,
+) -> Option<(u32, rsim_routing::ospf::build::ExternalType, Option<u32>)> {
+    use rsim_routing::ospf::{Body, LS_INFINITY, LsaType, build::ExternalType};
+    let rid = d.router_id?;
+    let alternatives: BTreeMap<_, _> = d.conflicts().collect();
+    let mut known = None;
+    let mut present = false;
+    for lsa in d
+        .iter_lsas()
+        .filter(|l| l.lsa_type == LsaType::External && l.adv_router == rid)
+    {
+        let mut required = true;
+        let choices = alternatives
+            .get(&lsa.key())
+            .map_or(std::slice::from_ref(&lsa), Vec::as_slice);
+        for report in choices {
+            let Body::External {
+                prefix,
+                metric,
+                metric_type,
+                forwarding,
+                tag,
+                ..
+            } = report.body
+            else {
+                required = false;
+                continue;
+            };
+            if report.expired() || prefix.len() != 0 || metric >= LS_INFINITY {
+                required = false;
+                continue;
+            }
+            if forwarding.is_some_and(|a| !a.is_unspecified()) {
+                return None;
+            }
+            let kind = ExternalType::of(metric_type?)?;
+            let (cost, ty, agreed_tag) = known.get_or_insert((metric, kind, tag));
+            if (*cost, *ty) != (metric, kind) {
+                return None;
+            }
+            if *agreed_tag != tag {
+                *agreed_tag = None;
+            }
+        }
+        present |= required;
+    }
+    known.filter(|_| present)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -409,5 +462,100 @@ mod tests {
         };
         assert_eq!(gateways("203.0.113.0/26"), ["192.0.2.9"]);
         assert_eq!(gateways("203.0.113.128/26"), ["192.0.2.11"]);
+    }
+
+    #[test]
+    fn only_a_provable_originated_default_can_supply_a_route_map_metric() {
+        use rsim_routing::ospf::{Body, Database, Lsa, LsaType, build::ExternalType};
+        let primary = Lsa {
+            lsa_type: LsaType::External,
+            area: None,
+            lsid: "0.0.0.0".parse().unwrap(),
+            adv_router: "192.0.2.1".parse().unwrap(),
+            seq: Some(0x8000_0001),
+            checksum: Some(0x1a2b),
+            generated: false,
+            virtual_link_endpoint: false,
+            age: Some(100),
+            body: Body::External {
+                prefix: "0.0.0.0/0".parse().unwrap(),
+                metric: 50,
+                metric_type: Some(1),
+                forwarding: None,
+                tag: Some(0),
+                p_bit: false,
+            },
+            span: rsim_core::SourceSpan::line("r1/ospf", 1),
+        };
+        let expected = Some((50, ExternalType::E1, Some(0)));
+        for change in [
+            "metric",
+            "type",
+            "tag",
+            "unspecified",
+            "forwarding",
+            "withdraw",
+            "other",
+        ] {
+            let mut other = primary.clone();
+            other.span = rsim_core::SourceSpan::line("r1/ospf", 2);
+            let Body::External {
+                metric,
+                metric_type,
+                forwarding,
+                tag,
+                ..
+            } = &mut other.body
+            else {
+                unreachable!()
+            };
+            let result = match change {
+                "metric" => {
+                    *metric = 60;
+                    None
+                }
+                "type" => {
+                    *metric_type = Some(2);
+                    None
+                }
+                "tag" => {
+                    *tag = Some(7);
+                    Some((50, ExternalType::E1, None))
+                }
+                "unspecified" => {
+                    *forwarding = Some("0.0.0.0".parse().unwrap());
+                    expected
+                }
+                "forwarding" => {
+                    *forwarding = Some("192.0.2.9".parse().unwrap());
+                    None
+                }
+                "withdraw" => {
+                    other.age = Some(3600);
+                    None
+                }
+                "other" => {
+                    other.adv_router = "192.0.2.9".parse().unwrap();
+                    *metric = 70;
+                    expected
+                }
+                _ => unreachable!(),
+            };
+            for pair in [
+                [primary.clone(), other.clone()],
+                [other.clone(), primary.clone()],
+            ] {
+                let mut db = Database::new(Version::V2, "default", "1");
+                db.router_id = Some(primary.adv_router);
+                for l in pair {
+                    db.insert(l);
+                }
+                assert_eq!(collected_default(&db), result, "{change}");
+                let mut restored = primary.clone();
+                restored.seq = Some(0x8000_0002);
+                db.insert(restored);
+                assert_eq!(collected_default(&db), expected, "{change}");
+            }
+        }
     }
 }

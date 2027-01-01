@@ -26,9 +26,15 @@ The [loader](../../../crates/rsim-cli/src/model.rs) accepts repeated `--down` la
 
 Impact and blast radius use `load_layered_on`. Sweeps use `load_for_sweep` and build each member on the held snapshot with `load_on`. Share unchanged functions, the snapshot lock and the store keys. Cache a scenario base only after a successful build. Compare [answers from held and full builds](../../../crates/rsim-cli/tests/integration/delta.rs) byte for byte, including after withdrawals and edits to backup routes. Check [restored snapshots](../../../crates/rsim-cli/tests/integration/restore.rs) for equivalent answers, spans and rows.
 
+Once the snapshot weight is known, check the minimum model budget before waiting for a build permit. Include a pinned comparison even when another caller supplied the completed model. Reserve the actual work under the preparation lock and keep snapshot reads available after a refusal.
+
+The route weight includes room for a summary of each trie node and a compact comparison index when the computed table has extra prefixes. Building either index on a query leaves the model weight unchanged. Use `heap_bytes` to measure the allocated route storage.
+
 ## Add a table or change a join
 
 Define the key, column types and semantics in the [table catalogue](../../../crates/rsim-contract/src/table.rs). Build each [table](../../../crates/rsim-cli/src/tables.rs) on first use in a twin. Preserve key order in the [Arrow dictionary columns](../../../crates/rsim-cli/src/frame.rs). Filter distinct values, use the row number to break sort ties and materialise JSON only for returned rows. Compare indexed selections, pages and exports with the [reference implementation on JSON rows](../../../crates/rsim-cli/src/frame/tests.rs).
+
+For [FIB pages](../../../crates/rsim-cli/src/tables/fib.rs), share the ordered function and VRF identifiers only within the same immutable function map. A natural page resolves the groups intersecting its row interval. Keep the requested filters, projections and ordering local to each scan. Interleave equal device and VRF keys by prefix and function.
 
 For `interfaces`, `routes`, `mac` and `arp`, reuse [device frames](../../../crates/rsim-cli/src/tables/collected.rs) only when the store, table, device, row locations, schema versions and stale sections match. Exclude stale rows from each affected table. A twin without a store has no collected rows. An unreadable table gives a `store` error. Test [partial and failed reads](../../../crates/rsim-cli/tests/integration/collected_tables.rs) even when the store retains the same rows.
 

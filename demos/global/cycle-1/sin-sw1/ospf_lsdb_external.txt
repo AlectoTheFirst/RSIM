@@ -16,7 +16,7 @@
         MTID: 0
         Metric: 1
         Forward Address: 0.0.0.0
-        External Route Tag: 1
+        External Route Tag: 0
 
   LS age: 100
   Options: (No TOS-capability, DC)
@@ -31,7 +31,7 @@
         MTID: 0
         Metric: 1
         Forward Address: 0.0.0.0
-        External Route Tag: 1
+        External Route Tag: 0
 
   LS age: 100
   Options: (No TOS-capability, DC)
@@ -46,7 +46,7 @@
         MTID: 0
         Metric: 1
         Forward Address: 0.0.0.0
-        External Route Tag: 1
+        External Route Tag: 0
 
   LS age: 100
   Options: (No TOS-capability, DC)
@@ -61,7 +61,7 @@
         MTID: 0
         Metric: 1
         Forward Address: 0.0.0.0
-        External Route Tag: 1
+        External Route Tag: 0
 
   LS age: 100
   Options: (No TOS-capability, DC)

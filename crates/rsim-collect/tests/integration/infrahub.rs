@@ -707,3 +707,50 @@ async fn conflicting_interface_ids_fail_in_either_order() {
         db.reverse();
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_second_page_retains_the_complete_inventory_until_recovery_or_verified_empty() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let inst = instance("auto");
+    let schema = demo_schema();
+    let plan = infrahub::plan(&schema, "auto", "main").unwrap();
+    let second = graphql(
+        "main",
+        &page_body(&plan.target("devices").unwrap().query, 2, 2),
+    );
+    let src = InfrahubSource::new(t.clone()).with_instance(ID, inst.clone());
+    let mut run = crate::refresh::Refresh::new(device(), Arc::new(src));
+    serve(&t, &schema, &demo_data(), &inst);
+    run.cycle().await;
+    let (good, first) = run.current("devices");
+    assert_eq!(
+        ids(&first),
+        ["ctl-1", "d-leaf1", "d-leaf2", "pc-1", "v-fw1"]
+    );
+    t.clear_log();
+    t.reply(
+        ID,
+        &second,
+        Ok(
+            json!({"errors":[{"message":"incomplete page"}],"data":null})
+                .to_string()
+                .into_bytes(),
+        ),
+    );
+    run.cycle().await;
+    assert!(t.log().contains(&(ID.into(), second.clone())));
+    run.retained(&good);
+    serve(&t, &schema, &demo_data(), &inst);
+    run.cycle().await;
+    let (restored, values) = run.current("devices");
+    assert_eq!(values, first);
+    assert_eq!(restored.blob, good.blob);
+    assert!(restored.collected_at > good.collected_at);
+    t.clear_log();
+    serve(&t, &schema, &[], &inst);
+    run.cycle().await;
+    assert!(!t.log().contains(&(ID.into(), second)));
+    for name in ["devices", "locations", "cables"] {
+        assert_eq!(run.current(name).1, json!([]));
+    }
+}

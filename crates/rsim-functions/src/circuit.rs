@@ -280,6 +280,15 @@ impl NetFunction for Circuit {
                         c.clone(),
                         state,
                     );
+                    // A fixed tag stack replaces the whole incoming stack.
+                    // A port-based or outer-only rewrite retains its depth.
+                    if !leg.port_based && !tags.keep_inner {
+                        b.mtu = match (leg.near.inner.is_some(), tags.inner.is_some()) {
+                            (true, false) => Some(MtuCondition::TagPop),
+                            (false, true) => Some(MtuCondition::TagPush),
+                            _ => None,
+                        };
+                    }
                     b.delay = b.delay.add(&Delay::from_option(
                         None,
                         DelayGap::Link(self.meta.id.clone()),

@@ -149,12 +149,12 @@ impl Map {
 }
 
 /// The answer of `show ipv6 route vrf all | json`: the routes of the
-/// default VRF whose prefix has an IPv6 prefix.
+/// default VRF with an IPv6 prefix and each explicitly empty VRF.
 pub fn rib(m: &Map, dev: &Dev, routes: &[Route]) -> String {
     let asn = dev.bgp.as_ref().map_or(0, |b| b.asn);
     let mut prefixes: Vec<Value> = Vec::new();
     let mut rows: BTreeMap<(Ipv6Addr, u8), &Route> = BTreeMap::new();
-    for r in routes.iter().filter(|r| r.vrf == "default") {
+    for r in routes.iter().filter(|r| dev.ipv6 && r.vrf == "default") {
         if let Some(p) = m.prefix(r.prefix) {
             rows.insert(p, r);
         }
@@ -202,10 +202,19 @@ pub fn rib(m: &Map, dev: &Dev, routes: &[Route]) -> String {
             "TABLE_path": {"ROW_path": paths},
         }));
     }
-    pretty(&json!({"TABLE_vrf": {"ROW_vrf": [{
-        "vrf-name-out": "default",
-        "TABLE_addrf": {"ROW_addrf": [{"addrf": "ipv6", "TABLE_prefix": {"ROW_prefix": prefixes}}]},
-    }]}}))
+    let table = |name: &str, rows: Vec<Value>| {
+        json!({
+            "vrf-name-out": name,
+            "TABLE_addrf": {"ROW_addrf": [{"addrf": "ipv6", "TABLE_prefix": {"ROW_prefix": rows}}]},
+        })
+    };
+    let mut vrfs = vec![table("default", prefixes), table("management", Vec::new())];
+    vrfs.extend(
+        dev.l3vnis
+            .iter()
+            .map(|(name, _, _)| table(name, Vec::new())),
+    );
+    pretty(&json!({"TABLE_vrf": {"ROW_vrf": vrfs}}))
 }
 
 /// The answer of `show ipv6 neighbor vrf all | json`: the far end of each

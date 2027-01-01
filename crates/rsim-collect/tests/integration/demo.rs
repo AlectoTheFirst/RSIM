@@ -14,7 +14,7 @@ use std::sync::OnceLock;
 use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::estate;
-use rsim_store::{Keys, Store};
+use rsim_store::{Keys, SectionStatus, Snapshot, Store};
 
 /// The committed demo folder.
 fn committed() -> PathBuf {
@@ -78,6 +78,57 @@ fn new_store(dir: &Path) -> Store {
     Store::open(dir.join("store"), keys()).unwrap()
 }
 
+/// Device health combines collection and interpretation. A section can
+/// succeed in the collector and still be unreadable by the model.
+fn check_collection(store: &Store, snap: &Snapshot, estate: &estate::Estate, named_vrfs: usize) {
+    assert!(
+        estate.unread_sections.is_empty(),
+        "{:?}",
+        estate.unread_sections
+    );
+    let mut count = 0;
+    for (device, manifest) in &snap.devices {
+        for section in &manifest.sections {
+            assert!(!section.partial(), "{device} {}", section.name);
+        }
+        if manifest.vendor != "iosxe" {
+            continue;
+        }
+        let body = |name| {
+            let section = manifest.section(name).unwrap();
+            assert_eq!(section.status, SectionStatus::Fresh, "{device} {name}");
+            String::from_utf8(store.read_blob(section.blob.as_ref().unwrap()).unwrap()).unwrap()
+        };
+        if body("acls").is_empty() {
+            let bindings = body("acl_bindings");
+            assert!(bindings.contains("access list is not set"), "{device}");
+            assert!(
+                bindings
+                    .lines()
+                    .filter(|l| l.contains("access list is "))
+                    .all(|l| l.ends_with("not set")),
+                "{device}"
+            );
+        }
+        let detail = body("vrfs");
+        if !detail.contains("Address family ipv6 unicast (") {
+            continue;
+        }
+        count += 1;
+        let name = detail.split_whitespace().nth(1).unwrap();
+        assert_eq!(
+            body("rib_ipv6_vrfs"),
+            format!("VRF: {name}\nIPv6 Routing Table - {name} - 0 entries\n"),
+            "{device}"
+        );
+        assert!(
+            body("ipv6_neighbors_vrfs").starts_with(&format!("VRF: {name}\nIPv6 Address")),
+            "{device}"
+        );
+    }
+    assert_eq!(count, named_vrfs);
+}
+
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
 }
@@ -125,6 +176,10 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
         .await
         .unwrap();
     assert_eq!(reports.len(), demo_enterprise::CYCLES);
+    assert_eq!(
+        reports.iter().map(|r| r.changed.len()).collect::<Vec<_>>(),
+        [40, 2, 7]
+    );
     for r in &reports {
         assert!(r.snapshot.is_some(), "{r:?}");
         assert!(!r.changed.is_empty(), "{r:?}");
@@ -138,16 +193,9 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 40);
     let e = estate::build(&store, &snap).unwrap();
-    // The only unhandled stanza is the control plane policy of NX-OS, which
-    // makes each packet to its device unknown.
-    let local_input = ["copp profile strict"];
+    check_collection(&store, &snap, &e, 6);
     for (device, cov) in &e.coverage {
-        let unhandled: Vec<&String> = cov
-            .unhandled
-            .keys()
-            .filter(|k| !local_input.contains(&k.as_str()))
-            .collect();
-        assert!(unhandled.is_empty(), "{device}: {unhandled:?}");
+        assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
         let unread = e.unread.get(device).cloned().unwrap_or_default();
         assert!(unread.is_empty(), "{device}: {unread:?}");
     }
@@ -155,15 +203,28 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     // redistribution of BGP into OSPF, and each one matches.
     let wans = ["10.17.0.1", "10.17.0.2", "10.27.0.1", "10.27.0.2"];
     let mut redistributed = 0;
+    let mut defaults = BTreeMap::new();
     let mut external: BTreeMap<String, usize> = BTreeMap::new();
     for rows in e.ospf_guard.values() {
         for r in rows.iter().filter(|r| r.area.is_none()) {
             *external.entry(r.category.name().to_string()).or_default() += 1;
+            // Neither internet router tags its static default or attaches a
+            // route map to default-information originate. Check both sources.
+            if let Some(origin) = r.key.strip_prefix("0.0.0.0/0 from ") {
+                for value in [&r.built, &r.collected] {
+                    assert!(value.as_ref().unwrap().ends_with("tag 0"), "{r:?}");
+                }
+                *defaults.entry(origin).or_insert(0) += 1;
+            }
             if wans.iter().any(|w| r.key.ends_with(&format!(" from {w}"))) {
                 redistributed += 1;
             }
         }
     }
+    assert_eq!(
+        defaults,
+        BTreeMap::from([("10.16.255.1", 5), ("10.26.255.1", 5)])
+    );
     assert!(redistributed > 0, "no AS-external LSA of a WAN router");
     // Each BGP route of the guard matches.
     let mut bgp: BTreeMap<(String, String), usize> = BTreeMap::new();
@@ -197,6 +258,49 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     assert!(base_parts.iter().any(|p| p.method == collected));
 
     let t = e.builder.build().expect("the twin builds");
+
+    // All 18 Nexus switches select strict CoPP. Both the configuration
+    // and the operational attachment must reach each local policer.
+    let mut policers = 0;
+    for f in t
+        .functions()
+        .filter(|f| f.id().as_str().ends_with("/local/policer"))
+    {
+        let spans = f.provenance();
+        if spans.iter().any(|s| s.file.contains("/copp_status")) {
+            assert!(spans.iter().any(|s| s.file.contains("/config")));
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.file.contains("/copp_status") && s.first_line == 4)
+            );
+            policers += 1;
+        }
+    }
+    assert_eq!(policers, 18);
+
+    // This IOS XE interface has IPv6 processing disabled. The IOS XR
+    // router and Nexus switch report empty IPv6 tables. None can forward this flow.
+    for (device, interface, expected_reason) in [
+        (
+            "fra-inet1",
+            "TenGigabitEthernet0/1/0",
+            "IPv6 processing disabled on TenGigabitEthernet0/1/0",
+        ),
+        ("fra-wan1", "TenGigE0/0/0/0", "no route in VRF default"),
+        ("fra-dc-spine1", "Ethernet1/1", "no route in VRF default"),
+    ] {
+        let header = Header::request(ip("2001:db8:aa::1"), ip("2001:db8:bb::2"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let query = Query::path(&t, &header).with_ingress(device, interface);
+        let answer = Executor::new(&t).run(&query).expect("the query runs");
+        let v = verdicts(&answer);
+        assert_eq!(v.len(), 1, "{device}: {v:?}");
+        assert_eq!(v[0].0, VerdictKind::Drop, "{device}: {v:?}");
+        assert!(v[0].1.contains(expected_reason), "{device}: {v:?}");
+        assert!(answer.reply_of(0).is_none());
+    }
 
     // Each function of the demo twin has a source span, and the spans of one
     // file share one `Arc`.
@@ -596,16 +700,10 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     let snap = store.latest().unwrap().expect("a snapshot");
     assert_eq!(snap.devices.len(), 43);
     let e = estate::build(&store, &snap).unwrap();
+    check_collection(&store, &snap, &e, 16);
 
-    // The only unhandled stanza is the control plane policy of NX-OS.
-    let local_input = ["copp profile strict"];
     for (device, cov) in &e.coverage {
-        let unhandled: Vec<&String> = cov
-            .unhandled
-            .keys()
-            .filter(|k| !local_input.contains(&k.as_str()))
-            .collect();
-        assert!(unhandled.is_empty(), "{device}: {unhandled:?}");
+        assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
         let unread = e.unread.get(device).cloned().unwrap_or_default();
         assert!(unread.is_empty(), "{device}: {unread:?}");
     }
@@ -782,14 +880,14 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     for (kind, text, steps) in &a {
         assert_eq!(*kind, VerdictKind::Unknown, "{text}");
         assert!(
-            text.contains("iad-leaf3:local/gate rule copp profile strict"),
+            text.contains("iad-leaf3:control-plane:copp-system-p-policy-strict"),
             "{text}"
         );
         let dci = steps
             .iter()
             .any(|s| s == "ams-bl1/out/Ethernet1/2" || s == "ams-bl2/out/Ethernet1/2");
         assert!(
-            dci && steps.last().is_some_and(|s| s == "iad-leaf3/local/gate"),
+            dci && steps.last().is_some_and(|s| s == "iad-leaf3/local/policer"),
             "{steps:?}"
         );
     }
@@ -801,7 +899,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     );
     assert_eq!(
         a[0].2.last().map(String::as_str),
-        Some("ams-leaf2/local/gate")
+        Some("ams-leaf2/local/policer")
     );
     let a = underlay(&t, leaf1, "2001:db8:ffff::1", "ams-spine2");
     assert_eq!(a.len(), 1, "{a:#?}");

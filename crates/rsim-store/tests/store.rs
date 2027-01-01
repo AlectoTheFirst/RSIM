@@ -225,6 +225,51 @@ fn bgp_request_mode_alone_changes_the_device_manifest() {
 }
 
 #[test]
+fn api_site_and_server_own_their_tables_and_old_manifests_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), keys()).unwrap();
+    let mut device = update(&store, "console", "{}", Some(&[("eth0", 1000)]));
+    device.vendor = "unifi".into();
+    device.management_address = Some("192.0.2.10".into());
+    let old = commit(&store, 1, vec![device.clone()]).unwrap();
+    let before = serde_json::to_vec_pretty(&old.devices["console"]).unwrap();
+    assert!(
+        !std::str::from_utf8(&before)
+            .unwrap()
+            .contains("console_site")
+    );
+    let legacy: DeviceManifest = serde_json::from_slice(&before).unwrap();
+    assert!(legacy.console_site.is_none());
+    assert_eq!(serde_json::to_vec_pretty(&legacy).unwrap(), before);
+    let add = |time, site: &str, update: DeviceUpdate| {
+        let mut cycle = store.begin(time).unwrap();
+        cycle
+            .add_capture_batches(update, None, Some(site.to_string()), || Ok(None))
+            .unwrap();
+        cycle.prepare().unwrap().map(|p| p.publish().unwrap())
+    };
+    let a = add(2000, "a", device.clone()).unwrap();
+    assert_eq!(a.devices["console"].console_site.as_deref(), Some("a"));
+    assert_eq!(speeds(&store, &a).len(), 1);
+    let mut unchanged = device.clone();
+    unchanged.tables.clear();
+    assert!(add(3000, "a", unchanged.clone()).is_none());
+    let b = add(4000, "b", unchanged.clone()).unwrap();
+    assert!(speeds(&store, &b).is_empty());
+    assert!(add(5000, "b", unchanged.clone()).is_none());
+    let c = add(6000, "c", unchanged.clone()).unwrap();
+    assert_eq!(c.devices["console"].console_site.as_deref(), Some("c"));
+    assert_eq!(c.devices["console"].sections, b.devices["console"].sections);
+    let restored = add(7000, "a", device).unwrap();
+    assert_eq!(speeds(&store, &restored), speeds(&store, &a));
+    unchanged.management_address = Some("192.0.2.11".into());
+    let other_server = add(8000, "a", unchanged).unwrap();
+    assert!(speeds(&store, &other_server).is_empty());
+    assert_eq!(store.snapshot(old.manifest.cycle).unwrap(), old);
+    assert_eq!(store.snapshot(a.manifest.cycle).unwrap(), a);
+}
+
+#[test]
 fn a_cycle_with_no_change_writes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();

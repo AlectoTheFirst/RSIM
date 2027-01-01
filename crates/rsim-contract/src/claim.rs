@@ -140,6 +140,17 @@ pub struct ClaimOut {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub detail: String,
     pub evidence: Vec<Evidence>,
+    /// Incomplete calculations and checks outside the claimed fact, such
+    /// as a return filter on a forward claim. Excluded from the counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation: Vec<Evidence>,
+}
+
+impl ClaimOut {
+    /// Claim evidence followed by validation of other parts of the query.
+    pub fn rows(&self) -> impl Iterator<Item = &Evidence> {
+        self.evidence.iter().chain(&self.validation)
+    }
 }
 
 /// Claim catalog

@@ -201,7 +201,7 @@ fn activate(
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(inputs.clone(), tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), tables, &twin).unwrap();
     let hashes = BTreeMap::from([
         (("r1".into(), "config".into()), "original".into()),
         (("r2".into(), "config".into()), "original".into()),

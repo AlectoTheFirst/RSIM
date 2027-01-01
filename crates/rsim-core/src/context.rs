@@ -116,6 +116,9 @@ pub enum NeighbourTarget {
     Endpoint(EndpointId),
     /// The adjacency was observed but the link address is unreadable.
     Unresolved,
+    /// The device reports an unusable entry and drops the packet that
+    /// triggers resolution. A later observation may establish a live row.
+    Dead,
     /// The neighbour is behind the link of the egress interface.
     Link,
 }
@@ -213,6 +216,80 @@ impl Context {
             ContextAttr::Queue => self.queue.is_set(),
             ContextAttr::IngressPort => self.ingress_port.is_set(),
             ContextAttr::BridgeDomain => self.bridge_domain.is_set(),
+        }
+    }
+
+    /// True if `self` and `other` agree on all non-packet-set fields and share
+    /// the same session variant.
+    pub fn same_shape(&self, other: &Context) -> bool {
+        let Context {
+            device,
+            ingress_interface,
+            vrf,
+            src_zone,
+            dst_zone,
+            session,
+            egress_interface,
+            next_hop,
+            neighbour,
+            application,
+            traffic_class,
+            drop_precedence,
+            queue,
+            ingress_port,
+            bridge_domain,
+        } = self;
+        device == &other.device
+            && ingress_interface == &other.ingress_interface
+            && vrf == &other.vrf
+            && src_zone == &other.src_zone
+            && dst_zone == &other.dst_zone
+            && egress_interface == &other.egress_interface
+            && next_hop == &other.next_hop
+            && neighbour == &other.neighbour
+            && application == &other.application
+            && traffic_class == &other.traffic_class
+            && drop_precedence == &other.drop_precedence
+            && queue == &other.queue
+            && ingress_port == &other.ingress_port
+            && bridge_domain == &other.bridge_domain
+            && match (session, &other.session) {
+                (Attr::Known(SessionMatch::New { .. }), Attr::Known(SessionMatch::New { .. }))
+                | (
+                    Attr::Known(SessionMatch::Untracked { .. }),
+                    Attr::Known(SessionMatch::Untracked { .. }),
+                ) => true,
+                (a, b) => a == b,
+            }
+    }
+
+    /// Returns the subset of `packets` for which `self` and `other` hold
+    /// identical context, ignoring other branches narrowed out of `entry`.
+    pub fn same_for_branch(&self, other: &Context, packets: &PacketSet) -> PacketSet {
+        if self == other {
+            return packets.clone();
+        }
+        if !self.same_shape(other) {
+            return packets.empty();
+        }
+        match (&self.session, &other.session) {
+            (
+                Attr::Known(SessionMatch::New { entry: a }),
+                Attr::Known(SessionMatch::New { entry: b }),
+            )
+            | (
+                Attr::Known(SessionMatch::Untracked { entry: a }),
+                Attr::Known(SessionMatch::Untracked { entry: b }),
+            ) => {
+                let a = a.filter_original(packets);
+                let b = b.filter_original(packets);
+                if a == b {
+                    return packets.clone();
+                }
+                let diff = a.difference(&b).union(&b.difference(&a));
+                packets.difference(&packets.filter_original(&diff))
+            }
+            _ => packets.clone(),
         }
     }
 }

@@ -126,6 +126,8 @@ pub enum Source {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Redistribute {
     pub source: Source,
+    /// Explicit external route tag. An omitted tag follows the source and platform.
+    pub tag: Option<u32>,
     /// The metric of the statement, else the default of the platform.
     pub metric: Option<u32>,
     /// The external metric type, 1 or 2. `None` takes type 2.

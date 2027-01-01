@@ -85,6 +85,8 @@ pub struct Convergence {
 /// The control-plane summary of a twin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Control {
+    /// Observed route commands retained when an estate becomes a loaded model.
+    pub bgp_coverage: BTreeMap<String, crate::bgp_routes::Coverage>,
     /// The sessions, in the order of device, VRF and peer.
     pub sessions: Vec<Session>,
     /// The adjacencies, in order.

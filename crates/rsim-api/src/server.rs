@@ -51,8 +51,7 @@ impl Cancellation {
     }
 }
 
-/// Read-only work checks this flag only between complete engine operations.
-/// The shared producer and the worker's admission permit stay alive.
+/// Transport cancellation is independent of a shared producer's demand.
 pub(crate) fn cancelled() -> bool {
     CANCEL.with_borrow(|flag| {
         flag.as_ref()
@@ -281,7 +280,15 @@ impl Default for Timing {
 }
 
 /// The semaphores of the server.
+struct Shutdown(Arc<AtomicBool>);
+impl Drop for Shutdown {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 struct Limits {
+    shutdown: Arc<AtomicBool>,
     queries: Arc<Semaphore>,
     reads: Arc<Semaphore>,
     query_pages: Arc<Semaphore>,
@@ -298,6 +305,7 @@ struct Limits {
 impl Limits {
     fn new(queries: usize, reads: usize, wait: Duration) -> Self {
         Limits {
+            shutdown: Arc::default(),
             queries: Arc::new(Semaphore::new(queries)),
             reads: Arc::new(Semaphore::new(reads)),
             query_pages: Arc::new(Semaphore::new(QUERY_PAGES)),
@@ -586,11 +594,16 @@ async fn serve_one(
     let encoding = Arc::clone(&limits);
     let cancel = Arc::new(Cancellation::default());
     let flag = Arc::clone(&cancel);
+    let shutdown = Arc::clone(&limits.shutdown);
     // A disconnect cannot release permits still in use by the worker.
     let (send, receive) = tokio::sync::oneshot::channel();
     let work = tokio::task::spawn_blocking(move || {
         let start = Instant::now();
-        CANCEL.set(Some(flag));
+        let worker = flag.clone();
+        let demand = rsim_cli::work::Stop::when(move || {
+            flag.stopped.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire)
+        });
+        CANCEL.set(Some(worker));
         ENCODING.set(Some(Encoding {
             limits: encoding,
             kind,
@@ -604,7 +617,10 @@ async fn serve_one(
             }
         }
         let _clear = Clear;
-        let mut r = handler::handle(&state, &request);
+        let mut r = match demand.run(|| handler::handle(&state, &request)) {
+            Ok(response) => response,
+            Err(_) => return problem(503, "time_limit", "request cancelled".into()).response(),
+        };
         add_server_timing(&request, &mut r, start.elapsed());
         drop(permit);
         // Redirects, empty results and small problems need no bulk encoder.
@@ -665,6 +681,9 @@ pub async fn serve_with(
     let limits = Arc::new(
         Limits::new(MAX_PARALLEL, MAX_READS, timing.permit_wait).with_request(timing.request),
     );
+    // Dropping the accept future revokes all HTTP demand. The runtime
+    // drains the blocking workers, which retain their permits until exit.
+    let _shutdown = Shutdown(limits.shutdown.clone());
     let connections = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
         let conn = Arc::clone(&connections)

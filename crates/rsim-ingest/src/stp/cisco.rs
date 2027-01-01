@@ -322,17 +322,32 @@ impl Port {
 }
 
 impl Evidence {
-    pub(super) fn read_members(&mut self, vendor: &str, section: Option<&(Vec<u8>, String)>) {
-        let Some((bytes, path)) = section else { return };
+    pub(super) fn read_members(
+        &mut self,
+        vendor: &str,
+        sections: &BTreeMap<String, (Vec<u8>, String)>,
+    ) {
         let (types, rules) = match vendor {
             "iosxe" => (iosxe::INTERFACE_TYPES, &iosxe::profile::BUNDLE),
             "nxos" => (nxos::names::TYPES, &nxos::profile::BUNDLE),
             _ => return,
         };
         let names = Names::with_types(types, self.interfaces.keys().map(String::as_str));
-        let text = String::from_utf8_lossy(bytes);
-        self.member_span = Some(SourceSpan::new(path, 1, text.lines().count().max(1) as u32));
-        self.members = crate::bundles::read(&text, rules, &names).unwrap_or_default();
+        let (members, coverage) = crate::iosxr::state::bundles(sections, rules, &names);
+        self.members = members.and_then(Result::ok).unwrap_or_default();
+        let source = sections
+            .get("bundle_detail")
+            .filter(|(_, file)| {
+                coverage
+                    .groups
+                    .values()
+                    .any(|g| g.spans.iter().any(|s| s.file.as_ref() == file))
+            })
+            .or_else(|| sections.get("bundle_members"));
+        if let Some((bytes, path)) = source {
+            let text = String::from_utf8_lossy(bytes);
+            self.member_span = Some(SourceSpan::new(path, 1, text.lines().count().max(1) as u32));
+        }
     }
 
     /// Only a logical channel with the same active members as the
@@ -540,8 +555,9 @@ pub(crate) fn read(
         _ => return evidence,
     };
     let mut global = Vec::new();
-    let mut configured_vlans: BTreeSet<u16> = BTreeSet::new();
-    let mut mst_region: Option<MstRegion> = None;
+    let mapping = super::Mst::read(&doc, &mut BTreeSet::new());
+    let configured_vlans: BTreeSet<_> = mapping.iter().flat_map(super::Mst::vlans).collect();
+    let mst_region = mapping.map(|m| m.region);
     for line in doc.root.children() {
         let lower = line.key.to_ascii_lowercase();
         if lower == "spanning-tree pathcost method long" {
@@ -553,43 +569,6 @@ pub(crate) fn read(
                 .entry(name.trim().to_owned())
                 .or_default();
             rows.extend(line.children().iter().filter_map(|s| setting(s, file)));
-        } else if lower == "spanning-tree mst configuration" {
-            let reg = mst_region.get_or_insert_with(MstRegion::default);
-            for child in line.children() {
-                let cw: Vec<&str> = child.key.split_whitespace().collect();
-                match cw.as_slice() {
-                    ["name", n] => reg.name = (*n).to_string(),
-                    ["revision", rev] => {
-                        if let Ok(r) = rev.parse::<u16>() {
-                            reg.revision = r;
-                        }
-                    }
-                    ["instance", inst, "vlan", rest @ ..] => {
-                        if let Ok(inst_id @ 0..=4094) = inst.parse::<u16>() {
-                            let joined = rest.join("");
-                            if let Some(ranges) = nxos::config::vlan_list(&joined) {
-                                for (lo, hi) in ranges {
-                                    for v in lo..=hi {
-                                        if inst_id == 0 {
-                                            reg.vlans.remove(&v);
-                                        } else {
-                                            reg.vlans.insert(v, inst_id);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else if let Some(rest) = lower.strip_prefix("vlan ") {
-            let trimmed = rest.trim();
-            if let Some(ranges) = nxos::config::vlan_list(trimmed) {
-                for (lo, hi) in ranges {
-                    configured_vlans.extend(lo..=hi);
-                }
-            }
         } else if let Some(item) = setting(line, file) {
             global.push(item);
         }
@@ -1140,7 +1119,13 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
         let mut active = BTreeMap::from([(P.to_string(), "Port-channel1".to_string())]);
         assert!(data.channel("Port-channel1", &active).is_err());
         let text = "1      Po1(SU)         LACP      Gi1/0/1(P)     Gi1/0/5(P)\n";
-        data.read_members("iosxe", Some(&(text.as_bytes().to_vec(), "members".into())));
+        data.read_members(
+            "iosxe",
+            &BTreeMap::from([(
+                "bundle_members".into(),
+                (text.as_bytes().to_vec(), "members".into()),
+            )]),
+        );
         assert!(data.channel("Port-channel1", &active).is_err());
         active.insert("GigabitEthernet1/0/1".into(), "Port-channel1".into());
         assert_eq!(

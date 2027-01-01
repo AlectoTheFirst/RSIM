@@ -9,11 +9,12 @@ Include changes to device metadata in `DeviceManifest::differs`. A change to the
 | Device field | Value when omitted |
 |---|---|
 | `management_address`, `ssh_host_key` | `None` |
+| `console_site` | `None` for devices with no API site and older manifests |
 | `other_names` | Empty list |
 | `ha` | `HaSetting::None` |
 | `capture_bgp` | `None`, distinct from an explicit `Off` |
 
-Preserve the host, port, key type and SHA-256 fingerprint in `HostKeyPin`. A device can inherit sections and tables only from the same vendor. A removal excludes the device from subsequent snapshots and checkpoints until a new collection adds it again.
+Preserve the host, port, key type and SHA-256 fingerprint in `HostKeyPin`. A device can inherit sections and tables only from the same vendor. API sites must also match the server address and selector. Pass the selector to `Cycle::add_capture_batches` on every scoped update. Rust callers constructing a `DeviceManifest` literal must supply `console_site`. Existing unscoped writers can keep using `Cycle::add`. A removal excludes the device from subsequent snapshots and checkpoints until a new collection adds it again.
 
 ## Sections and tables
 

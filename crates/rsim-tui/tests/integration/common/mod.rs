@@ -61,6 +61,11 @@ impl Local {
         local
     }
 
+    pub fn with_scenarios(mut self, named: rsim_cli::scenarios::Scenarios) -> Self {
+        self.state = self.state.with_scenarios(named);
+        self
+    }
+
     /// Waits for the build of the newest snapshot of the store.
     pub fn wait_store(&self) {
         self.state.wait_store();

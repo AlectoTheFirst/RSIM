@@ -111,6 +111,7 @@ pub enum Lsa {
         adv: String,
         metric: u32,
         metric_type: u8,
+        tag: Option<u32>,
     },
 }
 
@@ -167,6 +168,7 @@ pub fn lsdb() -> Vec<Lsa> {
             adv: router_id(3),
             metric: 1,
             metric_type: 2,
+            tag: Some(0),
         },
     ]
 }

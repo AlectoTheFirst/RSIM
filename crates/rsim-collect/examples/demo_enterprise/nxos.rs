@@ -1076,13 +1076,28 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     out.insert("lldp", lldp(e, d));
     out.insert("cdp", NO_CDP.to_string());
     out.insert("vlans", vlans(dev));
-    out.insert("bundle_members", super::model::channel_summary(dev, short));
+    if dev
+        .ifaces
+        .iter()
+        .any(|i| matches!(i.mode, Mode::Member(..)))
+    {
+        out.insert("bundle_members", super::model::channel_summary(dev, short));
+    }
+    out.insert(
+        "copp_status",
+        "Last Config Operation: None
+Last Config Operation Timestamp: None
+Last Config Operation Status: None
+Policy-map attached to the control-plane: copp-system-p-policy-strict
+"
+        .to_string(),
+    );
     out.insert("vrfs", vrfs(dev));
     out.insert("rib", rib(dev, &t.ribs[d]));
     out.insert("mac_table", mac_table(t, d));
     out.insert("arp", arp(dev, t, d));
+    out.insert("rib_ipv6", super::v6::rib(&v6, dev, &t.ribs[d]));
     if dev.ipv6 {
-        out.insert("rib_ipv6", super::v6::rib(&v6, dev, &t.ribs[d]));
         out.insert("ipv6_neighbors", super::v6::neighbors(&v6, t, d));
     }
     out.insert("vrf_interfaces", vrf_interfaces(dev));

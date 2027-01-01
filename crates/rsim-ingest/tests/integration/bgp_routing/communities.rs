@@ -35,7 +35,7 @@ fn xr_text_community_evidence_controls_import_and_onward_advertisement() {
     let key = RouteKey::unicast(PREFIX.parse().unwrap());
     let snapshot = assemble_with(devices.clone(), &tables);
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     for (field, expected, pref, forwards) in [
         ("", None, None, false),
         ("communities -", Some(None), Some(50), true),

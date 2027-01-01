@@ -193,6 +193,7 @@ fn same_side((ka, a): Forwarding<'_>, (kb, b): Forwarding<'_>) -> bool {
     ka.name() == kb.name()
         && a.selection == b.selection
         && a.discard == b.discard
+        && a.may_withdraw == b.may_withdraw
         && a.unknown == b.unknown
         && a.next_hops
             .iter()
@@ -211,6 +212,7 @@ fn side((kind, group): Forwarding<'_>) -> RouteSide {
                 None => h.interface.to_string(),
             })
             .chain(group.discard.then(|| "discard".to_string()))
+            .chain(group.may_withdraw.then(|| "no route".to_string()))
             .collect(),
         selection: group.selection.clone(),
         unknown: group.unknown.as_ref().map(|(_, text)| text.clone()),
@@ -339,8 +341,24 @@ fn compare(
     let mut out = ImpactOut::new(topology, t.identity.clone(), against.identity.clone());
     out.suites = suites.iter().map(|s| s.name.clone()).collect();
     let mut groups = Groups::default();
-    // The devices with a difference, and the VRFs with a changed route.
+    // Snapshot checks can change without altering a configured function.
     let mut touched: BTreeSet<String> = BTreeSet::new();
+    let checks = |t: &Loaded| {
+        t.validation
+            .iter()
+            .filter_map(crate::model::acl_check)
+            .collect::<Vec<_>>()
+    };
+    let (before, after) = (checks(against), checks(t));
+    if !before.is_empty() || !after.is_empty() {
+        touched.extend(
+            t.validation
+                .symmetric_difference(&against.validation)
+                .filter(|v| matches!(&v.problem, rsim_ingest::estate::EvidenceProblem::Acl { .. }))
+                .map(|v| v.device.clone()),
+        );
+        out.acl_validation = Some(rsim_contract::impact::AclComparison { before, after });
+    }
     let mut vrfs: BTreeSet<VrfRef> = BTreeSet::new();
     let mut changed_vrfs: BTreeSet<VrfRef> = BTreeSet::new();
 
@@ -694,11 +712,16 @@ fn compare(
             let (b, c) = (&before, &after);
             let expect = a.expected();
             let (jb, ja) = (
-                suite::judge(expect, b.result),
-                suite::judge(expect, c.result),
+                crate::suites::judge(expect, b),
+                crate::suites::judge(expect, c),
             );
             out.candidate = Some(suite::combine(out.candidate.into_iter().chain([ja])));
-            if b.result == c.result && ja != SuiteResult::Unknown {
+            let validation: Vec<_> = crate::suites::checks(c).cloned().collect();
+            if b.result == c.result
+                && ja != SuiteResult::Unknown
+                && validation.is_empty()
+                && crate::suites::checks(b).next().is_none()
+            {
                 continue;
             }
             let change = AssertionChange {
@@ -710,11 +733,20 @@ fn compare(
                 claim_after: c.result,
                 before: jb,
                 after: ja,
-                rows: crate::diff::evidence(&b.evidence, &c.evidence),
+                rows: crate::diff::claim_rows(b, c),
+                validation,
             };
-            if c.result == ClaimResult::Unknown {
+            if c.result == ClaimResult::Unknown || ja == SuiteResult::Unknown {
                 let detail = unknown_detail(c);
-                groups.text(None, &detail).assertions.push(change);
+                let code = c
+                    .validation
+                    .iter()
+                    .find_map(|row| match row.reason.as_str() {
+                        "routing_budget" => Some(ReasonCode::RoutingBudget),
+                        "routing_internal" => Some(ReasonCode::RoutingInternal),
+                        _ => None,
+                    });
+                groups.text(code, &detail).assertions.push(change);
             } else {
                 out.confirmed.assertions.push(change);
             }
@@ -742,6 +774,9 @@ fn compare(
     ]
     .map(String::from)
     .to_vec();
+    if out.acl_validation.is_some() {
+        out.unchanged.compared.push("IPv4 ACL checks".into());
+    }
     out.unchanged.devices = devices
         .into_iter()
         .filter(|d| !touched.contains(d))
@@ -789,7 +824,11 @@ fn evaluate_pair(
 }
 
 fn unknown_detail(c: &ClaimOut) -> String {
-    let d = first_detail(&c.evidence, ClaimResult::Unknown);
+    let d = if c.result == ClaimResult::Unknown {
+        first_detail(&c.evidence, ClaimResult::Unknown)
+    } else {
+        first_detail(&c.validation, ClaimResult::Unknown)
+    };
     if !d.is_empty() {
         d
     } else if !c.detail.is_empty() {
@@ -808,9 +847,19 @@ pub fn gate(o: &ImpactOut) -> SuiteResult {
         .iter()
         .chain(o.uncertain.iter().flat_map(|u| &u.assertions));
     suite::combine(changes.filter_map(|c| {
-        if c.before == SuiteResult::Pass {
+        // A baseline cannot certify a candidate with a conflicting ACL
+        // or an unfinished calculation, even when both sides agree.
+        let validation = suite::combine(
+            c.validation
+                .iter()
+                .filter_map(crate::suites::validation_gate),
+        );
+        if validation == SuiteResult::Fail {
+            Some(SuiteResult::Fail)
+        } else if c.before == SuiteResult::Pass {
             Some(c.after)
-        } else if c.after == SuiteResult::Unknown
+        } else if validation == SuiteResult::Unknown
+            || c.after == SuiteResult::Unknown
             || (c.before == SuiteResult::Unknown && c.after == SuiteResult::Fail)
         {
             Some(SuiteResult::Unknown)
@@ -1028,6 +1077,7 @@ mod tests {
             kind: RouteKind::Static,
             next_hops: vec![],
             discard: false,
+            may_withdraw: false,
             unknown: None,
             selection: None,
         };
@@ -1058,6 +1108,7 @@ mod tests {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             unguarded: BTreeMap::new(),
+            validation: Default::default(),
             ospf_guard: BTreeMap::new(),
             guests: Vec::new(),
             tables: Default::default(),
@@ -1249,6 +1300,7 @@ mod tests {
             detail: detail.into(),
         };
         let against = loaded(Control {
+            bgp_coverage: Default::default(),
             sessions: vec![
                 session("192.0.2.1", SessionState::Up, ""),
                 session("192.0.2.2", SessionState::Up, ""),
@@ -1262,6 +1314,7 @@ mod tests {
         });
         let limit = "unknown: convergence not determined: the search ends at the limit";
         let t = loaded(Control {
+            bgp_coverage: Default::default(),
             sessions: vec![
                 session("192.0.2.1", SessionState::Down, "interface down"),
                 session(
@@ -1362,6 +1415,7 @@ mod tests {
             },
             before,
             after,
+            validation: Vec::new(),
             rows: Vec::new(),
         };
         let empty = || {

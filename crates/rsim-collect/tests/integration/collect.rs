@@ -8,6 +8,7 @@
 //! device and the HA setting of a device.
 
 mod evidence;
+mod lifecycle;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -2274,6 +2275,78 @@ async fn unifi_error_envelopes_keep_the_inventory_until_a_valid_empty_read() {
         assert_eq!(
             e.c.store().read_blob(&empty.blob.unwrap()).unwrap(),
             valid.as_bytes()
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unifi_replacement_does_not_inherit_the_old_sites_clients_even_on_read_failure() {
+    let a = site("console");
+    let other = site("unaffected");
+    let mut e = env(vec![a.clone(), other.clone()], Limits::default());
+    e.c.run_cycle().await.unwrap();
+    let original = latest(&e);
+    let clients = rows(&e, table("clients").unwrap(), &a.id);
+    assert!(!clients.is_empty());
+    let old = &original.devices[&a.id];
+    assert_eq!(old.console_site.as_deref(), Some("default"));
+    // A pre-selector manifest can still prove its scope from the stored
+    // request paths. Rebuild the table on the first typed capture.
+    let mut legacy = old.clone();
+    legacy.console_site = None;
+    let source = UnifiSource::new(e.t.clone());
+    let mut capture = Capture {
+        device: a.clone(),
+        collected_at: T0 + 1000,
+        sections: source.fetch(&a, MINUTE.into()).await,
+    };
+    let read = |hash: &rsim_store::Hash| e.c.store().read_blob(hash).ok();
+    let migrated = classify(&keys(), &capture, Some(&legacy), false, &read);
+    assert_eq!(migrated.sections, old.sections);
+    assert_eq!(migrated.tables["clients"][0].1.len(), clients.len());
+    capture.device.site = Some("different".into());
+    for r in &mut capture.sections {
+        r.result = Err(TransportError::Timeout);
+    }
+    let scoped = classify(&keys(), &capture, Some(&legacy), false, &read);
+    assert!(scoped.sections.iter().all(|s| s.blob.is_none()));
+
+    let mut replacement = a.clone();
+    replacement.site = Some("branch".into());
+    for mut d in [replacement, a.clone()] {
+        if d.site == a.site {
+            d.address = "192.0.2.6".into();
+        }
+        let broken = Arc::new(FakeTransport::new(Duration::ZERO));
+        broken.reply_else(TransportError::Timeout);
+        e.c.reconfigure(
+            Box::new(vec![d.clone(), other.clone()]),
+            vec![Arc::new(UnifiSource::new(broken))],
+            Default::default(),
+        );
+        let lost = e.c.run_cycle().await.unwrap();
+        assert_eq!(lost.failed, std::slice::from_ref(&a.id));
+        let failed = latest(&e);
+        let m = &failed.devices[&a.id];
+        assert_eq!(m.console_site, d.site);
+        assert!(m.management_address.is_none());
+        assert!(m.sections.iter().all(|s| s.blob.is_none()));
+        assert!(rows(&e, table("clients").unwrap(), &a.id).is_empty());
+        assert_eq!(failed.devices[&other.id], original.devices[&other.id]);
+
+        e.c.reconfigure(
+            Box::new(vec![a.clone(), other.clone()]),
+            vec![Arc::new(UnifiSource::new(e.t.clone()))],
+            Default::default(),
+        );
+        assert_eq!(
+            e.c.run_cycle().await.unwrap().collected,
+            std::slice::from_ref(&a.id)
+        );
+        assert_eq!(rows(&e, table("clients").unwrap(), &a.id), clients);
+        assert_eq!(
+            e.c.store().snapshot(original.manifest.cycle).unwrap(),
+            original
         );
     }
 }

@@ -42,6 +42,9 @@ pub(crate) struct Gateway {
     /// True if the interface has an FHRP group or an anycast gateway. The
     /// gateway of its hosts is then only the virtual MAC.
     pub virtual_gateway: bool,
+    /// An unresolved anycast MAC affects virtual address resolution and
+    /// frames for an unrecognised MAC, not the SVI's own collected MAC.
+    pub(crate) missing_anycast: Option<SourceSpan>,
     /// Why the hand-off of the interface is not known.
     pub unknown: Option<String>,
     /// The collected state of each group with an IPv4 virtual address, by
@@ -90,13 +93,31 @@ pub(crate) fn config_channel(cfg: &Config) -> BTreeMap<String, String> {
     channel
 }
 
-/// The port channels of the config whose member state the section
-/// `bundle_members` does not give, with the reason ([`crate::bundles::unknown`]).
-pub(crate) fn bundle_unknown(cfg: &Config, st: &State) -> BTreeMap<String, String> {
-    match &st.bundles {
-        Some(m) => crate::bundles::unknown(&config_channel(cfg), m),
-        None => BTreeMap::new(),
-    }
+/// The same configured LACP threshold applies to routed and switched
+/// ports, including IOS-XE ports lowered through this representation.
+pub(crate) fn channels(
+    cfg: &Config,
+    members: Option<&crate::bundles::Members>,
+    coverage: &crate::bundles::Coverage,
+    state: impl Fn(&str) -> crate::bundles::Port,
+) -> crate::bundles::Selection {
+    let channel = config_channel(cfg);
+    let lacp: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.lacp)
+        .filter_map(|i| channel.get(&i.name))
+        .collect();
+    crate::bundles::select(&channel, members, coverage, |name| {
+        let mut port = state(name);
+        if let Some(i) = cfg.interfaces.iter().find(|i| i.name == name) {
+            port.shut |= i.admin_up == Some(false);
+            if lacp.contains(&i.name) {
+                port.minimum = i.min_links;
+            }
+        }
+        port
+    })
 }
 
 /// The plan of a switch port.
@@ -327,7 +348,11 @@ impl L<'_> {
                         g.vmac.get_or_insert((m, spans));
                     }
                     None => {
-                        g.unknown = Some("an anycast gateway with no anycast gateway MAC".into());
+                        self.note(format!(
+                            "{}: an anycast gateway with no anycast gateway MAC",
+                            i.name
+                        ));
+                        g.missing_anycast = Some(self.span(i.lines));
                     }
                 }
             }
@@ -509,7 +534,6 @@ impl L<'_> {
         let l3: BTreeSet<&str> = active.iter().map(|i| i.name.as_str()).collect();
 
         let mut channel = config_channel(cfg);
-        let bundle_unknown = bundle_unknown(cfg, st);
         if let Some(m) = &st.bundles {
             for n in crate::bundles::keep_bundled(&mut channel, m) {
                 self.note(n);
@@ -537,6 +561,15 @@ impl L<'_> {
             .collect();
         sum.names = names.clone();
         sum.channel = channel.clone();
+        for i in &cfg.interfaces {
+            let state = st.interfaces.get(&i.name);
+            if i.channel_group.is_some()
+                && (i.admin_up == Some(false)
+                    || state.is_some_and(|s| s.admin_up == Some(false) || s.oper_up == Some(false)))
+            {
+                sum.down_ports.insert(i.name.clone());
+            }
+        }
         sum.neighbours = st.neighbours.clone();
         sum.neighbour_section = st.neighbours_collected;
         sum.neighbour_protocols.clone_from(&st.neighbour_protocols);
@@ -596,9 +629,12 @@ impl L<'_> {
             let oper = collected.and_then(|s| s.oper_up);
             // A port channel whose member state is not known stays when it is
             // operationally down.
-            let down =
-                oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
-            if admin == Some(false) || down {
+            let down = oper == Some(false)
+                && crate::bundles::reason(&self.channels.uncertain, &i.name).is_none();
+            if admin == Some(false)
+                || down
+                || crate::scenario::is_down(&self.channels.down, &i.name)
+            {
                 inactive.insert(i.name.as_str());
                 continue;
             }
@@ -627,8 +663,18 @@ impl L<'_> {
                     Plan::Unknown(crate::collected::LINKS_NOT_READ.into(), span.clone())
                 }
                 None => Plan::Unknown("port mode not known".into(), self.span(i.lines)),
-                Some(true) if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) => {
-                    Plan::Unknown(why.clone(), self.span(i.lines))
+                Some(true)
+                    if let Some(why) =
+                        crate::bundles::reason(&self.channels.uncertain, &i.name) =>
+                {
+                    Plan::Unknown(
+                        why.clone(),
+                        self.channels
+                            .spans(&i.name)
+                            .first()
+                            .cloned()
+                            .unwrap_or_else(|| self.span(i.lines)),
+                    )
                 }
                 Some(true) if i.vpc.is_some() && !vpc_ok => {
                     Plan::Unknown("vPC domain not known".into(), self.span(i.lines))
@@ -653,6 +699,7 @@ impl L<'_> {
                         || i.acl_out.is_some()
                         || i.acl6_in.is_some()
                         || i.acl6_out.is_some()
+                        || !i.epbr.is_empty()
                         || i.nat.is_some()
                         || i.vrf.is_some() =>
                 {
@@ -931,8 +978,18 @@ impl L<'_> {
                 continue;
             };
             let mut info = VlanInfo::default();
-            for a in &i.addresses {
-                if let Some((ip, len)) = iface_addr(&a.prefix) {
+            let missing_anycast = gws
+                .get(&i.name)
+                .is_some_and(|g| g.missing_anycast.is_some());
+            let v4 = i.addresses.iter().filter_map(|a| {
+                let (ip, len) = iface_addr(&a.prefix)?;
+                Some((ip, len, a.secondary || !missing_anycast))
+            });
+            let v6 = super::lower::ipv6_addresses(i).map(|(ip, len, _)| (ip, len, true));
+            for (ip, len, known) in v4.chain(v6) {
+                // Keep the connected network even when a fresh lookup of
+                // the anycast address has no provable MAC.
+                if known {
                     info.hosts.insert(
                         Prefix::host(ip),
                         HostMac {
@@ -940,9 +997,9 @@ impl L<'_> {
                             spans: vec![span.clone()],
                         },
                     );
-                    if len < 32 {
-                        info.local.push(Prefix::new(ip, len));
-                    }
+                }
+                if len < if ip.is_ipv4() { 32 } else { 128 } {
+                    info.local.push(Prefix::new(ip, len));
                 }
             }
             if let Some(g) = gws.get(&i.name) {
@@ -973,6 +1030,7 @@ impl L<'_> {
             sum.facts.insert(
                 port,
                 LinkEnd {
+                    endpoint: None,
                     speed_mbps: r.mbps,
                     full_duplex: r.duplex.as_deref().map(|d| d == "full"),
                     media: None,
@@ -1258,6 +1316,38 @@ impl L<'_> {
                                 stale.push((v, row.clone()));
                             } else {
                                 copies.push((v, false));
+                            }
+                            continue;
+                        }
+                        if let Some(mst) = &cfg.mst {
+                            let instance = mst.instance(v);
+                            let mut spans = vec![span.clone()];
+                            if let Some((_, row)) = state {
+                                spans.push(row.clone());
+                            }
+                            if let Some((_, lines)) = instance {
+                                spans.push(self.span(lines));
+                            }
+                            let forwarding = state.and_then(|(f, _)| *f);
+                            let reason = match (forwarding, instance) {
+                                (Some(fwd), Some((id, _))) => format!(
+                                    "{name}: MST{id} {} in VLAN {v}",
+                                    if fwd { "forwarding" } else { "blocked" }
+                                ),
+                                _ => format!(
+                                    "{name}: MST port state or mapping not known in VLAN {v}"
+                                ),
+                            };
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding,
+                                    reason,
+                                    spans,
+                                },
+                            );
+                            if forwarding != Some(false) {
+                                copies.push((v, true));
                             }
                             continue;
                         }
@@ -1604,16 +1694,23 @@ impl L<'_> {
                         .filter(|i| i.name == *name)
                         .flat_map(|i| i.fhrp_unread.iter().map(|(w, _)| *w))
                         .collect();
-                    let unknown_mac_reason = (!unread.is_empty()).then(|| {
+                    let unknown_mac_reason = if let Some(span) = &g.missing_anycast {
+                        Some((
+                            format!("{name}: anycast gateway MAC not known"),
+                            vec![span.clone()],
+                        ))
+                    } else if !unread.is_empty() {
                         let what: Vec<&str> = what.into_iter().collect();
-                        (
+                        Some((
                             format!(
                                 "{name}: virtual MAC not known: {} group",
                                 what.join(" and ")
                             ),
                             unread.iter().map(|x| self.span(*x)).collect(),
-                        )
-                    });
+                        ))
+                    } else {
+                        None
+                    };
                     self.add(Layer3HandOff {
                         compiled: Default::default(),
                         tags: rsim_functions::TagRules::not_known(self.port_tpids(), None),
@@ -1699,6 +1796,29 @@ impl L<'_> {
             }
             rows.entry((v, m)).or_default().push((port, r.span.clone()));
         }
+        // A vPC id, rather than the port-channel number, names the same
+        // member on both switches. Keep only the proof for this member.
+        let mut member_sources = BTreeMap::new();
+        for i in &cfg.interfaces {
+            if matches!(i.vpc, Some(VpcPort::Member(_))) {
+                let mut spans = vec![self.span(i.vpc_lines.unwrap_or(i.lines))];
+                spans.extend(st.vpc.as_ref().and_then(|v| v.span.clone()));
+                spans.extend(st.interfaces.get(&i.name).and_then(|s| s.span.clone()));
+                member_sources.insert(i.name.clone(), spans);
+            }
+        }
+        let peer_link_for = |v: u16| -> Option<&String> {
+            let mut active_links = peer_links.iter().filter(|p| {
+                matches!(
+                    plans.get(*p),
+                    Some(Plan::Exact { native, tagged, .. })
+                        if *native == Some(v) || tagged.contains(&v)
+                )
+            });
+            let first = active_links.next()?;
+            active_links.next().is_none().then_some(first)
+        };
+        let vpc_peer = ext.vpc_peer.as_ref();
         // A MAC with rows on 2 or more ports of one VLAN goes to a sink that
         // gives `Unknown`.
         for ((v, m), mut list) in rows {
@@ -1709,7 +1829,7 @@ impl L<'_> {
                 list.retain(|(port, _)| !inactive.contains(port.as_str()));
             }
             let ports: BTreeSet<&String> = list.iter().map(|(p, _)| p).collect();
-            let spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
+            let mut spans: Vec<SourceSpan> = list.iter().map(|(_, sp)| sp.clone()).collect();
             let port = if ports.len() > 1 {
                 let names: Vec<&str> = ports.iter().map(|p| p.as_str()).collect();
                 let why = format!(
@@ -1724,8 +1844,32 @@ impl L<'_> {
                 PortId::new(&f)
             } else {
                 let (port, span) = &list[0];
-                sum.macs.insert((v, m), (port.clone(), span.clone()));
-                PortId::new(port)
+                // When a scenario downs a local vPC member while the peer
+                // switch still carries the same vPC ID and the peer-link is
+                // up in this VLAN, NX-OS vPC CFS moves learned vPC MACs to
+                // the peer-link so orphan return traffic reaches the peer.
+                let failover = if matches!(&ext.pass, Pass::Scenario(_))
+                    && vpc_ok
+                    && crate::scenario::is_down(&self.channels.down, port)
+                    && let Some(&vpc_id) = members.get(port.as_str())
+                    && let Some(peer) = vpc_peer
+                    && peer.up.contains(&vpc_id)
+                    && let Some(pl) = peer_link_for(v)
+                {
+                    if let Some(src) = member_sources.get(port.as_str()) {
+                        spans.extend_from_slice(src);
+                    }
+                    if let Some(remote) = peer.up_sources.get(&vpc_id) {
+                        spans.extend_from_slice(remote);
+                    }
+                    spans.push(SourceSpan::line(VPC_GUIDE, 7));
+                    Some(pl.clone())
+                } else {
+                    None
+                };
+                let target = failover.as_deref().unwrap_or(port.as_str());
+                sum.macs.insert((v, m), (target.to_string(), span.clone()));
+                PortId::new(target)
             };
             tables
                 .entry(self.bd(v))
@@ -1774,17 +1918,6 @@ impl L<'_> {
         }
         for v in missing {
             self.note(format!("VLAN {v} in the MAC table, not in the config"));
-        }
-        // A vPC id, rather than the port-channel number, names the same
-        // member on both switches. Keep only the proof for this member.
-        let mut member_sources = BTreeMap::new();
-        for i in &cfg.interfaces {
-            if matches!(i.vpc, Some(VpcPort::Member(_))) {
-                let mut spans = vec![self.span(i.vpc_lines.unwrap_or(i.lines))];
-                spans.extend(st.vpc.as_ref().and_then(|v| v.span.clone()));
-                spans.extend(st.interfaces.get(&i.name).and_then(|s| s.span.clone()));
-                member_sources.insert(i.name.clone(), spans);
-            }
         }
         // A frame from the peer link does not leave on a vPC member port,
         // unless the member port of that vPC is down on the peer: the vPC
@@ -1960,7 +2093,8 @@ impl L<'_> {
             let up_sources: BTreeMap<_, _> = members
                 .iter()
                 .filter(|(p, _)| {
-                    !inactive.contains(p.as_str())
+                    matches!(plans.get(*p), Some(Plan::Exact { .. }))
+                        && !inactive.contains(p.as_str())
                         && st
                             .interfaces
                             .get(*p)

@@ -272,7 +272,7 @@ fn vyos_ecmp_capacity_and_gateway_membership_are_independent_of_the_best_peer() 
             let snapshot = estate::assemble_with(inputs.clone(), &tables);
             guard(&snapshot, false);
             let twin = snapshot.builder.build().unwrap();
-            let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+            let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
             let best = if swap { B } else { A };
             let other = if swap { A } else { B };
             let replace = |limit| {
@@ -320,7 +320,7 @@ fn vyos_maximum_paths_outside_cli_range_cannot_select_a_gateway() {
     let snapshot = estate::assemble_with(inputs.clone(), &tables);
     guard(&snapshot, false);
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     for limit in [1, 256, 257, 0, 2] {
         let layers = [Layer::Source(SourcePatch::ReplaceSection {
             device: "edge".into(),

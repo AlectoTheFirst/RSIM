@@ -12,8 +12,8 @@
 //! confirmed on a device.
 //!
 //! The IPv6 sections are not commands of the HST collector and are not
-//! confirmed on a device: the route tables `rib_ipv6` and
-//! `rib_ipv6_global`, the neighbour tables `ipv6_neighbors` and
+//! confirmed on a device. They include the route tables `rib_ipv6`,
+//! `rib_ipv6_global` and `rib_ipv6_vrfs`, the neighbour tables `ipv6_neighbors` and
 //! `ipv6_neighbors_vrfs`, the summaries `bgp_sessions_ipv6` and
 //! `bgp_vrf_sessions_ipv6`, and the `ipv6 unicast` tables of a neighbour.
 
@@ -101,11 +101,18 @@ pub const ARP_VRFS: &str = "arp_vrfs";
 pub const RIB_IPV6: &str = "rib_ipv6";
 /// The section of the IPv6 route table of the global routing table.
 pub const RIB_IPV6_GLOBAL: &str = "rib_ipv6_global";
+/// The table of each named VRF with an active IPv6 family in the current inventory.
+pub const RIB_IPV6_VRFS: &str = "rib_ipv6_vrfs";
 /// The section of the IPv6 neighbour table of the global routing table.
 pub const IPV6_NEIGHBORS: &str = "ipv6_neighbors";
 /// The section of the IPv6 neighbour tables of the VRFs, in the form of
 /// [`ARP_VRFS`].
 pub const IPV6_NEIGHBORS_VRFS: &str = "ipv6_neighbors_vrfs";
+
+/// The command of the IPv6 route table of a VRF.
+pub fn ipv6_route_vrf_command(vrf: &str) -> String {
+    format!("show ipv6 route vrf {vrf}")
+}
 
 /// The command of the IPv6 neighbour table of a VRF.
 pub fn ipv6_neighbors_vrf_command(vrf: &str) -> String {
@@ -176,6 +183,7 @@ const SPECS: &[Spec] = {
             ARP,
         ),
         ("acls", "show ip access-lists", Configuration, true, ACLS),
+        ("acl_bindings", "show ip interface", Observation, true, NONE),
         ("inventory", "show inventory", Configuration, true, NONE),
         ("hsrp", "show standby brief", Observation, true, NONE),
         ("vrrp", "show vrrp brief", Observation, true, NONE),
@@ -203,6 +211,24 @@ const SPECS: &[Spec] = {
             true,
             NONE,
         ),
+        (
+            RIB_IPV6_VRFS,
+            "show ipv6 route vrf <name>",
+            Observation,
+            true,
+            ROUTES,
+        ),
+        (
+            "bundle_detail",
+            "show etherchannel detail",
+            Observation,
+            true,
+            &[
+                "Age of the port",
+                "Age of the Port-channel",
+                "Time since last port",
+            ],
+        ),
         (ARP_VRFS, "show ip arp vrf <name>", Observation, true, ARP),
         (
             IPV6_NEIGHBORS_VRFS,
@@ -216,8 +242,8 @@ const SPECS: &[Spec] = {
 
 /// The sections of an IOS XE router with the BGP sections of the default
 /// setting. A text answer keeps its raw bytes; the change hash leaves out
-/// the volatile parts. The commands of the sections [`ARP_VRFS`] and
-/// [`IPV6_NEIGHBORS_VRFS`] come from the answer of `show vrf detail`.
+/// the volatile parts. The commands of the sections [`RIB_IPV6_VRFS`],
+/// [`ARP_VRFS`] and [`IPV6_NEIGHBORS_VRFS`] come from `show vrf detail`.
 pub fn sections() -> Vec<SectionSpec> {
     sections_with(CaptureBgp::default())
 }
@@ -244,7 +270,7 @@ fn text(
 /// The section of the session summary of each VRF of the BGP process. Each
 /// answer follows a line `VRF: <name>`, and a VRF whose command fails has
 /// the line `VRF: <name> failed`.
-pub const BGP_VRF_SESSIONS: &str = "bgp_vrf_sessions";
+pub const BGP_VRF_SESSIONS: &str = bgp::VRF_SESSIONS;
 
 /// The command of the session summary of the global table.
 pub const BGP_SESSIONS_COMMAND: &str = "show ip bgp summary";
@@ -275,9 +301,8 @@ pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
 }
 
 /// The numbers and the ages of a session summary: the memory, the table
-/// versions, the message counters, the queues, the prefix counts, the up
-/// and down times and the time of the most networks. The change hash covers
-/// the addresses, AS numbers and state words.
+/// versions, message counters, queues, up and down times and the time of
+/// the most networks. The classifier retains State/PfxRcd separately.
 const BGP_COUNTERS: &[&str] = &[
     "^VRF: *",
     "^BGP router identifier * local AS number *",
@@ -377,7 +402,8 @@ pub fn sections_with(capture: CaptureBgp) -> Vec<SectionSpec> {
 }
 
 /// The sections whose commands come from the answers of other sections.
-const DERIVED: [&str; 5] = [
+const DERIVED: [&str; 6] = [
+    RIB_IPV6_VRFS,
     ARP_VRFS,
     IPV6_NEIGHBORS_VRFS,
     BGP_VRF_SESSIONS,
@@ -406,7 +432,8 @@ impl Source for IosxeSource {
     }
 
     /// Reads the sections of the static list, then the sections whose
-    /// commands come from the answers before them: the ARP table and the
+    /// commands come from earlier answers. Read the IPv6 routes of each
+    /// active named IPv6 VRF, the ARP table and the
     /// IPv6 neighbour table of each VRF of the answer of `show vrf detail`
     /// in name order, the IPv4 and the IPv6 session summary of each VRF of
     /// that family of the `router bgp` block of the running config in name
@@ -433,6 +460,7 @@ impl Source for IosxeSource {
                 self.ssh.serial(device),
                 read,
                 |spec, view| match spec.name {
+                    RIB_IPV6_VRFS => ipv6_route_plan(view),
                     ARP_VRFS => vrf_plan(view, arp_vrf_command),
                     IPV6_NEIGHBORS_VRFS => vrf_plan(view, ipv6_neighbors_vrf_command),
                     BGP_VRF_SESSIONS => bgp::vrf_session_plan(
@@ -451,6 +479,40 @@ impl Source for IosxeSource {
             .await
         })
     }
+}
+
+/// The wildcard command can omit a table or stop in the middle of a VRF.
+/// Keep the per-VRF reads independent so the wildcard output remains intact.
+fn ipv6_route_plan(view: &[RawSection]) -> Plan {
+    let mut plan = vrf_plan(view, ipv6_route_vrf_command);
+    if let Ok(parts) = &mut plan.parts
+        && let Ok(detail) = bgp::text_of(view, VRFS)
+    {
+        let mut current = None;
+        let mut active = BTreeSet::new();
+        for line in detail.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix("VRF ") {
+                if let Some((name, _)) = name.split_once(" (VRF Id") {
+                    current = Some(name);
+                }
+            } else if line.starts_with("Address family ipv6 unicast (")
+                && let Some(name) = current
+            {
+                active.insert(name);
+            }
+        }
+        parts.retain(|p| {
+            p.head != bgp::DEFAULT_VRF
+                && active.contains(p.head.as_str())
+                && p.head
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+        });
+        if parts.is_empty() {
+            plan.parts = Err(TransportError::NotFound("no active named IPv6 VRF".into()));
+        }
+    }
+    plan
 }
 
 /// The parts of a section with one command for each VRF of the answer of

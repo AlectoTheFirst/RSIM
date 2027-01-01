@@ -1,9 +1,10 @@
 //! The collected text sections of an IOS-XE router or switch that the
-//! lowering reads, each parsed by its TextFSM template: the interface state,
+//! lowering reads. The TextFSM readers cover the interface state,
 //! the route table of each VRF, ARP of the global table and of each VRF, the
-//! access lists, the LLDP and CDP neighbours, the HSRP and VRRP groups, the
+//! LLDP and CDP neighbours, the HSRP and VRRP groups, the
 //! MAC table, the spanning tree and the VLANs. Each row keeps the line range
-//! of its record in the section.
+//! of its record in the section. The IPv4 filters use the same entry grammar
+//! as the configuration, keeping row errors separate.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
@@ -49,10 +50,30 @@ pub const SECTIONS: &[(&str, &str)] = &[
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AclList {
     pub standard: bool,
-    /// The sequence number and the action of each entry.
+    /// The entries in reported order, including duplicates and unread rows.
+    pub ordered: Vec<ObservedEntry>,
+    pub duplicate: bool,
+    /// Legacy sequence and action projection. Use ordered for validation.
     pub entries: BTreeSet<(u64, String)>,
     pub span: Option<SourceSpan>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedEntry {
+    pub sequence: Option<u64>,
+    pub ace: Option<crate::nxos::config::Ace>,
+    pub active: Option<bool>,
+    pub span: SourceSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub name: Option<String>,
+    pub span: SourceSpan,
+    pub conflict: bool,
+}
+
+pub type AclBindings = BTreeMap<(String, &'static str), Binding>;
 
 /// An HSRP or VRRP group of `show standby` or `show vrrp`: the row of the
 /// brief form, the virtual MAC, and for HSRP whether the active router is
@@ -91,6 +112,29 @@ pub struct VlanRow {
 /// command failed gives an error.
 pub type VrfArp = BTreeMap<String, Result<Vec<ArpRow>, String>>;
 
+/// Positive and negative evidence of IP processing, independent of
+/// whether the same reply covered both ACL directions.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Processing {
+    pub ipv4: BTreeMap<(std::net::Ipv4Addr, u8), Vec<SourceSpan>>,
+    pub disabled: Option<SourceSpan>,
+    /// Connected or local route evidence by VRF and family.
+    pub connected: BTreeMap<(String, bool), SourceSpan>,
+}
+
+impl Processing {
+    /// Only a complete host address and mask can supply a dynamic
+    /// assignment. Preserve differing observations in either order.
+    pub(super) fn address(&mut self, ip: &str, len: &str, span: SourceSpan) {
+        let (Ok(ip), Ok(len)) = (ip.parse::<std::net::Ipv4Addr>(), len.parse::<u8>()) else {
+            return;
+        };
+        if len <= 32 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
+            self.ipv4.entry((ip, len)).or_default().push(span);
+        }
+    }
+}
+
 /// The collected sections of a router. The interface state, the route
 /// table, ARP, the neighbours and the HSRP groups have the row types of
 /// IOS-XR, so the lowering shares the route table, the next-hop resolution,
@@ -99,6 +143,8 @@ pub type VrfArp = BTreeMap<String, Result<Vec<ArpRow>, String>>;
 pub struct State {
     pub l3: crate::iosxr::state::State,
     pub acls: Section<BTreeMap<String, AclList>>,
+    pub acl_bindings: Section<AclBindings>,
+    pub processing: BTreeMap<String, Processing>,
     /// The VRRP groups of `show vrrp brief`.
     pub vrrp: Section<Vec<HsrpRow>>,
     /// The HSRP groups of `show standby`.
@@ -110,6 +156,8 @@ pub struct State {
     pub vlans: Section<Vec<VlanRow>>,
     pub arp_vrfs: Section<VrfArp>,
     pub nd_vrfs: Section<VrfArp>,
+    /// The status of each route read before combining the address families.
+    pub ipv6_routes: super::ipv6::Evidence,
 }
 
 /// An IOS-XE answer has no line before it.
@@ -143,13 +191,14 @@ fn section<T>(
 /// Reads the collected sections. `names` resolves the interface names of
 /// the sections to the names of the config.
 pub fn read(sections: &BTreeMap<String, (Vec<u8>, String)>, names: &Names) -> State {
-    read_with_routes(sections, names, routes(sections, &Names::default()))
+    read_with_routes(sections, names, routes(sections, &Names::default()), None)
 }
 
 pub(crate) fn read_with_routes(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
     names: &Names,
     mut rib: Section<Rib>,
+    mst: Option<&crate::stp::Mst>,
 ) -> State {
     if let Some(Ok(routes)) = &mut rib {
         for path in &mut routes.paths {
@@ -158,10 +207,45 @@ pub(crate) fn read_with_routes(
             }
         }
     }
-    let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6_routes(sections, names));
+    let mut ipv6_routes = super::ipv6::Evidence::default();
+    let ipv6 = super::ipv6::select(sections, names, &mut ipv6_routes);
+    let ipv6_vrfs = crate::iosxr::ipv6::merge(&mut rib, ipv6);
+    let (bundles, bundle_coverage) =
+        crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names);
+    let mut processing = BTreeMap::<String, Processing>::new();
+    if let Some(Ok(table)) = &rib {
+        for route in &table.paths {
+            if matches!(route.protocol.as_str(), "C" | "L")
+                && !route.backup
+                && let Some(iface) = &route.interface
+            {
+                processing
+                    .entry(iface.clone())
+                    .or_default()
+                    .connected
+                    .entry((route.vrf.clone(), route.prefix.is_ipv4()))
+                    .or_insert_with(|| route.span.clone());
+            }
+        }
+    }
+    let interfaces = section(sections, "interfaces", |p, _| {
+        Ok(interfaces(p, names, &mut processing))
+    });
+    let bindings = sections.get("acl_bindings").map(|(bytes, file)| {
+        super::acl::bindings(
+            bytes,
+            file,
+            names,
+            interfaces.as_ref().and_then(|i| i.as_ref().ok()),
+            &mut processing,
+        )
+    });
+    let no_filters = matches!(bindings, Some(Ok((_, true))));
     State {
+        ipv6_routes,
+        processing,
         l3: crate::iosxr::state::State {
-            interfaces: section(sections, "interfaces", |p, _| Ok(interfaces(p, names))),
+            interfaces,
             rib,
             ipv6_vrfs,
             nd: sections.get("ipv6_neighbors").map(|(bytes, file)| {
@@ -187,10 +271,14 @@ pub(crate) fn read_with_routes(
             }),
             cdp: section(sections, "cdp", |p, _| Ok(cdp(p, names))),
             hsrp: section(sections, "hsrp", |p, _| hsrp(p, names)),
-            bundles: crate::iosxr::state::bundles(sections, &super::profile::BUNDLE, names),
+            bundles,
+            bundle_coverage,
             ..Default::default()
         },
-        acls: section(sections, "acls", |p, _| acls(p)),
+        acls: sections
+            .get("acls")
+            .map(|(bytes, file)| super::acl::lists(bytes, file, no_filters)),
+        acl_bindings: bindings.map(|b| b.map(|(rows, _)| rows)),
         vrrp: section(sections, "vrrp", |p, _| hsrp(p, names)),
         hsrp_detail: section(sections, "hsrp_detail", |p, _| {
             groups(p, names, "VIRTUAL_IP", "ACTIVE_VIRTUAL_MAC")
@@ -199,7 +287,10 @@ pub(crate) fn read_with_routes(
             groups(p, names, "VIRTUAL_IP_ADDRESS", "VIRTUAL_MAC_ADDRESS")
         }),
         mac_table: section(sections, "mac_table", |p, _| Ok(mac_table(p))),
-        stp: section(sections, "spanning_tree", |p, text| stp(p, text, names)),
+        stp: match mst {
+            Some(m) => sections.get("spanning_tree").map(|s| m.ports(s, names)),
+            None => section(sections, "spanning_tree", |p, text| stp(p, text, names)),
+        },
         vlans: section(sections, "vlans", |p, _| vlans(p)),
         arp_vrfs: sections.get("arp_vrfs").map(|(bytes, file)| {
             neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, true)
@@ -208,45 +299,6 @@ pub(crate) fn read_with_routes(
             neighbour_vrfs(&String::from_utf8_lossy(bytes), file, names, false)
         }),
     }
-}
-
-/// The IPv6 route tables. With the section `rib_ipv6_global`, the global
-/// table comes from it, and the section `rib_ipv6` gives only the tables of
-/// the VRFs.
-fn ipv6_routes(
-    sections: &BTreeMap<String, (Vec<u8>, String)>,
-    names: &Names,
-) -> Option<Result<crate::iosxr::ipv6::Ipv6Rib, String>> {
-    let read = |name: &str| {
-        sections
-            .get(name)
-            .map(|(bytes, file)| super::ipv6::routes(&String::from_utf8_lossy(bytes), file, names))
-    };
-    let mut all = read("rib_ipv6");
-    if let Some(mut global) = read("rib_ipv6_global")
-        && global.vrfs.contains(DEFAULT_VRF)
-    {
-        global.vrfs.retain(|v| v == DEFAULT_VRF);
-        global.rib.paths.retain(|p| p.vrf == DEFAULT_VRF);
-        global
-            .rib
-            .unread
-            .retain(|u| u.vrf.as_deref().is_none_or(|v| v == DEFAULT_VRF));
-        for u in &mut global.rib.unread {
-            u.vrf = Some(DEFAULT_VRF.to_string());
-        }
-        let a = all.get_or_insert_default();
-        if !a.vrfs.contains(DEFAULT_VRF) || global.rib.unread.is_empty() {
-            a.rib.paths.retain(|p| p.vrf != DEFAULT_VRF);
-            a.rib
-                .unread
-                .retain(|u| u.vrf.as_deref() != Some(DEFAULT_VRF));
-            a.rib.paths.extend(global.rib.paths);
-            a.rib.unread.extend(global.rib.unread);
-            a.vrfs.extend(global.vrfs);
-        }
-    }
-    all.map(Ok)
 }
 
 /// The groups of `show standby` or `show vrrp` with the address field and
@@ -516,7 +568,11 @@ fn state_word(s: &str) -> &str {
     s.split_whitespace().next().unwrap_or_default()
 }
 
-fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
+fn interfaces(
+    p: &Parsed,
+    names: &Names,
+    processing: &mut BTreeMap<String, Processing>,
+) -> BTreeMap<String, IfState> {
     let mut out = BTreeMap::new();
     for (r, span) in p.records() {
         let link = state_word(p.text(r, "LINK_STATUS"));
@@ -527,8 +583,17 @@ fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
             _ => None,
         };
         let duplex = p.text(r, "DUPLEX").trim().to_ascii_lowercase();
+        let interface = names.resolve(p.text(r, "INTERFACE"));
+        let address = p.text(r, "IP_ADDRESS");
+        if !address.is_empty() {
+            processing.entry(interface.clone()).or_default().address(
+                address,
+                p.text(r, "PREFIX_LENGTH"),
+                span.clone(),
+            );
+        }
         out.insert(
-            names.resolve(p.text(r, "INTERFACE")),
+            interface,
             IfState {
                 oper_up,
                 admin_down: link == STATE_ADMIN_DOWN,
@@ -569,26 +634,6 @@ fn arp(p: &Parsed, names: &Names) -> Vec<ArpRow> {
             })
         })
         .collect()
-}
-
-/// The access lists with their entries. A header record opens a list.
-fn acls(p: &Parsed) -> Result<BTreeMap<String, AclList>, String> {
-    let mut out: BTreeMap<String, AclList> = BTreeMap::new();
-    for (r, span) in p.records() {
-        let name = p.text(r, "ACL_NAME");
-        let list = out.entry(name.to_string()).or_default();
-        list.standard = p.text(r, "ACL_TYPE") == "Standard";
-        let seq = p.text(r, "LINE_NUM");
-        if seq.is_empty() {
-            list.span = Some(span);
-            continue;
-        }
-        let n = seq
-            .parse::<u64>()
-            .map_err(|_| format!("entry number {seq:?} of {name} not a number"))?;
-        list.entries.insert((n, p.text(r, "ACTION").to_string()));
-    }
-    Ok(out)
 }
 
 /// The route table of each line of the route table section, from line 1:

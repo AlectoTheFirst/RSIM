@@ -270,6 +270,20 @@ const SPECS: &[Spec] = {
             Text,
             true,
         ),
+        row(
+            "bundle_detail",
+            "show port-channel database",
+            Observation,
+            Text,
+            true,
+        )
+        .volatile(&[
+            "Age of the port-channel",
+            "Time since last bundle",
+            "Time since last unbundle",
+        ]),
+        row("copp_status", "show copp status", Observation, Text, true)
+            .volatile(&["Last Config Operation Timestamp:"]),
         row("vrfs", "show vrf | json", Configuration, Json, false),
         row(
             "rib",
@@ -279,7 +293,7 @@ const SPECS: &[Spec] = {
             false,
         )
         .keep(ROUTE_KEEP)
-        .extracts(&[&RouteExtract]),
+        .extracts(&[&RouteExtract { ipv4: true }]),
         row(
             "mac_table",
             "show mac address-table | json",
@@ -300,7 +314,7 @@ const SPECS: &[Spec] = {
             true,
         )
         .keep(ROUTE_KEEP)
-        .extracts(&[&RouteExtract]),
+        .extracts(&[&RouteExtract { ipv4: false }]),
         row(
             IPV6_NEIGHBORS,
             "show ipv6 neighbor vrf all | json",
@@ -678,7 +692,8 @@ fn shape(section: &mut RawSection) {
             return;
         }
         // A malformed container can disappear under the keep list.
-        if (matches!(section.spec.name, "rib" | RIB_IPV6) && validate_rib(&v).is_err())
+        if (matches!(section.spec.name, "rib" | RIB_IPV6)
+            && validate_rib(&v, section.spec.name == "rib").is_err())
             || (section.spec.name == "mac_table" && rib_rows(&v, "mac_address").is_err())
         {
             section.spec.keep = &[];
@@ -865,7 +880,9 @@ fn mask_len(mask: &str) -> Option<u8> {
 struct LinkExtract;
 struct AddrExtract;
 struct SpeedExtract;
-struct RouteExtract;
+struct RouteExtract {
+    ipv4: bool,
+}
 struct MacExtract;
 struct ArpExtract;
 struct NdExtract;
@@ -1018,13 +1035,30 @@ fn route_prefix(row: &Value) -> Option<&str> {
     (len <= bits && u32::from(bits - len) <= zeros).then_some(prefix)
 }
 
-fn validate_rib(v: &Value) -> Result<(), String> {
+/// A command selects a single family. Older replies omit the marker,
+/// but a contradictory marker cannot establish even an empty table.
+fn family_matches(af: &Value, ipv4: bool) -> bool {
+    let name = if ipv4 { "ipv4" } else { "ipv6" };
+    af.get("addrf")
+        .is_none_or(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case(name)))
+}
+
+fn validate_rib(v: &Value, ipv4: bool) -> Result<(), String> {
     top_rows(v, "vrf")?;
     for vr in rib_rows(v, "vrf")? {
         for af in rib_rows(vr, "addrf")? {
+            if !family_matches(af, ipv4) {
+                return Err(format!("VRF {}: unexpected route address family", vrf(vr)));
+            }
             for p in rib_rows(af, "prefix")? {
                 let prefix = route_prefix(p)
                     .ok_or_else(|| format!("vrf {}: a route has no prefix", vrf(vr)))?;
+                if prefix.contains(':') == ipv4 {
+                    return Err(format!(
+                        "VRF {}, route {prefix}: unexpected address family",
+                        vrf(vr)
+                    ));
+                }
                 if let Some(why) = path_problem(p) {
                     return Err(format!("VRF {}, route {prefix}: {why}", vrf(vr)));
                 }
@@ -1040,11 +1074,11 @@ impl Extract for RouteExtract {
     }
 
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
-        route_rows(bytes, false)
+        route_rows(bytes, false, self.ipv4)
     }
 
     fn partial_rows(&self, bytes: &[u8]) -> Option<Vec<Row>> {
-        route_rows(bytes, true).ok()
+        route_rows(bytes, true, self.ipv4).ok()
     }
 }
 
@@ -1052,20 +1086,23 @@ impl Extract for RouteExtract {
 /// path with no `ubest` is selected. The next hop is kept as NX-OS
 /// prints it, also with a `%vrf` suffix of a next hop in another VRF.
 /// The kind and the `active` flag of the next hop are null.
-fn route_rows(bytes: &[u8], partial: bool) -> Result<Vec<Row>, String> {
+fn route_rows(bytes: &[u8], partial: bool, ipv4: bool) -> Result<Vec<Row>, String> {
     let v = json(bytes)?;
     if !partial {
-        validate_rib(&v)?;
+        validate_rib(&v, ipv4)?;
     }
     let mut out = Vec::new();
     for vr in top_rows(&v, "vrf")? {
         let vrf = vrf(vr);
         for af in rows(vr, "addrf") {
+            if !family_matches(af, ipv4) {
+                continue;
+            }
             for p in rows(af, "prefix") {
                 let Some(prefix) = route_prefix(p) else {
                     continue;
                 };
-                if partial && path_problem(p).is_some() {
+                if partial && (prefix.contains(':') == ipv4 || path_problem(p).is_some()) {
                     continue;
                 }
                 for path in rows(p, "path") {

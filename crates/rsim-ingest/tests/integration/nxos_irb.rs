@@ -410,18 +410,24 @@ fn sections(n: u8, o: &Opts) -> BTreeMap<String, (Vec<u8>, String)> {
 }
 
 fn estate(o: &Opts) -> Estate {
-    assemble(
-        [1u8, 2]
-            .iter()
-            .map(|&n| Input::Nxos {
-                name: format!("leaf{n}"),
-                config: config(n, o).into_bytes(),
-                file: format!("leaf{n}/config"),
-                collected: collected(n, o),
-                sections: sections(n, o),
-            })
-            .collect(),
-    )
+    pair(o, o)
+}
+
+fn pair(left: &Opts, right: &Opts) -> Estate {
+    assemble(leaves(left, right))
+}
+
+fn leaves(left: &Opts, right: &Opts) -> Vec<Input> {
+    [(1, left), (2, right)]
+        .into_iter()
+        .map(|(n, o)| Input::Nxos {
+            name: format!("leaf{n}"),
+            config: config(n, o).into_bytes(),
+            file: format!("leaf{n}/config"),
+            collected: collected(n, o),
+            sections: sections(n, o),
+        })
+        .collect()
 }
 
 fn ip(s: &str) -> IpAddr {
@@ -672,6 +678,103 @@ fn a_layer_3_vni_with_no_svi_is_unknown_at_the_far_end() {
     );
 }
 
+/// Leaf1 still has the /32 and the router MAC of leaf2. At leaf2,
+/// absence of a local SVI does not establish operational VNI state.
+#[test]
+fn absent_l3_svi_distinguishes_a_down_vni_from_conflicting_or_missing_state() {
+    use VerdictKind::{Deliver, Drop, Unknown};
+    for (svi, state, expected) in [
+        (true, Some("Up"), Deliver),
+        (false, Some("Up"), Unknown),
+        (false, None, Unknown),
+        (false, Some("Down"), Drop),
+        (true, Some("Down"), Drop),
+        (true, Some("Up"), Deliver),
+    ] {
+        let mut inputs = leaves(
+            &Opts::default(),
+            &Opts {
+                l3_svi: svi,
+                ..Opts::default()
+            },
+        );
+        let Input::Nxos {
+            collected,
+            sections,
+            ..
+        } = &mut inputs[1]
+        else {
+            unreachable!()
+        };
+        if !svi {
+            collected
+                .links
+                .retain(|l| l.interface.as_ref() != "Vlan3001");
+            let raw = &mut sections.get_mut("interfaces").unwrap().0;
+            let mut table: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            let rows = table["TABLE_interface"]["ROW_interface"]
+                .as_array_mut()
+                .unwrap();
+            let count = rows.len();
+            rows.retain(|row| row["interface"] != "Vlan3001");
+            assert_eq!(rows.len(), count - 1);
+            *raw = serde_json::to_vec(&table).unwrap();
+        }
+        if let Some(state) = state {
+            let raw = &mut sections.get_mut("nve_vnis").unwrap().0;
+            let mut table: serde_json::Value = serde_json::from_slice(raw).unwrap();
+            let row = &mut table["TABLE_nve_vni"]["ROW_nve_vni"][2];
+            assert_eq!(row["vni"], "50001");
+            row["vni-state"] = state.into();
+            *raw = serde_json::to_vec(&table).unwrap();
+        } else {
+            sections.remove("nve_vnis").unwrap();
+        }
+        let twin = assemble(inputs).builder.build().unwrap();
+        let a = run(&twin);
+        assert_eq!(a.branch_count(), 1, "{:?}", show(&a));
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            expected,
+            "svi={svi} state={state:?} {:?}",
+            show(&a)
+        );
+        assert!(has(&show(&a)[0].1, "leaf1/vxlan/encap-l3 VXLAN VNI 50001"));
+        if expected == Deliver {
+            let reply = a.reply_of(0).unwrap();
+            assert_eq!(reply.branch_count(), 1);
+            assert_eq!(reply.verdict().unwrap().kind(), Deliver);
+            continue;
+        }
+        assert!(a.replies.is_empty());
+        let last = b.steps.last().unwrap();
+        assert_eq!(
+            last.function.as_str(),
+            if state == Some("Up") {
+                "leaf2/vxlan-decap-l3"
+            } else {
+                "leaf2/vxlan-decap"
+            }
+        );
+        if state.is_some() {
+            assert!(
+                last.provenance
+                    .contains(&SourceSpan::row("leaf2/nve_vnis", 3))
+            );
+        }
+        match state {
+            Some("Down") => assert_eq!(last.reason.code, rsim_core::ReasonCode::NoSegment),
+            Some("Up") => assert!(
+                last.reason
+                    .detail
+                    .contains("VNI 50001: no active SVI in VRF RED")
+            ),
+            _ => assert!(last.reason.detail.contains("no NVE VNI section")),
+        }
+    }
+}
+
 #[test]
 fn a_peer_router_mac_that_is_not_the_far_router_mac_drops_at_the_far_end() {
     let o = Opts {
@@ -834,6 +937,225 @@ fn an_anycast_gateway_with_no_mac_is_unknown() {
         "{:?}",
         e.notes["leaf1"]
     );
+}
+
+/// An existing host binding addresses a frame to the ordinary router
+/// MAC of an up SVI. A fresh lookup of the virtual address does not
+/// establish such a binding. Exercise both on the same access port.
+#[test]
+fn an_observed_host_binding_to_the_svi_survives_anycast_mac_loss() {
+    use rsim_core::{Prefix, PrefixTable, TriePrefixTable};
+    use rsim_engine::ReturnTarget;
+    use rsim_functions::{HostMac, HostResolution, Meta};
+
+    let intact = Opts::default();
+    let lost = Opts {
+        anycast_line: "",
+        ..Opts::default()
+    };
+    for (n, src, dst, host, router, svi, row, gateway) in [
+        (
+            1,
+            "198.51.100.11",
+            "203.0.113.12",
+            HOST1,
+            "00:00:5e:00:53:51",
+            "Vlan10",
+            1,
+            "198.51.100.1",
+        ),
+        (
+            2,
+            "203.0.113.12",
+            "198.51.100.11",
+            HOST2,
+            "00:00:5e:00:53:62",
+            "Vlan20",
+            2,
+            "203.0.113.1",
+        ),
+    ] {
+        let leaf = format!("leaf{n}");
+        let peer = format!("leaf{}", 3 - n);
+        let binding = SourceSpan::row(format!("{src}/arp"), 1);
+        for local in [&intact, &lost, &intact] {
+            let mut builder = if n == 1 {
+                pair(local, &intact)
+            } else {
+                pair(&intact, local)
+            }
+            .builder;
+            // HostResolution models the host's own ARP row here. The
+            // switch's ARP row for that host proves only the other direction.
+            let mut hosts = TriePrefixTable::new();
+            hosts.insert(
+                Prefix::host(ip(src)),
+                HostMac {
+                    mac: host.parse().unwrap(),
+                    spans: vec![SourceSpan::line(format!("{src}/interface"), 1)],
+                },
+            );
+            builder.add(HostResolution {
+                meta: Meta::new(format!("{leaf}/bound"), leaf.as_str(), &nxos::profile()),
+                interface: "bound".into(),
+                hosts,
+                local: vec![Prefix::new(ip(src), 24)],
+                gateway: vec![HostMac {
+                    mac: router.parse().unwrap(),
+                    spans: vec![binding.clone()],
+                }],
+                next: format!("{leaf}/port/Ethernet1/5/in").into(),
+            });
+            let t = builder.build().unwrap();
+            let exec = Executor::new(&t);
+            let packet = |to| {
+                Header::request(ip(src), ip(to), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+            };
+            let q = Query::path(&t, &packet(dst));
+            let fresh = exec.run(&q).unwrap();
+            if local.anycast_line.is_empty() {
+                assert_eq!(fresh.verdict().unwrap().kind(), VerdictKind::Unknown);
+                assert!(has(&show(&fresh)[0].1, "no gateway"));
+                assert!(fresh.reply_of(0).is_none());
+                let address = exec.run(&Query::path(&t, &packet(gateway))).unwrap();
+                assert_eq!(address.verdict().unwrap().kind(), VerdictKind::Unknown);
+                assert!(has(&show(&address)[0].1, "no MAC of the local destination"));
+            } else {
+                assert_eq!(fresh.verdict().unwrap().kind(), VerdictKind::Deliver);
+                assert!(has(&show(&fresh)[0].1, "to the gateway 00:00:5e:00:53:00"));
+            }
+
+            let bound = exec.run(&q.with_ingress(leaf.as_str(), "bound")).unwrap();
+            assert_eq!(bound.branch_count(), 1, "{:#?}", show(&bound));
+            let b = bound.branches().next().unwrap();
+            assert_eq!(
+                b.verdict.kind(),
+                VerdictKind::Deliver,
+                "{:#?}",
+                show(&bound)
+            );
+            assert!(b.steps[0].provenance.contains(&binding));
+            let handoff = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == format!("{leaf}/handoff/{svi}"))
+                .unwrap();
+            assert!(
+                handoff
+                    .provenance
+                    .contains(&row_span(&leaf, "links", "b4", row))
+            );
+            assert_eq!(
+                handoff.input.witness().unwrap().current.dst_mac,
+                FieldValue::Known(router.parse().unwrap())
+            );
+            assert!(has(
+                &show(&bound)[0].1,
+                &format!("{peer}/vxlan-decap-l3 VXLAN VNI 50001")
+            ));
+            let reply = bound.reply_of(0).unwrap();
+            assert_eq!(reply.branch_count(), 1);
+            let r = reply.branches().next().unwrap();
+            assert_eq!(r.verdict.kind(), VerdictKind::Deliver, "{:#?}", show(reply));
+            assert!(has(
+                &show(reply)[0].1,
+                &format!("{leaf}/vxlan-decap-l3 VXLAN VNI 50001")
+            ));
+            assert_eq!(reply.runs[r.run].return_target(r.end), ReturnTarget::Sender);
+        }
+    }
+}
+
+/// An off-link sender needs the anycast MAC of its own gateway. The far
+/// VTEP routes the decapsulated packet to a local host using the host ARP
+/// and MAC rows. Only the return sender needs that VTEP's gateway MAC.
+#[test]
+fn anycast_mac_loss_follows_the_sending_leaf_on_the_request_and_the_reply() {
+    fn check(a: &Answer, from: u8, to: u8, missing: bool) {
+        let paths = show(a);
+        assert_eq!(paths.len(), 1, "{paths:#?}");
+        let (verdict, steps) = &paths[0];
+        let host = format!("leaf{from}/host/Ethernet1/5");
+        if missing {
+            assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+            assert!(has(steps, &format!("{host} no gateway")), "{steps:?}");
+            assert!(!has(steps, "vxlan/encap-l3"), "{steps:?}");
+        } else {
+            assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
+            assert!(has(steps, &host) && has(steps, "to the gateway 00:00:5e:00:53:00"));
+            assert!(has(
+                steps,
+                &format!("leaf{to}/vxlan-decap-l3 VXLAN VNI 50001")
+            ));
+            let step = a
+                .branches()
+                .next()
+                .unwrap()
+                .steps
+                .into_iter()
+                .find(|s| s.function.as_str() == host)
+                .unwrap();
+            assert!(
+                step.provenance
+                    .contains(&SourceSpan::new(format!("leaf{from}/config"), 4, 4))
+            );
+        }
+    }
+
+    let ok = Opts::default();
+    let absent = Opts {
+        anycast_line: "",
+        ..Opts::default()
+    };
+    let hosts = [
+        (1, "198.51.100.11", "Vlan10"),
+        (2, "203.0.113.12", "Vlan20"),
+    ];
+    for (left, right) in [
+        (&ok, &ok),
+        (&absent, &ok),
+        (&ok, &absent),
+        (&absent, &absent),
+        (&ok, &ok),
+    ] {
+        let t = pair(left, right).builder.build().unwrap();
+        for (source, dest, first, last) in [
+            (hosts[0], hosts[1], left, right),
+            (hosts[1], hosts[0], right, left),
+        ] {
+            let h = Header::request(ip(source.1), ip(dest.1), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let exec = Executor::new(&t);
+            let a = exec.run(&Query::path(&t, &h)).unwrap();
+            check(&a, source.0, dest.0, first.anycast_line.is_empty());
+            if first.anycast_line.is_empty() {
+                assert!(a.reply_of(0).is_none());
+            } else {
+                check(
+                    a.reply_of(0).unwrap(),
+                    dest.0,
+                    source.0,
+                    last.anycast_line.is_empty(),
+                );
+            }
+            // An explicit L3 ingress starts after the host's MAC lookup.
+            let q = Query::path(&t, &h).with_ingress(format!("leaf{}", source.0), source.2);
+            let injected = exec.run(&q).unwrap();
+            let paths = show(&injected);
+            assert_eq!(paths.len(), 1, "{paths:#?}");
+            assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:#?}");
+            assert!(has(&paths[0].1, &format!("leaf{}/vxlan-decap-l3", dest.0)));
+            check(
+                injected.reply_of(0).unwrap(),
+                dest.0,
+                source.0,
+                last.anycast_line.is_empty(),
+            );
+        }
+    }
 }
 
 #[test]
@@ -1926,7 +2248,7 @@ fn attachment_scenarios(inputs: Vec<Input>, down: Option<&str>) -> [Estate; 2] {
     let sections = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sections, &twin);
+    let base = assemble_base(inputs.clone(), &sections, &twin).unwrap();
     let full = assemble_scenario(inputs.clone(), &sections, &hashes, &layers).unwrap();
     let held = assemble_scenario_on(&base, &twin, inputs, &sections, &hashes, &layers).unwrap();
     rsim_test_support::delta::same(&full, &held, &twin);
@@ -2198,7 +2520,7 @@ fn sole_attachment_restoration_recovers_forward_and_reply_on_a_held_base() {
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let loss = [Layer::parse("link-down leaf2:Ethernet1/5").unwrap()];
     // Removing the failure layer restores the same observed attachment.
     for layers in [&loss[..], &[][..], &loss[..], &[][..]] {
@@ -2262,7 +2584,7 @@ fn config_alone_cannot_confirm_a_host_entry_missing_from_the_base() {
     let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "original".into())]);
     let sessions = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let full = assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
     let held = assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers).unwrap();
     rsim_test_support::delta::same(&full, &held, &twin);
@@ -2288,7 +2610,7 @@ fn type_five_family_edits_recompute_the_remote_packet_and_reply() {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "base".into())]);
         let twin = assemble(inputs.clone()).builder.build().unwrap();
-        let base = assemble_base(inputs.clone(), &sessions, &twin);
+        let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
         for (v4, v6) in [(true, false), (false, false), (false, true), (true, true)] {
             let alternative = dual_stack_leaves(v6, "65000:60001");
             let Input::Nxos { config, .. } = &alternative[1] else {
@@ -2591,7 +2913,7 @@ fn moving_the_access_port_to_another_vlan_invalidates_the_old_host_binding() {
     let sections = BTreeMap::new();
     let hashes = BTreeMap::from([(("leaf2".into(), "config".into()), "original".into())]);
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sections, &twin);
+    let base = assemble_base(inputs.clone(), &sections, &twin).unwrap();
     for layers in [&change[..], &[][..]] {
         let restored = layers.is_empty();
         let fresh = assemble_scenario(inputs.clone(), &sections, &hashes, layers).unwrap();
@@ -2766,7 +3088,7 @@ fn type_five_dual_stack_routes_need_the_underlay_and_recover_with_it() {
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let loss = [Layer::parse("link-down leaf2:Ethernet1/49").unwrap()];
     for layers in [&[][..], &loss[..], &[][..]] {
         let up = layers.is_empty();
@@ -3005,7 +3327,7 @@ fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let twin = assemble(inputs.clone()).builder.build().unwrap();
-    let base = assemble_base(inputs.clone(), &sessions, &twin);
+    let base = assemble_base(inputs.clone(), &sessions, &twin).unwrap();
     let add = [Layer::parse("link-add leaf2:Ethernet1/6 edge:Ethernet1/6").unwrap()];
     let original = run(&twin);
     let steps = show(&original);
@@ -3051,3 +3373,5 @@ fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
         same_path(&answers[0], &answers[1]);
     }
 }
+
+mod withdrawal;

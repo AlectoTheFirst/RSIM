@@ -3,11 +3,14 @@
 use crate::error::{ErrorCode, QueryError};
 use crate::{QueryInput, SetInput, model::Loaded};
 use rsim_contract::json::{
-    AnswerJson, CompactTraceOut, FullResult, PathAnswerOut, QueryJson, SetAnswerOut, StepOut,
-    VERSION,
+    AclValidationJson, AnswerJson, CompactTraceOut, FullResult, PathAnswerOut, QueryJson,
+    SetAnswerOut, StepOut, VERSION,
 };
 use rsim_contract::twin::TwinJson;
-use rsim_engine::{Answer, Executor, Twin};
+use rsim_engine::{Answer, BranchView, ExecOptions, Executor, Twin};
+
+mod steps;
+pub use steps::Steps;
 
 /// Borrow the validated input for all views of a single interaction.
 #[derive(Clone, Copy)]
@@ -25,15 +28,41 @@ pub struct Execution<'a> {
 
 impl<'a> Request<'a> {
     pub fn execute(self, model: &'a Loaded) -> Result<Execution<'a>, QueryError> {
-        let answer = match self {
-            Request::Path(p) => run(p, model)?,
-            Request::Set(s) => run_set(s, model)?,
+        self.execute_with_run_limit(model, ExecOptions::default().max_runs)
+    }
+
+    /// Keep a set and all its reply owners together under an explicit
+    /// preparation limit. This changes neither the node and branch limits
+    /// nor the default service budget. Inspect refusals in the answer.
+    pub fn execute_with_run_limit(
+        self,
+        model: &'a Loaded,
+        max_runs: usize,
+    ) -> Result<Execution<'a>, QueryError> {
+        let options = ExecOptions {
+            max_runs,
+            ..ExecOptions::default()
         };
+        let answer = self.run(model, options)?;
         Ok(Execution {
             model,
             request: self,
             answer,
         })
+    }
+
+    fn run(self, twin: &Twin, options: ExecOptions) -> Result<Answer, QueryError> {
+        let query = match self {
+            Request::Path(input) => {
+                #[cfg(test)]
+                PATH_RUNS.set(PATH_RUNS.get() + 1);
+                input.to_query(twin)?
+            }
+            Request::Set(input) => input.to_query(twin)?,
+        };
+        Executor::with_options(twin, options)
+            .run(&query)
+            .map_err(|e| crate::error::from_exec(&e))
     }
 }
 
@@ -62,12 +91,7 @@ thread_local! {
 
 /// Runs the query on the twin and gives the engine answer.
 pub fn run(input: &QueryInput, twin: &Twin) -> Result<Answer, QueryError> {
-    #[cfg(test)]
-    PATH_RUNS.set(PATH_RUNS.get() + 1);
-    let q = input.to_query(twin)?;
-    Executor::new(twin)
-        .run(&q)
-        .map_err(|e| crate::error::from_exec(&e))
+    Request::Path(input).run(twin, ExecOptions::default())
 }
 
 pub fn path(input: &QueryInput, twin: &Loaded) -> Result<PathAnswerOut, QueryError> {
@@ -88,6 +112,52 @@ pub fn path_output(
     ))
 }
 
+fn acl_notes<'a>(
+    notes: &mut Vec<String>,
+    checks: &[AclValidationJson],
+    replies: impl Iterator<Item = (usize, &'a [AclValidationJson])>,
+) {
+    let mut add = |check: &AclValidationJson, branch: Option<usize>| {
+        let leg = match (branch, check.unlisted_reply) {
+            (Some(i), _) => format!(" Reply of branch {i}."),
+            (_, Some(i)) => format!(" Unlisted reply {i}."),
+            _ => String::new(),
+        };
+        notes.push(format!(
+            "IPv4 ACL {} on {} {} {}.{leg} Configured {}. Observed {}. Check {}.",
+            check.list,
+            check.device,
+            check.interface.as_deref().unwrap_or_default(),
+            check.direction.as_deref().unwrap_or_default(),
+            check.configured.as_deref().unwrap_or_default(),
+            check.observed.as_deref().unwrap_or_default(),
+            check.fields.join(", ")
+        ));
+    };
+    for check in checks {
+        add(check, None);
+    }
+    for (branch, checks) in replies {
+        for check in checks {
+            add(check, Some(branch));
+        }
+    }
+}
+
+pub(crate) fn answer_notes(mut notes: Vec<String>, answer: &AnswerJson) -> Vec<String> {
+    acl_notes(
+        &mut notes,
+        &answer.acl_validation,
+        answer.replies.iter().filter_map(|r| {
+            Some((
+                r.forward_branch,
+                r.answer.as_ref()?.acl_validation.as_slice(),
+            ))
+        }),
+    );
+    notes
+}
+
 fn path_json(input: &QueryInput, twin: &Loaded, answer: AnswerJson) -> PathAnswerOut {
     PathAnswerOut {
         rsim_json: VERSION,
@@ -95,7 +165,7 @@ fn path_json(input: &QueryInput, twin: &Loaded, answer: AnswerJson) -> PathAnswe
         topology: input.topology.clone(),
         twin: twin.identity.clone(),
         query: input.echo(),
-        notes: input.notes(),
+        notes: answer_notes(input.notes(), &answer),
         answer,
     }
 }
@@ -108,6 +178,18 @@ pub fn path_brief(
     form: rsim_contract::args::Form,
 ) -> Result<rsim_contract::json::PathBriefOut, QueryError> {
     let answer = run(input, twin)?;
+    let answer = crate::json::try_brief_json(&answer, form)?;
+    let mut notes = input.notes();
+    acl_notes(
+        &mut notes,
+        &answer.acl_validation,
+        answer.replies.iter().filter_map(|r| {
+            Some((
+                r.forward_branch,
+                r.answer.as_ref()?.acl_validation.as_slice(),
+            ))
+        }),
+    );
     Ok(rsim_contract::json::PathBriefOut {
         rsim_json: VERSION,
         kind: "path_brief".into(),
@@ -115,8 +197,8 @@ pub fn path_brief(
         twin: twin.identity.clone(),
         form,
         query: input.echo(),
-        notes: input.notes(),
-        answer: crate::json::try_brief_json(&answer, form)?,
+        notes,
+        answer,
     })
 }
 
@@ -149,10 +231,7 @@ pub struct StepRef {
 
 /// Runs the set query on the twin and gives the engine answer.
 pub fn run_set(input: &SetInput, twin: &Twin) -> Result<Answer, QueryError> {
-    let q = input.to_query(twin)?;
-    Executor::new(twin)
-        .run(&q)
-        .map_err(|e| crate::error::from_exec(&e))
+    Request::Set(input).run(twin, ExecOptions::default())
 }
 
 pub fn set(input: &SetInput, twin: &Loaded) -> Result<SetAnswerOut, QueryError> {
@@ -232,13 +311,26 @@ fn step_of(
             count(answer)
         ))
     })?;
+    render_step(&branch, at, topology, twin, query)
+}
+
+fn render_step(
+    branch: &BranchView<'_>,
+    at: StepRef,
+    topology: &str,
+    twin: &TwinJson,
+    query: QueryJson,
+) -> Result<StepOut, QueryError> {
     let step = branch.steps.get(at.step).ok_or_else(|| {
-        no_such(format!(
-            "step {} is not in branch {}; the branch has {} steps",
-            at.step,
-            at.branch,
-            branch.steps.len()
-        ))
+        QueryError::new(
+            ErrorCode::NoSuchStep,
+            format!(
+                "step {} is not in branch {}; the branch has {} steps",
+                at.step,
+                at.branch,
+                branch.steps.len()
+            ),
+        )
     })?;
     Ok(StepOut {
         rsim_json: VERSION,

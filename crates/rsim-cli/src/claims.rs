@@ -287,7 +287,7 @@ fn evidence_limit(a: &Answer) -> Option<Evidence> {
         result: ClaimResult::Unknown,
         expected: None,
         observed: Some(json!({"forward_paths":forward, "largest_reply":replies})),
-        reason: "unknown".into(),
+        reason: "evidence_budget".into(),
         detail: format!("path evidence abbreviated because expansion may exceed {LIMIT} branches"),
         provenance: Vec::new(),
     })
@@ -327,6 +327,7 @@ pub(crate) struct PathScope<'a> {
     twin: &'a Loaded,
     answer: &'a Answer,
     functions: OnceCell<Vec<&'a dyn NetFunction>>,
+    incomplete: OnceCell<Vec<Evidence>>,
 }
 
 #[cfg(test)]
@@ -340,6 +341,7 @@ impl<'a> PathScope<'a> {
             twin,
             answer,
             functions: OnceCell::new(),
+            incomplete: OnceCell::new(),
         }
     }
 
@@ -411,15 +413,60 @@ fn first_unknown(a: &Answer, prefix: &str) -> Option<Evidence> {
     })
 }
 
+/// One reply record covers every path reaching that delivered terminal.
+/// A query without reply records only claims its forward outcomes.
+fn replies_complete(a: &Answer) -> bool {
+    if a.replies.is_empty() {
+        return true;
+    }
+    let mut owners = BTreeSet::new();
+    for r in &a.replies {
+        if !owners.insert((r.run, r.end))
+            || matches!(&r.result, ReplyResult::NotRun(why) if why != ReplyResult::TCP_RESET)
+        {
+            return false;
+        }
+    }
+    for (run, r) in a.runs.iter().enumerate() {
+        let rsim_engine::RunBody::Walked(nodes) = &r.body else {
+            continue;
+        };
+        for (n, node) in nodes.iter().enumerate() {
+            for (e, edge) in node.edges.iter().enumerate() {
+                if edge
+                    .end
+                    .as_ref()
+                    .is_some_and(|end| end.verdict.kind() == VerdictKind::Deliver)
+                    && !owners.remove(&(run, (n, e)))
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    owners.is_empty()
+}
+
 fn no_unknown(a: &Answer, prefix: &str, out: &mut Vec<Evidence>) {
-    if let Some(row) = evidence_limit(a) {
-        // A single counterexample settles this universal claim even
-        // when the complete path listing exceeds the evidence budget.
+    if let Some(mut row) = evidence_limit(a) {
+        // Each summary and reachable terminal has one verdict, no
+        // matter how many paths lead to that edge of the DAG.
         let witness = first_unknown(a, prefix).or_else(|| {
             unique_replies(a)
                 .find_map(|(i, reply)| first_unknown(reply, &format!("{prefix}reply {i} ")))
         });
-        out.extend(witness);
+        if let Some(w) = witness {
+            out.push(w);
+            row.reason = "abbreviated".into();
+        } else if replies_complete(a) {
+            row.result = ClaimResult::Confirmed;
+            row.reason = "match".into();
+            row.detail
+                .push_str(". All summaries and terminal decisions were checked.");
+        } else {
+            row.reason = "reply_not_run".into();
+            row.detail.push_str(". Reply coverage is incomplete.");
+        }
         out.push(row);
         return;
     }
@@ -593,6 +640,166 @@ fn deciding_part(a: &Answer, kind: VerdictKind) -> (String, Vec<String>) {
         .unwrap_or_default()
 }
 
+/// A query can finish one direction or copy and still run out of work
+/// on another. Inspect each terminal edge once, including losing flood
+/// copies. A shared reply carries every owning request terminal.
+fn unfinished(a: &Answer) -> Vec<Evidence> {
+    use rsim_core::{ReasonCode, Verdict};
+    use rsim_engine::RunBody;
+    let mut out = Vec::new();
+    let owners = LazyCell::new(|| {
+        let mut grouped = BTreeMap::<_, Vec<_>>::new();
+        for r in &a.replies {
+            if let ReplyResult::Ran(x) = &r.result {
+                grouped
+                    .entry(std::sync::Arc::as_ptr(x))
+                    .or_default()
+                    .push((r.run, r.end));
+            }
+        }
+        grouped
+    });
+    let mut inspect = |answer: &Answer, reply: Option<usize>| {
+        for (run, r) in answer.runs.iter().enumerate() {
+            let mut check =
+                |end: &rsim_engine::End, edge: Option<(usize, usize, &rsim_core::TraceStep)>| {
+                    let Verdict::Unknown(why) = &end.verdict else {
+                        return;
+                    };
+                    let code = match why.code {
+                        ReasonCode::RoutingBudget => "routing_budget",
+                        ReasonCode::RoutingInternal => "routing_internal",
+                        ReasonCode::SetBudget => "set_budget",
+                        ReasonCode::StepBudget => "step_budget",
+                        _ => return,
+                    };
+                    let leg = reply.map_or_else(|| "request".into(), |i| format!("reply {i}"));
+                    let at = edge.map(|(n, e, _)| (n, e));
+                    let function = edge.map(|(_, _, step)| step.function.as_str());
+                    let origins = reply.and_then(|_| owners.get(&std::ptr::from_ref(answer)));
+                    out.push(Evidence {
+                        subject: format!(
+                            "{leg} run {run} {}",
+                            function.unwrap_or("before ingress")
+                        ),
+                        result: ClaimResult::Unknown,
+                        expected: None,
+                        observed: Some(json!({"complete":false,"reply":reply,"owners":origins,
+                        "run":run,"terminal":at,"function":function})),
+                        reason: code.into(),
+                        detail: why.detail.clone(),
+                        provenance: edge
+                            .map(|(_, _, step)| spans(&step.provenance))
+                            .unwrap_or_default(),
+                    });
+                };
+            match &r.body {
+                RunBody::Ended(end) => check(end, None),
+                RunBody::Walked(nodes) => {
+                    for (n, node) in nodes.iter().enumerate() {
+                        for (e, edge) in node.edges.iter().enumerate() {
+                            if let Some(end) = &edge.end {
+                                check(end, Some((n, e, &edge.step)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+    inspect(a, None);
+    for (i, reply) in unique_replies(a) {
+        inspect(reply, Some(i));
+    }
+    for (i, reply) in a.replies.iter().enumerate() {
+        if let ReplyResult::NotRun(why) = &reply.result
+            && why != ReplyResult::TCP_RESET
+        {
+            out.push(Evidence {
+                subject: format!("reply {i}"),
+                result: ClaimResult::Unknown,
+                expected: None,
+                observed: Some(
+                    json!({"complete":false,"reply":i,"owners":[(reply.run,reply.end)]}),
+                ),
+                reason: "reply_not_run".into(),
+                detail: why.clone(),
+                provenance: Vec::new(),
+            });
+        }
+    }
+    out
+}
+
+/// Keep return checks separate from facts about forward delivery.
+/// Each shared reply has one representative record in the evidence.
+fn policy_evidence(
+    a: &Answer,
+    claim: &str,
+    evidence: &mut Vec<Evidence>,
+    validation: &mut Vec<Evidence>,
+) {
+    let mut compare = |answer: &Answer, reply: Option<usize>| {
+        let mut seen = BTreeSet::new();
+        answer.visit_steps(|step| {
+            let Some(check) = &step.reason.acl else {
+                return;
+            };
+            if !seen.insert((&step.function, check, &step.provenance)) {
+                return;
+            }
+            let leg = reply.map_or_else(|| "request".into(), |i| format!("reply {i}"));
+            let unread = check.observed == "unverified";
+            let relevant = match claim {
+                "stateful-symmetry" => true,
+                "reachable" | "isolated" => reply.is_none(),
+                "no-unknown" => unread,
+                _ => false,
+            };
+            let decisive =
+                check.observed == "deny" && matches!(claim, "reachable" | "stateful-symmetry");
+            let row = Evidence {
+                subject: format!("{leg} {} IPv4 ACL {}", step.function, check.list),
+                result: if decisive || (!relevant && !unread) {
+                    ClaimResult::Refuted
+                } else {
+                    ClaimResult::Unknown
+                },
+                expected: Some(json!({"configured":check.configured})),
+                observed: Some(json!({
+                    "device": step.device.as_ref().map(ToString::to_string),
+                    "family": "ipv4", "list": check.list, "rule": check.rule,
+                    "interface": check.interface, "direction": check.direction,
+                    "observed": check.observed, "fields": check.fields,
+                    "reply": reply
+                })),
+                reason: if unread {
+                    "acl_unverified"
+                } else {
+                    "acl_conflict"
+                }
+                .into(),
+                detail: format!(
+                    "Configured {}. Observed {}. Check {}.",
+                    check.configured,
+                    check.observed,
+                    check.fields.join(", ")
+                ),
+                provenance: spans(&step.provenance),
+            };
+            if relevant {
+                evidence.push(row);
+            } else {
+                validation.push(row);
+            }
+        });
+    };
+    compare(a, None);
+    for (i, reply) in unique_replies(a) {
+        compare(reply, Some(i));
+    }
+}
+
 /// An exit proves that the packet left the estate. It refutes isolation
 /// but leaves delivery beyond the boundary unverified.
 fn verdicts(a: &Answer, reach: bool, out: &mut Vec<Evidence>) {
@@ -658,9 +865,28 @@ fn stateful_devices(steps: &[&rsim_core::TraceStep]) -> BTreeSet<String> {
 /// `asymmetric` if a path of the reply has other stateful devices. It is
 /// unknown if the reply did not run or has an unknown path.
 pub fn symmetry(a: &Answer) -> Vec<Evidence> {
+    symmetry_rows(a, &mut false)
+}
+
+fn symmetry_rows(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
+    let mut rows = configured_symmetry(a, incomplete);
+    policy_evidence(a, "stateful-symmetry", &mut rows, &mut Vec::new());
+    rows
+}
+
+/// A reply that runs to a genuinely unresolved hop is still a completed
+/// calculation. Keep the missing-work flag independent of the claim result.
+pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool) {
+    let mut incomplete = false;
+    let rows = symmetry_rows(a, &mut incomplete);
+    (rows, incomplete || !unfinished(a).is_empty())
+}
+
+fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
     use rsim_engine::ReturnTarget;
     const WRONG_RETURN: &str = "The reply did not return to the sender on the original connection.";
     if let Some(row) = evidence_limit(a) {
+        *incomplete = true;
         // A wrong recipient or a dropped reply refutes symmetry independent
         // of the stateful devices along the request.
         for (i, reply) in unique_replies(a) {
@@ -699,6 +925,7 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
         return vec![row];
     }
     let mut out = Vec::new();
+    let replies = a.reply_index();
     for b in a.branches() {
         if b.verdict.kind() != VerdictKind::Deliver {
             continue;
@@ -714,20 +941,33 @@ pub fn symmetry(a: &Answer) -> Vec<Evidence> {
             detail,
             provenance,
         };
-        let x = match a.reply_for(&b) {
+        let x = match replies.get(&b) {
             Some(ReplyResult::Ran(x)) => x,
             Some(ReplyResult::NotRun(why)) if why == ReplyResult::TCP_RESET => {
                 out.push(reset_reply(format!("branch {}", b.index)));
                 continue;
             }
             Some(ReplyResult::NotRun(why)) => {
+                *incomplete = true;
                 let d = format!("the reply did not run: {why}");
                 out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
                 continue;
             }
             None => {
+                *incomplete = true;
                 let d = "the query has no reply".to_string();
-                out.push(row(ClaimResult::Unknown, "unknown", None, d, Vec::new()));
+                out.push(row(
+                    ClaimResult::Unknown,
+                    "reply_not_run",
+                    Some(json!({
+                        "complete":false,"run":b.run,"terminal":b.end,
+                    })),
+                    d,
+                    b.steps
+                        .last()
+                        .map(|s| spans(&s.provenance))
+                        .unwrap_or_default(),
+                ));
                 continue;
             }
         };
@@ -870,42 +1110,45 @@ pub fn symmetry_state(a: &Answer, rows: &[Evidence]) -> &'static str {
     }
 }
 
-/// The detail of the state of [`symmetry_state`]: the detail of the first
-/// row that is not confirmed, or of the answer with no row.
+/// Explain the same row that determines the state, even when its reason
+/// identifies a specific piece of missing work.
 pub fn symmetry_detail(a: &Answer, rows: &[Evidence]) -> String {
     if rows.is_empty() {
         return no_delivery(a);
     }
-    let state = rows_state(rows);
-    let reason = match state {
-        Some("reply fails") => "reply_fails",
-        Some("asymmetric") => "asymmetric",
-        Some("unknown") => "unknown",
-        _ => return String::new(),
-    };
-    rows.iter()
-        .find(|e| e.reason == reason)
-        .map(|e| e.detail.clone())
+    symmetry_cause(rows)
+        .map(|(_, row)| row.detail.clone())
         .unwrap_or_default()
 }
 
-/// A failed or uncertain return takes precedence over a successful reply.
-/// A set of resets has no return path to compare.
+/// A proved failure outranks an unresolved return. The result carries
+/// uncertainty even for reasons such as a skipped reply or a path limit.
+fn symmetry_cause(rows: &[Evidence]) -> Option<(&'static str, &Evidence)> {
+    for (reason, state) in [
+        ("reply_fails", "reply fails"),
+        ("asymmetric", "asymmetric"),
+        ("acl_conflict", "policy disagreement"),
+        ("acl_unverified", "unknown"),
+    ] {
+        if let Some(row) = rows.iter().find(|row| row.reason == reason) {
+            return Some((state, row));
+        }
+    }
+    rows.iter()
+        .find(|row| row.result == ClaimResult::Unknown)
+        .map(|row| ("unknown", row))
+}
+
 fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
-    let has = |reason: &str| rows.iter().any(|e| e.reason == reason);
-    Some(if rows.is_empty() {
-        return None;
-    } else if has("reply_fails") {
-        "reply fails"
-    } else if has("asymmetric") {
-        "asymmetric"
-    } else if has("unknown") {
-        "unknown"
+    if rows.is_empty() {
+        None
+    } else if let Some((state, _)) = symmetry_cause(rows) {
+        Some(state)
     } else if rows.iter().all(|e| e.reason == "tcp_reset") {
-        "no reply expected"
+        Some("no reply expected")
     } else {
-        "symmetric"
-    })
+        Some("symmetric")
+    }
 }
 
 /// Sets the result of each row of `bgp-peers-up` whose session has a state
@@ -930,8 +1173,16 @@ fn layer_sessions(control: &rsim_ingest::control::Control, evidence: &mut [Evide
         };
         e.result = result;
         e.reason = reason.into();
+        let observed = e
+            .observed
+            .as_ref()
+            .map_or_else(|| "unavailable".into(), Value::to_string);
         e.observed = Some(json!(s.state.name()));
-        e.detail = s.cause.clone();
+        e.detail = format!(
+            "simulated {} ({}), observed {observed}",
+            s.state.name(),
+            s.cause
+        );
     }
 }
 
@@ -1570,6 +1821,7 @@ pub fn out(
         counts,
         detail,
         evidence,
+        validation: Vec::new(),
     }
 }
 
@@ -1710,14 +1962,24 @@ fn evaluate_scope<'a>(
         }
         _ => {}
     }
-    Ok(out(
+    let mut validation = path.map_or_else(Vec::new, |p| {
+        p.incomplete.get_or_init(|| unfinished(p.answer)).clone()
+    });
+    if let Some(a) = answer
+        && def.name != "stateful-symmetry"
+    {
+        policy_evidence(a, def.name, &mut evidence, &mut validation);
+    }
+    let mut claim = out(
         topology,
         t.identity.clone(),
         def.name,
         scope,
         evidence,
         detail,
-    ))
+    );
+    claim.validation = validation;
+    Ok(claim)
 }
 
 #[cfg(test)]
@@ -2029,10 +2291,19 @@ mod tests {
             if expected == ClaimResult::Refuted {
                 assert_eq!(rows[0].reason, "reply_fails");
                 assert!(rows[0].detail.contains("did not return"));
+                assert_eq!(symmetry_state(&answer, &rows), "reply fails");
+            } else {
+                assert_eq!(symmetry_state(&answer, &rows), "unknown");
             }
+            assert_eq!(symmetry_detail(&answer, &rows), rows[0].detail);
             let mut rows = Vec::new();
             no_unknown(&answer, "", &mut rows);
-            assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown);
+            // Return ownership can be wrong or unknown even though
+            // every packet verdict is a known delivery. A reset
+            // requires no reply. All three are complete calculations.
+            assert_eq!(claim::combine(&rows).0, ClaimResult::Confirmed);
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0].detail.contains("abbreviated"));
         }
     }
 
@@ -2508,6 +2779,11 @@ mod tests {
         let fails = row(ClaimResult::Refuted, "reply_fails");
         assert_eq!(rows_state(&[]), None);
         assert_eq!(rows_state(std::slice::from_ref(&ok)), Some("symmetric"));
+        for reason in ["reply_not_run", "evidence_budget", "acl_unverified"] {
+            let missing = row(ClaimResult::Unknown, reason);
+            assert_eq!(rows_state(&[ok.clone(), missing.clone()]), Some("unknown"));
+            assert_eq!(rows_state(&[missing, fails.clone()]), Some("reply fails"));
+        }
         assert_eq!(rows_state(&[ok.clone(), unknown.clone()]), Some("unknown"));
         assert_eq!(
             rows_state(&[ok.clone(), unknown.clone(), other.clone()]),
@@ -2581,17 +2857,17 @@ mod tests {
                 (
                     ClaimResult::Refuted,
                     "scenario",
-                    "session-down bgp r1 default 192.0.2.1"
+                    "simulated down (session-down bgp r1 default 192.0.2.1), observed \"collected\""
                 ),
                 (
                     ClaimResult::Unknown,
                     "unknown",
-                    "session transport not known"
+                    "simulated unknown (session transport not known), observed \"collected\""
                 ),
                 (
                     ClaimResult::Confirmed,
                     "match",
-                    "session-up bgp r1 default 192.0.2.3"
+                    "simulated up (session-up bgp r1 default 192.0.2.3), observed \"collected\""
                 ),
                 (ClaimResult::Confirmed, "collected", "collected"),
                 (ClaimResult::Confirmed, "collected", "collected"),

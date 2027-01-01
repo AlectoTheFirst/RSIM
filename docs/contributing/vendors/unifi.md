@@ -4,6 +4,8 @@ Follow the [ingestion rules](../components/ingestion.md). Check the [collector s
 
 The [lowerer](../../../crates/rsim-ingest/src/unifi/lower.rs) builds switches and access points (APs) for each site. Keep source spans on every function. Use the device row when no more specific row applies. Keep device identities consistent with [device facts](../../../crates/rsim-ingest/src/facts.rs). When labels collide, use the site and full chassis MAC.
 
+Check every site response before treating its data as a current list. An error envelope can contain an empty array. Keep the last valid rows marked old until the controller returns a successful response. Check the response status again when loading an older snapshot, even if its manifest marks the section fresh. Only use current rows when assigning stations to access points and WLANs.
+
 ## Port membership
 
 - Use `Network::bridge` for both native and tagged networks. Exclude disabled networks, invalid VLANs, WANs and VPNs. Infer a missing native network only when exactly one eligible network is untagged. An explicit but invalid reference leaves the native network unknown.
@@ -32,6 +34,8 @@ When a scenario invalidates spanning tree evidence, return `Unknown` for affecte
 Use `wlan/<ssid>` for an SSID with one WLAN on an AP. If the SSID has multiple WLANs, use `wlan/<ssid>/wlan-<id>` for each. In that case, select a port only if every active virtual AP for that SSID reports its radio and the client's radio identifies one WLAN. Guest policy (`is_guest`) and conflicting WLAN policies leave clients unplaced. Flood copies to those SSIDs give `Unknown`.
 
 A unique usable neighbour on the connected router can confirm a tagged WLAN despite a conflicting client report. Match the interface, IP and MAC. Conflicting address observations prevent confirmation. With no exact IPv4 observation, apply the [IPv6 link-local checks](../../src/content/docs/rsim/assumptions.md#how-rsim-decides) only when the client reports the unique native network and the active WLAN's tag. Require a matching router subnet and an unambiguous station MAC on that interface. Preserve the supporting rows on the attachment.
+
+On a station move use the current station and AP rows. A failed WLAN read cannot confirm a binding or establish that a WLAN is disabled. Preserve the current attachment and matching WLAN rows even for an unresolved guest policy.
 
 Keep unresolved clients at `unplaced/<endpoint>` with a reason. Cached ports on a disconnected device cannot establish forwarding. A known disabled access port retains the wired attachment and drops its traffic.
 

@@ -27,6 +27,7 @@ pub const SECTIONS: &[&str] = &[
     "route_table",
     "edges_v2",
     "edge_modules",
+    "edge_arp",
     "sdwan_peers",
     "object_groups",
     "bgp_sessions",

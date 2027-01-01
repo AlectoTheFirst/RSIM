@@ -114,10 +114,24 @@ impl ReasonCode {
     }
 }
 
+/// A configured IPv4 interface policy and its conflicting observed decision.
+/// The trace keeps the packet subset and the masked source spans.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct AclDecision {
+    pub list: String,
+    pub rule: Option<u64>,
+    pub interface: String,
+    pub direction: String,
+    pub configured: &'static str,
+    pub observed: &'static str,
+    pub fields: Vec<&'static str>,
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Reason {
     pub code: ReasonCode,
     pub detail: String,
+    pub acl: Option<Box<AclDecision>>,
 }
 
 impl Reason {
@@ -125,6 +139,7 @@ impl Reason {
         Reason {
             code,
             detail: detail.into(),
+            acl: None,
         }
     }
 }

@@ -152,13 +152,77 @@ pub(crate) fn compact_answer(a: &Answer) -> Render<(AnswerJson, TraceDictionary)
     Ok((answer, shared.compact.expect("compact rendering").trace))
 }
 
+/// Visit shared edges once. The same comparison may appear on several
+/// branches, including branches outside the displayed path list.
+fn acl_validation(answer: &Answer, reply: Option<usize>) -> Vec<AclValidationJson> {
+    let mut found = std::collections::BTreeMap::new();
+    answer.visit_steps(|s| {
+        let Some(check) = &s.reason.acl else {
+            return;
+        };
+        let key = (&s.function, check, &s.provenance);
+        found.entry(key).or_insert_with(|| AclValidationJson {
+            unlisted_reply: reply,
+            device: s
+                .device
+                .as_ref()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            family: "ipv4".into(),
+            list: check.list.clone(),
+            interface: Some(check.interface.clone()),
+            direction: Some(check.direction.clone()),
+            rule: check.rule,
+            fields: check.fields.iter().map(|f| (*f).into()).collect(),
+            unread: check.observed == "unverified",
+            configured: Some(check.configured.into()),
+            observed: Some(check.observed.into()),
+            provenance: s.provenance.iter().map(SpanJson::new).collect(),
+        });
+    });
+    found.into_values().collect()
+}
+
+/// A cut in the forward list also removes the associated nested replies.
+/// Keep checks from distinct reply answers which would otherwise disappear.
+fn acl_checks(
+    a: &Answer,
+    listed: &[BranchView<'_>],
+    total: Option<usize>,
+) -> Vec<AclValidationJson> {
+    let mut checks = acl_validation(a, None);
+    if total == Some(listed.len()) || a.replies.is_empty() {
+        return checks;
+    }
+    let owners: std::collections::BTreeSet<_> = listed
+        .iter()
+        .filter_map(|b| b.end.map(|end| (b.run, end)))
+        .collect();
+    let mut seen: std::collections::BTreeSet<_> = a
+        .replies
+        .iter()
+        .filter_map(|r| match &r.result {
+            ReplyResult::Ran(reply) if owners.contains(&(r.run, r.end)) => Some(Arc::as_ptr(reply)),
+            _ => None,
+        })
+        .collect();
+    for (i, record) in a.replies.iter().enumerate() {
+        if let ReplyResult::Ran(reply) = &record.result
+            && seen.insert(Arc::as_ptr(reply))
+        {
+            checks.extend(acl_validation(reply, Some(i)));
+        }
+    }
+    checks
+}
+
 /// The JSON of an answer. A top answer lists [`LISTED_BRANCHES`] branches,
 /// and a reply answer lists at most `left` branches and takes them from
 /// `left`. The replies of an answer take their branches from `left`.
 fn answer_json(a: &Answer, left: &mut usize, top: bool, shared: &mut Shared) -> Render<AnswerJson> {
-    let listed = listed_branches(a, left, top);
-    let total = a.checked_branch_count();
+    let (listed, total) = listed_branches(a, left, top);
     Ok(AnswerJson {
+        acl_validation: acl_checks(a, &listed, total),
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
@@ -236,13 +300,24 @@ pub const LISTED_BRANCHES: usize = 1024;
 /// The listed branches of an answer: the first [`LISTED_BRANCHES`] of a
 /// top answer, and the first `left` of a reply answer, which they take
 /// from `left`.
-fn listed_branches<'a>(a: &'a Answer, left: &mut usize, top: bool) -> Vec<BranchView<'a>> {
-    if top {
-        return a.branches().take(LISTED_BRANCHES).collect();
+fn listed_branches<'a>(
+    a: &'a Answer,
+    left: &mut usize,
+    top: bool,
+) -> (Vec<BranchView<'a>>, Option<usize>) {
+    let limit = if top { LISTED_BRANCHES } else { *left };
+    let listed: Vec<_> = a.branches().take(limit).collect();
+    if !top {
+        *left -= listed.len();
     }
-    let listed: Vec<_> = a.branches().take(*left).collect();
-    *left -= listed.len();
-    listed
+    // A traversal ending before its listing limit already counted every
+    // branch. Only a saturated listing needs a separate DAG count.
+    let total = if listed.len() < limit {
+        Some(listed.len())
+    } else {
+        a.checked_branch_count()
+    };
+    (listed, total)
 }
 
 /// The index and the reply of each listed branch with a reply, in branch
@@ -251,9 +326,10 @@ fn listed_replies<'a>(
     a: &'a Answer,
     listed: &'a [BranchView<'a>],
 ) -> impl Iterator<Item = (usize, &'a ReplyResult)> {
+    let replies = a.reply_index();
     listed
         .iter()
-        .filter_map(move |b| a.reply_for(b).map(|r| (b.index, r)))
+        .filter_map(move |b| replies.get(b).map(|r| (b.index, r)))
 }
 
 /// The cut of the branch list, if the answer has more branches than
@@ -353,7 +429,7 @@ struct Shared {
     compact: Option<compact::Index>,
     packets: RenderedPackets,
     /// A leaf reply and the start of its branch IDs in the compact dictionary.
-    replies: HashMap<(*const Answer, usize), (AnswerJson, usize)>,
+    replies: HashMap<*const Answer, (AnswerJson, usize)>,
     sessions: HashMap<*const Answer, Option<u32>>,
 }
 
@@ -384,13 +460,11 @@ fn reply_json(a: &Answer, left: &mut usize, shared: &mut Shared) -> Render<Answe
     if !a.replies.is_empty() {
         return answer_json(a, left, false, shared);
     }
-    let listed = if *left == 0 {
-        0
-    } else {
-        a.branch_count().min(*left)
-    };
-    let key = (std::ptr::from_ref(a), listed);
-    if let Some((j, start)) = shared.replies.get(&key) {
+    let key = std::ptr::from_ref(a);
+    if let Some((j, start)) = shared.replies.get(&key)
+        && j.branches.len() <= *left
+    {
+        let listed = j.branches.len();
         *left -= listed;
         if let Some(index) = &mut shared.compact {
             index
@@ -430,6 +504,7 @@ fn branch_steps(steps: &[&TraceStep], shared: &mut Shared) -> Render<Vec<TraceSt
     }
     let mut rendered = Vec::<TraceStepJson>::with_capacity(steps.len());
     for (i, &step) in steps.iter().enumerate() {
+        rsim_core::work::tick();
         let row = match shared.steps.entry((std::ptr::from_ref(step), i)) {
             Entry::Occupied(o) => o.get().clone(),
             Entry::Vacant(v) => v.insert(render_step(i, step, &mut shared.packets)?).clone(),
@@ -872,9 +947,10 @@ pub fn try_brief_json(a: &Answer, form: rsim_contract::args::Form) -> Render<Ans
     brief_answer_json(a, form, &mut left, true, &mut HashMap::new())
 }
 
-/// The brief reply answers that the replies of an answer share, by the
-/// address of the reply answer and the number of its listed branches.
-type BriefReplies = HashMap<(*const Answer, usize), AnswerBriefJson>;
+/// The listing budget only decreases during rendering. A cached reply
+/// fits when its listed branches fit. A partial reply exhausted the
+/// remaining budget, so it can only be reused if its listing is empty.
+type BriefReplies = HashMap<*const Answer, AnswerBriefJson>;
 
 /// The brief form of an answer, with the listed branches of
 /// [`answer_json`].
@@ -886,9 +962,9 @@ fn brief_answer_json(
     shared: &mut BriefReplies,
 ) -> Render<AnswerBriefJson> {
     let lines = form == rsim_contract::args::Form::Steps;
-    let listed = listed_branches(a, left, top);
-    let total = a.checked_branch_count();
+    let (listed, total) = listed_branches(a, left, top);
     Ok(AnswerBriefJson {
+        acl_validation: acl_checks(a, &listed, total),
         mode: match a.mode {
             Mode::Path => "path".into(),
             Mode::Set => "set".into(),
@@ -970,14 +1046,11 @@ fn brief_reply_json(
     if !a.replies.is_empty() {
         return brief_answer_json(a, form, left, false, shared);
     }
-    let listed = if *left == 0 {
-        0
-    } else {
-        a.branch_count().min(*left)
-    };
-    let key = (std::ptr::from_ref(a), listed);
-    if let Some(j) = shared.get(&key) {
-        *left -= listed;
+    let key = std::ptr::from_ref(a);
+    if let Some(j) = shared.get(&key)
+        && j.branches.len() <= *left
+    {
+        *left -= j.branches.len();
         return Ok(j.clone());
     }
     let j = brief_answer_json(a, form, left, false, shared)?;
@@ -992,6 +1065,55 @@ mod tests {
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_cut_keeps_evidence_from_an_unlisted_return_once() {
+        use rsim_engine::{Executor, Query, RunBody};
+        let twin = rsim_topologies::fan_stages(0, 2).build().unwrap();
+        let packet = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 443);
+        let q = Query::path(&twin, &packet).with_ingress("r1", "eth0");
+        let mut a = Executor::new(&twin).run(&q).unwrap();
+        let ReplyResult::Ran(reply) = &mut a.replies[0].result else {
+            panic!("reply did not run");
+        };
+        let RunBody::Walked(nodes) = &mut Arc::make_mut(reply).runs[0].body else {
+            panic!("missing reply path");
+        };
+        nodes[0].edges[0].step.reason.acl = Some(Box::new(rsim_core::AclDecision {
+            list: "RETURN".into(),
+            rule: Some(20),
+            interface: "eth0".into(),
+            direction: "in".into(),
+            configured: "permit",
+            observed: "deny",
+            fields: vec!["action"],
+        }));
+        let visible = try_answer_json(&a).unwrap();
+        assert!(visible.acl_validation.is_empty());
+        assert_eq!(
+            visible.replies[0]
+                .answer
+                .as_ref()
+                .unwrap()
+                .acl_validation
+                .len(),
+            1
+        );
+        let mut left = 0;
+        let cut = brief_answer_json(
+            &a,
+            rsim_contract::args::Form::Summary,
+            &mut left,
+            false,
+            &mut HashMap::new(),
+        )
+        .unwrap();
+        assert!(cut.replies.is_empty());
+        assert_eq!(cut.branches_cut.unwrap().total, 1);
+        assert_eq!(cut.acl_validation.len(), 1);
+        assert_eq!(cut.acl_validation[0].unlisted_reply, Some(0));
+        assert_eq!(cut.acl_validation[0].observed.as_deref(), Some("deny"));
     }
 
     #[test]

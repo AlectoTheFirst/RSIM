@@ -363,3 +363,74 @@ fn an_end_of_the_outer_tag_only_takes_each_inner_tag_and_partitions_the_frames()
     assert_eq!(out[1].outcome, Outcome::Unknown);
     assert_eq!(out[1].packets.project_original(), other.project_original());
 }
+
+#[test]
+fn the_mtu_charges_the_extra_tag_only_between_the_push_and_the_pop() {
+    use rsim_core::{MtuCondition, PathMtu};
+
+    let mut builder = equinix_fabric();
+    builder.replace(|f| {
+        let mut eg = (f as &dyn std::any::Any)
+            .downcast_ref::<rsim_functions::PortEgress>()?
+            .clone();
+        eg.mtu = Some(1500);
+        Some(std::sync::Arc::new(eg))
+    });
+    let t = builder.build().unwrap();
+    for (src, dst, stacked) in [
+        ("192.0.2.10", "192.0.2.20", false),
+        ("198.51.100.10", "198.51.100.20", true),
+        ("192.0.2.130", "192.0.2.140", false),
+    ] {
+        let answer = run(&t, &tcp(src, 40000, dst, 443));
+        let reply = answer.reply_of(0).expect("delivered request");
+        for (path, returning) in [(&answer, false), (reply, true)] {
+            assert_eq!(path.branches().count(), 1);
+            let branch = path.branches().next().unwrap();
+            assert!(matches!(branch.verdict, Verdict::Deliver(_)));
+            let mtu = branch.mtu.as_ref().unwrap();
+            assert!(mtu.missing.is_empty());
+            assert_eq!(mtu.all().bytes, Some(1500));
+            assert!(!mtu.all().upper_bound);
+            if stacked {
+                let mut conditions: Vec<_> = branch
+                    .steps
+                    .iter()
+                    .map(|s| (&s.function, s.mtu.as_ref()))
+                    .collect();
+                // The reverse direction traverses a port gate between
+                // the push and the circuit. That gate measures no link.
+                let (start, end) = if returning {
+                    (
+                        "equinix-acct/port/fp-b2/push",
+                        "equinix-acct/port/fp-b2/circuit",
+                    )
+                } else {
+                    (
+                        "equinix-acct/port/fp-a/circuit",
+                        "equinix-acct/port/fp-b2/pop",
+                    )
+                };
+                let position = |name| {
+                    conditions
+                        .iter()
+                        .position(|(id, _)| id.as_str() == name)
+                        .unwrap()
+                };
+                let push = position(start);
+                let pop = position(end);
+                assert!(push < pop);
+                assert_eq!(tags_after(&branch, start), QINQ);
+                assert_eq!(tags_after(&branch, end), one_tag(200));
+                assert_eq!(conditions[push].1, Some(&MtuCondition::TagPush));
+                assert!(conditions[push + 1..pop].iter().all(|(_, op)| op.is_none()));
+                assert_eq!(conditions[pop].1, Some(&MtuCondition::TagPop));
+                let measured = MtuCondition::Link(Some(1500));
+                conditions.insert(push + 1, (conditions[push].0, Some(&measured)));
+                let inside = PathMtu::of(conditions).unwrap().all();
+                assert_eq!(inside.bytes, Some(1496));
+                assert!(!inside.upper_bound);
+            }
+        }
+    }
+}

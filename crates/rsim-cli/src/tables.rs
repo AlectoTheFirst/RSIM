@@ -123,6 +123,7 @@ type Built = Result<(Frame, Vec<Arc<Frame>>), String>;
 /// Columns and indexes built on first use and owned by one immutable twin.
 pub struct TableCache {
     frames: Vec<OnceLock<Built>>,
+    fib: fib::InventoryCache,
     scopes: collected::Scopes,
     joins: collected::Joins,
     pager: frame::Pager,
@@ -133,6 +134,7 @@ impl Default for TableCache {
     fn default() -> Self {
         TableCache {
             frames: table::TABLES.iter().map(|_| OnceLock::new()).collect(),
+            fib: Default::default(),
             scopes: Default::default(),
             joins: Default::default(),
             pager: Default::default(),
@@ -246,6 +248,12 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                     .flat_map(|c| c.failed_sections.iter().map(|s| &s.section))
                     .collect();
                 row.push(json!(failed));
+                let checks = collection
+                    .as_ref()
+                    .map_or(&[][..], |c| c.acl_validation.as_slice());
+                row.push(Value::String(
+                    serde_json::to_string(checks).expect("ACL checks serialize"),
+                ));
                 b.push_values(&row);
             }
         }
@@ -400,9 +408,40 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
             }
         }
         "bgp-sessions" => {
-            for facts in t.bgp.values() {
+            let sessions: BTreeMap<_, _> = t
+                .control
+                .sessions
+                .iter()
+                .map(|session| {
+                    (
+                        (session.device.as_str(), session.vrf.as_str(), session.peer),
+                        session,
+                    )
+                })
+                .collect();
+            for (device, facts) in &t.bgp {
+                let coverage = t.control.bgp_coverage.get(device);
+                let mut commands = BTreeMap::new();
+                for command in coverage.into_iter().flat_map(|c| &c.commands) {
+                    commands
+                        .entry((command.vrf.as_str(), command.peer))
+                        .or_insert_with(Vec::new)
+                        .push(command);
+                }
                 for f in facts {
-                    b.push_values(&bgp_row(f));
+                    let session = match &f.peer {
+                        rsim_ingest::links::BgpPeer::Address(a) => sessions
+                            .get(&(f.device.as_str(), f.vrf.as_str(), *a))
+                            .copied(),
+                        _ => None,
+                    };
+                    let observed = match &f.peer {
+                        rsim_ingest::links::BgpPeer::Address(a) => commands
+                            .get(&(f.vrf.as_str(), *a))
+                            .map_or(&[][..], Vec::as_slice),
+                        _ => &[],
+                    };
+                    b.push_values(&bgp_row(f, session, coverage, observed));
                 }
             }
         }
@@ -468,8 +507,7 @@ pub struct TwinLink {
     /// The ingress function at the far end.
     pub peer: FunctionId,
     pub peer_device: Option<String>,
-    /// The interface or the port of the ingress function at the far end;
-    /// none for another kind of function.
+    /// The joined far interface, or the direct ingress of a hand-built link.
     pub peer_interface: Option<String>,
     pub facts: Option<LinkFacts>,
     pub spans: Vec<SourceSpan>,
@@ -498,7 +536,13 @@ pub(crate) fn links_of<'a>(
     t: &Loaded,
     functions: impl Iterator<Item = &'a dyn NetFunction>,
 ) -> Vec<TwinLink> {
-    let far = |id: &FunctionId| -> (Option<String>, Option<String>) {
+    let far = |id: &FunctionId, facts: Option<&LinkFacts>| -> (Option<String>, Option<String>) {
+        if let Some((device, port)) = facts
+            .and_then(|f| f.remote.as_ref())
+            .and_then(|r| r.endpoint.as_ref())
+        {
+            return (Some(device.clone()), Some(port.clone()));
+        }
         let Some(f) = t.function(id) else {
             return (None, None);
         };
@@ -518,7 +562,7 @@ pub(crate) fn links_of<'a>(
         if let Some(e) = any.downcast_ref::<Egress>() {
             for l in &e.links {
                 let Some(peer) = &l.peer else { continue };
-                let (peer_device, peer_interface) = far(peer);
+                let (peer_device, peer_interface) = far(peer, l.facts.as_ref());
                 out.push(TwinLink {
                     function: f.id().clone(),
                     device: device.clone(),
@@ -532,7 +576,7 @@ pub(crate) fn links_of<'a>(
             }
         } else if let Some(p) = any.downcast_ref::<PortEgress>() {
             for peer in &p.peers {
-                let (peer_device, peer_interface) = far(&peer.target);
+                let (peer_device, peer_interface) = far(&peer.target, peer.link.as_ref());
                 let mut spans = f.provenance().to_vec();
                 for span in peer.spans() {
                     if !spans.contains(&span) {
@@ -890,6 +934,27 @@ fn sdwan_rows(t: &Loaded) -> Vec<Vec<Value>> {
     let ends = crate::topology::vcmp_ends(t);
     let mut rows = Vec::new();
     for (device, id, s) in selects {
+        for (edge, span) in &s.stale_modules {
+            rows.push(vec![
+                json!(device),
+                json!(id),
+                json!(s.segment),
+                json!(format!("modules/{edge}")),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                if edge == &device {
+                    Value::Null
+                } else {
+                    json!(edge)
+                },
+                Value::Null,
+                Value::Null,
+                json!("stale_modules"),
+                Value::Null,
+                json!(spans(std::slice::from_ref(span))),
+            ]);
+        }
         for tunnel in &s.tunnels {
             let encap = encaps.get(&tunnel.next).copied();
             let far = encap.and_then(|v| {
@@ -979,7 +1044,13 @@ fn guard_row(device: &str, r: &rsim_guard::Row) -> Vec<Value> {
 }
 
 /// The row of a BGP peer fact.
-fn bgp_row(f: &BgpPeerFact) -> Vec<Value> {
+fn bgp_row(
+    f: &BgpPeerFact,
+    session: Option<&rsim_ingest::control::Session>,
+    coverage: Option<&rsim_ingest::bgp_routes::Coverage>,
+    commands: &[&rsim_ingest::bgp_routes::Command],
+) -> Vec<Value> {
+    use rsim_ingest::control::SessionState;
     let opt = |v: Option<String>| v.map_or(Value::Null, Value::from);
     let (local, local_reason) = match &f.local_asn.value {
         AsnValue::Known(v) => (
@@ -1030,6 +1101,32 @@ fn bgp_row(f: &BgpPeerFact) -> Vec<Value> {
             provenance.push(r.span.clone());
         }
     }
+    if !commands.is_empty()
+        && let Some(rsim_ingest::bgp_routes::Capture::Fresh(span)) = coverage.map(|c| &c.capture)
+    {
+        provenance.push(span.clone());
+    }
+    let evidence: Vec<String> = commands
+        .iter()
+        .map(|command| {
+            let status = format!(
+                "{} {} {}",
+                command.family_name(),
+                command.direction.word(),
+                command.outcome.name()
+            );
+            if matches!(
+                command.outcome,
+                rsim_ingest::bgp::Outcome::Complete
+                    | rsim_ingest::bgp::Outcome::CompleteEmpty
+                    | rsim_ingest::bgp::Outcome::Partial
+            ) {
+                format!("{status} {}", command.paths)
+            } else {
+                status
+            }
+        })
+        .collect();
     vec![
         json!(f.device),
         json!(f.vrf),
@@ -1062,6 +1159,20 @@ fn bgp_row(f: &BgpPeerFact) -> Vec<Value> {
         json!(f.section.outcome.name()),
         json!(f.in_scope()),
         Value::from(spans(&provenance)),
+        json!(coverage.and_then(|c| c.requested).map(|mode| mode.name())),
+        json!(coverage.map(|c| c.capture.name())),
+        json!(evidence),
+        json!(session.map(|s| s.state.name())),
+        json!(
+            session
+                .filter(|s| !s.cause.is_empty())
+                .map(|s| s.cause.as_str())
+        ),
+        json!(session.and_then(|s| match s.state {
+            SessionState::Unknown => None,
+            SessionState::Up => established,
+            SessionState::Down => established.map(|observed| !observed),
+        })),
     ]
 }
 
@@ -1561,7 +1672,59 @@ mod tests {
         );
         assert_eq!(peers.len(), 1);
         let schema = rsim_contract::table::table("bgp-sessions").unwrap();
-        let row = super::bgp_row(&peers[0]);
+        let row = super::bgp_row(&peers[0], None, None, &[]);
+        let simulated = rsim_ingest::control::Session {
+            device: "a".into(),
+            vrf: "default".into(),
+            peer: "192.0.2.2".parse().unwrap(),
+            far: None,
+            state: rsim_ingest::control::SessionState::Down,
+            cause: "interface down".into(),
+            layer: true,
+        };
+        use rsim_ingest::bgp_routes::{Capture, Command, Coverage, Direction};
+        let raw = b"NEIGHBOR: default 192.0.2.2 received-routes\nTotal number of prefixes 0\n";
+        let tables =
+            rsim_ingest::bgp_routes::read("iosxe", bgp::Answer::Fresh(raw, "a/bgp_routes"));
+        assert_eq!(tables.len(), 1);
+        let table = &tables[0];
+        assert_eq!(table.direction, Direction::Received);
+        let coverage = Coverage {
+            cycle: Some(1),
+            collected_at: Some(2),
+            requested: Some(rsim_store::CaptureBgp::All),
+            capture: Capture::Fresh(rsim_core::SourceSpan::new("a/bgp_routes", 1, 2)),
+            commands: vec![Command {
+                vrf: table.vrf.clone(),
+                peer: table.peer,
+                family: table.command_family(),
+                direction: table.direction,
+                outcome: table.outcome,
+                paths: table.rows.len(),
+                detail: None,
+            }],
+        };
+        let observed = super::bgp_row(&peers[0], None, Some(&coverage), &[&coverage.commands[0]]);
+        let observations: BTreeMap<_, _> = schema
+            .columns
+            .iter()
+            .map(|c| c.name)
+            .zip(observed)
+            .collect();
+        assert_eq!(observations["route_capture_mode"], "all");
+        assert_eq!(observations["route_section"], "fresh");
+        assert_eq!(
+            observations["route_commands"],
+            json!(["ipv4-unicast received-routes complete-empty 0"])
+        );
+        let forecast = super::bgp_row(&peers[0], Some(&simulated), None, &[]);
+        assert_eq!(forecast[..row.len() - 3], row[..row.len() - 3]);
+        assert_eq!(forecast[row.len() - 3], json!("down"));
+        assert_eq!(forecast[row.len() - 2], json!("interface down"));
+        assert_eq!(
+            forecast[row.len() - 1],
+            json!(peers[0].session_consensus().map(|state| !state))
+        );
         assert_eq!(row.len(), schema.columns.len());
         schema.columns.iter().map(|c| c.name).zip(row).collect()
     }
@@ -1625,7 +1788,7 @@ mod tests {
             assert_ne!(f.sessions[0].span, f.sessions[1].span);
             let schema = rsim_contract::table::table("bgp-sessions").unwrap();
             for _ in 0..2 {
-                let row = super::bgp_row(f);
+                let row = super::bgp_row(f, None, None, &[]);
                 let columns: BTreeMap<_, _> =
                     schema.columns.iter().map(|c| c.name).zip(row).collect();
                 assert_eq!(columns["prefixes_received"], expected);
@@ -1655,6 +1818,7 @@ mod tests {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             unguarded: BTreeMap::new(),
+            validation: Default::default(),
             ospf_guard: BTreeMap::new(),
             guests: Vec::new(),
             tables: Default::default(),

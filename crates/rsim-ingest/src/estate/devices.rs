@@ -8,6 +8,61 @@ use std::sync::Arc;
 
 type Switch = (nxos::Config, Collected, String);
 
+impl ParsedConfig {
+    /// Apply the named physical losses to the same observation and LACP
+    /// thresholds as the forwarding pass, before it edits the port config.
+    pub(super) fn svi_channels(&self, down: &BTreeSet<String>) -> crate::bundles::Selection {
+        match self {
+            Self::Nxos(cfg, st) => {
+                nxos::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+                    let row = st.interfaces.get(name);
+                    crate::bundles::Port {
+                        shut: is_down(down, name) || row.is_some_and(|s| s.admin_up == Some(false)),
+                        oper: row.and_then(|s| s.oper_up),
+                        span: row.and_then(|s| s.span.clone()),
+                        minimum: None,
+                    }
+                })
+            }
+            Self::Iosxe(cfg, st) => {
+                let states = st.l3.interfaces.as_ref().and_then(|r| r.as_ref().ok());
+                nxos::layer2::channels(
+                    &iosxe::lower::shared_config(cfg, st),
+                    st.l3.bundles.as_ref(),
+                    &st.l3.bundle_coverage,
+                    |name| {
+                        let row = states.and_then(|m| m.get(name));
+                        crate::bundles::Port {
+                            shut: is_down(down, name) || row.is_some_and(|s| s.admin_down),
+                            oper: row.and_then(|s| s.oper_up),
+                            span: row.map(|s| s.span.clone()),
+                            minimum: None,
+                        }
+                    },
+                )
+            }
+            _ => unreachable!("only NX-OS and IOS-XE use SVI autostate"),
+        }
+    }
+
+    /// A reported alternate or conflicting state needs a new forwarding
+    /// decision. Retain the old row as evidence of that dependency.
+    pub(super) fn svi_alternate(&self, port: &str, vlan: u16) -> Option<&SourceSpan> {
+        let key = (port.to_owned(), vlan);
+        match self {
+            Self::Nxos(_, st) => {
+                let (state, span) = st.stp.as_ref()?.get(&key)?;
+                (*state != Some(true)).then_some(span)
+            }
+            Self::Iosxe(_, st) => {
+                let (state, span) = st.stp.as_ref()?.as_ref().ok()?.get(&key)?;
+                (*state != iosxe::state::StpState::Forwarding).then_some(span)
+            }
+            _ => None,
+        }
+    }
+}
+
 /// All lowerings within a pass share these state records. The collected
 /// OSPF database stays separate from the computed database of the pass.
 #[derive(Default)]
@@ -21,6 +76,41 @@ pub(super) struct Local {
     /// The first lowering depends only on the parsed input for these
     /// devices. A source change, interface outage or added port invalidates it.
     pub pristine: BTreeSet<String>,
+}
+
+impl ScenarioPlan {
+    /// Compare the final edit with the original input, before applying
+    /// either endpoint's shutdown state or any cost layer.
+    fn ospf_exits(&mut self, parsed: &BTreeMap<String, Arc<Parsed>>) {
+        use crate::scenario::{ExitEvidence, OspfExits};
+        if !self.ospf.is_empty() || !self.ospf_gaps.is_empty() {
+            return;
+        }
+        if let Some([a, b]) = self.only_cables.first() {
+            if let (Some(left), Some(right)) = (parsed.get(&a.0), parsed.get(&b.0))
+                && let Some(changes) = OspfExits::cables(&left.ospf, &right.ospf, &self.only_cables)
+            {
+                for (end, change) in [a, b].into_iter().zip(changes) {
+                    if let Some(local) = self.devices.get_mut(&end.0) {
+                        local.exits = Some(ExitEvidence::ospf(change));
+                    }
+                }
+            }
+        } else if self.only_costs
+            && let Some(first) = self.costs.first()
+            && self.costs.iter().all(|edit| edit.end.0 == first.end.0)
+            && let Some(local) = self.devices.get_mut(&first.end.0)
+            && let Some(input) = parsed.get(&first.end.0)
+        {
+            // A later layer replaces the earlier cost on the same interface.
+            let costs = self
+                .costs
+                .iter()
+                .map(|edit| (edit.end.1.as_str(), edit.cost))
+                .collect();
+            local.exits = OspfExits::of(&input.ospf, costs).map(ExitEvidence::ospf);
+        }
+    }
 }
 
 /// Controller sections are consumed by the first lowering, before the
@@ -302,6 +392,9 @@ impl DevicePass<'_> {
                 },
             }
         }
+        if let Plan::Scenario(sc) = self.plan {
+            sc.ospf_exits(&parsed_of);
+        }
         (e.parsed, e.reused.parsed) = self.parser.finish();
         e.covered = self.covered.kept.unwrap_or_default();
 
@@ -435,7 +528,7 @@ impl DevicePass<'_> {
             Some(c) => c.hidden,
             None => {
                 let vrfs = RouteTables::uniform(false, vyos::dynamic_vrfs(doc));
-                peers_hidden(doc, &vyos::table(&vrfs))
+                peers_hidden(doc, &self.parser.rules.get(CoverageProfile::Vyos, vrfs))
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -570,7 +663,13 @@ impl DevicePass<'_> {
             None => {
                 // Without collected rows, every named VRF and every
                 // shared routing line has the same unhandled state.
-                peers_hidden(doc, &self.parser.nxos_tables.get(RouteTables::default()))
+                peers_hidden(
+                    doc,
+                    &self
+                        .parser
+                        .rules
+                        .get(CoverageProfile::Nxos, RouteTables::default()),
+                )
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -594,8 +693,7 @@ impl DevicePass<'_> {
             .or_default()
             .extend(col.unread_notes());
         self.plan.svi_down(
-            &name,
-            doc,
+            p,
             cfg.interfaces.iter().map(|i| &i.name),
             cfg.default_autostate.unwrap_or(true),
             |v| cfg.segments.contains_key(&v),
@@ -671,7 +769,7 @@ impl DevicePass<'_> {
             Some(c) => c.hidden,
             None => {
                 let vrfs = RouteTables::uniform(false, iosxr::dynamic_vrfs(doc));
-                peers_hidden(doc, &iosxr::table(&vrfs))
+                peers_hidden(doc, &self.parser.rules.get(CoverageProfile::Iosxr, vrfs))
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -750,7 +848,7 @@ impl DevicePass<'_> {
             Some(c) => c.hidden,
             None => {
                 let vrfs = RouteTables::uniform(false, iosxe::dynamic_vrfs(doc));
-                peers_hidden(doc, &iosxe::table(&vrfs))
+                peers_hidden(doc, &self.parser.rules.get(CoverageProfile::Iosxe, vrfs))
             }
         };
         out.bgp_hidden.insert(name.clone(), hidden);
@@ -769,13 +867,8 @@ impl DevicePass<'_> {
                 );
             }
         }
-        self.plan.svi_down(
-            &name,
-            doc,
-            cfg.interfaces.iter().map(|i| &i.name),
-            true,
-            |_| false,
-        );
+        self.plan
+            .svi_down(p, cfg.interfaces.iter().map(|i| &i.name), true, |_| false);
         let down = self.cisco_links(out, p, cfg.interfaces.iter().map(|i| &i.name), original);
         if let Some(down) = &down {
             for i in &mut cfg.interfaces {
@@ -787,9 +880,12 @@ impl DevicePass<'_> {
                 }
             }
         }
-        let mut ospf_cfg = match &down {
-            Some(_) => iosxe::router_config(source(self.patches, &name, &file), doc, &cfg, table),
-            None => p.ospf.clone(),
+        let src = source(self.patches, &name, &file);
+        let assigned = iosxe::lower::apply_assignments(&mut cfg, st, src);
+        let mut ospf_cfg = if assigned || down.is_some() {
+            iosxe::router_config(src, doc, &cfg, table)
+        } else {
+            p.ospf.clone()
         };
         self.ospf(&mut out.targets, &name, &mut ospf_cfg, down.as_ref());
         let states = st

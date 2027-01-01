@@ -870,3 +870,35 @@ async fn replay_network_edge_device_pages_and_interface_status() {
         "Network Edge rows differ"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_connection_page_keeps_the_old_binding_until_recovery_or_no_ports() {
+    let t = Arc::new(FakeTransport::new(Duration::ZERO));
+    let loaded = || account_api(&t, "2026-01-01T00:00:00Z");
+    loaded();
+    let mut run = crate::refresh::Refresh::new(device(), Arc::new(source(&t, small_pages())));
+    run.cycle().await;
+    let (binding, before) = run.current("connections");
+    assert_eq!(
+        before[0]["aSide"]["accessPoint"]["linkProtocol"]["vlanTag"],
+        100
+    );
+    let search = search(PORT_PROPERTIES, &["p1", "p2", "p3"], 0, 2);
+    t.clear_log();
+    t.reply_status(ID, &search, 403, "read denied");
+    run.cycle().await;
+    assert!(commands(&t).contains(&search));
+    run.retained(&binding);
+    assert_eq!(run.current("ports").1.as_array().unwrap().len(), 3);
+    loaded();
+    run.cycle().await;
+    let (restored, after) = run.current("connections");
+    assert_eq!(before, after);
+    assert!(restored.collected_at > binding.collected_at);
+    t.clear_log();
+    ok(&t, &get(PORTS, 0, 2), page(json!([]), 0));
+    run.cycle().await;
+    assert_eq!(commands(&t), [get(PORTS, 0, 2)]);
+    assert_eq!(run.current("connections").1, json!([]));
+    assert_eq!(run.current("ports").1, json!([]));
+}

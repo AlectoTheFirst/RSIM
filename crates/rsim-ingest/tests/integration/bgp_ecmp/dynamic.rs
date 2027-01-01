@@ -36,7 +36,7 @@ fn dynamic_peers_survive_unrelated_loss_and_withdraw_individually() {
     let snapshot = estate::assemble_with(inputs.clone(), &tables);
     guard(&snapshot, false);
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     for (change, best, hops) in [
         ("link-down edge:eth3", A, vec![A, B]),
         ("link-down edge:eth0", B, vec![B]),
@@ -121,7 +121,7 @@ fn outside_peers_on_one_lan_are_independent_of_the_wan_vlan() {
         .unwrap();
     assert_eq!(row.category, Category::Seeded, "{row:?}");
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     for (port, keep) in [("eth2.7", true), ("eth0", false)] {
         let layers = [Layer::parse(&format!("link-down edge:{port}")).unwrap()];
         let full =

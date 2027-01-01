@@ -1784,6 +1784,32 @@ export interface components {
             name: string;
             scopes: string[];
         };
+        /** @description ACL checks for each observation, independent of the packets in any suite. */
+        AclComparison: {
+            after: components["schemas"]["AclValidationJson"][];
+            before: components["schemas"]["AclValidationJson"][];
+        };
+        AclValidationJson: {
+            /** @description The local policy actions for this query. Snapshot checks have no packet. */
+            configured?: string | null;
+            device: string;
+            direction?: string | null;
+            family: string;
+            fields: string[];
+            interface?: string | null;
+            list: string;
+            observed?: string | null;
+            provenance: components["schemas"]["SpanJson"][];
+            /** Format: uint64 */
+            rule?: number | null;
+            /**
+             * Format: uint
+             * @description Index of the reply record when the forward listing ends before
+             *     that reply. Listed replies carry checks inside their own answer.
+             */
+            unlisted_reply?: number | null;
+            unread: boolean;
+        };
         /**
          * @description Change kind
          * @enum {string}
@@ -1823,6 +1849,11 @@ export interface components {
         };
         /** @description Brief answer */
         AnswerBriefJson: {
+            /**
+             * @description Distinct IPv4 interface policy checks. A configured result can differ
+             *     from the action in the collected list.
+             */
+            acl_validation?: components["schemas"]["AclValidationJson"][];
             branches: components["schemas"]["BranchBriefJson"][];
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
@@ -1848,6 +1879,11 @@ export interface components {
             removed_parts: components["schemas"]["PartJson"][];
         };
         AnswerJson: {
+            /**
+             * @description Distinct IPv4 interface policy checks. A configured result can differ
+             *     from the action in the collected list.
+             */
+            acl_validation?: components["schemas"]["AclValidationJson"][];
             branches: components["schemas"]["BranchJson"][];
             /** @description Cut branch list */
             branches_cut?: components["schemas"]["BranchesCutJson"] | null;
@@ -1880,7 +1916,7 @@ export interface components {
                 [key: string]: unknown;
             } | null;
         };
-        /** @description Changed assertion */
+        /** @description Changed assertion or candidate validation that blocks approval */
         AssertionChange: {
             /** @description Result of the twin */
             after: components["schemas"]["SuiteResult"];
@@ -1899,6 +1935,11 @@ export interface components {
             rows: components["schemas"]["EvidenceChange"][];
             /** @description Suite name */
             suite: string;
+            /**
+             * @description Candidate policy checks and incomplete calculations that block approval, including issues
+             *     already present on the baseline. The rows above remain a diff.
+             */
+            validation?: components["schemas"]["Evidence"][];
         };
         /** @description Assertion result */
         AssertionOut: {
@@ -1908,7 +1949,10 @@ export interface components {
             counts: components["schemas"]["Counts"];
             /** @description Detail */
             detail?: string;
-            /** @description Evidence rows with a result other than confirmed */
+            /**
+             * @description Non-confirmed claim rows, incomplete work and additional policy checks for this query.
+             *     Counts refer to the claimed fact alone.
+             */
             evidence: components["schemas"]["Evidence"][];
             /** @description Expected result */
             expect: components["schemas"]["ClaimResult"];
@@ -2138,6 +2182,7 @@ export interface components {
         BlastRadiusOut: {
             /** @description Compared twin */
             against: components["schemas"]["TwinJson"];
+            against_view?: components["schemas"]["ScenarioView"] | null;
             /** @description Grouped causes of changed forwarding */
             causes: components["schemas"]["BlastCause"][];
             /**
@@ -2162,6 +2207,7 @@ export interface components {
             query: components["schemas"]["SetEcho"];
             /** Format: uint32 */
             rsim_json: number;
+            scenario_view?: components["schemas"]["ScenarioView"] | null;
             symmetry: components["schemas"]["SymmetryDiff"];
             topology: string;
             twin: components["schemas"]["TwinJson"];
@@ -2282,6 +2328,11 @@ export interface components {
             scope: string;
             topology: string;
             twin: components["schemas"]["TwinJson"];
+            /**
+             * @description Incomplete calculations and checks outside the claimed fact, such
+             *     as a return filter on a forward claim. Excluded from the counts.
+             */
+            validation?: components["schemas"]["Evidence"][];
         };
         /**
          * @description Claim result
@@ -3048,6 +3099,8 @@ export interface components {
          * @description Impact report
          */
         ImpactOut: {
+            /** @description Snapshot checks even for reports without suites. */
+            acl_validation?: components["schemas"]["AclComparison"] | null;
             /** @description Compared twin */
             against: components["schemas"]["TwinJson"];
             /** @description Result of all assertions on the candidate */
@@ -3212,6 +3265,27 @@ export interface components {
             current: components["schemas"]["HeaderJson"];
             original: components["schemas"]["HeaderJson"];
         };
+        /**
+         * ModelCapacity
+         * @description Admission weights in bytes. Required includes the shared parent when
+         *     the operation depends on it. Held includes reservations by active workers.
+         */
+        ModelCapacity: {
+            /** Format: uint */
+            budget_bytes: number;
+            /** Format: uint */
+            held_bytes: number;
+            phase: components["schemas"]["ModelPhase"];
+            /** Format: uint */
+            required_bytes: number;
+            /** @description Releasing other readers or workers can make this operation fit. */
+            retryable: boolean;
+        };
+        /**
+         * @description The operation blocked by the model budget.
+         * @enum {string}
+         */
+        ModelPhase: "preparation" | "change" | "retention";
         MtuBoundJson: {
             /** Format: uint64 */
             bytes?: number | null;
@@ -3477,6 +3551,7 @@ export interface components {
         };
         /** @description Problem */
         Problem: {
+            capacity?: components["schemas"]["ModelCapacity"];
             code: string;
             detail: string;
             rsim_json: number;
@@ -3559,6 +3634,7 @@ export interface components {
         };
         /** @description Query error */
         QueryError: {
+            capacity?: components["schemas"]["ModelCapacity"] | null;
             code: components["schemas"]["ErrorCode"];
             detail: string;
         };
@@ -3952,6 +4028,22 @@ export interface components {
             rsim_scenario_spec: number;
             /** @description Suite names */
             suites?: string[];
+        };
+        /**
+         * @description Saved revision selected for this comparison. Disabled layers still
+         *     occupy their original positions even though they do not enter the twin.
+         */
+        ScenarioView: {
+            /** @description Disabled user layers, numbered from one */
+            disabled_layers: number[];
+            /**
+             * Format: uint
+             * @description Number of user layers, including disabled ones
+             */
+            layers_total: number;
+            origin: components["schemas"]["ScenarioOrigin"];
+            revision: string;
+            scenario: string;
         };
         /**
          * ScenariosOut
@@ -4695,6 +4787,26 @@ export interface components {
             /** @description Connection defaults unless all is selected */
             unstated?: components["schemas"]["Unstated"] | null;
         };
+        /**
+         * @description Completed and incomplete comparisons partition the requested members.
+         *     A completed comparison can still expose genuine network uncertainty.
+         */
+        SweepCompletion: {
+            /** Format: uint */
+            completed: number;
+            /**
+             * Format: uint
+             * @description Members with a refusal or a missing part of the comparison
+             */
+            incomplete: number;
+            /**
+             * Format: uint
+             * @description Incomplete members whose build or query was refused
+             */
+            refused: number;
+            /** Format: uint */
+            requested: number;
+        };
         /** @description Link failure of a sweep */
         SweepMember: {
             /** @description Packets with a changed result */
@@ -4731,9 +4843,11 @@ export interface components {
         SweepOut: {
             /**
              * Format: uint
-             * @description Number of scenarios selected in a preview
+             * @description Number of selected scenarios in a preview. Execution capacity is unchecked.
              */
             combinations?: number | null;
+            /** @description Execution counts. Absent for a cardinality preview or older output. */
+            completion?: components["schemas"]["SweepCompletion"] | null;
             kind: string;
             /**
              * Format: uint
@@ -4744,6 +4858,7 @@ export interface components {
             query: components["schemas"]["SetEcho"];
             /** Format: uint32 */
             rsim_json: number;
+            scenario_view?: components["schemas"]["ScenarioView"] | null;
             topology: string;
             /** @description Twin that each member is compared with */
             twin: components["schemas"]["TwinJson"];
@@ -4759,7 +4874,7 @@ export interface components {
             after: string;
             /** @description First assertion with the query of the flow */
             assertion: string;
-            /** @description State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown */
+            /** @description State of the baseline, including policy disagreement on either leg */
             before: string;
             detail: string;
             /** @description True for a symmetric flow whose reply fails or is asymmetric in the twin */

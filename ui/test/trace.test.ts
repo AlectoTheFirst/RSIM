@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Answer, Branch, PathAnswer } from "../src/api/types";
 import { autoStep, decidingStep, ingressHint, ladder, ladderOf, rowKeyOfStep } from "../src/ladder/layout";
-import { forwardPaths, replyPaths, replyState, sessionText } from "../src/ladder/paths";
+import { aclChecks, forwardPaths, replyPaths, replyState, sessionText } from "../src/ladder/paths";
 import { keyForElement, keyPlace } from "../src/tables/model";
 import {
   type EndpointRow,
@@ -280,4 +280,20 @@ it("uses the selected branch for the ladder entry point", () => {
   }
   a.ingress.push({ ...a.ingress[1]!, interface: "eth4" });
   expect(ingressHint(a, a.branches[1]!)).toBeNull();
+});
+
+it("identifies each ACL check on the request, its reply or an unlisted return", () => {
+  const clean = golden("mini-enterprise").answer;
+  expect(aclChecks(clean)).toEqual([]);
+  const check = {
+    device: "r1", family: "ipv4", list: "RETURN", interface: "eth0", direction: "in",
+    rule: 10, fields: ["action"], unread: false, configured: "permit", observed: "deny", provenance: [],
+  };
+  const reply = { ...clean, replies: [], acl_validation: [check] };
+  const answer = {
+    ...clean, acl_validation: [check, { ...check, unlisted_reply: 2 }],
+    replies: [{ ...clean.replies[0]!, forward_branch: 7, answer: reply }],
+  };
+  expect(aclChecks(answer).map((c) => c.leg)).toEqual(["Request", "Unlisted reply 2", "Reply of branch 7"]);
+  expect(aclChecks({ ...answer, acl_validation: [] })).toEqual([{ check, leg: "Reply of branch 7" }]);
 });

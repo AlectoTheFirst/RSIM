@@ -710,3 +710,77 @@ fn the_ordered_merge_keeps_observation_boundaries_protocols_and_evidence() {
         );
     }
 }
+
+#[test]
+fn one_forwarding_action_keeps_the_decision_and_source_of_each_half() {
+    use rsim_core::{
+        AddrField, Attr, Context, DeviceId, FlowState, NetFunction, PacketSet, SetArena, SetSpec,
+        VrfId,
+    };
+    use rsim_functions::{Meta, RouteLookup};
+    let mut fib = Fib::new();
+    let mut routes = BTreeMap::new();
+    let halves = [
+        (p("198.51.100.0/25"), 7, RibGuardFlag::MatchesCollected),
+        (
+            p("198.51.100.128/25"),
+            9,
+            RibGuardFlag::DiffersFromCollected,
+        ),
+    ];
+    for (prefix, line, _) in halves {
+        fib.insert(
+            prefix,
+            route(
+                RouteKind::Static,
+                vec![hop("eth0", Some("192.0.2.1"))],
+                line,
+            ),
+        );
+        routes.insert(prefix, compared("static"));
+    }
+    let mut computed = fib.clone();
+    computed.insert(
+        halves[1].0,
+        route(RouteKind::Static, vec![hop("eth1", Some("192.0.2.2"))], 11),
+    );
+    let rows = compare("default", &computed, &fib, &routes);
+    mark(&mut fib, &rows);
+    let vrf = VrfId::new("default");
+    let ctx = Context {
+        vrf: Attr::Known(vrf.clone()),
+        ..Context::default()
+    };
+    let lookup = RouteLookup {
+        meta: Meta {
+            id: FunctionId::new("r/route"),
+            device: DeviceId::new("r"),
+            profile: "router".into(),
+            processing_delay_ns: None,
+            provenance: vec![],
+        },
+        tables: BTreeMap::from([(vrf, fib)]),
+        fallback: None,
+        local: None,
+    };
+    let input = PacketSet::from_spec(
+        &SetArena::standalone(),
+        &SetSpec {
+            dst_ip: Some(vec![p("198.51.100.0/24")]),
+            ..SetSpec::default()
+        },
+    );
+    let apply = |packets: &PacketSet| lookup.apply(packets, &ctx, &FlowState::default());
+    let together = apply(&input);
+    assert_eq!(together.len(), 2);
+    for (prefix, line, guard) in halves {
+        let packets = input.in_prefix(AddrField::Dst, &prefix);
+        let single = apply(&packets);
+        assert_eq!(single.len(), 1);
+        let both = together.iter().find(|b| b.packets == packets).unwrap();
+        assert_eq!(both.rib_guard, Some(guard));
+        assert_eq!(both.rib_guard, single[0].rib_guard);
+        assert_eq!(both.spans, [SourceSpan::line("r/config", line)]);
+        assert_eq!(both.spans, single[0].spans);
+    }
+}

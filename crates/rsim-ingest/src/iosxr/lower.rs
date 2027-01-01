@@ -20,6 +20,8 @@ use rsim_functions::{
     RuleAction, Tag, VendorProfile, VrfSelection,
 };
 
+use rsim_functions::forwarding::{IpIngress, IpProcessing};
+
 use super::config::{Config, Interface};
 use super::profile::{
     ALL_IPV4, CONNECTED_CODE, DEFAULT_VRF, HSRP_ACTIVE, HSRP_NOT_ACTIVE, LOCAL_CODE,
@@ -43,6 +45,10 @@ const SHARED_ALL_IP: &str = "ip";
 /// functions.
 pub(crate) struct Port {
     pub(crate) i: nxos::config::Interface,
+    /// Per-family IP admission when the vendor supplies this evidence.
+    pub(crate) processing: Option<(IpProcessing, IpProcessing)>,
+    /// A fixed peer on a point-to-point interface needs no ARP or ND.
+    pub(crate) peer: Option<String>,
     /// The span of its record in `show interfaces`.
     pub(crate) state: Option<SourceSpan>,
     pub(crate) oper_up: Option<bool>,
@@ -58,6 +64,15 @@ pub(crate) struct Port {
 }
 
 impl Port {
+    /// Include the observation that supplied a dynamic address.
+    fn address_spans(&self, l: &L, lines: Lines) -> Vec<SourceSpan> {
+        let mut spans = vec![l.span(lines)];
+        if let Some((IpProcessing::Observed(rows), _)) = &self.processing {
+            spans.extend(rows.iter().cloned());
+        }
+        spans
+    }
+
     pub(crate) fn vrf(&self) -> &str {
         self.i.vrf.as_deref().unwrap_or(DEFAULT_VRF)
     }
@@ -146,8 +161,9 @@ pub(crate) struct Hops<'a> {
     /// The VRFs whose IPv6 route table is in the route table section. The
     /// IPv6 routes of each other VRF are not used.
     pub(crate) ipv6: &'a BTreeSet<String>,
-    /// IOS XE can return a table even when IPv6 forwarding is disabled.
-    pub(crate) inactive_ipv6: Option<&'a BTreeSet<String>>,
+    /// In IPv6 host mode only local addresses apply. The lines identify
+    /// any dynamic assignments whose addresses the configuration omits.
+    pub(crate) ipv6_host: Option<Vec<Lines>>,
     /// The interface names of the device, for the interface of a static
     /// route.
     pub(crate) names: &'a crate::names::Names,
@@ -460,22 +476,27 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
 fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active: Vec<Port> = Vec::new();
-    let bundle_unknown = match &st.bundles {
-        Some(m) => {
-            let channel: BTreeMap<String, String> = cfg
-                .interfaces
-                .iter()
-                .filter_map(|i| {
-                    Some((
-                        i.name.clone(),
-                        format!("Bundle-Ether{}", i.bundle.as_ref()?.0),
-                    ))
-                })
-                .collect();
-            crate::bundles::unknown(&channel, m)
-        }
-        None => BTreeMap::new(),
-    };
+    let channel = cfg
+        .interfaces
+        .iter()
+        .filter_map(|i| {
+            Some((
+                i.name.clone(),
+                format!("Bundle-Ether{}", i.bundle.as_ref()?.0),
+            ))
+        })
+        .collect();
+    l.channels =
+        crate::bundles::select(&channel, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+            let observed = states.and_then(|m| m.get(name));
+            let config = cfg.interfaces.iter().find(|i| i.name == name);
+            crate::bundles::Port {
+                shut: config.is_some_and(|i| i.shutdown) || observed.is_some_and(|s| s.admin_down),
+                oper: observed.and_then(|s| s.oper_up),
+                span: observed.map(|s| s.span.clone()),
+                minimum: config.and_then(|i| i.min_links),
+            }
+        });
     for i in &cfg.interfaces {
         let s = states.and_then(|m| m.get(&i.name));
         let admin = if i.shutdown {
@@ -485,7 +506,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         } else {
             None
         };
-        if admin == Some(false) {
+        if admin == Some(false) || crate::scenario::is_down(&l.channels.down, &i.name) {
             continue;
         }
         if s.is_some_and(|s| s.admin_down) {
@@ -497,16 +518,13 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         // A bundle whose member state is not known stays when it is
         // operationally down.
         let down = s.and_then(|s| s.oper_up) == Some(false)
-            && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+            && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none();
         let ipv6 = !st.ipv6_vrfs.is_empty() && i.ipv6.iter().any(|a| global_ipv6(&a.0).is_some());
         if down || (i.addresses.is_empty() && !ipv6) {
             continue;
         }
         let mut p = port(i);
         p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
-        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
-            p.unhandled.push(why.clone());
-        }
         if admin.is_none() {
             p.unhandled.push("admin state not known".into());
         }
@@ -523,6 +541,8 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         active.push(Port {
             i: p,
+            processing: None,
+            peer: None,
             state: s.map(|s| s.span.clone()),
             oper_up: s.and_then(|s| s.oper_up),
             dot1q: i.dot1q.filter(|_| qinq.is_none()).map(|d| d.0),
@@ -546,6 +566,7 @@ pub fn igp_tables(
 ) -> Vec<(String, crate::guard::IgpRoutes)> {
     let names = super::names(cfg);
     let shared = nxos::Config {
+        marking: cfg.marking.clone(),
         acls: acls(cfg),
         acls6: acls6(cfg),
         acl6_implicit: super::profile::ACL6_IMPLICIT,
@@ -617,7 +638,7 @@ pub fn igp_tables(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
-        inactive_ipv6: None,
+        ipv6_host: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -656,6 +677,7 @@ pub fn lower_state(
 ) -> (Lowered, Summary) {
     let names = super::names(cfg);
     let shared = nxos::Config {
+        marking: cfg.marking.clone(),
         acls: acls(cfg),
         acls6: acls6(cfg),
         acl6_implicit: super::profile::ACL6_IMPLICIT,
@@ -780,7 +802,7 @@ pub fn lower_state(
         observed_rules,
         config_statics: &cfg.static_routes,
         ipv6: &st.ipv6_vrfs,
-        inactive_ipv6: None,
+        ipv6_host: None,
         names: &names,
         addressed: &addressed(&cfg.interfaces),
         ospf: ext.ospf.as_ref(),
@@ -945,6 +967,7 @@ pub(crate) fn inputs(
     for p in active {
         let i = &p.i;
         let filtered = i.acl_in.is_some()
+            || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
             || i.acl6_in.is_some()
             || !i.unhandled.is_empty()
             || !i.gates.is_empty();
@@ -956,14 +979,22 @@ pub(crate) fn inputs(
         let mut spans = vec![l.span(i.lines)];
         spans.extend(p.state.clone());
         let meta = l.meta(&format!("in/{}", i.name), spans);
-        l.add(Ingress {
+        let entry = Ingress {
             meta,
             interface: InterfaceId::new(&i.name),
             next: l.id(&match &i.qos_in {
                 Some(_) => format!("qos-in/{}", i.name),
                 None => after_qos.clone(),
             }),
-        });
+        };
+        match &p.processing {
+            None | Some((IpProcessing::Enabled, IpProcessing::Enabled)) => l.add(entry),
+            Some((ipv4, ipv6)) => l.add(IpIngress {
+                entry,
+                ipv4: ipv4.clone(),
+                ipv6: ipv6.clone(),
+            }),
+        }
         if let Some((policy, lines)) = &i.qos_in {
             let f = l.qos(&format!("qos-in/{}", i.name), policy, *lines, &after_qos);
             l.add(f);
@@ -1131,6 +1162,13 @@ pub(crate) fn routed_summary(
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     for i in ports {
         if let Some(c) = &i.channel {
+            if i.shut
+                || states
+                    .and_then(|m| m.get(i.name))
+                    .is_some_and(|s| s.admin_down || s.oper_up == Some(false))
+            {
+                sum.down_ports.insert(i.name.to_string());
+            }
             sum.channel.insert(i.name.to_string(), c.clone());
         }
     }
@@ -1157,6 +1195,7 @@ pub(crate) fn routed_summary(
             sum.facts.insert(
                 i.name.to_string(),
                 LinkEnd {
+                    endpoint: None,
                     speed_mbps: s.speed_mbps,
                     full_duplex: s.full_duplex,
                     media: None,
@@ -1898,8 +1937,11 @@ pub(crate) fn next_hops(
             );
         }
     }
-    let filtered_out = |i: &nxos::config::Interface| {
-        i.acl_out.is_some() || i.acl6_out.is_some() || !i.unhandled.is_empty()
+    let filtered_out = |i: &nxos::config::Interface, l: &L| {
+        i.acl_out.is_some()
+            || i.acl6_out.is_some()
+            || !i.unhandled.is_empty()
+            || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
     };
     let meta = l.meta("nexthop", vec![l.first_line()]);
     l.add(NextHopResolution {
@@ -1910,7 +1952,7 @@ pub(crate) fn next_hops(
             .iter()
             .map(|p| {
                 let i = &p.i;
-                let f = if filtered_out(i) {
+                let f = if filtered_out(i, l) {
                     format!("acl-out/{}", i.name)
                 } else if i.qos_out.is_some() {
                     format!("qos-out/{}", i.name)
@@ -1920,7 +1962,10 @@ pub(crate) fn next_hops(
                 (InterfaceId::new(&i.name), l.id(&f))
             })
             .collect(),
-        point_to_point: BTreeMap::new(),
+        point_to_point: active
+            .iter()
+            .filter_map(|p| Some((InterfaceId::new(&p.i.name), p.peer.clone()?)))
+            .collect(),
     });
     for p in active {
         let i = &p.i;
@@ -1929,7 +1974,7 @@ pub(crate) fn next_hops(
             Some(_) => format!("qos-out/{}", i.name),
             None => out.clone(),
         };
-        if filtered_out(i) {
+        if filtered_out(i, l) {
             let f = l.interface_acl(i, i.acl_out.as_ref(), "out", &after_acl);
             l.add(f);
         }
@@ -2032,6 +2077,7 @@ fn egress_link(
 fn link_end(st: &state::State, port: &str) -> Option<LinkEnd> {
     let s = st.interfaces.as_ref()?.as_ref().ok()?.get(port)?;
     Some(LinkEnd {
+        endpoint: None,
         speed_mbps: s.speed_mbps,
         full_duplex: s.full_duplex,
         media: None,
@@ -2047,6 +2093,12 @@ pub(crate) fn edges(l: &mut L, device: &str, active: &[Port]) {
                 .iter()
                 .filter_map(|a| iface_addr(&a.prefix))
                 .filter(|(_, len)| *len < 32)
+                .chain(
+                    p.ipv6
+                        .iter()
+                        .filter_map(|a| global_ipv6(a))
+                        .filter(|(_, len)| *len < 128),
+                )
                 .map(|(a, len)| Prefix::new(a, len))
                 .collect();
         if !nets.is_empty() {
@@ -2054,7 +2106,7 @@ pub(crate) fn edges(l: &mut L, device: &str, active: &[Port]) {
                 device: device.into(),
                 interface: InterfaceId::new(&p.i.name),
                 networks: nets,
-                provenance: vec![l.span(p.i.lines)],
+                provenance: p.address_spans(l, p.i.lines),
             });
         }
     }
@@ -2136,7 +2188,8 @@ fn line_of(s: &SourceSpan) -> String {
 /// IPv6 or a header in `Rib::tables`. In a VRF of `Hops::ipv6`, the IPv6
 /// packets follow the IPv6 routes, and the IPv6 addresses of the interfaces
 /// other than the link-local addresses are local routes, also with no IPv4
-/// table. In each other VRF, each IPv6 packet is unknown. The next hops go
+/// table. In host mode only local IPv6 addresses apply. With forwarding
+/// enabled, an absent table leaves nonlocal IPv6 unresolved. Next hops go
 /// to the function of `hops`. A VRF whose table header the section holds
 /// with no route has an empty collected table. The guard compares each
 /// collected family. A VRF with no IPv4 table or an unread line adds its
@@ -2297,12 +2350,18 @@ pub(crate) fn fib(
             }
         }
     }
+    let mut owners = Vec::new();
     let mut locals = Vec::new();
     let mut local = |prefix, route| locals.push((prefix, route));
     for p in active.iter().filter(|p| p.vrf() == vrf) {
         let local_route = |ip, len, lines| {
             let host = Prefix::host(ip);
-            let mut spans = vec![l.span(lines)];
+            let mut spans = if ip.is_ipv4() {
+                p.address_spans(l, lines)
+            } else {
+                vec![l.span(lines)]
+            };
+            spans.extend_from_slice(l.channels.spans(&p.i.name));
             // Configured XR physical addresses become local only when
             // the port is live. A selected local or connected row on the
             // same port is independent evidence if show interfaces failed.
@@ -2337,10 +2396,17 @@ pub(crate) fn fib(
         };
         for a in &p.i.addresses {
             if let Some((ip, len)) = iface_addr(&a.prefix) {
+                owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(a.lines)));
                 local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
-        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)).filter(|_| v6) {
+        for (ip, len) in p
+            .ipv6
+            .iter()
+            .filter_map(|a| global_ipv6(a))
+            .filter(|_| v6 || hops.platform == Platform::Iosxe)
+        {
+            owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(p.i.lines)));
             local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }
     }
@@ -2355,35 +2421,41 @@ pub(crate) fn fib(
             Route::new(kind, Vec::new(), v.spans.clone()),
         );
     }
-    if !ipv6_read {
+    if let Some(dynamic) = &hops.ipv6_host {
+        if !dynamic.is_empty() {
+            t.insert(
+                "::/0".parse().expect("a valid prefix"),
+                Route::unknown_with(
+                    RouteKind::Local,
+                    rsim_core::ReasonCode::NotCollected,
+                    "IPv6 forwarding disabled, a dynamic local address can receive the packet, other destinations drop",
+                    dynamic.iter().map(|lines| l.span(*lines)).collect(),
+                ),
+            );
+        }
+    } else if !ipv6_read {
         let all: Prefix = "::/0".parse().expect("a valid prefix");
-        let gap = if hops
-            .inactive_ipv6
-            .is_some_and(|tables| tables.contains(vrf))
-        {
-            Route::unknown(
-                RouteKind::Static,
-                "IPv6 table inactive without ipv6 unicast-routing",
-                vec![l.first_line()],
-            )
-        } else if gaps6.is_empty() {
+        let gap = if gaps6.is_empty() {
             not_collected(l)
         } else {
             unknown_all(gaps6)
         };
         t.insert(all, gap);
     }
-    if (ipv4_read || ipv6_read)
+    let withdrawals = if (ipv4_read || ipv6_read)
         && let Some(rib) = rib
     {
         guard(
             l, &mut t, locals, vrf, active, rib, hops, ipv4_read, ipv6_read,
-        );
+        )
     } else {
         for (p, r) in locals {
             t.insert(p, r);
         }
-    }
+        Default::default()
+    };
+    l.channels.attach_svis(hops.pass);
+    l.channels.apply(&mut t, hops.pass, &owners, &withdrawals);
     t
 }
 
@@ -2406,7 +2478,7 @@ fn guard(
     hops: &Hops,
     v4: bool,
     v6: bool,
-) {
+) -> crate::bundles::Withdrawals {
     let hop = |l: &L, iface: &str, gw: Option<IpAddr>| RouteNextHop {
         interface: InterfaceId::new(iface),
         gateway: gw,
@@ -2418,7 +2490,7 @@ fn guard(
     for p in &mine {
         for a in &p.i.addresses {
             if let Some((ip, len)) = iface_addr(&a.prefix) {
-                let span = vec![l.span(a.lines)];
+                let span = p.address_spans(l, a.lines);
                 // IOS XE can list an interface's own /32 as connected.
                 let host = Prefix::host(ip);
                 if len == 32
@@ -2478,7 +2550,12 @@ fn guard(
             .map(|p| p.i.name.clone())
     };
     let mut igp = cands.clone();
-    igp.extend(ospf.candidates(hops.platform, true, &|i, gw| hop(l, i, gw), &interface_of));
+    igp.extend(ospf.candidates(
+        hops.platform,
+        hops.ipv6_host.is_none(),
+        &|i, gw| hop(l, i, gw),
+        &interface_of,
+    ));
     cands.extend(ospf.candidates(hops.platform, v6, &|i, gw| hop(l, i, gw), &interface_of));
     let bgp = hops.bgp.get(vrf).cloned();
     if let Some(b) = &bgp {
@@ -2558,6 +2635,9 @@ fn guard(
     l.out.igp.push((vrf.to_string(), input));
     let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
     cands.extend(outside);
+    let withdrawals =
+        l.channels
+            .withdrawals(hops.pass, vrf, &cands, (hops.rules)(vrf), hops.platform);
     let (computed, sides) = crate::guard::install_for_guard(
         cands,
         (hops.rules)(vrf),
@@ -2587,6 +2667,7 @@ fn guard(
         &mut l.out.steady,
     );
     crate::scenario::finish_imports(hops.pass, bgp.as_ref(), t, &sides, hops.platform);
+    withdrawals
 }
 
 /// The rules of the device for a next hop whose longest match is a default

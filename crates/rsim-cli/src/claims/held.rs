@@ -82,7 +82,7 @@ fn withdrawal_and_restoration_preserve_claims_and_delete_old_gateways() {
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(vec![edge()], &sections, &initial);
+    let base = estate::assemble_base(vec![edge()], &sections, &initial).unwrap();
     let hashes = BTreeMap::new();
     for (down, expected) in [
         (0, Some(PRIMARY)),

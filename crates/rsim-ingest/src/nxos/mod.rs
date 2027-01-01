@@ -6,6 +6,7 @@ pub mod config;
 mod evpn;
 pub(crate) mod layer2;
 pub mod lower;
+pub mod marking;
 mod mask;
 mod mcast;
 pub mod names;
@@ -26,10 +27,12 @@ pub use profile::profile;
 pub use state::{interface_bandwidths, rib_vrfs};
 pub use table::{dynamic_vrfs, table};
 
-/// The sections of a switch that the lowering reads. `bundle_members` and
-/// `spanning_tree` are text, and each other section is JSON.
+/// The channel summary, channel database, CoPP status and spanning tree sections
+/// are text. The other switch sections are JSON.
 pub const SECTIONS: &[&str] = &[
     "bundle_members",
+    "bundle_detail",
+    "copp_status",
     "spanning_tree",
     "vlans",
     "trunks",

@@ -105,6 +105,9 @@ pub struct Route {
     next_hops: Vec<RouteNextHop>,
     /// An installed discard alternative alongside the forwarding hops.
     discard: bool,
+    /// With the sole egress unavailable the lookup misses, including
+    /// every less specific prefix. This is distinct from a null route.
+    may_withdraw: bool,
     pub spans: Vec<SourceSpan>,
     /// The code and the text of the reason of a route with no next hop.
     /// `None` gives the reason that the route has no next hop.
@@ -122,6 +125,7 @@ impl Route {
             kind,
             next_hops,
             discard: false,
+            may_withdraw: false,
             spans,
             unknown: None,
             selection: None,
@@ -161,6 +165,7 @@ impl Route {
             kind,
             next_hops: Vec::new(),
             discard: false,
+            may_withdraw: false,
             spans,
             unknown: Some((code, why.into())),
             selection: None,
@@ -177,6 +182,18 @@ impl Route {
     /// True for a group with both forwarding and discard alternatives.
     pub fn has_discard(&self) -> bool {
         self.discard
+    }
+
+    /// Record the two outcomes of a conditional single-egress lookup.
+    /// The caller has checked the inactive table for replacement routes.
+    pub fn with_withdrawal(mut self, why: impl Into<String>) -> Self {
+        assert!(self.next_hops.len() == 1 && !self.discard);
+        self.may_withdraw = true;
+        self.with_selection(why)
+    }
+
+    pub fn may_withdraw(&self) -> bool {
+        self.may_withdraw
     }
 
     pub fn next_hops(&self) -> &[RouteNextHop] {
@@ -213,6 +230,14 @@ pub struct RouteLookup {
 impl RouteLookup {
     pub fn heap_bytes(&self) -> usize {
         self.tables.values().map(Fib::heap_bytes).sum()
+    }
+
+    /// Retention charge including indexes that a later lookup can build.
+    pub fn cache_bytes(&self) -> usize {
+        self.tables
+            .values()
+            .map(Fib::cache_bytes)
+            .fold(0, usize::saturating_add)
     }
 }
 
@@ -358,7 +383,7 @@ impl RouteLookup {
                 if out.len() > room {
                     return out;
                 }
-                let count = g.group.next_hops.len() + usize::from(g.group.discard);
+                let count = self.action_count(g.group, state);
                 if g.group.unknown.is_none()
                     && matches!(
                         g.group.kind,
@@ -375,23 +400,7 @@ impl RouteLookup {
                 }
                 self.route_branches(&mut out, vrf, g, ctx, state);
             }
-            let no_route = match &self.fallback {
-                Some(next) => self.meta.forward(
-                    unmatched.clone(),
-                    next,
-                    ReasonCode::NoRoute,
-                    format!("no route in VRF {vrf}, next table"),
-                    ctx.clone(),
-                    state,
-                ),
-                None => self.meta.drop(
-                    unmatched,
-                    ReasonCode::NoRoute,
-                    format!("no route in VRF {vrf}"),
-                    ctx,
-                    state,
-                ),
-            };
+            let no_route = self.miss(unmatched, vrf, ctx, state);
             push_nonempty(&mut out, no_route);
             if differs {
                 for branch in &mut out[first..] {
@@ -441,6 +450,32 @@ impl RouteLookup {
         for b in &mut out[start..] {
             b.rib_guard = Some(flag);
         }
+    }
+
+    fn miss(&self, packets: PacketSet, vrf: &VrfId, ctx: &Context, state: &FlowState) -> Branch {
+        match &self.fallback {
+            Some(next) => self.meta.forward(
+                packets,
+                next,
+                ReasonCode::NoRoute,
+                format!("no route in VRF {vrf}, next table"),
+                ctx.clone(),
+                state,
+            ),
+            None => self.meta.drop(
+                packets,
+                ReasonCode::NoRoute,
+                format!("no route in VRF {vrf}"),
+                ctx,
+                state,
+            ),
+        }
+    }
+
+    fn action_count(&self, group: &crate::NextHopGroup, state: &FlowState) -> usize {
+        let missing = group.may_withdraw
+            && !state.selected_link(&self.meta.device, &group.next_hops[0].interface);
+        group.next_hops.len() + usize::from(group.discard) + usize::from(missing)
     }
 
     fn group_branches(
@@ -551,8 +586,7 @@ impl RouteLookup {
             RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_) => {}
         }
         let hops = &g.group.next_hops;
-        let count =
-            u32::try_from(hops.len() + usize::from(g.group.discard)).expect("too many next hops");
+        let count = u32::try_from(self.action_count(g.group, state)).expect("too many next hops");
         if count == 0 {
             let (code, detail) = match &g.group.unknown {
                 Some((code, why)) => (*code, format!("route {what} in VRF {vrf}, {why}")),
@@ -588,6 +622,9 @@ impl RouteLookup {
                 }
                 if g.group.discard {
                     key.push_str(" discard");
+                }
+                if g.group.may_withdraw {
+                    key.push_str(" no route");
                 }
                 key
             };
@@ -635,9 +672,27 @@ impl RouteLookup {
                     state,
                 )
                 .with_spans(spans.clone());
-            out.push(emit(b, u32::try_from(i).expect("too many next hops"), via));
+            let mut b = b;
+            let label = if g.group.may_withdraw && count > 1 {
+                b.state.select_link(&self.meta.device, &nh.interface);
+                format!(
+                    "{via}, {} (active)",
+                    g.group.selection.as_deref().expect("conditional route")
+                )
+            } else {
+                via
+            };
+            out.push(emit(
+                b,
+                u32::try_from(i).expect("too many next hops"),
+                label,
+            ));
         }
-        if g.group.discard {
+        if g.group.may_withdraw && count > 1 {
+            let b = self.miss(set, vrf, ctx, state).with_spans(spans);
+            let why = g.group.selection.as_deref().expect("conditional route");
+            out.push(emit(b, count - 1, format!("no route, {why} (inactive)")));
+        } else if g.group.discard {
             let b = self
                 .meta
                 .drop(
@@ -965,6 +1020,20 @@ impl NextHopResolution {
                     ),
                 );
             }
+            [one] if one.target == NeighbourTarget::Dead => push_nonempty(
+                out,
+                self.meta
+                    .drop(
+                        set,
+                        ReasonCode::NoNeighbour,
+                        format!(
+                            "dead neighbour {addr} on {iface}, packet dropped during resolution"
+                        ),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(one.spans.clone()),
+            ),
             [one] => {
                 let Some(next) = self.egress.get(iface) else {
                     push_nonempty(
@@ -1352,6 +1421,68 @@ mod tests {
         t.insert(ip("192.0.2.9"), vec![n("eth1", "f")]);
         assert_eq!(owners(&t, "192.0.2.9"), ["f"]);
         assert_eq!(t.len(), 4);
+    }
+
+    #[test]
+    fn a_dead_neighbour_drops_only_its_packet_on_the_observed_interface() {
+        let span = SourceSpan::new("e/edge_arp", 7, 11);
+        let mut dead = n("eth1", "a");
+        dead.target = NeighbourTarget::Dead;
+        dead.spans.push(span.clone());
+        let addr = ip("192.0.2.1");
+        let live = n("eth1", "a");
+        let mut f = NextHopResolution {
+            meta: Meta {
+                id: FunctionId::new("r1/nexthop"),
+                device: "r1".into(),
+                provenance: Vec::new(),
+                processing_delay_ns: None,
+                profile: "test".into(),
+            },
+            neighbours: [
+                (ip("192.0.2.2"), n("eth1", "b")),
+                (addr, n("eth2", "c")),
+                (addr, dead.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            complete: false,
+            egress: BTreeMap::from([(InterfaceId::new("eth1"), FunctionId::new("r1/out/eth1"))]),
+            point_to_point: BTreeMap::new(),
+        };
+        let input = PacketSet::from_spec(
+            &SetArena::standalone(),
+            &SetSpec {
+                dst_ip: Some(vec!["192.0.2.0/30".parse().unwrap()]),
+                ..SetSpec::default()
+            },
+        );
+        let mut ctx = Context {
+            egress_interface: Attr::Known(InterfaceId::new("eth1")),
+            next_hop: Attr::Known(NextHop::Connected),
+            ..Context::default()
+        };
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].outcome, Outcome::Drop);
+        assert_eq!(out[0].spans, [span]);
+        assert_eq!(
+            out[0].packets.witness().unwrap().current.dst_ip,
+            FieldValue::Known(addr)
+        );
+        assert!(matches!(out[1].outcome, Outcome::Forward(_)));
+        assert_eq!(out[2].outcome, Outcome::Unknown);
+        ctx.next_hop = Attr::Known(NextHop::Gateway(addr));
+        for rows in [vec![dead.clone(), live.clone()], vec![live.clone(), dead]] {
+            f.neighbours.insert(addr, rows);
+            let out = f.apply(&input, &ctx, &FlowState::default());
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].outcome, Outcome::Unknown);
+        }
+        f.neighbours.insert(addr, vec![live]);
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].outcome, Outcome::Forward(_)));
     }
 
     #[test]

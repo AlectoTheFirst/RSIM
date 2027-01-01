@@ -662,6 +662,10 @@ pub fn document() -> Value {
         let entry = paths.entry(r.path.to_string()).or_insert_with(|| json!({}));
         entry[r.method] = op;
     }
+    let capacity = component(
+        schema::<rsim_contract::error::ModelCapacity>(),
+        &mut components,
+    );
     components.insert(
         "Problem".into(),
         json!({
@@ -672,6 +676,7 @@ pub fn document() -> Value {
                 "title": {"type": "string"},
                 "status": {"type": "integer"},
                 "detail": {"type": "string"},
+                "capacity": capacity,
                 "code": {"type": "string"},
                 "rsim_json": {"type": "integer"}
             },

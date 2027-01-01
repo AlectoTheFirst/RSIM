@@ -52,6 +52,34 @@ For an account named `equinix-main`, these requests bind Fabric port `port-1` to
 
 Check both mappings with `GET /v1/inventory/bindings`. If the trace still returns `Unknown` at a bound port, compare the circuit’s tag protocol identifier (TPID) with the TPIDs the local port accepts.
 
+### VeloCloud LAN neighbours
+
+The collector reads the orchestrator over HTTPS. To collect IPv4 neighbours, authorise a separate read on each selected Edge. The following file `edge-arp.json` permits one [Edge CLI 6.4 diagnostic](https://www.arista.com/assets/data/pdf/qsg/VC-SD-WAN-6.4-Operator-Guide.pdf#page=189) when the collector reads `vco-lab-ent-a`.
+
+```json
+[
+  {
+    "device": "vco-lab-ent-a",
+    "enterprise": "ent-a",
+    "edge": "edge-branch",
+    "serial": "S-edge-branch",
+    "address": "192.0.2.21",
+    "credential": "EDGE_READ",
+    "count": 7
+  }
+]
+```
+
+Use the enterprise and edge logical IDs, the edge serial number and its SSH management address. Use a read-only SSH identity. Without PostgreSQL, `credential` is an env prefix. Set `EDGE_READ_USER` and either `EDGE_READ_KEY_FILE` or `EDGE_READ_AGENT` in the env file. With PostgreSQL, use the name of an Inventory SSH key credential or an env credential for that identity. Keep secrets out of the JSON file.
+
+```sh
+rsim-collect --env lab.env --data "$data" run --edge-arp edge-arp.json
+```
+
+The collector reads this file at startup. Omit `--edge-arp` to disable Edge reads. Restart a repeating collector after changing the file. The Edge uses the enterprise schedule, route and SSH pin policy. With `--strict-pins`, provision the Edge host key before the first read.
+
+The collector checks the device, enterprise, edge and serial before issuing `diag ARP_DUMP --count 7`. Give a positive integer for `count`. A failed read or changed serial withdraws the previous rows. A missing row in a bounded read cannot establish that the neighbour is unreachable. See [VeloCloud LAN neighbours](/RSIM/rsim/assumptions/#velocloud-lan-neighbours) for the packet decisions.
+
 ## Remote collection through SSH jump hosts
 
 - [Collector and jump host requirements](/RSIM/rsim/remote-collection/)
@@ -101,11 +129,15 @@ If NX-OS reports a prefix with unreadable paths, `rsim-collect --data <data fold
 
 Inventory shows a failed or partial collection in the last cycle column. Inspect the status for the affected sections and the last successful configuration time. The `devices` table exposes `collection_state`, `config_collected_at` and `failed_sections`. Each device's `collection` object in `list_devices` also gives the manifest time and the last successful read of each failed section. A stale section has a retained copy. A missing section has never had a successful read.
 
+The `devices` table appends `acl_validation`. Each cell contains a JSON array encoded as text, including in CSV and Parquet. The entries identify the IPv4 filter, binding, rule, differing fields and masked source spans. An empty array means the model recorded no discrepancy. Check the collection state before inferring agreement. To see the configured and observed actions for a packet, run a path query.
+
 When configuration collection fails on an NX-OS, IOS-XE, IOS-XR or VyOS device, the twin keeps its identity. Retained interface names can identify an ingress or the far side of a link reported by a current neighbour. Traffic reaching that ingress stops with `Unknown` and reason `not_collected`. Retained addresses prevent an internal gateway from being mistaken for an external exit. The failed device contributes no routes, adjacencies or links from its old configuration. Other paths continue to use their current evidence.
+
+Changing a UniFi site, VeloCloud enterprise or the address of the corresponding API server withdraws that device’s former observations. A manual device then needs a new collection request. Earlier snapshots retain their original scope.
 
 When an API inventory read fails, retained records can identify VeloCloud edges, UniFi devices, Proxmox VE nodes and Equinix Network Edge devices. A retained address can rule out an external handoff. Traffic that enters an unavailable device stops with `Unknown`. A successful empty inventory removes the former children.
 
-For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing.
+For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing. An ordinary cycle publishes both loss and recovery of module authority. The affected edge reports partial coverage even when the enterprise read succeeded. A stale module is retried on the next cycle, including after a restart.
 
 A failed operational section with a current configuration leaves the other current sections available. For example, an empty IPv4 route table withdraws the previous IPv4 routes even if the collector cannot extract the retained IPv6 rows. A deliberately absent section does not count as a failed read.
 

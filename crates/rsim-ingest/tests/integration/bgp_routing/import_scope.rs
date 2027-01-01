@@ -40,7 +40,7 @@ fn edit(devices: Vec<Input>, device: &str, text: String) -> [Estate; 2] {
         text,
     })];
     let twin = assemble(devices.clone()).builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &sections, &twin);
+    let base = estate::assemble_base(devices.clone(), &sections, &twin).unwrap();
     let fresh = estate::assemble_scenario(devices.clone(), &sections, &hashes, &layers).unwrap();
     let held =
         estate::assemble_scenario_on(&base, &twin, devices, &sections, &hashes, &layers).unwrap();

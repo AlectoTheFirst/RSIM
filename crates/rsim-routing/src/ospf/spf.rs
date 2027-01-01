@@ -471,6 +471,9 @@ enum GapRef {
 /// notes of the calculation.
 #[derive(Default)]
 struct Out {
+    /// Alternate external winners grouped by destination. Each entry is
+    /// valid for a separate assignment of the observed E bits.
+    external_choices: BTreeMap<Prefix, Vec<NetEntry>>,
     gaps: BTreeMap<GapKey, GapEntry>,
     notes: Vec<Note>,
     /// The index in `Database::gaps` and the prefix of each external route
@@ -1169,6 +1172,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
         .expect("an attached area has the router LSA of the root");
     front.offer(&tree, pool, start, 0, HopPool::EMPTY, false);
     while let Some(Reverse((cost, v))) = front.heap.pop() {
+        rsim_core::work::tick();
         if tree.placed[v].is_some() || front.candidates[v].is_none_or(|c| c.cost != cost) {
             continue;
         }
@@ -1968,6 +1972,7 @@ fn externals(
         );
     }
     let mut best_by_prefix: BTreeMap<Prefix, Vec<NetEntry>> = BTreeMap::new();
+    let mut optional_type1 = BTreeMap::<Prefix, Vec<NetEntry>>::new();
     for lsa in candidates {
         let Body::External {
             prefix,
@@ -2004,16 +2009,6 @@ fn externals(
         else {
             continue;
         };
-        if !matches!(metric_type, Some(1 | 2)) {
-            out.note(
-                "malformed-lsa",
-                lsa.lsid.to_string(),
-                format!(
-                    "{} has no metric type, and its cost is the cost of type 2",
-                    lsa.describe(cx.version())
-                ),
-            );
-        }
         let type1 = *metric_type == Some(1);
         let new = NetEntry {
             path_type: if type1 {
@@ -2037,9 +2032,27 @@ fn externals(
             by_area: BTreeMap::new(),
             forwarding: fa,
             asbr_class,
-            spans: BTreeSet::from([lsa.span.clone()]),
+            spans: std::iter::once(lsa.span.clone())
+                .chain(cx.db.companion_spans(lsa))
+                .collect(),
             advertisers: BTreeSet::from([lsa.adv_router]),
         };
+        if !matches!(metric_type, Some(1 | 2)) {
+            out.note(
+                "malformed-lsa",
+                lsa.lsid.to_string(),
+                format!(
+                    "{} at {} has no usable metric type",
+                    lsa.describe(cx.version()),
+                    lsa.span
+                ),
+            );
+            optional_type1.entry(*prefix).or_default().push(NetEntry {
+                path_type: PathType::External1,
+                cost: distance.saturating_add(*metric),
+                ..new.clone()
+            });
+        }
         let list = best_by_prefix.entry(*prefix).or_default();
         if let Some(first) = list.first() {
             match compare_external(&new, first, cx.rfc1583()) {
@@ -2055,49 +2068,89 @@ fn externals(
         }
     }
     for (prefix, entries) in best_by_prefix {
-        let mut by_fa: BTreeMap<IpAddr, (NetEntry, bool)> = BTreeMap::new();
-        let mut no_fa: Vec<(NetEntry, bool)> = Vec::new();
-        for e in entries {
-            let is_type5 = e.lsa_type == Some(LsaType::External);
-            if let Some(fa) = e.forwarding {
-                match by_fa.get_mut(&fa) {
-                    Some((held, has_type5)) => {
-                        *has_type5 |= is_type5;
-                        if lsa_rank(&e) < lsa_rank(held) {
-                            *held = e;
-                        }
-                    }
-                    None => {
-                        by_fa.insert(fa, (e, is_type5));
-                    }
+        let order = cx.profile.external_order;
+        if let Some(mut pending) = optional_type1.remove(&prefix) {
+            // With all unknown E bits set, entries contains the normal
+            // winners. Otherwise the best enabled E1 tier wins. Lower
+            // tiers cannot participate in its ECMP set.
+            let rfc = cx.rfc1583();
+            pending.sort_by(|x, y| compare_external(x, y, rfc).cmp(&0));
+            for tier in pending.chunk_by(|x, y| compare_external(x, y, rfc) == 0) {
+                let rank = compare_external(&tier[0], &entries[0], rfc);
+                if rank > 0 {
+                    break;
                 }
-            } else {
-                no_fa.push((e, is_type5));
+                let fixed = if rank == 0 { entries.as_slice() } else { &[] };
+                let choices = out.external_choices.entry(prefix).or_default();
+                // Only tied optional advertisements can vary together.
+                // Keep each distinct set of enabled advertisers.
+                let mut enabled = vec![false; tier.len()];
+                while let Some(i) = enabled.iter().position(|v| !*v) {
+                    enabled[..i].fill(false);
+                    enabled[i] = true;
+                    let group = fixed
+                        .iter()
+                        .chain(
+                            tier.iter()
+                                .zip(&enabled)
+                                .filter_map(|(e, use_it)| use_it.then_some(e)),
+                        )
+                        .cloned()
+                        .collect();
+                    choices.push(merge_externals(group, order));
+                }
             }
         }
-        let mut ranked: Vec<(NetEntry, bool)> = no_fa;
-        ranked.extend(by_fa.into_values());
-        let mut survivors: Vec<NetEntry> = match cx.profile.external_order {
-            ExternalOrder::Type5First => {
-                if ranked.iter().any(|(_, has_type5)| *has_type5) {
-                    ranked.retain(|(_, has_type5)| *has_type5);
+        table.insert(prefix, merge_externals(entries, order));
+    }
+}
+
+fn merge_externals(entries: Vec<NetEntry>, order: ExternalOrder) -> NetEntry {
+    let mut by_fa: BTreeMap<IpAddr, (NetEntry, bool)> = BTreeMap::new();
+    let mut no_fa: Vec<(NetEntry, bool)> = Vec::new();
+    for e in entries {
+        let is_type5 = e.lsa_type == Some(LsaType::External);
+        if let Some(fa) = e.forwarding {
+            match by_fa.get_mut(&fa) {
+                Some((held, has_type5)) => {
+                    *has_type5 |= is_type5;
+                    if lsa_rank(&e) < lsa_rank(held) {
+                        *held = e;
+                    }
                 }
-                ranked.into_iter().map(|(e, _)| e).collect()
+                None => {
+                    by_fa.insert(fa, (e, is_type5));
+                }
             }
-            ExternalOrder::Rfc3101 => {
-                // Router ID breaks ties at one forwarding address. Keep
-                // equal-cost paths through distinct routers in the best tier.
-                let best = ranked.iter().map(|(e, _)| lsa_rank(e).0).min();
-                ranked
-                    .into_iter()
-                    .filter(|(e, _)| Some(lsa_rank(e).0) == best)
-                    .map(|(e, _)| e)
-                    .collect()
+        } else {
+            no_fa.push((e, is_type5));
+        }
+    }
+    let mut ranked: Vec<(NetEntry, bool)> = no_fa;
+    ranked.extend(by_fa.into_values());
+    let mut survivors: Vec<NetEntry> = match order {
+        ExternalOrder::Type5First => {
+            if ranked.iter().any(|(_, has_type5)| *has_type5) {
+                ranked.retain(|(_, has_type5)| *has_type5);
             }
-            ExternalOrder::Merge => ranked.into_iter().map(|(e, _)| e).collect(),
-        };
-        survivors.sort_by_key(lsa_rank);
-        let Some(mut merged) = survivors.into_iter().reduce(|mut acc, e| {
+            ranked.into_iter().map(|(e, _)| e).collect()
+        }
+        ExternalOrder::Rfc3101 => {
+            // Router ID breaks ties at one forwarding address. Keep
+            // equal-cost paths through distinct routers in the best tier.
+            let best = ranked.iter().map(|(e, _)| lsa_rank(e).0).min();
+            ranked
+                .into_iter()
+                .filter(|(e, _)| Some(lsa_rank(e).0) == best)
+                .map(|(e, _)| e)
+                .collect()
+        }
+        ExternalOrder::Merge => ranked.into_iter().map(|(e, _)| e).collect(),
+    };
+    survivors.sort_by_key(lsa_rank);
+    let mut merged = survivors
+        .into_iter()
+        .reduce(|mut acc, e| {
             if acc.tag != e.tag {
                 acc.tag = None;
             }
@@ -2105,14 +2158,12 @@ fn externals(
             acc.spans.extend(e.spans);
             acc.advertisers.extend(e.advertisers);
             acc
-        }) else {
-            continue;
-        };
-        if let Some(adv) = merged.advertising_router {
-            merged.advertisers.insert(adv);
-        }
-        table.insert(prefix, merged);
+        })
+        .expect("at least one eligible external");
+    if let Some(adv) = merged.advertising_router {
+        merged.advertisers.insert(adv);
     }
+    merged
 }
 
 /// The own interface addresses of `router_id` known from `db.interfaces` and
@@ -2331,8 +2382,137 @@ fn context<'a>(db: &'a Database, router_id: RouterId, profile: &OspfProfile) -> 
 /// the router gives no route and a gap. The gaps of the calculation include
 /// the gaps of the database.
 pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    rsim_core::work::tick();
+    let conflicts: Vec<_> = db.conflicts().collect();
+    if conflicts.is_empty() {
+        return compute_selected(db, router_id, profile);
+    }
+    let mut resolved = db.clone();
+    // Resolve router flags per choice. Keep the external headers for
+    // evidence even when a different key has conflicting reports.
+    resolved
+        .alternatives
+        .retain(|key, _| key.lsa_type != LsaType::Router);
+    let mut positions = vec![0; conflicts.len()];
+    let mut first = None;
+    let mut routes = BTreeMap::<Prefix, Vec<Option<Route>>>::new();
+    loop {
+        for ((key, choices), pos) in conflicts.iter().zip(&positions) {
+            resolved.select(*key, choices[*pos].clone());
+        }
+        let mut calc = compute_selected(&resolved, router_id, profile);
+        for prefix in routes.keys().copied().collect::<Vec<_>>() {
+            if calc.route(prefix).is_none() {
+                let found = routes.get_mut(&prefix).unwrap();
+                if !found.contains(&None) {
+                    found.push(None);
+                }
+            }
+        }
+        for r in std::mem::take(&mut calc.routes) {
+            let found = routes.entry(r.prefix).or_insert_with(|| {
+                if first.is_some() {
+                    vec![None]
+                } else {
+                    Vec::new()
+                }
+            });
+            let one = Some(r);
+            if !found.contains(&one) {
+                found.push(one);
+            }
+        }
+        let base = first.get_or_insert_with(|| calc.clone());
+        base.router_costs
+            .retain(|k, c| calc.router_costs.get(k) == Some(c));
+        base.external_advertisers
+            .retain(|k, c| calc.external_advertisers.get(k) == Some(c));
+        base.notes.extend(calc.notes);
+        let mut more = false;
+        for (pos, (_, choices)) in positions.iter_mut().zip(&conflicts) {
+            *pos += 1;
+            if *pos < choices.len() {
+                more = true;
+                break;
+            }
+            *pos = 0;
+        }
+        if !more {
+            break;
+        }
+    }
+    let mut calc = first.unwrap();
+    let mut evidence = Vec::new();
+    for (_, choices) in conflicts {
+        let detail = choices[0].describe(db.version);
+        let spans = choices
+            .iter()
+            .map(|l| l.span.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        calc.notes.push(Note::new(
+            "conflicting-lsa",
+            detail,
+            format!("conflicting instances at {spans}"),
+        ));
+        evidence.extend(choices.iter().map(|l| l.span.clone()));
+    }
+    calc.notes.sort();
+    calc.notes.dedup();
+    for outcomes in routes.into_values() {
+        calc.routes
+            .push(reconcile(outcomes, "conflicting LSA instances", &evidence));
+    }
+    calc
+}
+
+/// Project forwarding separately from the attributes used to rank and
+/// redistribute the route. Two alternative winners are never ECMP peers.
+fn reconcile(mut outcomes: Vec<Option<Route>>, reason: &str, evidence: &[SourceSpan]) -> Route {
+    if outcomes.len() == 1 {
+        return outcomes.pop().unwrap().unwrap();
+    }
+    let mut route = outcomes.iter().flatten().next().unwrap().clone();
+    let mut spans = BTreeSet::new();
+    for other in &outcomes {
+        let Some(r) = other else {
+            route.unknown = Some(format!("{reason} could withdraw {}", route.prefix));
+            continue;
+        };
+        spans.extend(r.spans.iter().cloned());
+        if r.advertising_router != route.advertising_router {
+            route.advertising_router = None;
+        }
+        if r.tag != route.tag {
+            route.tag = None;
+        }
+        if r.unknown != route.unknown
+            || r.next_hops != route.next_hops
+            || r.selection != route.selection
+        {
+            route.unknown = Some(format!("{reason} give different paths to {}", route.prefix));
+        }
+    }
+    if route.unknown.is_some() {
+        route.next_hops.clear();
+        route.advertising_router = None;
+        route.selection = None;
+    }
+    spans.extend(evidence.iter().cloned());
+    route.spans = spans.into_iter().collect();
+    route.alternatives = outcomes;
+    route
+}
+
+fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Calculation {
+    rsim_core::work::tick();
     let cx = context(db, router_id, profile);
-    let mut out = Out::default();
+    // Keep diagnostics from the source database, including a contradictory
+    // external type that the reader represented as alternate instances.
+    let mut out = Out {
+        notes: db.notes.clone(),
+        ..Out::default()
+    };
     let root = router_id;
     let attached: Vec<AreaId> = cx
         .index
@@ -2419,17 +2599,24 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
             _ => None,
         })
         .min_by_key(|(b, _)| *b);
-    for (prefix, e) in table {
+    for (prefix, mut e) in table {
         if e.direct || db.own_stubs.contains(&prefix) {
             continue;
         }
-        let gap = all.or_else(|| match e.path_type {
-            PathType::IntraArea => {
-                bound
-                    .filter(|(b, _)| e.cost >= *b)
-                    .map(|(_, g)| g)
-                    .or_else(|| {
-                        gaps.iter().find(|g| {
+        if !e.advertisers.is_empty() {
+            calc.external_advertisers.insert(
+                prefix,
+                std::mem::take(&mut e.advertisers).into_iter().collect(),
+            );
+        }
+        let make_route = |e: NetEntry| {
+            let gap = all.or_else(|| match e.path_type {
+                PathType::IntraArea => {
+                    bound
+                        .filter(|(b, _)| e.cost >= *b)
+                        .map(|(_, g)| g)
+                        .or_else(|| {
+                            gaps.iter().find(|g| {
                             !matches!(
                                 g.lsa_type,
                                 LsaType::Summary
@@ -2438,54 +2625,74 @@ pub fn compute(db: &Database, router_id: RouterId, profile: &OspfProfile) -> Cal
                                     | LsaType::NssaExternal
                             ) && matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&prefix))
                         })
+                        })
+                }
+                path_type => vertex
+                    .or_else(|| {
+                        bound
+                            .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
+                            .map(|(_, g)| g)
                     })
+                    .or_else(|| {
+                        gaps.iter().find(|g| match &g.reach {
+                            GapReach::Prefixes(p) => p.contains(&prefix),
+                            GapReach::InterArea => true,
+                            GapReach::External => path_type != PathType::InterArea,
+                            GapReach::Import(range) => {
+                                path_type != PathType::InterArea && range.includes(prefix)
+                            }
+                            GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
+                        })
+                    }),
+            });
+            let next_hops: Vec<NextHop> = e.hops.into_iter().collect();
+            let limit = db
+                .max_paths
+                .unwrap_or_else(|| profile.max_paths(db.version));
+            let selection = (next_hops.len() > limit as usize).then(|| {
+                format!(
+                    "the router installs {limit} of the {} equal-cost paths",
+                    next_hops.len()
+                )
+            });
+            Route {
+                alternatives: Vec::new(),
+                prefix,
+                path_type: e.path_type,
+                metric: e.cost,
+                forward_metric: e.forward_cost,
+                area: e.area,
+                advertising_router: e.advertising_router,
+                lsa_type: e.lsa_type,
+                tag: e.tag,
+                next_hops,
+                spans: e.spans.into_iter().collect(),
+                unknown: gap.map(|g| format!("database gap: {}", g.detail)),
+                selection,
             }
-            path_type => vertex
-                .or_else(|| {
-                    bound
-                        .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
-                        .map(|(_, g)| g)
-                })
-                .or_else(|| {
-                    gaps.iter().find(|g| match &g.reach {
-                        GapReach::Prefixes(p) => p.contains(&prefix),
-                        GapReach::InterArea => true,
-                        GapReach::External => path_type != PathType::InterArea,
-                        GapReach::Import(range) => {
-                            path_type != PathType::InterArea && range.includes(prefix)
-                        }
-                        GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
-                    })
-                }),
-        });
-        if !e.advertisers.is_empty() {
-            calc.external_advertisers
-                .insert(prefix, e.advertisers.into_iter().collect());
+        };
+        let mut route = make_route(e);
+        if let Some(choices) = out.external_choices.remove(&prefix) {
+            let mut outcomes = vec![Some(route)];
+            for entry in choices {
+                if calc
+                    .external_advertisers
+                    .get(&prefix)
+                    .is_some_and(|primary| !primary.iter().eq(entry.advertisers.iter()))
+                {
+                    calc.external_advertisers.remove(&prefix);
+                }
+                let alternate = Some(make_route(entry));
+                if !outcomes.contains(&alternate) {
+                    outcomes.push(alternate);
+                }
+            }
+            route = reconcile(outcomes, "external metric types 1 and 2", &[]);
+            if route.advertising_router.is_none() {
+                calc.external_advertisers.remove(&prefix);
+            }
         }
-        let next_hops: Vec<NextHop> = e.hops.into_iter().collect();
-        let limit = db
-            .max_paths
-            .unwrap_or_else(|| profile.max_paths(db.version));
-        let selection = (next_hops.len() > limit as usize).then(|| {
-            format!(
-                "the router installs {limit} of the {} equal-cost paths",
-                next_hops.len()
-            )
-        });
-        calc.routes.push(Route {
-            prefix,
-            path_type: e.path_type,
-            metric: e.cost,
-            forward_metric: e.forward_cost,
-            area: e.area,
-            advertising_router: e.advertising_router,
-            lsa_type: e.lsa_type,
-            tag: e.tag,
-            next_hops,
-            spans: e.spans.into_iter().collect(),
-            unknown: gap.map(|g| format!("database gap: {}", g.detail)),
-            selection,
-        });
+        calc.routes.push(route);
     }
     for (rid, m) in &routers {
         if *rid == root {
@@ -2517,19 +2724,22 @@ pub fn compute_all(
             .collect();
     }
     let next = AtomicUsize::new(0);
+    let stop = rsim_core::work::Stop::current();
     let parts: Vec<Vec<(usize, Calculation)>> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..threads)
             .map(|_| {
                 s.spawn(|| {
-                    let mut done = Vec::new();
-                    loop {
-                        let i = next.fetch_add(1, AtomicOrdering::Relaxed);
-                        let Some((db, rid, profile)) = jobs.get(i) else {
-                            break;
-                        };
-                        done.push((i, compute(db, *rid, profile)));
-                    }
-                    done
+                    stop.scope(|| {
+                        let mut done = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, AtomicOrdering::Relaxed);
+                            let Some((db, rid, profile)) = jobs.get(i) else {
+                                break;
+                            };
+                            done.push((i, compute(db, *rid, profile)));
+                        }
+                        done
+                    })
                 })
             })
             .collect();
@@ -2571,6 +2781,9 @@ mod tests {
             lsid: v4(rid),
             adv_router: v4(rid),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::Router { links },
             span: SourceSpan::line("lsdb", 1),
@@ -2714,6 +2927,9 @@ mod tests {
             lsid: v4("203.0.113.0"),
             adv_router: v4(adv),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::External {
                 prefix: ext_pfx,
@@ -2818,6 +3034,9 @@ mod tests {
                 lsid: v4("192.0.2.128"),
                 adv_router: v4(r2),
                 seq: None,
+                checksum: None,
+                generated: true,
+                virtual_link_endpoint: false,
                 age: None,
                 body: Body::External {
                     prefix: ext_pfx,
@@ -2996,6 +3215,9 @@ mod tests {
             lsid: v4(dr),
             adv_router: v4(attached[0]),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::Network {
                 mask: Some(v4("255.255.255.0")),

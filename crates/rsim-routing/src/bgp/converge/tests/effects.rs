@@ -2236,7 +2236,7 @@ fn assigned_dependencies_distinguish_missing_sources_and_loops() {
             local_of: &local_of,
             assign: &assign,
             silent: &silent,
-            memo: RefCell::new(vec![Memo::Todo; count]),
+            memo: &RefCell::new(vec![Memo::Todo; count]),
         };
         assert_eq!(d.best(count - 1), Err(failure));
         assert!(d.memo.borrow().iter().all(|m| matches!(m, Memo::Done(_))));

@@ -124,7 +124,7 @@ impl Saved {
     fn new(mut state: Sources, inputs: &mut [Cow<'_, Input>], original: usize) -> Self {
         let mut edits = BTreeMap::new();
         let mut parsed = Candidates::new();
-        let mut tables = NxosTables::default();
+        let mut tables = CoverageTables::default();
         for device in state.patches.keys() {
             for &index in &state.positions[device] {
                 if index < original

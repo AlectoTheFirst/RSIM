@@ -27,6 +27,9 @@ use crate::json::VERSION;
 /// The store and the snapshot of a store twin. The store is open for
 /// reading only.
 pub struct SourceStore {
+    /// Follows a validated change from construction through journal commit,
+    /// cache insertion and the last reader, even if the value moves.
+    pub(crate) model_pin: std::sync::Arc<()>,
     pub store: Store,
     pub snapshot: Snapshot,
     /// The line ranges of the source spans of the functions of the twin,
@@ -41,6 +44,7 @@ pub struct SourceStore {
 impl SourceStore {
     pub fn new(store: Store, snapshot: Snapshot) -> Self {
         SourceStore {
+            model_pin: std::sync::Arc::default(),
             store,
             snapshot,
             spans: OnceLock::new(),
@@ -114,6 +118,7 @@ impl SourceStore {
             "partial"
         };
         Some(CollectionJson {
+            acl_validation: Vec::new(),
             state: state.into(),
             manifest_time: utc_time(manifest.collected_at),
             config_collected_at: manifest

@@ -11,9 +11,14 @@ publish = false
 getrandom = "0.4.3"
 rsim-core.workspace = true
 rsim-engine.workspace = true
+rsim-functions.workspace = true
 rsim-ingest.workspace = true
+rsim-routing.workspace = true
 rsim-store.workspace = true
 tempfile = "3"
+
+[dev-dependencies]
+rsim-topologies.workspace = true
 
 [lints]
 workspace = true

@@ -155,6 +155,9 @@ pub struct Cluster {
     pub version: Option<(String, SourceSpan)>,
     /// Gap reason if the `resources` section was missing, gapped or malformed.
     pub resources_gap: Option<String>,
+    /// Node, if known, and source of each resource that may be a live
+    /// guest but cannot be joined to a port.
+    pub unread_guests: Vec<(Option<String>, SourceSpan)>,
     pub notes: Vec<String>,
 }
 
@@ -549,17 +552,27 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
             None => None,
         },
     };
+    let mut unread_guests = Vec::new();
     for r in resources_root
         .filter(|_| resources_gap.is_none())
-        .map(J::rows)
+        .map(|r| r.get("data").unwrap_or(r).elems())
         .unwrap_or_default()
     {
         let kind = match r.str("type") {
-            Some("qemu") => GuestKind::Qemu,
-            Some("lxc") => GuestKind::Lxc,
-            _ => continue,
+            Some("qemu") => Some(GuestKind::Qemu),
+            Some("lxc") => Some(GuestKind::Lxc),
+            Some(_) => continue,
+            None => None,
         };
-        let (Some(vmid), Some(node)) = (r.text("vmid"), r.str("node")) else {
+        let node = r.str("node");
+        let vmid = r
+            .text("vmid")
+            .filter(|_| r.v["vmid"].is_string() || r.v["vmid"].is_u64());
+        let (Some(kind), Some(vmid), Some(node)) = (kind, vmid, node) else {
+            notes.push("resources: unread guest identity".to_owned());
+            if !on(r.v.get("template")) && r.str("status") != Some("stopped") {
+                unread_guests.push((node.map(str::to_owned), r.span()));
+            }
             continue;
         };
         let entry = configs.and_then(|c| c.get(&vmid));
@@ -662,6 +675,7 @@ pub fn read(device: &str, p: &Parsed) -> Cluster {
         vnets,
         version,
         resources_gap,
+        unread_guests,
         notes,
     }
 }

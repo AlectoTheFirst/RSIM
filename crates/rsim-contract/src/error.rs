@@ -79,11 +79,34 @@ impl ErrorCode {
     }
 }
 
+/// The operation blocked by the model budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelPhase {
+    Preparation,
+    Change,
+    Retention,
+}
+
+/// Admission weights in bytes. Required includes the shared parent when
+/// the operation depends on it. Held includes reservations by active workers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ModelCapacity {
+    pub phase: ModelPhase,
+    pub required_bytes: usize,
+    pub budget_bytes: usize,
+    pub held_bytes: usize,
+    /// Releasing other readers or workers can make this operation fit.
+    pub retryable: bool,
+}
+
 /// Query error
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct QueryError {
     pub code: ErrorCode,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capacity: Option<Box<ModelCapacity>>,
 }
 
 impl QueryError {
@@ -91,6 +114,7 @@ impl QueryError {
         QueryError {
             code,
             detail: detail.into(),
+            capacity: None,
         }
     }
 }

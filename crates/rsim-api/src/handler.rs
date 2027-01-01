@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::problem::{Problem, problem};
-use crate::qid;
+use crate::qid::{self, percent_encode};
 use rsim_inventory::Principal;
 
 /// The version of the contract in an ETag: the crate version and the JSON
@@ -100,10 +100,16 @@ impl State {
     }
 
     pub fn new(settings: Settings) -> Self {
+        Self::with_model_budget(settings, rsim_cli::lifecycle::CACHE_BYTES)
+    }
+
+    /// The budget covers prepared parents, change workers and scenario readers.
+    pub fn with_model_budget(settings: Settings, bytes: usize) -> Self {
         let mut application = rsim_cli::application::Application::default();
         if let Some(folder) = &settings.store {
             application.models =
-                rsim_cli::lifecycle::Models::with_store(folder.clone()).reload_store();
+                rsim_cli::lifecycle::Models::with_store_budget(folder.clone(), bytes)
+                    .reload_store();
         }
         State {
             settings,
@@ -203,9 +209,19 @@ impl LongQueries {
 
 /// A twin of a request: the topology name of the outputs and the loaded
 /// twin.
+#[derive(Clone)]
 struct TwinRef {
     topology: String,
     loaded: Arc<Loaded>,
+    // The scenario record and the selected model are acquired together.
+    // Another revision may have the same enabled edits and twin ID.
+    named: Option<Arc<rsim_cli::scenarios::Resolved>>,
+}
+
+impl TwinRef {
+    fn named_plan(&self) -> Option<(&str, &rsim_cli::scenarios::Plan)> {
+        self.named.as_ref().map(|r| (r.name.as_str(), &r.plan))
+    }
 }
 
 enum Resolved {
@@ -324,7 +340,9 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
         | ErrorCode::ContractViolation
         | ErrorCode::Internal => 500,
     };
-    problem(status, e.code.as_str(), e.detail)
+    let mut result = problem(status, e.code.as_str(), e.detail);
+    result.capacity = e.capacity;
+    result
 }
 
 impl State {
@@ -341,15 +359,11 @@ impl State {
         &self,
         segment: &str,
         user: Option<&Principal>,
-        changes: bool,
+        comparison: bool,
     ) -> Result<Resolved, Problem> {
         let unknown = |d: String| problem(404, "unknown_twin", d);
         let store = |s: &Self| -> Result<Arc<Loaded>, Problem> {
             match &s.settings.store {
-                Some(_) if changes => s
-                    .models()
-                    .for_changes(rsim_cli::lifecycle::STORE)
-                    .map_err(from_query_error),
                 Some(_) => s.load(rsim_cli::lifecycle::STORE),
                 None => Err(unknown("the server has no store".into())),
             }
@@ -374,10 +388,16 @@ impl State {
                 .resolve(&r)
                 .map_err(from_query_error)?
                 .ok_or_else(no_twin)?;
-            let loaded = self.models().named(&revision).map_err(from_query_error)?;
+            let loaded = if comparison {
+                self.models().comparison_model(&revision)
+            } else {
+                self.models().named(&revision)
+            }
+            .map_err(from_query_error)?;
             return Ok(Resolved::Twin(TwinRef {
                 topology: "store".into(),
                 loaded,
+                named: comparison.then(|| Arc::new(revision)),
             }));
         }
         let id = TwinJson::parse(segment).map_err(unknown)?;
@@ -391,6 +411,7 @@ impl State {
                 Ok(Resolved::Twin(TwinRef {
                     topology: name,
                     loaded,
+                    named: None,
                 }))
             }
             Some(second) => {
@@ -401,12 +422,13 @@ impl State {
                 }
                 let (found, current) = self
                     .models()
-                    .snapshot(second, changes)
+                    .snapshot(second, false)
                     .map_err(from_query_error)?;
                 if let Some(loaded) = found {
                     return Ok(Resolved::Twin(TwinRef {
                         topology: "store".into(),
                         loaded,
+                        named: None,
                     }));
                 }
                 if current
@@ -434,10 +456,15 @@ impl State {
         &self,
         segment: &str,
         user: Option<&Principal>,
-    ) -> Result<(String, Arc<Loaded>), Problem> {
-        Ok(match self.twin(segment, user, false)? {
-            Resolved::Twin(r) => (r.topology, r.loaded),
-            Resolved::Redirect(t) => (rsim_cli::lifecycle::STORE.to_string(), t),
+        comparison: bool,
+    ) -> Result<TwinRef, Problem> {
+        Ok(match self.twin(segment, user, comparison)? {
+            Resolved::Twin(r) => r,
+            Resolved::Redirect(loaded) => TwinRef {
+                topology: rsim_cli::lifecycle::STORE.to_string(),
+                loaded,
+                named: None,
+            },
         })
     }
 
@@ -822,20 +849,6 @@ fn method(req: &Request, allowed: &str) -> Result<(), Problem> {
     }
 }
 
-/// A query parameter in percent encoding: each byte other than a letter, a
-/// digit, `-`, `.`, `_`, `~` and `,` is encoded.
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b',') {
-            out.push(char::from(b));
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
 fn route(
     state: &State,
     req: &Request,
@@ -1116,7 +1129,10 @@ fn route(
             checkpoint()?;
             #[cfg(test)]
             let resolving = std::time::Instant::now();
-            let t = match state.twin(twin, user, !down.is_empty() || rest == ["sweep"])? {
+            // Capture the revision once. Execution reserves preparation
+            // and worker costs together after a count-only preview returns.
+            let comparison = matches!(rest, ["blast-radius"] | ["sweep"]);
+            let t = match state.twin(twin, user, comparison)? {
                 Resolved::Twin(t) => t,
                 // A new query on the alias gets its resource on the snapshot
                 // at once, with no redirect before the 303.
@@ -1124,6 +1140,7 @@ fn route(
                     TwinRef {
                         topology: "store".into(),
                         loaded,
+                        named: None,
                     }
                 }
                 Resolved::Redirect(loaded) => {
@@ -1163,9 +1180,9 @@ fn route(
                     .get("against")
                     .map(|&a| {
                         if a == *twin {
-                            Ok((t.topology.clone(), Arc::clone(&t.loaded)))
+                            Ok(t.clone())
                         } else {
-                            state.held(a, user)
+                            state.held(a, user, comparison)
                         }
                     })
                     .transpose()?
@@ -1180,12 +1197,20 @@ fn route(
                 ));
             }
             checkpoint()?;
+            if t.named.is_some() && !down.is_empty() {
+                return Err(problem(
+                    422,
+                    "invalid_query",
+                    format!("{twin} is a scenario twin and takes no down"),
+                ));
+            }
             let t = TwinRef {
                 loaded: state
                     .models()
                     .scenario(t.loaded, &down)
                     .map_err(from_query_error)?,
                 topology: t.topology,
+                named: t.named,
             };
             checkpoint()?;
             let restricted_search =
@@ -1193,10 +1218,10 @@ fn route(
             let etag =
                 if crate::openapi::reads_suites(rest) || restricted_search || rest == ["config"] {
                     None
-                } else if let Some((_, other)) = &compared {
+                } else if let Some(other) = &compared {
                     Some(format!(
                         "{}.{}.{contract}",
-                        t.loaded.identity.id, other.identity.id
+                        t.loaded.identity.id, other.loaded.identity.id
                     ))
                 } else {
                     Some(format!("{}.{contract}", t.loaded.identity.id))
@@ -1285,8 +1310,9 @@ fn twin_route(
     t: &TwinRef,
     rest: &[&str],
     user: Option<&rsim_inventory::Principal>,
-    compared: Option<&(String, Arc<Loaded>)>,
+    against: Option<&TwinRef>,
 ) -> Result<Response, Problem> {
+    let compared = against.map(|other| (&other.topology, &other.loaded));
     let top = t.topology.as_str();
     let l = t.loaded.as_ref();
     let p = params(req);
@@ -1774,10 +1800,21 @@ fn twin_route(
             let limit = args::count(&m, "limit").map_err(err)?;
             let other = match compared {
                 Some((_, other)) => Arc::clone(other),
+                None if t.named.as_ref().is_some_and(|r| r.plan.layers.is_empty()) => {
+                    Arc::clone(&t.loaded)
+                }
                 None => state.models().base_of(l).map_err(err)?,
             };
             Ok(json_response(
-                &rsim_cli::blast::radius(&q, l, &other, limit).map_err(err)?,
+                &rsim_cli::blast::radius_on(
+                    &q,
+                    l,
+                    &other,
+                    limit,
+                    t.named_plan(),
+                    against.and_then(TwinRef::named_plan),
+                )
+                .map_err(err)?,
             ))
         }
         ["sweep"] => {
@@ -1807,27 +1844,10 @@ fn twin_route(
                     "a sweep needs the topology store".into(),
                 ));
             };
-            let layers = if let Some(sr) = rsim_contract::twin::ScenarioRef::parse(&l.identity.id) {
-                let no_twin = || {
-                    problem(
-                        404,
-                        "unknown_twin",
-                        format!("{} is not a twin of a scenario", l.identity.id),
-                    )
-                };
-                let scenarios = match sr.key() {
-                    rsim_contract::twin::ScenarioKey::Draft(_) => {
-                        state.drafts.as_ref().and_then(|d| d.of(user))
-                    }
-                    rsim_contract::twin::ScenarioKey::Shared(_) => {
-                        state.application.scenarios().ok().cloned()
-                    }
-                }
-                .ok_or_else(no_twin)?;
-                let rev = scenarios.resolve(&sr).map_err(err)?.ok_or_else(no_twin)?;
+            let layers = if let Some(rev) = &t.named {
                 rsim_cli::blast::Layers {
                     layers: rev.plan.layers.clone(),
-                    named: Some((rev.name, rev.plan)),
+                    named: Some((rev.name.clone(), rev.plan.clone())),
                 }
             } else {
                 rsim_cli::blast::Layers {
@@ -1844,7 +1864,7 @@ fn twin_route(
             Ok(json_response(
                 &state
                     .models()
-                    .sweep(&base, options.preview, || {
+                    .sweep_on(&base, l, options.preview, || {
                         rsim_cli::blast::sweep_with_cap(
                             &q,
                             l,

@@ -1415,6 +1415,21 @@ fn gateway_flood_needs_an_operational_vni_and_replication() {
     use rsim_test_support::delta;
     for (vni, ir, reason) in [
         ("Up", None, Some("2 active routers")),
+        // A missing report about .9 cannot change the election between .1 and .2.
+        (
+            "Up",
+            Some(
+                r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[{"vni":"10010","TABLE_peer":{"ROW_peer":[{"repl-ip":"192.0.2.9"},{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            ),
+            Some("2 active routers"),
+        ),
+        (
+            "Up",
+            Some(
+                r#"{"TABLE_nve_vni_ingr_repl":{"ROW_nve_vni_ingr_repl":[{"vni":"10010","TABLE_peer":{"ROW_peer":[{},{"repl-ip":"192.0.2.2"}]}}]}}"#,
+            ),
+            Some("2 active routers"),
+        ),
         ("Down", None, None),
         ("Up", Some(""), Some("replication")),
     ] {
@@ -1541,3 +1556,5 @@ fn a_static_ingress_replication_peer_with_no_peer_section_is_unknown() {
         assert_eq!(local[0].0, VerdictKind::Deliver, "{local:#?}");
     }
 }
+
+mod peers;

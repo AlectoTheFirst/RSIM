@@ -52,6 +52,11 @@ impl Default for Names {
 }
 
 impl Names {
+    /// Full names from the configuration, independent of the command output.
+    pub(crate) fn configured(&self) -> impl Iterator<Item = &str> {
+        self.exact.iter().map(String::as_str)
+    }
+
     /// The names of a device whose vendor has the interface types `types`.
     pub fn with_types<'a>(types: Types, names: impl IntoIterator<Item = &'a str>) -> Names {
         let mut n = Names {

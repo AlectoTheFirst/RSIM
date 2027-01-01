@@ -139,7 +139,9 @@ Path, set, blast radius and sweep requests use [connection defaults](/RSIM/rsim/
 
 For a large path or packet set, send `"form": "full"` and `"compact": true`. The result has kind `compact_trace`. Read `result` and `trace` using the [trace dictionary](/RSIM/rsim/rest-api/) format. Keep the same snapshot and scenario revision for `explain_step`.
 
-The scenario cache admits up to 16 concurrent lookups and four builds. Requests for the same revision share a build. A distinct build can wait up to five seconds for capacity. The cache keeps up to four completed models and charges an estimated 512 MiB budget for models still in use, including evicted models held by requests. This budget covers model retention. It does not measure total process memory. If the server reports `resource_limit`, reduce concurrent revisions or narrow the model before retrying.
+The scenario cache admits up to 16 concurrent lookups and four builds. Requests for the same revision share a build. A distinct build can wait up to five seconds for capacity. The cache keeps up to four completed models. The default 512 MiB model budget covers estimated retained weights, temporary change work and evicted models still in use. Set it in bytes with `--model-budget` on either server. Process memory also includes other allocations.
+
+On a model budget refusal, `resource_limit` includes `error.capacity` with `phase`, `required_bytes`, `budget_bytes`, `held_bytes` and `retryable`. If retryable, let other builds or readers finish. Otherwise reduce the model or provision a larger budget. A sweep preview counts the selected combinations. Execution checks capacity separately.
 
 ### Tables, topology and claims
 

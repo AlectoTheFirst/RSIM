@@ -16,7 +16,7 @@ use rsim_api::whatif_store::{PgScenarioStore, PgSuiteStore};
 use rsim_cli::scenarios::{MemoryStore, Scenarios};
 use rsim_contract::scenario::ScenarioOrigin;
 
-const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--request-timeout <seconds>] [--db-timeout <seconds>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
+const USAGE: &str = "usage: rsim-api [--listen <address:port>] [--store <data folder>] [--scenarios <folder>] [--suites <folder>] [--allow-origin <origin>]... [--public-origin <origin>]... [--trusted-proxy <address[/length]>]... [--max-body <bytes>] [--model-budget <bytes>] [--request-timeout <seconds>] [--db-timeout <seconds>] [--inventory <postgres URL>] [--inventory-ca-file <PEM file>] [--env <env file>] | rsim-api --openapi";
 
 /// An origin `scheme://host[:port]` of HTTP or HTTPS with no path, in
 /// lower case.
@@ -60,6 +60,7 @@ fn main() -> ExitCode {
     let mut origins = Vec::new();
     let mut public_origins = Vec::new();
     let mut trusted_proxies = Vec::new();
+    let mut model_budget = rsim_cli::lifecycle::CACHE_BYTES;
     let mut max_body = 1 << 20;
     let mut request_limit = rsim_api::server::REQUEST_LIMIT;
     let mut db_limit = rsim_api::inventory::DB_CALL_LIMIT;
@@ -109,6 +110,7 @@ fn main() -> ExitCode {
                 }
                 None => false,
             },
+            ("--model-budget", Some(v)) => v.parse().map(|x| model_budget = x).is_ok(),
             ("--max-body", Some(v)) => v.parse().map(|x| max_body = x).is_ok(),
             ("--request-timeout", Some(v)) => seconds(&v).map(|x| request_limit = x).is_some(),
             ("--db-timeout", Some(v)) => seconds(&v).map(|x| db_limit = x).is_some(),
@@ -172,14 +174,17 @@ fn main() -> ExitCode {
         let listener = tokio::net::TcpListener::bind(listen).await?;
         let listen = listener.local_addr()?;
         eprintln!("rsim-api listens on http://{listen}");
-        let mut state = State::new(Settings {
-            listen,
-            store,
-            allow_origins: origins,
-            max_body,
-            public_origins,
-            trusted_proxies,
-        });
+        let mut state = State::with_model_budget(
+            Settings {
+                listen,
+                store,
+                allow_origins: origins,
+                max_body,
+                public_origins,
+                trusted_proxies,
+            },
+            model_budget,
+        );
         let mut scenarios = scenarios;
         let mut suites = suites.as_deref().map(rsim_cli::suites::Suites::open);
         let mut drafts = None;

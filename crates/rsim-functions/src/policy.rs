@@ -90,7 +90,7 @@ pub struct AclMatch {
 impl AclMatch {
     fn evaluate_acl(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         let parts = evaluate_flow(state, &self.rules, &self.default, input, &|_| Tri::True);
-        branches_of(
+        let mut branches = branches_of(
             &self.meta,
             &self.rules,
             &format!("ACL {}", self.acl),
@@ -98,7 +98,88 @@ impl AclMatch {
             &self.next,
             ctx,
             state,
-        )
+        );
+        for branch in &mut branches {
+            if branch.reason.code == ReasonCode::MatchUnknown {
+                self.dscp_witnesses(branch, state);
+            }
+        }
+        branches
+    }
+
+    /// Show two feasible first matches for the same packet when the
+    /// unknown DSCP alone can change the action. The assignment is
+    /// temporary. The original marking stays unknown in the answer.
+    fn dscp_witnesses(&self, branch: &mut Branch, state: &FlowState) {
+        use rsim_core::FieldValue;
+        let (unknown, _) = branch.packets.by_unknown_field(HeaderField::Dscp);
+        if unknown.is_empty() || !self.qos_reads().contains(&HeaderField::Dscp) {
+            return;
+        }
+        let expand = Rewrite {
+            dscp: Some(FieldValue::Unstated),
+            ..Rewrite::default()
+        };
+        let restore = Rewrite {
+            dscp: Some(FieldValue::Unknown),
+            ..Rewrite::default()
+        };
+        let all = unknown.rewrite(&expand);
+        let mut permitted = all.empty();
+        let mut denied = all.empty();
+        let choices = evaluate_flow(state, &self.rules, &self.default, &all, &|_| Tri::True);
+        for (packets, choice) in &choices {
+            if let Decision::Action { action, .. } = choice {
+                let set = match action {
+                    RuleAction::Permit => &mut permitted,
+                    RuleAction::Deny => &mut denied,
+                };
+                *set = set.union(packets);
+            }
+        }
+        let common = permitted
+            .rewrite(&restore)
+            .intersect(&denied.rewrite(&restore));
+        if common.is_empty() {
+            return;
+        }
+        let mut same = common.rewrite(&expand);
+        for action in [RuleAction::Permit, RuleAction::Deny] {
+            for (packets, choice) in &choices {
+                let Decision::Action {
+                    action: result,
+                    decided_by,
+                } = choice
+                else {
+                    continue;
+                };
+                if *result != action {
+                    continue;
+                }
+                let candidate = same.intersect(packets);
+                if let Some(pair) = candidate.witness()
+                    && let FieldValue::Known(mark) = pair.current.dscp
+                {
+                    let matched = candidate
+                        .split(&RulePredicate::exact(
+                            rsim_core::Match::any().with_dscp(rsim_core::ValueCond::one(mark)),
+                        ))
+                        .matched;
+                    same = matched.rewrite(&restore).rewrite(&expand);
+                    let why = describe_all(&self.rules, "ACL", decided_by);
+                    branch
+                        .reason
+                        .detail
+                        .push_str(&format!(", DSCP {mark} gives {action:?} at {why}"));
+                    for span in spans_of(&self.rules, decided_by) {
+                        if !branch.spans.contains(&span) {
+                            branch.spans.push(span);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
     }
 
     /// The branches of the reply of the device: the unhandled rules apply,
@@ -199,10 +280,103 @@ impl NetFunction for AclMatch {
     }
 }
 
+/// An independent operational filter for the same interface and direction.
+/// The bindings and rule spans refer to the current snapshot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObservedAcl {
+    pub rule: Option<u64>,
+    pub name: String,
+    pub interface: String,
+    pub direction: String,
+    pub rules: Vec<Rule<RuleAction>>,
+    pub default: RuleAction,
+    pub family: RulePredicate,
+    pub fields: Vec<&'static str>,
+    pub spans: Vec<SourceSpan>,
+}
+
+impl ObservedAcl {
+    /// Compare on the packets as they enter this ACL, before a later rewrite.
+    /// Keep a configured branch intact when both filters take the same action.
+    fn compare(&self, branch: Branch, state: &FlowState, out: &mut Vec<Branch>) {
+        let configured = match branch.reason.code {
+            ReasonCode::Permitted => "permit",
+            ReasonCode::Denied => "deny",
+            _ => {
+                out.push(branch);
+                return;
+            }
+        };
+        let input = branch.packets.split(&self.family).matched;
+        if input.is_empty() {
+            out.push(branch);
+            return;
+        }
+        let mut unchanged = branch;
+        for (packets, d) in evaluate_flow(state, &self.rules, &self.default, &input, &|_| Tri::True)
+        {
+            let (observed, spans) = match d {
+                Decision::Action { action, decided_by } => {
+                    let action = match action {
+                        RuleAction::Permit => "permit",
+                        RuleAction::Deny => "deny",
+                    };
+                    if action == configured {
+                        continue;
+                    }
+                    (action, spans_of(&self.rules, &decided_by))
+                }
+                Decision::Unknown { .. } => ("unverified", Vec::new()),
+            };
+            let mut part = unchanged.clone();
+            unchanged.packets = unchanged.packets.difference(&packets);
+            part.packets = packets;
+            part.spans.extend(self.spans.iter().cloned());
+            for span in spans {
+                if !part.spans.contains(&span) {
+                    part.spans.push(span);
+                }
+            }
+            part.reason.detail = format!(
+                "configured {}. Observed IPv4 ACL {} on {} {} gives {observed}. Check {}.",
+                part.reason.detail,
+                self.name,
+                self.interface,
+                self.direction,
+                self.fields.join(", ")
+            );
+            part.reason.acl = Some(Box::new(rsim_core::AclDecision {
+                list: self.name.clone(),
+                rule: self.rule,
+                interface: self.interface.clone(),
+                direction: self.direction.clone(),
+                configured,
+                observed,
+                fields: self.fields.clone(),
+            }));
+            push_nonempty(out, part);
+        }
+        push_nonempty(out, unchanged);
+    }
+}
+
+/// Bundle evidence that must be resolved before crossing an interface.
+/// A conditional route may already have selected its live branch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingLink {
+    pub interface: InterfaceId,
+    pub reason: String,
+    pub spans: Vec<SourceSpan>,
+}
+
 /// The ACLs on an interface. The local filter selects which packets from
 /// the device take the same rules as transit packets.
 #[derive(Clone, Debug, PartialEq)]
 pub struct InterfaceAcl {
+    /// Bundle evidence that must be resolved before crossing the port.
+    /// A conditional route may already have selected its live branch.
+    pub pending_link: Option<Box<PendingLink>>,
+    pub observed: Option<std::sync::Arc<ObservedAcl>>,
     pub filter: AclMatch,
     pub dependencies: Vec<ObjectId>,
     pub filter_local: Option<RulePredicate>,
@@ -226,9 +400,21 @@ impl NetFunction for InterfaceAcl {
     }
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         self.filter.each_span(f);
+        if let Some(link) = &self.pending_link {
+            link.spans.iter().for_each(&mut *f);
+        }
+        if let Some(obs) = &self.observed {
+            each_rule_span(&obs.spans, &obs.rules, f);
+        }
     }
     fn qos_reads(&self) -> Vec<HeaderField> {
-        self.filter.qos_reads()
+        let mut reads = self.filter.qos_reads();
+        if let Some(obs) = &self.observed {
+            reads.extend(qos_reads_of(&obs.rules));
+            reads.sort();
+            reads.dedup();
+        }
+        reads
     }
     fn qos_writes(&self) -> Vec<HeaderField> {
         self.filter.qos_writes()
@@ -257,9 +443,43 @@ impl NetFunction for InterfaceAcl {
     fn predicates(&self) -> Vec<&RulePredicate> {
         let mut v = self.filter.predicates();
         v.extend(&self.filter_local);
+        if let Some(obs) = &self.observed {
+            v.push(&obs.family);
+            v.extend(predicates_of(&obs.rules));
+        }
         v
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        if let Some(link) = &self.pending_link
+            && !state.selected_link(&self.filter.meta.device, &link.interface)
+        {
+            return vec![
+                self.filter
+                    .meta
+                    .unknown(
+                        input.clone(),
+                        ReasonCode::NotCollected,
+                        link.reason.clone(),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(link.spans.clone()),
+            ];
+        }
+        let configured = self.configured(input, ctx, state);
+        let Some(observed) = &self.observed else {
+            return configured;
+        };
+        let mut out = Vec::with_capacity(configured.len());
+        for branch in configured {
+            observed.compare(branch, state, &mut out);
+        }
+        out
+    }
+}
+
+impl InterfaceAcl {
+    fn configured(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if let Some(select) = &self.filter_local
             && matches!(ctx.session, Attr::Known(SessionMatch::Local))
         {

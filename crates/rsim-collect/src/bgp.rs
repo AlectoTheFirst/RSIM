@@ -15,6 +15,7 @@ pub(crate) mod stream;
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use rsim_store::{Hash, Keys};
 use serde_json::Value;
 
 use crate::cli::CliRules;
@@ -26,6 +27,8 @@ pub const SESSIONS: &str = "bgp_sessions";
 /// The section of the summary of each session of IPv6 unicast, on IOS XE
 /// and IOS XR.
 pub const SESSIONS_IPV6: &str = "bgp_sessions_ipv6";
+/// The section of the IPv4 summaries of named VRFs on IOS XE and IOS XR.
+pub const VRF_SESSIONS: &str = "bgp_vrf_sessions";
 /// The section of the IPv6 unicast summary of each VRF of the BGP process,
 /// on IOS XE and IOS XR, in the form of the section of the IPv4 summaries.
 pub const VRF_SESSIONS_IPV6: &str = "bgp_vrf_sessions_ipv6";
@@ -51,6 +54,56 @@ pub const VRF_LINE: &str = "VRF: ";
 pub const NEIGHBOR_LINE: &str = "NEIGHBOR: ";
 /// The word after the head of a part whose command failed.
 pub const FAILED: &str = "failed";
+
+/// Keep the current prefix population even when all other peer fields stay
+/// equal. The ordinary text filter drops all numbers after the AS, including
+/// the count in State/PfxRcd. Add just the last column of each peer row, in
+/// the order of the VRFs and peers already covered by the section hash.
+pub(crate) fn summary_hash(
+    keys: &Keys,
+    vendor: crate::Vendor,
+    section: &str,
+    bytes: &[u8],
+    body: Hash,
+) -> Hash {
+    use crate::Vendor::{Iosxe, Iosxr, Vyos};
+    if !matches!(
+        section,
+        SESSIONS | SESSIONS_IPV6 | VRF_SESSIONS | VRF_SESSIONS_IPV6
+    ) || !matches!(vendor, Iosxe | Iosxr | Vyos)
+    {
+        return body;
+    }
+    // FRR keeps both counts in the JSON projection. Version the result
+    // there too, so a response missing a count cannot reuse a legacy blob
+    // whose count was present but discarded by the old projection.
+    let mut identity = b"bgp-summary-v2".to_vec();
+    identity.extend(body.0);
+    if vendor != Vyos {
+        let text = String::from_utf8_lossy(bytes);
+        let mut lines = text.lines().peekable();
+        while let Some(line) = lines.next() {
+            let mut fields = line.split_whitespace();
+            let Some(first) = fields.next() else { continue };
+            if first.trim_start_matches('*').parse::<IpAddr>().is_err() {
+                continue;
+            }
+            // A long IPv6 address can occupy its own line.
+            if fields.clone().next().is_none()
+                && let Some(rest) = lines.next_if(|next| next.starts_with(char::is_whitespace))
+            {
+                fields = rest.split_whitespace();
+            }
+            identity.push(0xff);
+            // Skip the speaker/version, AS, five counters and up time.
+            for word in fields.skip(8) {
+                identity.extend(word.as_bytes());
+                identity.push(0);
+            }
+        }
+    }
+    keys.hash(&identity)
+}
 
 /// A neighbour whose tables a fetch reads.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]

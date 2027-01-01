@@ -19,6 +19,9 @@ use crate::forwarding::meta_methods;
 /// media of the port, from collected state.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LinkEnd {
+    /// Device and interface selected by the physical join, before any
+    /// ingress policy or handoff functions are inserted.
+    pub endpoint: Option<(String, String)>,
     pub speed_mbps: Option<u64>,
     pub full_duplex: Option<bool>,
     /// The media, for example `GE` or `SFP+`.

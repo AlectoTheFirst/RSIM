@@ -781,10 +781,25 @@ fn main() -> ExitCode {
                 return usage_error("blast-radius needs --down or --scenario");
             }
             let input = query.input();
-            let r = commands::load_base(&input.topology, &layers).and_then(|base| {
-                let t = commands::load_layered_on(&input.topology, &layers, &base)?;
-                rsim_cli::blast::radius(&input, &t, &base, *limit)
-            });
+            let r = if layers.scenario.is_some() {
+                commands::load_for_sweep(&input.topology, &layers).and_then(
+                    |(twin, base, _, plan)| {
+                        rsim_cli::blast::radius_on(
+                            &input,
+                            twin.as_ref().unwrap_or(&base),
+                            &base,
+                            *limit,
+                            plan.named_plan(),
+                            None,
+                        )
+                    },
+                )
+            } else {
+                commands::load_base(&input.topology, &layers).and_then(|base| {
+                    let t = commands::load_layered_on(&input.topology, &layers, &base)?;
+                    rsim_cli::blast::radius(&input, &t, &base, *limit)
+                })
+            };
             emit(&cli, r, text::blast_radius)
         }
         Command::Sweep {
@@ -823,7 +838,15 @@ fn main() -> ExitCode {
                     )
                 },
             );
-            emit(&cli, r, text::sweep)
+            let incomplete = r
+                .as_ref()
+                .is_ok_and(|sweep| sweep.completion.as_ref().is_some_and(|c| c.incomplete != 0));
+            let status = emit(&cli, r, text::sweep);
+            if incomplete && status == ExitCode::SUCCESS {
+                ExitCode::from(3)
+            } else {
+                status
+            }
         }
         Command::Scenario {
             scenarios,
@@ -966,6 +989,12 @@ fn impact_text(o: &ImpactOut) -> String {
                 "  assertion {} {}: {:?}, before {:?}\n",
                 a.suite, a.assertion, a.after, a.before
             ));
+            for check in &a.validation {
+                t.push_str(&format!(
+                    "    {} {} {}\n",
+                    check.subject, check.reason, check.detail
+                ));
+            }
         }
     };
     let symmetry = |t: &mut String, list: &[SymmetryChange]| {
@@ -980,6 +1009,18 @@ fn impact_text(o: &ImpactOut) -> String {
         "impact of {} against {}\nconfirmed\n",
         o.twin.id, o.against.id
     );
+    if let Some(checks) = &o.acl_validation {
+        for (side, list) in [("before", &checks.before), ("after", &checks.after)] {
+            for c in list {
+                t.push_str(&format!(
+                    "  {side} {} IPv4 ACL {}. Check {}.\n",
+                    c.device,
+                    c.list,
+                    c.fields.join(", ")
+                ));
+            }
+        }
+    }
     let c = &o.confirmed;
     routes(&mut t, &c.routes, c.routes_total);
     sessions(&mut t, &c.sessions);
@@ -1664,6 +1705,12 @@ fn claim_command(cli: &Cli, args: &[String]) -> ExitCode {
                 e.subject,
                 e.reason,
                 e.detail
+            ));
+        }
+        for e in &o.validation {
+            t.push_str(&format!(
+                "validation {}  {} {}\n",
+                e.subject, e.reason, e.detail
             ));
         }
         t

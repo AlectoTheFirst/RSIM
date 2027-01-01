@@ -22,6 +22,8 @@ use rsim_functions::{
 };
 use rsim_topologies::*;
 
+mod wireguard;
+
 fn deliver(e: &str) -> Verdict {
     Verdict::Deliver(Destination::Endpoint(EndpointId::new(e)))
 }
@@ -3151,4 +3153,70 @@ fn local_nat_preserves_identity_replies_within_a_mixed_set() {
             }
         }
     }
+}
+
+#[test]
+fn dns_terminal_sessions_own_only_their_original_source_ports() {
+    let requests =
+        [1023, 1024, 65432].map(|p| concrete_packet(udp("172.31.10.20", p, "10.20.0.53", 53)));
+    for sweep in SWEEPS {
+        let a = run_set(
+            mini_twin(),
+            &requests,
+            ExecOptions {
+                sweep,
+                ..Default::default()
+            },
+        );
+        assert_eq!(a.branches().count(), 2);
+        for b in a.branches() {
+            let session = b.state.session(&"fra01-fgt-01".into(), 0).unwrap();
+            let delivered = matches!(b.verdict, Verdict::Deliver(_));
+            if delivered {
+                let r = a.reply_of(b.index).unwrap();
+                assert_eq!(r.reply_session(), Some(0));
+                let reverse = r.branches().next().unwrap();
+                assert_eq!(r.branches().count(), 1);
+                assert!(matches!(reverse.verdict, Verdict::Deliver(_)));
+                for request in &requests[1..] {
+                    let one = PacketSet::single(reverse.packets.arena(), request);
+                    let want = one.trace_reply(None);
+                    let got = reverse.packets.filter_original(&want);
+                    assert!(!got.is_empty());
+                    assert_eq!(
+                        got.single_address(rsim_core::AddrField::Dst),
+                        Some(ip("172.31.10.20"))
+                    );
+                    assert_eq!(got.witness().unwrap().current.dst_port, request.src_port);
+                }
+            } else {
+                assert!(matches!(b.verdict, Verdict::Drop(_)));
+                assert!(a.reply_for(&b).is_none());
+            }
+            for (i, h) in requests.iter().enumerate() {
+                let pair = PacketPair {
+                    original: h.clone(),
+                    current: h.clone(),
+                };
+                for set in [b.packets, &session.entry_flow, &session.commit_flow] {
+                    assert_eq!(
+                        set.project_original().contains(&pair),
+                        delivered == (i != 0),
+                        "{:?} {:?}",
+                        b.verdict,
+                        h.src_port
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_split_session_loop_detects_the_same_loop_point_as_concrete_mode() {
+    let mut h = Header::request(ip("192.0.2.1"), ip("192.0.2.1"), PROTO_TCP);
+    h.src_port = FieldValue::Known(53);
+    h.dst_port = FieldValue::Unstated;
+    h.dscp = FieldValue::Known(0);
+    modes_agree(2, &h, 0).unwrap();
 }

@@ -185,11 +185,16 @@ impl App {
         let list = Rect::new(inner.x, y, inner.width, inner.bottom() - y);
         let ink = Style::new().fg(t.ink);
         let rows: Vec<Row> = o
-            .evidence
-            .iter()
-            .map(|e| {
+            .rows()
+            .enumerate()
+            .map(|(index, e)| {
+                let subject = if index < o.evidence.len() {
+                    e.subject.clone()
+                } else {
+                    format!("validation {}", e.subject)
+                };
                 Row::Cells(vec![
-                    (e.subject.clone(), ink),
+                    (subject, ink),
                     result_cell(e.result, &t),
                     value_cell(e.expected.as_ref().unwrap_or(&Value::Null), None, ink, &t),
                     value_cell(e.observed.as_ref().unwrap_or(&Value::Null), None, ink, &t),

@@ -3,6 +3,8 @@ use super::*;
 use rsim_ingest::bgp::{SESSIONS, SESSIONS_IPV6};
 use rsim_routing::bgp::Family;
 
+mod policy_transport;
+
 fn query(e: Estate) -> Answer {
     let twin = e.builder.build().unwrap();
     let packet = Header::request(ip("198.51.100.200"), ip("192.0.2.70"), PROTO_TCP)
@@ -28,7 +30,7 @@ fn a_static_transport_route_cannot_keep_a_lost_paired_source_alive() {
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     for lost in [false, true, false] {
         let layers = if lost {
             vec![Layer::parse("link-down x2:Loopback0").unwrap()]
@@ -108,7 +110,7 @@ fn restarting_a_session_does_not_assert_an_inactive_family_was_negotiated() {
         }
         let snapshot = assemble_with(inputs(), &sections);
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(inputs(), &sections, &twin);
+        let base = estate::assemble_base(inputs(), &sections, &twin).unwrap();
         for restart in [false, true] {
             let mut layers = vec![down.clone()];
             if restart {
@@ -182,7 +184,7 @@ fn a_new_source_address_cannot_inherit_an_outside_peers_acceptance() {
     let devices = || inputs_with(&n1, &fixture("x1-config.txt"));
     let tables = x1_tables();
     let twin = assemble_with(devices(), &tables).builder.build().unwrap();
-    let base = estate::assemble_base(devices(), &tables, &twin);
+    let base = estate::assemble_base(devices(), &tables, &twin).unwrap();
     let hashes = BTreeMap::from([(("n1".into(), "config".into()), "base".into())]);
     for addr in ["192.0.2.50", "192.0.2.51", "192.0.2.50"] {
         let changed = addr != "192.0.2.50";
@@ -617,7 +619,7 @@ fn changing_an_inherited_nxos_ttl_needs_both_senders_to_reach_the_other_loopback
     let devices = nxos_ebgp_path(["    disable-connected-check\n"; 2], true);
     let tables = BTreeMap::new();
     let twin = assemble(devices.clone()).builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let mut hashes = BTreeMap::new();
     let mut edits = Vec::new();
     for input in &devices[..2] {
@@ -705,6 +707,311 @@ fn an_undefined_nxos_policy_denies_redistribution_network_and_peer_updates_by_de
                     !filtered || permit,
                     "{command:?} {policy:?} {attachment} {device} {:?}",
                     gaps(&e),
+                );
+            }
+        }
+    }
+}
+
+/// Complete the physical paths of the four-router policy fixture. Each
+/// Ethernet address and ARP row belongs to just one end of one /30.
+fn wired_anycast() -> Vec<Input> {
+    use rsim_ingest::collected::{LinkRow, NeighbourRow};
+    let mut devices = inputs();
+    let Input::Nxos {
+        collected,
+        sections,
+        ..
+    } = &mut devices[0]
+    else {
+        unreachable!()
+    };
+    collected.links.push(LinkRow {
+        interface: "Ethernet1/1".into(),
+        mac: Some("00:00:5e:00:53:01".into()),
+        admin_up: Some(true),
+        oper_state: None,
+        parent: None,
+        vlan: None,
+        span: row_span("n1", "links", "b2", 0),
+    });
+    collected.neighbours.push(NeighbourRow {
+        interface: "Ethernet1/1".into(),
+        ip: "198.51.100.2".into(),
+        mac: Some("00:00:5e:00:53:02".into()),
+        state: Some("REACHABLE".into()),
+        span: row_span("n1", "neighbours", "b3", 0),
+    });
+    let lldp = serde_json::json!({"TABLE_nbor_detail":{"ROW_nbor_detail":[{
+        "l_port_id":"Eth1/1", "sys_name":"x1", "chassis_id":"0000.5e00.5302", "port_id":"TenGigE0/0/0/0"
+    }]}});
+    sections.insert(
+        "lldp".into(),
+        (lldp.to_string().into_bytes(), "n1/lldp".into()),
+    );
+    for (index, cables) in [
+        (
+            1,
+            &[
+                (0, 2, 1, "n1", "Ethernet1/1"),
+                (1, 5, 6, "x2", "TenGigE0/0/0/0"),
+                (2, 9, 10, "x3", "TenGigE0/0/0/0"),
+            ][..],
+        ),
+        (2, &[(0, 6, 5, "x1", "TenGigE0/0/0/1")][..]),
+        (3, &[(0, 10, 9, "x1", "TenGigE0/0/0/2")][..]),
+    ] {
+        let Input::Iosxr { name, sections, .. } = &mut devices[index] else {
+            unreachable!()
+        };
+        let mut interfaces = String::new();
+        let mut arp = String::new();
+        let mut lldp = String::new();
+        for &(port, local, far, peer, end) in cables {
+            let nic = format!("TenGigE0/0/0/{port}");
+            interfaces.push_str(&format!(
+                "{nic} is up, line protocol is up
+  Hardware is TenGigE, address is 0000.5e00.53{local:02}
+  Internet address is 198.51.100.{local}/30
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  Encapsulation ARPA,
+"
+            ));
+            arp.push_str(&format!(
+                "198.51.100.{far} 00:01:00 0000.5e00.53{far:02} Dynamic ARPA {nic}\n"
+            ));
+            let chassis = if peer == "x1" { 2 } else { far };
+            lldp.push_str(&format!(
+                "--------------------------------------------
+Local Interface: {nic}
+Chassis id: 0000.5e00.53{chassis:02}
+Port id: {end}
+System Name: {peer}
+"
+            ));
+        }
+        for (command, data) in [("interfaces", interfaces), ("arp", arp), ("lldp", lldp)] {
+            sections.insert(
+                command.into(),
+                (data.into_bytes(), format!("{name}/{command}")),
+            );
+        }
+    }
+    devices
+}
+
+#[test]
+fn an_import_edit_can_remove_the_only_backup_when_the_preferred_transport_fails() {
+    use rsim_core::VerdictKind::{Deliver, Drop};
+    use rsim_routing::bgp::{RouteKey, RouteState};
+    let config = fixture("x1-config.txt")
+        .replace("route-policy FROM-N1\n", "route-policy BACKUP\n  if destination in ANYCAST then\n    drop\n  endif\n  pass\nend-policy\n!\nroute-policy FROM-N1\n")
+        .replace("  description x2\n  update-source Loopback0\n  address-family ipv4 unicast\n",
+                 "  description x2\n  update-source Loopback0\n  address-family ipv4 unicast\n   route-policy BACKUP in\n");
+    assert!(config.contains("route-policy BACKUP in"));
+    let policy = Layer::Source(SourcePatch::ReplaceSection {
+        device: "x1".into(),
+        section: "config".into(),
+        text: config,
+        base_blob_hash: "original".into(),
+    });
+    let fault = Layer::parse("link-down n1:Ethernet1/1").unwrap();
+    let hashes = BTreeMap::from([(("x1".into(), "config".into()), "original".into())]);
+    let devices = wired_anycast();
+    let tables = BTreeMap::new();
+    let twin = assemble(devices.clone()).builder.build().unwrap();
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
+    // n1's preference 200 wins over x2's 100. Its local discard ends
+    // the request. With the n1 cable cut, only x2 can accept .129, and
+    // denying x2's anycast import removes the prefix on x1 entirely.
+    for (cut, deny) in [
+        (false, false),
+        (true, false),
+        (true, true),
+        (false, true),
+        (true, true),
+        (true, false),
+        (false, false),
+    ] {
+        let mut layers = Vec::new();
+        if deny {
+            layers.push(policy.clone());
+        }
+        if cut {
+            layers.push(fault.clone());
+        }
+        let full = estate::assemble_scenario(devices.clone(), &tables, &hashes, &layers).unwrap();
+        let held =
+            estate::assemble_scenario_on(&base, &twin, devices.clone(), &tables, &hashes, &layers)
+                .unwrap();
+        assert!(delta::same(&full, &held, &twin).is_some());
+        let check = |e: Estate| {
+            assert_eq!(sessions(&e).contains(&pair("n1", "x1")), !cut);
+            assert!(sessions(&e).contains(&pair("x1", "x2")));
+            let result = e
+                .bgp_routing
+                .as_ref()
+                .unwrap()
+                .result
+                .as_deref()
+                .unwrap()
+                .as_ref()
+                .unwrap();
+            let key = RouteKey::unicast("203.0.113.128/26".parse().unwrap());
+            let route = result.routes.route("x1", "default", &key);
+            assert_eq!(
+                installed(&e, "x1").iter().any(|p| p == "203.0.113.128/26"),
+                !(cut && deny)
+            );
+            if cut && deny {
+                assert!(route.is_none(), "{route:?}");
+            } else {
+                let Some(RouteState::Selected(s)) = route.as_deref() else {
+                    panic!("{route:?}")
+                };
+                assert_eq!(
+                    s.best.peer.address,
+                    Some(ip(if cut { "192.0.2.2" } else { "198.51.100.1" }))
+                );
+            }
+            // x1 sets itself as next hop when exporting the external
+            // path. For a reflected iBGP path x2 remains the next hop.
+            let reflected = result.routes.route("x3", "default", &key);
+            assert_eq!(
+                installed(&e, "x3").iter().any(|p| p == "203.0.113.128/26"),
+                !(cut && deny)
+            );
+            if cut && deny {
+                assert!(reflected.is_none(), "{reflected:?}");
+            } else {
+                let Some(RouteState::Selected(s)) = reflected.as_deref() else {
+                    panic!("{reflected:?}")
+                };
+                assert_eq!(s.best.peer.address, Some(ip("192.0.2.1")));
+                assert_eq!(
+                    s.best.next_hop,
+                    Some(ip(if cut { "192.0.2.2" } else { "192.0.2.1" }))
+                );
+                assert_eq!(s.best.local_pref, Some(if cut { 100 } else { 200 }));
+                let path: Vec<_> = s.best.as_path.flat().iter().map(|asn| asn.0).collect();
+                assert_eq!(path, if cut { vec![] } else { vec![64501] });
+            }
+            let t = e.builder.build().unwrap();
+            // The source is x3. x2 owns the separate .65 control in
+            // 192.0.2.64/27, which is outside the ANYCAST prefix-set.
+            ["203.0.113.129", "192.0.2.65"].map(|dst| {
+                let control = dst == "192.0.2.65";
+                let h = Header::request(ip("198.51.100.10"), ip(dst), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(2);
+                let a = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress("x1", "TenGigE0/0/0/2"))
+                    .unwrap();
+                assert_eq!(a.branch_count(), 1);
+                let b = a.branches().next().unwrap();
+                let step = b
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "x1/route")
+                    .unwrap();
+                if control || (cut && !deny) {
+                    assert!(step.reason.detail.contains("198.51.100.6"), "{b:?}");
+                    assert_eq!(b.verdict.kind(), Deliver, "{b:?}");
+                    assert!(b.steps.iter().any(|s| s.function.as_str() == "x2/route"));
+                    let reply = a.reply_of(0).expect("return from x2 to x3");
+                    assert_eq!(reply.branch_count(), 1);
+                    let back = reply.branches().next().unwrap();
+                    assert_eq!(back.verdict.kind(), Deliver, "{back:?}");
+                    assert!(back.steps.iter().any(|s| s.function.as_str() == "x3/route"));
+                } else {
+                    assert_eq!(b.verdict.kind(), Drop, "{b:?}");
+                    assert!(a.reply_of(0).is_none());
+                    if cut {
+                        assert!(step.reason.detail.contains("no route"), "{b:?}");
+                    } else {
+                        assert!(step.reason.detail.contains("198.51.100.1"), "{b:?}");
+                        assert!(b.steps.iter().any(|s| s.function.as_str() == "n1/route"));
+                    }
+                }
+                a
+            })
+        };
+        let [packet, control] = check(full);
+        let [incremental, kept] = check(held);
+        delta::same_path(&packet, &incremental);
+        delta::same_path(&control, &kept);
+    }
+}
+
+/// A positive negotiated hold time changes the detection delay. Once the
+/// timers have expired, loss of BGP transport withdraws the same routes.
+/// With BFD enabled, losing BFD control packets also removes this peer.
+#[test]
+fn settled_bgp_withdrawal_and_recovery_with_two_hold_times_and_bfd() {
+    for (keepalive, hold) in [(3, 9), (30, 90)] {
+        for bfd in [false, true] {
+            let nx = fixture("n1-config.txt").replace(
+                "    description x1\n",
+                &format!(
+                    "    description x1\n    timers {keepalive} {hold}\n{}",
+                    if bfd { "    bfd\n" } else { "" }
+                ),
+            );
+            let xr = fixture("x1-config.txt").replace(
+                "  description n1\n",
+                &format!(
+                    "  description n1\n  timers {keepalive} {hold}\n{}",
+                    if bfd { "  bfd fast-detect\n" } else { "" }
+                ),
+            );
+            assert!(
+                [&nx, &xr]
+                    .iter()
+                    .all(|c| c.contains(&format!("timers {keepalive} {hold}")))
+            );
+            let devices = inputs_with(&nx, &xr);
+            for (filter, live) in [
+                ("", true),
+                ("10 deny udp any any eq 3784", !bfd),
+                (
+                    "10 deny tcp any eq 179 any\n 15 deny tcp any any eq 179",
+                    false,
+                ),
+                ("10 deny udp any any eq 3783", true),
+                ("", true),
+            ] {
+                let layers:Vec<_> = (!filter.is_empty()).then(|| snippet("x1", &format!(
+                    "ipv4 access-list CONTROL\n {filter}\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group CONTROL ingress\n"
+                ))).into_iter().collect();
+                let s =
+                    assemble_scenario(devices.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                        .unwrap();
+                let links = sessions(&s);
+                assert_eq!(
+                    links.contains(&pair("n1", "x1")),
+                    live,
+                    "{hold} {bfd} {filter} {:?}",
+                    s.notes
+                );
+                for other in ["x2", "x3"] {
+                    assert!(links.contains(&pair("x1", other)));
+                }
+                // n1 is the only origin for this /26. No default covers it
+                // on x1. The iBGP client x2 supplies the control /27.
+                for device in ["x1", "x2", "x3"] {
+                    let installed = installed(&s, device);
+                    assert_eq!(
+                        installed.iter().any(|r| r == "203.0.113.64/26"),
+                        live,
+                        "{device} {installed:?}"
+                    );
+                }
+                assert!(installed(&s, "x1").iter().any(|r| r == "192.0.2.64/27"));
+                let (route, _) = lookup(s, "x1", "TenGigE0/0/0/1", "203.0.113.70");
+                assert!(
+                    route.contains(if live { "via 198.51.100.1" } else { "no route" }),
+                    "{route}"
                 );
             }
         }

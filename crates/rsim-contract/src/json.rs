@@ -55,7 +55,31 @@ pub struct DeviceJson {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AclValidationJson {
+    /// Index of the reply record when the forward listing ends before
+    /// that reply. Listed replies carry checks inside their own answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted_reply: Option<usize>,
+    pub device: String,
+    pub family: String,
+    pub list: String,
+    pub interface: Option<String>,
+    pub direction: Option<String>,
+    pub rule: Option<u64>,
+    pub fields: Vec<String>,
+    pub unread: bool,
+    /// The local policy actions for this query. Snapshot checks have no packet.
+    pub configured: Option<String>,
+    pub observed: Option<String>,
+    pub provenance: Vec<SpanJson>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CollectionJson {
+    /// Distinct IPv4 interface policy checks. A configured result can differ
+    /// from the action in the collected list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acl_validation: Vec<AclValidationJson>,
     pub state: String,
     pub manifest_time: String,
     pub config_collected_at: Option<String>,
@@ -159,6 +183,10 @@ impl ErrorOut {
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AnswerJson {
+    /// Distinct IPv4 interface policy checks. A configured result can differ
+    /// from the action in the collected list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acl_validation: Vec<AclValidationJson>,
     pub mode: String,
     pub input: PacketSetJson,
     pub ingress: Vec<IngressJson>,
@@ -764,6 +792,10 @@ pub struct SetBriefOut {
 /// Brief answer
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AnswerBriefJson {
+    /// Distinct IPv4 interface policy checks. A configured result can differ
+    /// from the action in the collected list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub acl_validation: Vec<AclValidationJson>,
     pub mode: String,
     pub ingress: Vec<IngressBriefJson>,
     pub summary: Vec<PartJson>,
@@ -832,6 +864,7 @@ impl AnswerBriefJson {
     pub fn from_answer(a: &AnswerJson, form: crate::args::Form) -> Self {
         let lines = form == crate::args::Form::Steps;
         AnswerBriefJson {
+            acl_validation: a.acl_validation.clone(),
             mode: a.mode.clone(),
             ingress: a
                 .ingress

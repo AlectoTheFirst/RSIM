@@ -65,6 +65,19 @@ pub struct LsaRow {
     pub collected_spans: Vec<SourceSpan>,
 }
 
+impl LsaRow {
+    /// A disagreement that can change the shortest paths of the flooding
+    /// domain. An external tag feeds redistribution policy, but OSPF does
+    /// not use it to select a path (RFC 2328, appendix A.4.5).
+    pub fn affects_spf(&self) -> bool {
+        match self.category {
+            Category::Differ => self.fields != ["tag"],
+            Category::OnlyBuilt | Category::OnlyCollected => true,
+            Category::Match | Category::NotComputed => false,
+        }
+    }
+}
+
 /// The fields of an LSA, each with its set of values, in a fixed order.
 type Fields = Vec<(&'static str, BTreeSet<String>)>;
 
@@ -72,6 +85,7 @@ type Fields = Vec<(&'static str, BTreeSet<String>)>;
 /// in a fixed order, and the spans of the LSAs.
 #[derive(Default)]
 struct Entry {
+    conflict: bool,
     fields: Fields,
     spans: Vec<SourceSpan>,
     /// The advertising router and the prefix of each LSA.
@@ -351,28 +365,36 @@ impl<'a> Index<'a> {
                 metric,
                 metric_type,
                 forwarding,
-                ..
+                tag,
+                p_bit,
             } => {
                 let forwarding = forwarding.filter(|f| !f.is_unspecified());
-                (
-                    format!("{prefix} from {adv}"),
-                    vec![
-                        ("metric", one(metric.to_string())),
-                        (
-                            "metric_type",
-                            one(metric_type.map_or("none".to_string(), |t| t.to_string())),
-                        ),
-                        (
-                            "forwarding",
-                            one(forwarding.map_or("none".to_string(), |f| f.to_string())),
-                        ),
-                    ],
-                )
+                let mut fields = vec![
+                    ("metric", one(metric.to_string())),
+                    (
+                        "metric_type",
+                        one(metric_type
+                            .filter(|t| matches!(t, 1 | 2))
+                            .map_or_else(|| "unavailable".into(), |t| t.to_string())),
+                    ),
+                    (
+                        "forwarding",
+                        one(forwarding.map_or_else(|| "none".into(), |f| f.to_string())),
+                    ),
+                    (
+                        "tag",
+                        one(tag.map_or_else(|| "unavailable".into(), |v| v.to_string())),
+                    ),
+                ];
+                if lsa.lsa_type == LsaType::NssaExternal {
+                    fields.push(("p_bit", one(p_bit.to_string())));
+                }
+                (format!("{prefix} from {adv}"), fields)
             }
             Body::Link {
                 prefixes,
                 interface,
-                ..
+                address,
             } => {
                 let key = match interface {
                     Some(i) => format!("{adv} on {i}"),
@@ -380,7 +402,13 @@ impl<'a> Index<'a> {
                 };
                 (
                     key,
-                    vec![("prefixes", prefixes.iter().map(|p| p.to_string()).collect())],
+                    vec![
+                        ("prefixes", prefixes.iter().map(|p| p.to_string()).collect()),
+                        (
+                            "address",
+                            one(address.map_or_else(|| "unavailable".into(), |v| v.to_string())),
+                        ),
+                    ],
                 )
             }
             Body::IntraAreaPrefix {
@@ -447,6 +475,11 @@ impl<'a> Index<'a> {
             );
             let e = out.entry(k).or_default();
             e.add(fields, lsa.span.clone(), (lsa.adv_router, self.prefix(lsa)));
+            if let Body::External { .. } = &lsa.body {
+                e.spans.extend(self.db.companion_spans(lsa));
+                e.spans.sort();
+                e.spans.dedup();
+            }
             if let Body::Router { links } = &lsa.body {
                 for l in links {
                     if let Some(scope) = self.link_scope(lsa.area, l) {
@@ -454,6 +487,28 @@ impl<'a> Index<'a> {
                             .insert(self.link_text(lsa.area, lsa.adv_router, l), scope);
                     }
                 }
+            }
+        }
+        for (_, choices) in self.db.conflicts() {
+            for lsa in &choices {
+                if lsa.expired() {
+                    continue;
+                }
+                let (key, fields) = self.entry(lsa);
+                let k = (
+                    lsa.area.is_none(),
+                    lsa.area.unwrap_or(Ipv4Addr::UNSPECIFIED),
+                    lsa.lsa_type,
+                    key,
+                );
+                let e = out.entry(k).or_default();
+                if e.fields.is_empty() {
+                    e.add(fields, lsa.span.clone(), (lsa.adv_router, self.prefix(lsa)));
+                }
+                e.conflict = true;
+                e.spans.extend(choices.iter().map(|l| l.span.clone()));
+                e.spans.sort();
+                e.spans.dedup();
             }
         }
         out
@@ -595,9 +650,9 @@ fn lone_networks(
 /// the key of an ASBR-summary LSA is the router and the advertising router.
 /// These LSAs compare the metric. The key of an NSSA or an external LSA is
 /// the prefix and the advertising router, and the LSA compares the metric,
-/// the metric type and the forwarding address. An intra-area-prefix LSA
-/// compares its prefixes with their metrics, and a link LSA compares its
-/// prefixes.
+/// the metric type, forwarding address, external tag and NSSA P bit. An
+/// intra-area-prefix LSA compares its prefixes with their metrics, and a
+/// link LSA compares its link-local address and prefixes.
 ///
 /// A collected LSA with no built LSA of its key, or with a built LSA that
 /// differs, is not computed if a gap of `built.gaps` or `built.own_gaps`
@@ -647,15 +702,25 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
             let c = theirs.get(k);
             let mut reason = None;
             let (category, fields) = match (b, c) {
+                (Some(Entry { conflict: true, .. }), _)
+                | (_, Some(Entry { conflict: true, .. })) => {
+                    reason = Some("conflicting LSA instances".to_string());
+                    (Category::NotComputed, Vec::new())
+                }
                 (Some(b), Some(c)) => {
-                    let fields: Vec<&'static str> = b
-                        .fields
-                        .iter()
-                        .zip(&c.fields)
-                        .filter(|((_, x), (_, y))| x != y)
-                        .map(|((name, _), _)| *name)
-                        .collect();
-                    if fields.is_empty() {
+                    let mut fields = Vec::new();
+                    let mut missing = Vec::new();
+                    for ((name, x), (_, y)) in b.fields.iter().zip(&c.fields) {
+                        if x.contains("unavailable") || y.contains("unavailable") {
+                            missing.push(*name);
+                        } else if x != y {
+                            fields.push(*name);
+                        }
+                    }
+                    if fields.is_empty() && !missing.is_empty() {
+                        reason = Some(format!("unavailable LSA fields {}", missing.join(", ")));
+                        (Category::NotComputed, missing)
+                    } else if fields.is_empty() {
                         (Category::Match, fields)
                     } else {
                         reason = not_computed(&gaps, k, Some(b), c);

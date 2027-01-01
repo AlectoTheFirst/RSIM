@@ -547,6 +547,13 @@ impl App {
         } else {
             "Paths"
         };
+        let warning;
+        let title = if let Some(detail) = q.answer.as_ref().and_then(|a| a.acl_warning.as_deref()) {
+            warning = format!("{title}  {detail}");
+            &warning
+        } else {
+            title
+        };
         let block = self.block(title, here && q.region == Region::Paths);
         let inner = block.inner(top_area);
         block.render(top_area, buf);

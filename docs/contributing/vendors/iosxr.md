@@ -21,6 +21,7 @@ Read `rib` and [`rib_ipv6`](../../../crates/rsim-ingest/src/iosxr/ipv6.rs) indep
 | A VRF header with no routes | The guard compares an empty table for that family. A lookup with no matching route drops. |
 | A missing IPv4 table | IPv4 lookups without other evidence return `Unknown` with `NotCollected`. The VRF can still have IPv6 guard rows and forward IPv6 packets. |
 | A missing IPv6 table | An unknown `::/0` covers IPv6 traffic in that VRF. IPv4 remains independent. |
+| An empty IPv6 table | A complete empty response such as `% No matching routes found` proves absence. A timestamp or VRF heading alone leaves the table unresolved. |
 | An unreadable route or continuation with a known prefix | Only that prefix becomes unknown. Preserve the route prefix across continuation lines. |
 | An unreadable line without a prefix | Scope the uncertainty to the affected family and VRF. If the VRF is unknown, it can affect all VRFs of that family. |
 

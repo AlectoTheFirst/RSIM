@@ -987,6 +987,15 @@ impl PacketSet {
         (none, only, other)
     }
 
+    /// Partition by the current unknown bit. Absent fields and known
+    /// values belong to the second set, with both header banks intact.
+    pub fn by_unknown_field(&self, field: HeaderField) -> (PacketSet, PacketSet) {
+        match bits::field_bits(field).unknown {
+            Some(bit) => self.by_unknown(bit),
+            None => (self.empty(), self.clone()),
+        }
+    }
+
     /// The members with an unknown current port and the other members.
     /// Use the source port if `source` is true and the destination port otherwise.
     pub fn by_unknown_port(&self, source: bool) -> (PacketSet, PacketSet) {
@@ -2160,6 +2169,16 @@ impl PacketSet {
             let cube = ops.dd.and(cube, ops.base.inner_cube)?;
             let cube = ops.dd.and(cube, ops.base.orig_reply_varied_cube)?;
             ops.dd.exists(forward, cube)
+        })
+    }
+
+    /// The request keys of a reply in the orientation of inherited sessions.
+    pub(crate) fn reverse_flow_keys(&self) -> PacketSet {
+        self.op(&[], |ops| {
+            let keys = ops.dd.exists(self.edge, ops.base.cur_inner_cube)?;
+            let keys = ops.dd.exists(keys, ops.base.orig_reply_varied_cube)?;
+            let swap = ops.map(MapKind::ReplySwapBoth)?;
+            ops.dd.rename(keys, swap)
         })
     }
 

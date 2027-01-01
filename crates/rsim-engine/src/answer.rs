@@ -1,5 +1,9 @@
 //! The answer of a query and the summary of its paths.
 
+mod index;
+
+pub use index::{BranchIndex, ReplyIndex};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -415,6 +419,9 @@ impl Answer {
 
     /// Selects one walk in depth-first order without listing the earlier walks.
     pub fn branch_at(&self, index: usize) -> Option<BranchView<'_>> {
+        if index == 0 {
+            return self.branches().next();
+        }
         let mut skip = index as u128;
         for (r, run) in self.runs.iter().enumerate() {
             let mut cursor = run.branches(r);
@@ -450,18 +457,15 @@ impl Answer {
 
     /// The reply of the delivered branch `b` of this answer.
     pub fn reply_for(&self, b: &BranchView<'_>) -> Option<&ReplyResult> {
-        let end = b.end?;
-        self.replies
-            .iter()
-            .find(|r| r.run == b.run && r.end == end)
-            .map(|r| &r.result)
+        index::find(&self.replies, b.run, b.end?)
     }
 
     /// The index and the reply of each delivered branch with a reply, in
     /// branch order, made one at a time.
     pub fn forward_replies(&self) -> impl Iterator<Item = (usize, &ReplyResult)> + '_ {
+        let replies = self.reply_index();
         self.branches()
-            .filter_map(|b| self.reply_for(&b).map(|r| (b.index, r)))
+            .filter_map(move |b| replies.get(&b).map(|r| (b.index, r)))
     }
 
     /// The verdict, if every part has the same verdict on every path.

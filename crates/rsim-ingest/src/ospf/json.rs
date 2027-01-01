@@ -68,7 +68,7 @@ fn doc<'a>(b: &mut Build, name: &str, answer: Answer<'a>) -> Option<(Document, &
     match read_json(bytes) {
         Ok(d) => Some((d, file)),
         Err(e) => {
-            b.unread.push(format!("{name} not JSON: {e}"));
+            b.unread.push((None, format!("{name} not JSON: {e}")));
             None
         }
     }
@@ -123,6 +123,20 @@ fn nx_lsa(lsa: &Stanza, vrf: &str, process: &str, area: Option<String>, file: &s
     r.adv = first(lsa, &["advrouter", "adv_router", "adv_rtr", "advrtr"]);
     r.seq = first(lsa, &["seqno", "seq", "seq_no", "seqnum"]);
     r.age = first(lsa, &["age", "lsa_age"]);
+    r.checksum = first(
+        lsa,
+        &["checksum", "cksum", "lsa_checksum", "lsa_cksum", "chksum"],
+    )
+    .map(|s| {
+        if s.bytes().any(|b| b.is_ascii_alphabetic())
+            && !s.starts_with("0x")
+            && !s.starts_with("0X")
+        {
+            format!("0x{s}")
+        } else {
+            s
+        }
+    });
     r.links = rows(lsa, "link").into_iter().map(nx_link).collect();
     r.attached = match lsa.get("attached_rtr").map(|a| &a.body) {
         Some(Body::Array(items)) => items
@@ -141,7 +155,11 @@ fn nx_lsa(lsa: &Stanza, vrf: &str, process: &str, area: Option<String>, file: &s
         r.mask = r.prefix_len.clone();
     }
     r.metric = first(lsa, &["metric", "cost", "tos0_metric"]);
-    r.metric_type = first(lsa, &["metrictype", "metric_type", "ext_type"]);
+    for key in ["metrictype", "metric_type", "ext_type"] {
+        if let Some(value) = scalar(lsa, key) {
+            r.metric_type.observe(&value);
+        }
+    }
     r.forwarding = first(lsa, &["fwdaddr", "fwd_addr", "forwarding_address"]);
     r.tag = first(lsa, &["tag", "route_tag", "ext_tag", "external_tag"]);
     r.p_bit = first(lsa, &["p_bit", "propagate"]).is_some_and(|x| truthy(&x))
@@ -303,29 +321,52 @@ pub(crate) fn nxos<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> 
 
 // FRR.
 
-/// The VRFs of a combined OSPFv2 section and their answers. A VRF whose
+/// The VRFs of a combined OSPF section and their answers. A VRF whose
 /// command failed goes in the parts that are not read.
 fn frr_vrfs<'d>(b: &mut Build, name: &str, d: &'d Document) -> Vec<(String, &'d Stanza)> {
     let mut out = Vec::new();
     for v in d.root.children() {
+        let vrf = vrf_name(Some(&v.key));
         if let Some(e) = scalar(v, "failed") {
-            b.unread.push(format!("{name} VRF {} failed: {e}", v.key));
+            b.missed(&vrf, format!("{name} VRF {} failed: {e}", v.key));
             continue;
         }
         match v.get("answer") {
             Some(answer) if matches!(answer.body, Body::Object(_)) => {
-                out.push((vrf_name(Some(&v.key)), answer));
+                // FRR may wrap a named VRF in a second object inside
+                // the collector's per-command envelope. Resolve it once
+                // for the process, interfaces, neighbours and database.
+                let payload = |s: &Stanza| {
+                    s.children().iter().any(|entry| {
+                        matches!(
+                            entry.key.as_str(),
+                            "routerId" | "areas" | "interfaces" | "neighbors"
+                        ) || entry.key.ends_with("LinkStates")
+                            || entry.key.ends_with("ScopedLinkStateDb")
+                            || (entry.get("areaId").is_some() && entry.get("interfaceId").is_some())
+                    })
+                };
+                let body = if let Some(named) = answer.get(&v.key).filter(|s| payload(s)) {
+                    named
+                } else if !payload(answer) && answer.children().iter().any(payload) {
+                    b.missed(
+                        &vrf,
+                        format!("{name} VRF {} returned a different VRF", v.key),
+                    );
+                    continue;
+                } else {
+                    answer
+                };
+                out.push((vrf, body));
             }
-            _ => b
-                .unread
-                .push(format!("{name} VRF {} answer not JSON", v.key)),
+            _ => b.missed(&vrf, format!("{name} VRF {} answer not JSON", v.key)),
         }
     }
     out
 }
 
-/// The answers of a version: the VRFs of the combined OSPFv2 section, or
-/// the answer of the default VRF for OSPFv3.
+/// A default-only OSPFv3 process keeps the historical direct answer.
+/// Each combined section identifies its VRFs explicitly.
 fn frr_answers<'d>(
     b: &mut Build,
     version: Version,
@@ -333,8 +374,16 @@ fn frr_answers<'d>(
     d: &'d Document,
 ) -> Vec<(String, &'d Stanza)> {
     match version {
-        Version::V2 => frr_vrfs(b, name, d),
-        Version::V3 => vec![("default".to_string(), &d.root)],
+        Version::V3
+            if !d
+                .root
+                .children()
+                .iter()
+                .any(|v| v.get("answer").is_some() || v.get("failed").is_some()) =>
+        {
+            vec![("default".to_string(), &d.root)]
+        }
+        Version::V2 | Version::V3 => frr_vrfs(b, name, d),
     }
 }
 
@@ -413,22 +462,33 @@ fn frr_lsa(
     r.interface = iface;
     r.links = frr_links(lsa, version);
     r.attached = frr_attached(lsa);
+    for key in ["metricType", "externalMetricType"] {
+        if let Some(value) = scalar(lsa, key) {
+            r.metric_type.observe(&value);
+        }
+    }
     match version {
         Version::V2 => {
             r.lsid = first(lsa, &["lsId", "linkStateId"]);
             r.adv = first(lsa, &["advertisedRouter", "advertisingRouter"]);
             r.virtual_link_endpoint = scalar(lsa, "vlEndpoint").is_some_and(|x| truthy(&x));
             r.seq = first(lsa, &["lsaSeqNumber", "sequenceNumber"]).map(|s| {
-                if s.starts_with("0x") {
+                if s.starts_with("0x") || s.starts_with("0X") {
                     s
                 } else {
                     format!("0x{s}")
                 }
             });
             r.age = first(lsa, &["lsaAge", "age"]);
+            r.checksum = first(lsa, &["checksum", "lsaChecksum"]).map(|s| {
+                if s.starts_with("0x") || s.starts_with("0X") {
+                    s
+                } else {
+                    format!("0x{s}")
+                }
+            });
             r.mask = first(lsa, &["networkMask"]);
             r.metric = first(lsa, &["metric", "tos0Metric"]);
-            r.metric_type = first(lsa, &["metricType"]);
             r.forwarding = first(
                 lsa,
                 &["forwardAddress", "forwardingAddress", "nssaForwardAddress"],
@@ -442,10 +502,16 @@ fn frr_lsa(
             r.lsid = first(lsa, &["linkStateId"]);
             r.adv = first(lsa, &["advertisingRouter"]);
             r.seq = first(lsa, &["lsSequenceNumber"]);
+            r.checksum = first(lsa, &["checksum", "lsChecksum"]);
             r.age = first(lsa, &["age"]);
             r.metric = first(lsa, &["metric"]);
-            r.metric_type =
-                scalar(lsa, "bits").map(|b| (if b.contains('E') { "2" } else { "1" }).to_string());
+            if let Some(bits) = scalar(lsa, "bits") {
+                match bits.as_bytes() {
+                    [b'E', b'F' | b'-', b'T' | b'-'] => r.metric_type.observe("2"),
+                    [b'-', b'F' | b'-', b'T' | b'-'] => r.metric_type.observe("1"),
+                    _ => {}
+                }
+            }
             r.forwarding = first(lsa, &["forwardingAddress"]);
             r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = scalar(lsa, "prefixOptions").is_some_and(|o| o.contains('P'))
@@ -526,6 +592,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
     let mut b = Build::default();
     if let Some((d, _)) = doc(&mut b, v.process, a(v.process)) {
         for (vrf, ans) in frr_answers(&mut b, version, v.process, &d) {
+            b.answers.entry(vrf.clone()).or_default().insert(v.process);
             let db = b.db(version, &vrf, "");
             db.router_id = scalar(ans, "routerId").and_then(|r| r.parse().ok());
             if let Some(areas) = ans.get("areas") {
@@ -548,6 +615,10 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
     }
     if let Some((d, file)) = doc(&mut b, v.interfaces, a(v.interfaces)) {
         for (vrf, ans) in frr_answers(&mut b, version, v.interfaces, &d) {
+            b.answers
+                .entry(vrf.clone())
+                .or_default()
+                .insert(v.interfaces);
             let ifaces = ans.get("interfaces").unwrap_or(ans);
             for row in ifaces.children() {
                 let Some(area) = first(row, &["area", "areaId"]) else {
@@ -618,6 +689,10 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
     let mut observation = Build::default();
     if let Some((d, file)) = doc(&mut observation, v.neighbors, a(v.neighbors)) {
         for (vrf, ans) in frr_answers(&mut observation, version, v.neighbors, &d) {
+            b.answers
+                .entry(vrf.clone())
+                .or_default()
+                .insert(v.neighbors);
             let Some(list) = ans.get("neighbors") else {
                 continue;
             };
@@ -661,6 +736,7 @@ pub(crate) fn frr<'a>(v: &VersionSections, a: &impl Fn(&str) -> Answer<'a>) -> B
             continue;
         };
         for (vrf, ans) in frr_answers(&mut b, version, name, &d) {
+            b.answers.entry(vrf.clone()).or_default().insert(*name);
             let mut raws = Vec::new();
             frr_walk(ans, version, &vrf, None, None, file, &mut raws);
             for r in &raws {

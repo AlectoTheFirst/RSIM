@@ -250,7 +250,7 @@ fn extra_round_and_delayed_cycle_preserve_the_independent_observed_denial() {
             list
         };
         let snapshot = check(assemble_with(inputs(false), &tables));
-        let base = estate::assemble_base(inputs(false), &tables, &snapshot);
+        let base = estate::assemble_base(inputs(false), &tables, &snapshot).unwrap();
         let target = assemble_with(inputs(true), &tables);
         let notes = &target.notes["estate"];
         if feedback {
@@ -268,7 +268,7 @@ fn extra_round_and_delayed_cycle_preserve_the_independent_observed_denial() {
         }
         let edited = check(target);
         if feedback {
-            let history = estate::assemble_base(inputs(true), &tables, &edited);
+            let history = estate::assemble_base(inputs(true), &tables, &edited).unwrap();
             check_cycle(history.bgp_reads());
         }
         let hashes =

@@ -16,6 +16,7 @@ pub struct Counters {
     pub path_allocations: usize,
     pub owned_copies: usize,
     pub stability_checks: usize,
+    pub stability_reuses: usize,
 }
 
 thread_local! {

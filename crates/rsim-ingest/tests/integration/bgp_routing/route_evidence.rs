@@ -48,7 +48,7 @@ fn builds(
         .builder
         .build()
         .unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let fresh = estate::assemble_scenario(devices.clone(), &tables, &hashes, layers).unwrap();
     let held =
         estate::assemble_scenario_on(&base, &twin, devices, &tables, &hashes, layers).unwrap();
@@ -90,7 +90,7 @@ fn check(t: &rsim_engine::Twin, expected: &str, kind: Option<VerdictKind>) {
         .find(|s| s.function.as_str() == "n1/route")
         .unwrap();
     assert!(route.reason.detail.contains(expected), "{route:?}");
-    if expected.contains("session differs") || expected.contains("peer are not collected") {
+    if expected.contains("session differs") || expected.contains("future advertisements") {
         assert!(route.reason.detail.contains(ISP));
         assert!(
             route
@@ -141,7 +141,7 @@ fn enabled_peer_covers_unseen_permitted_hosts() {
         for e in builds(devices, BTreeMap::new(), std::slice::from_ref(&up)) {
             check(
                 &edge_twin(e),
-                "the routes of the peer are not collected",
+                "the peer was inactive, future advertisements are unknown",
                 Some(VerdictKind::Unknown),
             );
         }
@@ -497,4 +497,71 @@ fn an_omitted_next_hop_column_of_a_received_row_is_not_the_peer_address() {
         .find(|g| g.prefix.to_string() == "198.51.100.128/25")
         .unwrap();
     assert_ne!(g.category, Category::Match);
+}
+
+#[test]
+fn withdrawing_a_static_default_does_not_establish_an_idle_connected_peer() {
+    let config = edge_config();
+    let with_default = config.replace("feature bgp", "feature bgp\nip route 0.0.0.0/0 Null0");
+    let mut devices = edge(&with_default, None);
+    let Input::Nxos { collected, .. } = &mut devices[0] else {
+        unreachable!()
+    };
+    let mut discard = collected.routes.last().unwrap().clone();
+    discard.prefix = "0.0.0.0/0".into();
+    discard.span = row_span("n1", "routes", "b1", 9);
+    collected.routes.push(discard);
+    let summary = serde_json::json!({"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_neighbor":{"ROW_neighbor":[
+        {"neighbor-id":ISP,"remoteas":"64499","state":"Idle"}
+    ]}}]}});
+    let idle = Section::Fresh(summary.to_string().into_bytes(), "n1/bgp_sessions".into());
+    for tables in [false, true] {
+        let mut sections = if tables {
+            n1_tables(&["received-routes", "routes"])
+        } else {
+            BTreeMap::new()
+        };
+        sections
+            .entry("n1".into())
+            .or_default()
+            .insert(rsim_ingest::bgp::SESSIONS.into(), idle.clone());
+        let independently_observed = assemble_with(edge(&config, None), &sections);
+        check(
+            &edge_twin(independently_observed),
+            "no route",
+            Some(VerdictKind::Drop),
+        );
+        for candidate in [
+            config.clone(),
+            config.replace("set local-preference 150", "set local-preference 160"),
+        ] {
+            for e in builds(
+                devices.clone(),
+                sections.clone(),
+                &[replace("n1", candidate)],
+            ) {
+                let b = e.bgp_routing.as_ref().unwrap();
+                assert!(b.input.processes[0].neighbors[&ip(ISP)].shutdown);
+                assert!(b.input.seeds.is_empty());
+                assert!(e.control.sessions.iter().any(|s| s.peer == ip(ISP)
+                    && s.state.name() == "down"
+                    && s.cause.contains("Idle")));
+                check(&edge_twin(e), "no route", Some(VerdictKind::Drop));
+            }
+        }
+        let changed = config.replace("remote-as 64499", "remote-as 64498");
+        for e in builds(devices.clone(), sections, &[replace("n1", changed)]) {
+            assert!(
+                e.control
+                    .sessions
+                    .iter()
+                    .any(|s| s.peer == ip(ISP) && s.state.name() == "unknown")
+            );
+            check(
+                &edge_twin(e),
+                "future advertisements",
+                Some(VerdictKind::Unknown),
+            );
+        }
+    }
 }

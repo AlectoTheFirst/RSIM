@@ -11,7 +11,7 @@ use super::profile::{
     DEFAULT_VLAN, MODE_WITHOUT_LINE, UP_WITHOUT_SHUTDOWN, VLAN_ACTIVE, VLAN_UNSUPPORTED,
     VTP_MODES_WITH_VLAN_LINES,
 };
-use super::state::{State, StpState};
+use super::state::State;
 use crate::collected::Collected;
 use crate::iosxr::lower::{Group, GroupState, Port};
 use crate::nxos;
@@ -186,6 +186,8 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 selective_qinq: i.selective_qinq.clone(),
                 vlan_mapping_enabled: super::profile::VLAN_MAPPING_ENABLED,
                 channel_group: i.channel_group.map(|c| c.0),
+                lacp: i.lacp,
+                min_links: i.min_links,
                 fhrp_unread: i.glbp.iter().map(|x| ("GLBP", *x)).collect(),
                 unhandled,
                 lines: i.lines,
@@ -203,33 +205,16 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
 /// reads, the MAC lookup gives `Unknown` for a MAC that the twin does not
 /// place.
 pub(super) fn switch_state(st: &State) -> nxos::state::State {
-    let mut stp_conflicts = BTreeMap::new();
     let mut out = nxos::state::State {
         no_mac_table: !matches!(st.mac_table, Some(Ok(_))),
-        stp: match &st.stp {
-            Some(Ok(m)) => Some(
-                m.iter()
-                    .map(|(k, (s, span))| {
-                        let fwd = match s {
-                            StpState::Forwarding => Some(true),
-                            StpState::NotForwarding => Some(false),
-                            StpState::Unknown(_) => None,
-                            StpState::Conflict(other) => {
-                                stp_conflicts.insert(k.clone(), [span.clone(), other.clone()]);
-                                None
-                            }
-                        };
-                        (k.clone(), (fwd, span.clone()))
-                    })
-                    .collect(),
-            ),
-            _ => None,
-        },
-        stp_conflicts,
         stp_unread: crate::iosxr::lower::error(&st.stp).map(str::to_string),
         bundles: st.l3.bundles.clone(),
+        bundle_coverage: st.l3.bundle_coverage.clone(),
         ..nxos::state::State::default()
     };
+    if let Some(Ok(ports)) = &st.stp {
+        out.set_stp(ports);
+    }
     if let Some(Ok(m)) = &st.l3.interfaces {
         for (name, s) in m {
             out.interfaces.insert(

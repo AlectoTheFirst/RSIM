@@ -1,0 +1,45 @@
+{
+  "TABLE_vrf": {
+    "ROW_vrf": [
+      {
+        "TABLE_addrf": {
+          "ROW_addrf": [
+            {
+              "TABLE_prefix": {
+                "ROW_prefix": []
+              },
+              "addrf": "ipv6"
+            }
+          ]
+        },
+        "vrf-name-out": "default"
+      },
+      {
+        "TABLE_addrf": {
+          "ROW_addrf": [
+            {
+              "TABLE_prefix": {
+                "ROW_prefix": []
+              },
+              "addrf": "ipv6"
+            }
+          ]
+        },
+        "vrf-name-out": "management"
+      },
+      {
+        "TABLE_addrf": {
+          "ROW_addrf": [
+            {
+              "TABLE_prefix": {
+                "ROW_prefix": []
+              },
+              "addrf": "ipv6"
+            }
+          ]
+        },
+        "vrf-name-out": "PROD"
+      }
+    ]
+  }
+}

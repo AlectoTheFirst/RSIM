@@ -14,7 +14,7 @@ Each table compares one group of features across the platforms that can provide 
 | [Running configuration](/RSIM/rsim/browser-ui/#device-config) | Yes | Yes | Yes | Yes |
 | [Routing and neighbour tables](/RSIM/rsim/assumptions/#current-and-retained-state) | Yes | Yes | Yes | Yes |
 | [BGP routes per peer with `CAPTURE_BGP=all`](/RSIM/rsim/collection/#bgp-collection) | IPv4, IPv6 | IPv4, IPv6 | IPv4, IPv6 | IPv4 only |
-| [OSPF link-state databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Default VRF | v2 per VRF, v3 main table |
+| [OSPF link-state databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Per configured VRF | Per configured VRF |
 | [Switch port roles and VLAN membership](/RSIM/rsim/what-if/#spanning-tree-changes) | Yes | Yes | No | No |
 
 | [API collection](/RSIM/rsim/collection/#https-sources) | UniFi | VeloCloud | Equinix | Proxmox VE | Infrahub |
@@ -26,6 +26,10 @@ Each table compares one group of features across the platforms that can provide 
 An [inventory route](/RSIM/rsim/remote-collection/#configure-a-route-in-inventory) can use an HTTP CONNECT or SOCKS5 proxy before the first SSH hop. For VeloCloud, provision the SSH host keys of all jump hosts before collection.
 
 The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE and IOS-XR it also requests IPv6 unicast routes from IPv6 peers.
+
+On IOS-XE, IPv6 transit requires `ipv6 unicast-routing`. A configured global IPv6 address on an active interface can still receive local traffic with forwarding disabled.
+
+On Nexus 9000 switches, rsim collects `show copp status` and checks the [strict control-plane policy](/RSIM/rsim/assumptions/) for traffic to the switch. In-band delivery depends on tokens at arrival. Management ingress bypasses this policer.
 
 For SSH devices the snapshot records the inventory site used for cable matching. The UniFi site and VeloCloud enterprise select API data. A failed section can retain its last successful capture for inspection. Current tables and their joins exclude rows backed only by stale sections on that device.
 
@@ -45,12 +49,12 @@ On VyOS, IPv4 and IPv6 route observations refresh independently. The [neighbour 
 | [Route leaking between VRFs by route target](/RSIM/rsim/assumptions/#routing-between-vrfs) | Yes | Yes | Yes | No | No |
 | [OSPFv2 route calculation](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
 | [OSPFv3 route calculation](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Yes | No |
-| [Compare OSPF databases](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Default VRF | v2 per VRF, v3 main table | No |
+| [Compare OSPF databases, external tags and link-local addresses](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Per configured VRF | Per configured VRF | No |
 | [Compare computed and collected routes](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Default VRF | No |
 
 VeloCloud reports BGP sessions and remote overlay routes. When a segment has a configured LAN BGP neighbour, rsim lacks the routes learned from that neighbour. Only local and connected lookups give a definite result on that segment, even if the session is down.
 
-On IOS-XE, an incomplete wrapped route or invalid gateway can leave a lookup unresolved for the recorded prefix in its VRF. A more specific route still decides the lookup when it wins in every case. A routing resource limit identifies the affected routes separately from missing observations.
+On IOS-XE, a complete IPv6 route table can resolve a truncated read of the same VRF in the same collection. An incomplete wrapped route or invalid gateway can leave a lookup unresolved for the recorded prefix in its VRF. A more specific route still decides the lookup when it wins in every case. A routing resource limit identifies the affected routes separately from missing observations.
 
 ## Switching
 
@@ -71,7 +75,7 @@ On IOS-XE, an incomplete wrapped route or invalid gateway can leave a lookup unr
 
 IOS-XE, IOS-XR and VyOS can receive and send traffic on [routed subinterfaces with two VLAN tags](/RSIM/rsim/cli/#two-vlan-tags). Selective Q-in-Q mapping changes the tags on a switch port.
 
-For a [spanning tree change](/RSIM/rsim/what-if/#spanning-tree-changes), the computed root and port roles must first match the snapshot. rsim can read the Cisco MST instance map. A change that needs a new tree for an MST instance gives [`Unknown`](/RSIM/rsim/assumptions/#scenario-assumptions) on affected paths. A confirmed vPC pair can form one logical link. rsim does not simulate the election between vPC peers.
+For a [spanning tree change](/RSIM/rsim/what-if/#spanning-tree-changes), the computed root and port roles must first match the snapshot. For IOS-XE and NX-OS, rsim joins each observed MST port state to the VLAN assignment on that switch. A change that needs a new tree for an MST instance gives [`Unknown`](/RSIM/rsim/assumptions/#scenario-assumptions) on affected paths. A confirmed vPC pair can form one logical link. rsim does not simulate the election between vPC peers.
 
 ## Gateway redundancy
 
@@ -94,10 +98,15 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [Destination NAT](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | Yes | Yes | No | Yes | Port forwarding and 1:1 NAT |
 | [Reverse NAT on replies](/RSIM/rsim/browser-ui/#tcp-traces) | Yes | Yes | No | Yes | Yes |
 | [Policy-based routing](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | IPv4 table selection | Business policies |
-| [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | No | N/A | N/A | N/A | N/A |
+| [ePBR service chains](/RSIM/rsim/assumptions/#policy-and-qos) | Ingress binding and family only | N/A | N/A | N/A | N/A |
 | [Match DSCP in a filter](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | No | Yes |
 | [Match GRE by IP protocol 47](/RSIM/rsim/assumptions/#policy-and-qos) | Yes | Yes | Yes | Yes | Yes |
-| [Evaluate QoS marking and queue policies](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
+| [Apply service-policy DSCP writes](/RSIM/rsim/assumptions/#policy-and-qos) | DSCP and precedence classes | DSCP and precedence classes | DSCP and precedence classes | No | No |
+| [Evaluate queue scheduling](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
+
+The IOS-XR ACL reader accepts [signed TCP flags](/RSIM/rsim/assumptions/#documented-vendor-rules) with or without spaces after the signs.
+
+On IOS-XE, rsim checks an empty IPv4 access list report against the complete interface inventory. Each interface must report IPv4 processing disabled or no filters in either direction. A configured list missing from the report still appears in ACL validation.
 
 ## Overlays and tunnels
 
@@ -107,7 +116,7 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [VXLAN bridging and routing](/RSIM/rsim/architecture/#function-graph) | L2 and L3 VNIs | No | No |
 | [EVPN route import](/RSIM/rsim/assumptions/#routing-between-vrfs) | MAC/IP and IP prefix | No | No |
 | [Distributed anycast gateway](/RSIM/rsim/architecture/#function-graph) | Yes | No | No |
-| [VXLAN ingress replication](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | Yes | No | No |
+| [VXLAN ingress replication](/RSIM/rsim/what-if/#hsrp-and-vrrp-changes) | Per-VNI list and peer state | No | No |
 | [VXLAN multicast replication](/RSIM/rsim/assumptions/#routing-between-vrfs) | Collected multicast routes | No | No |
 | [WireGuard peer selection and UDP session lookup](/RSIM/rsim/collection/#vyos-wireguard) | No | Yes | No |
 | [Trace a configured GRE tunnel](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No |
@@ -118,10 +127,11 @@ On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path 
 
 | Operation | VeloCloud |
 |---|---|
-| [Segment forwarding](/RSIM/rsim/architecture/#function-graph) | Each segment has its own interfaces and routes. |
+| [Segment forwarding](/RSIM/rsim/architecture/#function-graph) | Each segment has its own interfaces and routes. A stale module on a selected edge appears in `sdwan-paths` with reason `stale_modules`, its source span and no tunnel state. Local routes remain available. |
 | [Business policy](/RSIM/rsim/assumptions/#velocloud-hub-selection) | A matching rule can send traffic directly to the internet or through a hub. |
 | [Branch-to-hub tunnels](/RSIM/rsim/browser-ui/#topology-layers) | A trace follows the available VCMP tunnels and excludes tunnels reported down. |
 | [Hub clusters](/RSIM/rsim/assumptions/#velocloud-hub-selection) | rsim selects hubs with live paths from the branch. If peer records are unavailable, the inventory HA setting applies. |
+| [LAN neighbours](/RSIM/rsim/assumptions/#velocloud-lan-neighbours) | The collector can resolve IPv4 neighbours and replies with [authorised Edge CLI reads](/RSIM/rsim/collection/#velocloud-lan-neighbours). |
 | [WAN handoff](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | The trace follows the WAN gateway or reports where the packet leaves the model. |
 | [Edge Access](/RSIM/rsim/assumptions/#fail-closed-unknown-cases) | The edge checks the source and service for SSH, web access, ICMP echo and SNMP. |
 

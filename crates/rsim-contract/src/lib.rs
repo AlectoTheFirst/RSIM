@@ -10,6 +10,7 @@ pub mod diff;
 pub mod error;
 pub mod impact;
 pub mod json;
+pub mod qid;
 pub mod query;
 pub mod registry;
 pub mod scenario;

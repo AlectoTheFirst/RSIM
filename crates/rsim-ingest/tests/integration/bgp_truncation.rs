@@ -234,7 +234,7 @@ fn vyos_ecmp_truncation_requires_ids_even_with_a_collected_best_peer() {
             paths.reverse();
         }
         let twin = snapshot.builder.build().unwrap();
-        let base = estate::assemble_base(devices.clone(), &tables, &twin);
+        let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
         let cut = Layer::Source(SourcePatch::ReplaceSection {
             device: "v".into(),
             section: "config".into(),

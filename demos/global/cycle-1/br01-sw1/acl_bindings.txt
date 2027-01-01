@@ -1,0 +1,19 @@
+Loopback0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+Vlan110 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+GigabitEthernet1/0/1 is up, line protocol is up
+  Internet protocol processing disabled
+GigabitEthernet1/0/2 is up, line protocol is up
+  Internet protocol processing disabled
+TenGigabitEthernet1/1/1 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+TenGigabitEthernet1/1/2 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+GigabitEthernet0/0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set

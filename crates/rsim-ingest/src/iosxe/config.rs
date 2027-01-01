@@ -102,6 +102,8 @@ pub struct Interface {
     pub fhrp: Vec<FhrpGroup>,
     /// The lines of the `glbp` groups.
     pub glbp: Vec<Lines>,
+    /// Fixed GRE peer. The encapsulation lines remain unhandled.
+    pub gre_peer: Option<Ipv4Addr>,
     /// The text of the `description` line.
     pub description: Option<(String, Lines)>,
     /// The masked lines that the handlers do not read: the unhandled
@@ -136,6 +138,10 @@ pub struct Vlan {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// VLAN instances for a current MST observation.
+    pub mst: Option<crate::stp::Mst>,
+    /// Marking policies and class maps defined in the same running config.
+    pub marking: crate::nxos::marking::Policies,
     /// The name of the line `hostname`.
     pub hostname: Option<String>,
     /// True with `ip routing`, false with `no ip routing`.
@@ -147,6 +153,8 @@ pub struct Config {
     /// The IPv4 access lists, named and numbered. An entry of a standard
     /// list is an entry of the protocol `ip` with any destination.
     pub acls: BTreeMap<String, Acl>,
+    pub standard_acls: BTreeSet<String>,
+    pub address_groups: BTreeMap<String, Vec<AddrSpec>>,
     /// The IPv6 access lists by name.
     pub acls6: BTreeMap<String, Acl>,
     /// Global output ACL switches for local IPv4 and IPv6 packets.
@@ -242,7 +250,11 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         table,
         read: BTreeSet::new(),
     };
-    let mut cfg = Config::default();
+    let mut cfg = Config {
+        mst: crate::stp::Mst::read(doc, &mut r.read),
+        marking: crate::nxos::marking::Policies::read(doc),
+        ..Config::default()
+    };
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
@@ -290,13 +302,52 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                     },
                 );
             }
+            ["object-group", "network", name] => {
+                let mut members = Vec::new();
+                for child in s.children() {
+                    let entry = words(&child.key);
+                    let prefix = match entry.as_slice() {
+                        ["host", address] => address
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .map(|ip| format!("{ip}/32")),
+                        [address, mask] => address
+                            .parse::<Ipv4Addr>()
+                            .ok()
+                            .zip(mask_len(mask))
+                            .map(|(ip, bits)| format!("{ip}/{bits}")),
+                        ["description", ..] => continue,
+                        _ => None,
+                    };
+                    let Some(prefix) = prefix else {
+                        members.clear();
+                        break;
+                    };
+                    members.push(AddrSpec::Prefix(prefix));
+                }
+                if !members.is_empty() {
+                    r.mark(s);
+                    for c in s.children() {
+                        r.mark(c);
+                    }
+                    cfg.address_groups.insert((*name).into(), members);
+                }
+            }
             ["ip", "access-list", kind @ ("extended" | "standard"), name] => {
                 r.mark(s);
+                if *kind == "standard" {
+                    cfg.standard_acls.insert((*name).to_string());
+                }
                 let acl = named_acl(&mut r, s, name, *kind == "standard");
                 cfg.acls.insert((*name).to_string(), acl);
             }
             ["access-list", ..] => {
                 r.mark(s);
+                if let Some(name) = w.get(1)
+                    && name.parse().is_ok_and(standard_number)
+                {
+                    cfg.standard_acls.insert((*name).to_string());
+                }
                 numbered_acl_line(&r, s, &w, &mut cfg.acls);
             }
             [
@@ -335,9 +386,9 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 cfg.static_routes
                     .push(static_route("default", rest, lines_of(s)));
             }
-            ["ipv6", "unicast-routing"] => {
+            ["ipv6", "unicast-routing"] | ["no", "ipv6", "unicast-routing"] => {
                 r.mark(s);
-                cfg.ipv6_routing = true;
+                cfg.ipv6_routing = w[0] != "no";
             }
             ["ip", "routing"] => {
                 r.mark(s);
@@ -617,12 +668,31 @@ fn ipv4_prefix<'a, 'b>(w: &'a [&'b str]) -> Option<(String, &'a [&'b str])> {
     Some((format!("{a}/{len}"), rest))
 }
 
+/// The IOS XE interface command reference, "tunnel mode", gives GRE as
+/// the default. A point-to-point tunnel resolves its inner next hop to
+/// the configured peer, without ARP. Leave multipoint modes separate.
+fn gre_peer(s: &Stanza) -> Option<Ipv4Addr> {
+    let mut source = false;
+    let mut peer = None;
+    for child in s.children() {
+        match words(&child.key).as_slice() {
+            ["tunnel", "source", _, ..] if !source => source = true,
+            ["tunnel", "destination", addr] if peer.is_none() => peer = Some(addr.parse().ok()?),
+            ["tunnel", "mode", "gre", "ip"] => {}
+            ["tunnel", "source" | "destination" | "mode", ..] => return None,
+            _ => {}
+        }
+    }
+    peer.filter(|_| source)
+}
+
 fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
     r.mark(s);
     let mut i = Interface {
         name: name.to_string(),
         lines: lines_of(s),
         unhandled: r.unhandled_children(s),
+        gre_peer: name.starts_with("Tunnel").then(|| gre_peer(s)).flatten(),
         ..Interface::default()
     };
     for c in s.children() {
@@ -909,7 +979,7 @@ fn sequence(acl: &Acl, explicit: Option<&str>) -> Option<String> {
 /// Reads an entry with its action and its words after the action, and adds
 /// it to the list. An entry with no sequence number gets the number of the
 /// entry before it plus 10, as IOS-XE numbers it.
-fn add_entry(
+pub(super) fn add_entry(
     acl: &mut Acl,
     seq: Option<&str>,
     action: &str,
@@ -930,6 +1000,22 @@ fn add_entry(
     let entry = if standard {
         standard_ace(&seq, action, rest, lines)
     } else {
+        let translated;
+        let rest = if rest.contains(&"object-group") {
+            translated = rest
+                .iter()
+                .map(|w| {
+                    if *w == "object-group" {
+                        "addrgroup"
+                    } else {
+                        *w
+                    }
+                })
+                .collect::<Vec<_>>();
+            translated.as_slice()
+        } else {
+            rest
+        };
         ace(&seq, action, rest, lines, &super::profile::ACE_WORDS)
     };
     match entry {

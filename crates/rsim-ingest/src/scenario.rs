@@ -18,6 +18,7 @@ pub mod fhrp;
 mod layer;
 pub mod patch;
 pub mod preview;
+pub(crate) mod withdrawal;
 
 pub use layer::{
     Adjacency, CONFIG, ExternalRoute, Layer, LinkAttribute, Macro, OSPF_COST_MAX, RouteAttributes,
@@ -108,9 +109,23 @@ pub(crate) struct StpPorts {
     pub(crate) reduced: BTreeSet<String>,
     /// Validated bridge links which disappeared from the new component.
     pub(crate) removed: BTreeSet<(u16, String)>,
+    /// SVIs whose only potential forwarding ports have unresolved state.
+    pub(crate) carriers: BTreeMap<String, SviCarrier>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SviCarrier {
+    pub(crate) reasons: Vec<String>,
+    pub(crate) spans: Vec<SourceSpan>,
+    /// A new election can admit these fully negotiated alternate ports.
+    pub(crate) alternates: Vec<String>,
 }
 
 impl StpChange {
+    pub(crate) fn carriers(&self) -> impl Iterator<Item = (&String, &SviCarrier)> {
+        self.ports.iter().flat_map(|p| &p.carriers)
+    }
+
     pub(crate) fn ports_mut(&mut self) -> &mut StpPorts {
         Arc::make_mut(self.ports.get_or_insert_with(Default::default))
     }
@@ -327,6 +342,214 @@ pub struct DeviceScenario {
     pub ospf_differs: Arc<OspfDiffers>,
     /// A lower cost changed the winner only under observed link metrics.
     pub ospf_cost_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
+    /// Evidence that an observed route survives an isolated edit.
+    pub exits: Option<Arc<ExitEvidence>>,
+}
+
+/// Typed dependencies for one router and edit. A base disagreement
+/// remains visible on a route with this evidence.
+#[derive(Clone, Debug)]
+pub struct ExitEvidence(Proof);
+
+#[derive(Clone, Debug)]
+enum Proof {
+    Ospf(OspfExits),
+    Bgp(withdrawal::Exit),
+    Outside(withdrawal::Outside),
+}
+
+impl ExitEvidence {
+    pub(crate) fn ospf(change: OspfExits) -> Arc<Self> {
+        Arc::new(Self(Proof::Ospf(change)))
+    }
+}
+
+/// A monotone change to one OSPF process. Keep the original interface evidence
+/// separate from the layer spans and the observed route.
+#[derive(Clone, Debug)]
+pub(crate) struct OspfExits {
+    vrf: String,
+    version: rsim_routing::ospf::Version,
+    process: String,
+    changed: BTreeMap<String, SourceSpan>,
+    /// Removed stub networks and the corresponding far interfaces.
+    cables: Vec<(Prefix, SourceSpan)>,
+}
+
+impl OspfExits {
+    pub(crate) fn of(cfg: &RouterConfig, costs: BTreeMap<&str, u32>) -> Option<Self> {
+        use rsim_routing::ospf::config::NetworkType;
+        let mut affected = cfg.processes.iter().filter(|p| {
+            p.interfaces
+                .iter()
+                .any(|i| costs.contains_key(i.name.as_str()))
+        });
+        let p = affected.next()?;
+        if affected.next().is_some()
+            || p.areas.len() != 1
+            || !p.unhandled.is_empty()
+            || !p.redistribute.is_empty()
+        {
+            return None;
+        }
+        let mut changed = BTreeMap::new();
+        for (port, cost) in costs {
+            let interface = p.interfaces.iter().find(|i| i.name == port)?;
+            let old = interface.cost?;
+            if !interface.up
+                || interface.loopback
+                || interface.passive
+                || interface.network != NetworkType::PointToPoint
+                || old == 0
+                || cost < old
+            {
+                return None;
+            }
+            if cost > old {
+                changed.insert(port.to_string(), interface.span.clone());
+            }
+        }
+        Some(Self {
+            vrf: p.vrf.clone(),
+            version: p.version,
+            process: p.process.clone(),
+            changed,
+            cables: Vec::new(),
+        })
+    }
+
+    /// Each pair connects the same two routers, ordered by device name.
+    pub(crate) fn cables(
+        left: &RouterConfig,
+        right: &RouterConfig,
+        pairs: &[[SwitchPort; 2]],
+    ) -> Option<[Self; 2]> {
+        use rsim_routing::ospf::config::{NetworkType, Process};
+        let ([left], [right]) = (left.processes.as_slice(), right.processes.as_slice()) else {
+            return None;
+        };
+        if left.version != right.version || pairs.is_empty() {
+            return None;
+        }
+        let root = |p: &Process| {
+            if p.areas.len() != 1
+                || !p.unhandled.is_empty()
+                || !p.redistribute.is_empty()
+                || p.default_originate.is_some()
+            {
+                return None;
+            }
+            Some(Self {
+                vrf: p.vrf.clone(),
+                version: p.version,
+                process: p.process.clone(),
+                changed: BTreeMap::new(),
+                cables: Vec::new(),
+            })
+        };
+        let endpoint = |p: &Process, port: &str| {
+            let i = p.interfaces.iter().find(|i| i.name == port)?;
+            if p.interfaces.iter().any(|other| {
+                other
+                    .name
+                    .strip_prefix(port)
+                    .is_some_and(|s| s.starts_with('.'))
+            }) || !i.up
+                || i.loopback
+                || i.passive
+                || i.unnumbered
+                || !i.secondaries.is_empty()
+                || i.network != NetworkType::PointToPoint
+            {
+                return None;
+            }
+            let (address, len) = i.address?;
+            Some((address, Prefix::new(address, len), i.area, i.span.clone()))
+        };
+        let (mut first, mut second) = (root(left)?, root(right)?);
+        for [near, far] in pairs {
+            let (a, network, area, here) = endpoint(left, &near.1)?;
+            let (b, other, peer_area, there) = endpoint(right, &far.1)?;
+            if a == b || network != other || area != peer_area {
+                return None;
+            }
+            first.changed.insert(near.1.clone(), here.clone());
+            second.changed.insert(far.1.clone(), there.clone());
+            first.cables.push((network, there));
+            second.cables.push((network, here));
+        }
+        Some([first, second])
+    }
+
+    fn applies(&self, down: &BTreeSet<String>, unchanged: bool) -> bool {
+        if !self.cables.is_empty() {
+            down.len() == self.changed.len() && self.changed.keys().all(|i| down.contains(i))
+        } else {
+            down.is_empty() && (!self.changed.is_empty() || unchanged)
+        }
+    }
+
+    /// The shortest path cannot return through its own root (RFC 2328
+    /// section 16.1). Raising costs on unused exits or removing them and
+    /// their return edges cannot displace an observed winner. Exclude
+    /// every removed stub. The edited model must independently
+    /// agree on every next hop, including the resolved physical handoff.
+    fn retain(
+        &self,
+        base: &BaseVrf,
+        ospf: &crate::ospf::routes::OspfRoutes,
+        row: &Row,
+        observed: &Route,
+        predicted: &Route,
+    ) -> Option<Route> {
+        let prefix = row.prefix;
+        let kind = RouteKind::Learned(RouteProtocol::Ospf);
+        if row.category != Category::Differ
+            || row
+                .fields
+                .iter()
+                .any(|f| !matches!(*f, "next_hops" | "metric"))
+            || self
+                .cables
+                .iter()
+                .any(|(stub, _)| stub.contains(prefix.addr()) || prefix.contains(stub.addr()))
+            || row.vrf != self.vrf
+            || base.backups.contains_key(&prefix)
+            || !base.ospf.intra_area(prefix, self.version, &self.process)
+            || !ospf.intra_area(prefix, self.version, &self.process)
+            || [observed, predicted].iter().any(|route| {
+                route.kind != kind
+                    || route.selection().is_some()
+                    || route.has_discard()
+                    || route.unknown_reason().is_some()
+                    || route.next_hops().is_empty()
+            })
+            || observed
+                .next_hops()
+                .iter()
+                .any(|h| h.gateway.is_none() || self.changed.contains_key(h.interface.as_str()))
+            || (!self.changed.is_empty() && observed.next_hops() != predicted.next_hops())
+        {
+            return None;
+        }
+        let original = base.collected.get(&prefix)?;
+        if original.next_hops() != observed.next_hops() || original.kind != kind {
+            return None;
+        }
+        let mut kept = observed.clone();
+        for span in row
+            .spans
+            .iter()
+            .chain(&predicted.spans)
+            .chain(self.changed.values())
+            .chain(self.cables.iter().map(|(_, span)| span))
+        {
+            if !kept.spans.contains(span) {
+                kept.spans.push(span.clone());
+            }
+        }
+        Some(kept)
+    }
 }
 
 impl Pass {
@@ -813,6 +1036,7 @@ pub(crate) fn finish<'a>(
                         s.routing,
                         &doubt,
                         s.ospf_cost_conflicts.get(vrf),
+                        s.exits.as_deref().map(|edit| (&edit.0, ospf)),
                         sides,
                     )
                 }
@@ -1126,6 +1350,7 @@ pub fn forward(
         routing,
         doubt,
         None,
+        None,
         &rsim_guard::Sides::default(),
     )
 }
@@ -1140,12 +1365,12 @@ fn forward_with_attributes(
     routing: bool,
     doubt: &BTreeSet<Prefix>,
     cost_conflicts: Option<&BTreeSet<Prefix>>,
+    proof: Option<(&Proof, &crate::ospf::routes::OspfRoutes)>,
     sides: &rsim_guard::Sides,
 ) -> Fib {
     const BGP: RouteKind = RouteKind::Learned(RouteProtocol::Bgp);
     const OSPF: RouteKind = RouteKind::Learned(RouteProtocol::Ospf);
-    let rows: BTreeMap<Prefix, Category> =
-        base.rows.iter().map(|r| (r.prefix, r.category)).collect();
+    let rows: BTreeMap<Prefix, &Row> = base.rows.iter().map(|r| (r.prefix, r)).collect();
     let mine: BTreeMap<Prefix, Route> = t.entries().into_iter().collect();
     let was: BTreeMap<Prefix, Route> = base.computed.entries().into_iter().collect();
     let now: BTreeMap<Prefix, Route> = computed.entries().into_iter().collect();
@@ -1167,7 +1392,7 @@ fn forward_with_attributes(
         }
         let collected_base = base.collected.get(&p);
         let same = || view(collected_base.as_ref()) == view(b) && known(b);
-        match rows.get(&p) {
+        match rows.get(&p).map(|row| row.category) {
             Some(Category::Match) => true,
             Some(Category::Seeded) => {
                 collected_base.as_ref().is_some_and(|c| c.kind == BGP) && same()
@@ -1230,6 +1455,34 @@ fn forward_with_attributes(
                     .is_some_and(|(code, _)| code.is_routing_failure()) =>
             {
                 Some((with_layers(route, spans), RibGuardFlag::NotChecked))
+            }
+            (Some(Class::NotComputed(_)), Some(c))
+                if c.kind == BGP
+                    && down.is_empty()
+                    && known(col)
+                    && view(base.collected.get(&p).as_ref()) == view(col)
+                    && !c.next_hops().is_empty()
+                    && gateways_connected(c, &now)
+                    && let Some((Proof::Outside(exit), _)) = proof
+                    && rows.get(&p).is_some_and(|row| exit.independent(row))
+                    && unchanged =>
+            {
+                Some(kept(c, flag, down, spans))
+            }
+            (Some(Class::NotComputed(_)), Some(c))
+                if down.is_empty()
+                    && !base.backups.contains_key(&p)
+                    && !b
+                        .and_then(Route::unknown_code)
+                        .is_some_and(|(code, _)| code.is_routing_failure())
+                    && let Some((Proof::Outside(exit), _)) = proof
+                    && let Some(predicted) = s
+                    && gateways_connected(predicted, &now)
+                    && let Some(route) = rows
+                        .get(&p)
+                        .and_then(|row| exit.replacement(row, c, predicted)) =>
+            {
+                Some((with_layers(&route, spans), RibGuardFlag::NotChecked))
             }
             (Some(Class::NotComputed(why)), Some(c)) if c.kind == BGP => Some((
                 unknown(c, &format!("{BGP_NOT_COMPUTED}: {why}"), spans),
@@ -1309,8 +1562,32 @@ fn forward_with_attributes(
             }
             _ => {
                 let collected_base = base.collected.get(&p);
+                let retained = || {
+                    let row = rows.get(&p)?;
+                    if !matches!(class, Some(Class::Compared)) {
+                        return None;
+                    }
+                    match proof? {
+                        (Proof::Ospf(exits), ospf)
+                            if exits.applies(down, unchanged)
+                                && !competing
+                                && !doubt.contains(&p) =>
+                        {
+                            exits.retain(base, ospf, row, col?, s?)
+                        }
+                        (Proof::Bgp(exit), _) if down.is_empty() => {
+                            exit.retain(base, sides, row, col?, s?)
+                        }
+                        _ => None,
+                    }
+                };
                 if matches(p) {
                     replace(p, s)
+                } else if let Some(route) = retained() {
+                    Some((
+                        with_layers(&route, spans),
+                        RibGuardFlag::DiffersFromCollected,
+                    ))
                 } else {
                     let from = col.or(b).or(s).or(collected_base.as_ref());
                     from.map(|r| {

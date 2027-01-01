@@ -195,6 +195,7 @@ pub type Functions = BTreeMap<FunctionId, Arc<dyn NetFunction>>;
 
 #[derive(Clone, Default)]
 pub struct TwinBuilder {
+    origin: Option<Arc<dyn std::any::Any + Send + Sync>>,
     functions: Vec<Arc<dyn NetFunction>>,
     endpoints: Vec<Endpoint>,
     attachments: Vec<AttachmentRecord>,
@@ -208,6 +209,12 @@ pub struct TwinBuilder {
 impl TwinBuilder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach the producer's immutable input generation when all functions
+    /// and attachments are complete. Mutating the model clears this binding.
+    pub fn bind_origin<T: Send + Sync + 'static>(&mut self, origin: Arc<T>) {
+        self.origin = Some(origin);
     }
 
     /// Shares the functions of another twin: a function of the builder
@@ -256,6 +263,7 @@ impl TwinBuilder {
             }
             _ => f,
         };
+        self.origin = None;
         self.functions.push(f.clone());
         f
     }
@@ -275,6 +283,7 @@ impl TwinBuilder {
                     .and_then(|s| s.get(new.id()))
                     .filter(|old| old.same(new.as_ref()))
                     .cloned();
+                self.origin = None;
                 *slot = held.unwrap_or(new);
             }
         }
@@ -282,16 +291,19 @@ impl TwinBuilder {
     }
 
     pub fn endpoint(&mut self, e: Endpoint) -> &mut Self {
+        self.origin = None;
         self.endpoints.push(e);
         self
     }
 
     pub fn attachment(&mut self, a: AttachmentRecord) -> &mut Self {
+        self.origin = None;
         self.attachments.push(a);
         self
     }
 
     pub fn edge_interface(&mut self, e: EdgeInterface) -> &mut Self {
+        self.origin = None;
         self.edges.push(e);
         self
     }
@@ -408,6 +420,7 @@ impl TwinBuilder {
             edges.shrink_to_fit();
             let ingress_table = ingress_table(&attachments, &edges, &ingress);
             Ok(Twin {
+                origin: self.origin,
                 ingress_table,
                 functions: Arc::new(functions),
                 successors,
@@ -548,6 +561,7 @@ fn validate_composition(
 /// The compiled twin of one version. It is immutable, so queries can run in
 /// parallel on many threads.
 pub struct Twin {
+    origin: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(crate) successors: BTreeMap<FunctionId, Vec<FunctionId>>,
     functions: Arc<Functions>,
     /// An address shared by multiple endpoints cannot identify a sender.
@@ -663,6 +677,11 @@ fn ingress_table(
 }
 
 impl Twin {
+    /// The generation bound by the producer, if the model was left intact.
+    pub fn origin<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.origin.as_ref()?.clone().downcast::<T>().ok()
+    }
+
     /// An empty builder that can reuse this twin's unchanged functions and predicates.
     pub fn held_builder(&self) -> TwinBuilder {
         let mut builder = TwinBuilder::new();

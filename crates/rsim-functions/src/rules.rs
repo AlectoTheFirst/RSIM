@@ -15,7 +15,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rsim_core::{PacketSet, ReasonCode, RulePredicate, SourceSpan, Tri};
+use rsim_core::{
+    FieldValue, HeaderField, PacketSet, ReasonCode, Rewrite, RulePredicate, SourceSpan, Tri,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleBody<A> {
@@ -138,99 +140,123 @@ fn bound_groups(list: &mut Vec<(usize, PacketSet, BTreeSet<RuleRef>)>) {
     *list = merged;
 }
 
-/// Refine uncertain first matches only for ports written by this flow.
-pub(crate) fn evaluate_flow<A: Clone + Ord>(
-    state: &rsim_core::FlowState,
-    rules: &[Rule<A>],
-    default: &A,
-    input: &PacketSet,
-    scope: &dyn Fn(usize) -> Tri,
-) -> Vec<(PacketSet, Decision<A>)> {
-    let parts = ordered(rules, default, input, scope);
-    if !state.has_port_writer(true) && !state.has_port_writer(false) {
-        return parts;
+/// A miss constrains the same field on each subsequent rule. Partition
+/// only on the unknown bits, then let the decision diagram range over all
+/// legal assignments of those fields. This does not enumerate the values
+/// or lose correlations with either header bank.
+fn assignments(input: &PacketSet, fields: &[HeaderField]) -> Vec<(PacketSet, Rewrite, Rewrite)> {
+    let mut parts = vec![(input.clone(), Rewrite::default(), Rewrite::default())];
+    for &field in fields {
+        let mut next = Vec::new();
+        for (set, mut expand, mut restore) in parts {
+            let (unknown, rest) = set.by_unknown_field(field);
+            if !rest.is_empty() {
+                next.push((rest, expand.clone(), restore.clone()));
+            }
+            if unknown.is_empty() {
+                continue;
+            }
+            macro_rules! assign {
+                ($name:ident) => {{
+                    expand.$name = Some(FieldValue::Unstated);
+                    restore.$name = Some(FieldValue::Unknown);
+                }};
+            }
+            match field {
+                HeaderField::SrcPort => assign!(src_port),
+                HeaderField::DstPort => assign!(dst_port),
+                HeaderField::Dscp => assign!(dscp),
+                HeaderField::Ecn => assign!(ecn),
+                HeaderField::L2Priority => assign!(l2_priority),
+                HeaderField::InnerL2Priority => assign!(inner_l2_priority),
+                HeaderField::MplsTrafficClass => assign!(mpls_tc),
+                _ => unreachable!("only allocated ports and markings are refined"),
+            }
+            next.push((unknown, expand, restore));
+        }
+        parts = next;
     }
-    let mut result = Vec::new();
-    for (set, decision) in parts {
-        if !matches!(
+    parts
+}
+
+fn refine<A: Clone + Eq>(
+    state: Option<&rsim_core::FlowState>,
+    rules: &[Rule<A>],
+    input: &PacketSet,
+    decide: impl Fn(&PacketSet) -> Vec<(PacketSet, Decision<A>)>,
+) -> Vec<(PacketSet, Decision<A>)> {
+    let parts = decide(input);
+    let uncertain = |decision: &Decision<A>| {
+        matches!(
             decision,
             Decision::Unknown {
                 cause: UnknownCause::Uncertain { .. }
             }
-        ) {
+        )
+    };
+    if !parts.iter().any(|(_, d)| uncertain(d)) {
+        return parts;
+    }
+    let mut fields = crate::policy::qos_reads_of(rules);
+    for (source, field) in [(true, HeaderField::SrcPort), (false, HeaderField::DstPort)] {
+        if state.is_some_and(|s| s.has_port_writer(source)) {
+            fields.push(field);
+        }
+    }
+    if fields.is_empty() {
+        return parts;
+    }
+    let mut result = Vec::new();
+    for (set, decision) in parts {
+        if !uncertain(&decision) {
             result.push((set, decision));
             continue;
         }
-        // An allocated port has one value throughout the rule list. Refine
-        // only an inconclusive decision and keep that value symbolic until
-        // every first match has been determined.
-        let split = |part: &PacketSet, source| {
-            if state.has_port_writer(source) {
-                part.by_unknown_port(source)
-            } else {
-                (part.empty(), part.clone())
-            }
-        };
-        let (unknown, known) = split(&set, true);
         let mut pending = set.clone();
-        for (src, part) in [(true, unknown), (false, known)] {
-            if part.is_empty() {
+        for (part, expand, restore) in assignments(&set, &fields) {
+            if expand.is_identity() {
                 continue;
             }
-            let (unknown, known) = split(&part, false);
-            for (dst, part) in [(true, unknown), (false, known)] {
-                if part.is_empty() || !(src || dst) {
+            let expanded = part.rewrite(&expand);
+            let decisions = decide(&expanded);
+            let mut actions: Vec<(&A, PacketSet)> = Vec::new();
+            for (members, d) in &decisions {
+                if let Decision::Action { action, .. } = d {
+                    if let Some((_, covered)) = actions.iter_mut().find(|(a, _)| *a == action) {
+                        *covered = covered.union(members);
+                    } else {
+                        actions.push((action, members.clone()));
+                    }
+                }
+            }
+            for (action, covered) in actions {
+                // One different first match or unresolved continuation is
+                // enough to disqualify an original packet for this action.
+                let other = expanded.difference(&covered).rewrite(&restore);
+                let agreed = part.difference(&other);
+                if agreed.is_empty() {
                     continue;
                 }
-                let ports = |value| rsim_core::Rewrite {
-                    src_port: src.then_some(value),
-                    dst_port: dst.then_some(value),
-                    ..Default::default()
-                };
-                let expanded = part.rewrite(&ports(rsim_core::FieldValue::Unstated));
-                let restore = ports(rsim_core::FieldValue::Unknown);
-                let decisions = ordered(rules, default, &expanded, scope);
-                let mut actions: Vec<(A, PacketSet)> = Vec::new();
-                let mut index = BTreeMap::<&A, usize>::new();
+                let mut by = BTreeSet::new();
                 for (members, d) in &decisions {
-                    if let Decision::Action { action, .. } = d {
-                        if let Some(&i) = index.get(action) {
-                            actions[i].1 = actions[i].1.union(members);
-                        } else {
-                            index.insert(action, actions.len());
-                            actions.push((action.clone(), members.clone()));
-                        }
+                    if let Decision::Action {
+                        action: a,
+                        decided_by,
+                    } = d
+                        && a == action
+                        && !members.rewrite(&restore).intersect(&agreed).is_empty()
+                    {
+                        by.extend(decided_by.iter().copied());
                     }
                 }
-                for (action, covered) in actions {
-                    // Any other action or unresolved continuation disqualifies
-                    // this packet, even when only one possible port differs.
-                    let other = expanded.difference(&covered).rewrite(&restore);
-                    let agreed = part.difference(&other);
-                    if !agreed.is_empty() {
-                        // Keep evidence only from allocations of the surviving originals.
-                        let mut by = BTreeSet::new();
-                        for (members, d) in &decisions {
-                            if let Decision::Action {
-                                action: a,
-                                decided_by,
-                            } = d
-                                && a == &action
-                                && !members.rewrite(&restore).intersect(&agreed).is_empty()
-                            {
-                                by.extend(decided_by.iter().copied());
-                            }
-                        }
-                        pending = pending.difference(&agreed);
-                        result.push((
-                            agreed,
-                            Decision::Action {
-                                action,
-                                decided_by: by.into_iter().collect(),
-                            },
-                        ));
-                    }
-                }
+                pending = pending.difference(&agreed);
+                result.push((
+                    agreed,
+                    Decision::Action {
+                        action: action.clone(),
+                        decided_by: by.into_iter().collect(),
+                    },
+                ));
             }
         }
         if !pending.is_empty() {
@@ -238,6 +264,18 @@ pub(crate) fn evaluate_flow<A: Clone + Ord>(
         }
     }
     result
+}
+
+pub(crate) fn evaluate_flow<A: Clone + Ord>(
+    state: &rsim_core::FlowState,
+    rules: &[Rule<A>],
+    default: &A,
+    input: &PacketSet,
+    scope: &dyn Fn(usize) -> Tri,
+) -> Vec<(PacketSet, Decision<A>)> {
+    refine(Some(state), rules, input, |set| {
+        ordered(rules, default, set, scope)
+    })
 }
 
 /// Evaluates ordered rules on a packet set. `scope` gives the result of the
@@ -253,14 +291,16 @@ pub fn evaluate<A: Clone + Eq>(
 ) -> Vec<(PacketSet, Decision<A>)> {
     // External rule types need only equality. Intern each action once per
     // rule, independently of how many packet groups reach the suffix.
-    let mut actions = Vec::new();
-    evaluate_by(rules, default, input, scope, |action| {
-        if let Some(i) = actions.iter().position(|a| *a == action) {
-            i
-        } else {
-            actions.push(action);
-            actions.len() - 1
-        }
+    refine(None, rules, input, |set| {
+        let mut actions = Vec::new();
+        evaluate_by(rules, default, set, scope, |action| {
+            if let Some(i) = actions.iter().position(|a| *a == action) {
+                i
+            } else {
+                actions.push(action);
+                actions.len() - 1
+            }
+        })
     })
 }
 

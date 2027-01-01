@@ -1,6 +1,7 @@
 //! The layers of a revision for the build of a twin, and the outputs of a
 //! scenario.
 
+use rsim_contract::blast::ScenarioView;
 use rsim_contract::error::{ErrorCode, QueryError};
 use rsim_contract::json::VERSION;
 use rsim_contract::scenario::{
@@ -23,6 +24,11 @@ pub struct Plan {
     pub labels: Vec<String>,
     /// The number of the layer and of the edit of each layer of the build.
     pub origin: Vec<(usize, usize)>,
+    // Trailing disabled slots still occupy positions in the revision.
+    slots: usize,
+    // Revision metadata belongs to the selected plan, outside the cache key
+    // of the network model shared by revisions with identical enabled edits.
+    selected: Option<ScenarioView>,
 }
 
 /// The layer of the text of an edit of the kind `kind`.
@@ -102,13 +108,112 @@ pub fn edit(e: &EditIn) -> Result<Layer, String> {
     Ok(layer)
 }
 
+/// A named prefix and the distinct positions reserved for a simultaneous
+/// failure. Preview and execution use the same positions and labels.
+pub struct SweepPlan<'a> {
+    prefix: &'a Plan,
+    failures: Vec<FailureOrigin>,
+}
+
+struct FailureOrigin {
+    slot: usize,
+    label: String,
+}
+
+fn invalid_plan() -> QueryError {
+    QueryError::new(ErrorCode::Internal, "inconsistent scenario sweep plan")
+}
+
+impl SweepPlan<'_> {
+    /// Bind the targets in the order chosen by the topology selector.
+    pub fn member(&self, failures: Vec<Layer>) -> Result<Plan, QueryError> {
+        use rsim_ingest::scenario::StateOp;
+        if failures.len() != self.failures.len()
+            || failures
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len()
+                != failures.len()
+        {
+            return Err(invalid_plan());
+        }
+        let mut plan = self.prefix.clone();
+        for (layer, origin) in failures.into_iter().zip(&self.failures) {
+            if !matches!(&layer, Layer::State(StateOp::LinkDown { .. })) {
+                return Err(invalid_plan());
+            }
+            plan.layers.push(layer);
+            plan.labels.push(origin.label.clone());
+            plan.origin.push((origin.slot, 1));
+            plan.slots = origin.slot;
+        }
+        Ok(plan)
+    }
+}
+
 impl Plan {
+    /// Bind the plan and public revision number from the same store read.
+    /// The selected file may contain only one revision even at a later head.
+    pub fn selected(view: &crate::history::View) -> Result<Self, QueryError> {
+        let revision = view.file.revisions.first().ok_or_else(|| {
+            QueryError::new(
+                ErrorCode::ScenarioStore,
+                "missing selected scenario revision",
+            )
+        })?;
+        let mut plan = Self::of(&view.file, revision)?;
+        plan.selected = Some(ScenarioView {
+            scenario: view.file.name.clone(),
+            revision: format!("r{}", view.number),
+            origin: view.meta.origin,
+            layers_total: revision.layers.len(),
+            disabled_layers: revision
+                .layers
+                .iter()
+                .enumerate()
+                .filter_map(|(i, slot)| (!slot.enabled).then_some(i + 1))
+                .collect(),
+        });
+        Ok(plan)
+    }
+
+    pub fn scenario_view(&self) -> Option<&ScenarioView> {
+        self.selected.as_ref()
+    }
+
+    /// Allocate the generated origins once, even for a count-only preview.
+    pub fn sweep(&self, depth: usize) -> Result<SweepPlan<'_>, QueryError> {
+        let mut used: std::collections::BTreeSet<_> = self.labels.iter().cloned().collect();
+        if self.layers.len() != self.origin.len()
+            || self.labels.len() != self.layers.len()
+            || used.len() != self.layers.len()
+            || depth == 0
+        {
+            return Err(invalid_plan());
+        }
+        let mut failures = Vec::new();
+        for number in 1..=depth {
+            let slot = self.slots.checked_add(number).ok_or_else(invalid_plan)?;
+            let mut label = format!("sweep.{slot}");
+            while !used.insert(label.clone()) {
+                label.insert(0, '_');
+            }
+            failures.push(FailureOrigin { slot, label });
+        }
+        Ok(SweepPlan {
+            prefix: self,
+            failures,
+        })
+    }
+
     /// The layers of the build of a revision.
     pub fn of(file: &File, revision: &Revision) -> Result<Plan, QueryError> {
         let mut plan = Plan {
             layers: Vec::new(),
             labels: Vec::new(),
             origin: Vec::new(),
+            slots: revision.layers.len(),
+            selected: None,
         };
         for (n, slot) in revision.layers.iter().enumerate() {
             if !slot.enabled {
@@ -397,6 +502,27 @@ mod tests {
         f.add_layer("ann", &one).unwrap();
         f.add_layer("ann", &two).unwrap();
         f
+    }
+
+    #[test]
+    fn generated_positions_follow_disabled_slots_and_cannot_shadow_a_user_label() {
+        let f = file();
+        let mut rev = f.revisions[2].clone();
+        rev.layers[1].enabled = false;
+        let mut prefix = Plan::of(&f, &rev).unwrap();
+        prefix.labels[0] = "sweep.3".into();
+        let pair = prefix.sweep(2).unwrap();
+        let down = |n| Layer::link_down_on(format!("r{n}"), "eth0".into());
+        let plan = pair.member(vec![down(1), down(2)]).unwrap();
+        assert_eq!(plan.labels, ["sweep.3", "_sweep.3", "sweep.4"]);
+        assert_eq!(plan.origin, [(1, 1), (3, 1), (4, 1)]);
+        assert_eq!(plan.layers[0], prefix.layers[0]);
+        assert_eq!(plan, pair.member(vec![down(1), down(2)]).unwrap());
+        assert!(pair.member(vec![down(1), down(1)]).is_err());
+        assert!(pair.member(vec![down(2)]).is_err());
+        let mut broken = plan;
+        broken.labels[2] = broken.labels[0].clone();
+        assert!(broken.sweep(1).is_err());
     }
 
     #[test]

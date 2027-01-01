@@ -66,7 +66,7 @@ pub(crate) struct L<'a> {
     pub(crate) dev: &'a str,
     file: SourceFile<'a>,
     pub(super) profile: &'a VendorProfile,
-    pub(super) cfg: &'a Config,
+    pub(crate) cfg: &'a Config,
     /// Implicit ICMPv6 rules of an IPv6 ACL, initialised from `cfg.acl6_implicit`
     /// and refined from the collected `version` section when the platform is known.
     pub(super) acl6_implicit: &'static [(u8, bool)],
@@ -80,6 +80,9 @@ pub(crate) struct L<'a> {
     /// The interface and the span of each gate of an interface
     /// ([`Collected::interface_gates`]), with the full interface names.
     pub(crate) iface_gates: Vec<(String, SourceSpan)>,
+    pub(crate) channels: crate::bundles::Selection,
+    pub(crate) observed_acls:
+        BTreeMap<(String, String), std::sync::Arc<rsim_functions::policy::ObservedAcl>>,
     pub(crate) out: Lowered,
 }
 
@@ -109,6 +112,8 @@ impl<'a> L<'a> {
             gates: Vec::new(),
             unread_macs: Vec::new(),
             iface_gates: Vec::new(),
+            channels: crate::bundles::Selection::default(),
+            observed_acls: BTreeMap::new(),
             out: Lowered::default(),
         }
     }
@@ -163,16 +168,27 @@ impl<'a> L<'a> {
     pub(crate) fn note(&mut self, s: String) {
         self.out.notes.push(s);
     }
-    /// The local input `local` and the delivery `deliver`. With a gate of
-    /// the scope `LocalInput` in `gates`, the function `local/gate` after
-    /// `local` gives `Unknown` for each packet, with the reasons and the
-    /// spans of those gates. With the control plane policy `policer`, the
-    /// function `local/policer` before `deliver` gives `Unknown` for each
-    /// packet, with the span of the policy line.
+    /// The generic input policy used by IOS. NX-OS can additionally
+    /// distinguish management ingress and the observed CoPP attachment.
     pub(crate) fn local_input(
         &mut self,
         gates: &[crate::gate::Gate],
         policer: Option<&(String, Lines)>,
+    ) {
+        let policer = policer.map(|(policy, lines)| PolicerNotEvaluated {
+            meta: self.meta(LOCAL_POLICER, vec![self.span(*lines)]),
+            policy: ObjectId::new(format!("{}:control-plane:{policy}", self.dev)),
+            next: self.id("deliver"),
+        });
+        self.local_input_with(gates, policer);
+    }
+
+    /// Build the local gate, any hardware policer, then delivery. Transit
+    /// packets never visit these functions.
+    fn local_input_with(
+        &mut self,
+        gates: &[crate::gate::Gate],
+        policer: Option<impl NetFunction + 'static>,
     ) {
         let local: Vec<&crate::gate::Gate> = gates
             .iter()
@@ -213,17 +229,59 @@ impl<'a> L<'a> {
                 skips_local: false,
             });
         }
-        if let Some((policy, lines)) = policer {
-            let meta = self.meta(LOCAL_POLICER, vec![self.span(*lines)]);
-            self.add(PolicerNotEvaluated {
-                meta,
-                policy: ObjectId::new(format!("{}:control-plane:{policy}", self.dev)),
-                next: self.id("deliver"),
-            });
+        if let Some(policer) = policer {
+            self.add(policer);
         }
         let meta = self.meta("deliver", vec![self.first_line()]);
         self.add(DeviceDelivery { meta });
     }
+}
+
+/// A profile line and an explicit binding can select the same policy.
+/// An observed binding can also establish it on its own. An edit that
+/// selects a new policy has no corresponding observation in the base.
+fn control_plane(
+    l: &mut L,
+    state: &super::state::State,
+    names: &Names,
+) -> Option<rsim_functions::qos::InBandPolicer> {
+    use super::state::CoppPolicy;
+    use rsim_functions::qos::{InBandPolicer, PolicingAction};
+    let mut spans: Vec<_> = l.cfg.copp_strict.iter().map(|line| l.span(*line)).collect();
+    let configured = !spans.is_empty();
+    let edited = spans.iter().any(|s| s.file != l.first_line().file);
+    let status = state.copp.as_ref().filter(|_| !edited);
+    if let Some((_, span)) = status {
+        spans.push(span.clone());
+    }
+    let strict = super::profile::STRICT_COPP;
+    let (policy, action) = match (configured, status.map(|(policy, _)| *policy)) {
+        (false, None) => return None,
+        (true, Some(CoppPolicy::Other)) => {
+            l.note("control-plane policy differs between the strict configuration and show copp status".into());
+            (strict, PolicingAction::ConflictingAttachment)
+        }
+        (false, Some(CoppPolicy::Other)) => {
+            l.note("unsupported control-plane policy in show copp status".into());
+            ("other", PolicingAction::UnsupportedPolicy)
+        }
+        (_, Some(CoppPolicy::Unread)) => {
+            l.note("control-plane attachment unread in show copp status".into());
+            if configured {
+                (strict, PolicingAction::TransmitOrDrop)
+            } else {
+                ("unread", PolicingAction::UnreadAttachment)
+            }
+        }
+        (_, Some(CoppPolicy::Strict)) | (true, None) => (strict, PolicingAction::TransmitOrDrop),
+    };
+    Some(InBandPolicer {
+        meta: l.meta(LOCAL_POLICER, spans),
+        policy: ObjectId::new(format!("{}:control-plane:{policy}", l.dev)),
+        management: InterfaceId::new(names.resolve(super::profile::COPP_BYPASS)),
+        action,
+        next: l.id("deliver"),
+    })
 }
 
 /// The spans of the tunnel end of an exact plan.
@@ -246,7 +304,7 @@ pub(crate) fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
 
 /// The IPv6 addresses of an interface other than the link-local addresses:
 /// the address, the prefix length and the lines.
-fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + '_ {
+pub(super) fn ipv6_addresses(i: &Interface) -> impl Iterator<Item = (IpAddr, u8, Lines)> + '_ {
     i.ipv6.iter().filter_map(|(a, lines)| {
         let (ip, len) = iface_addr(a)?;
         let link_local = matches!(ip, IpAddr::V6(x) if x.is_unicast_link_local());
@@ -360,7 +418,7 @@ pub fn state_of(
     sections: &BTreeMap<String, (Vec<u8>, String)>,
 ) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
-    let mut st = super::state::read(sections, &names);
+    let mut st = super::state::read_with_mst(sections, &names, cfg.mst.as_ref());
     st.no_mac_table = !col.unread_macs().is_empty()
         || !super::state::mac_table_collected(sections, !col.macs.is_empty());
     st
@@ -451,7 +509,15 @@ fn active_interfaces(
     added: bool,
 ) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
-    let bundle_unknown = super::layer2::bundle_unknown(cfg, st);
+    l.channels = super::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+        let observed = st.interfaces.get(name);
+        crate::bundles::Port {
+            shut: observed.is_some_and(|s| s.admin_up == Some(false)),
+            oper: observed.and_then(|s| s.oper_up),
+            span: observed.and_then(|s| s.span.clone()),
+            minimum: None,
+        }
+    });
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
         let admin = i
@@ -462,10 +528,12 @@ fn active_interfaces(
         // A port channel whose member state is not known stays when it is
         // operationally down.
         let down =
-            oper == Some(false) && crate::bundles::reason(&bundle_unknown, &i.name).is_none();
+            oper == Some(false) && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none();
         if admin == Some(false)
             || down
+            || crate::scenario::is_down(&l.channels.down, &i.name)
             || (i.addresses.is_empty()
+                && i.ipv6.is_empty()
                 && !i.dynamic_address
                 && !i.ip_forward
                 && i.unnumbered.is_none())
@@ -501,9 +569,6 @@ fn active_interfaces(
         if i.acl_out.is_some() && i.nat.is_some() {
             i.unhandled
                 .push("ip access-group out on an interface with a NAT role".into());
-        }
-        if let Some(why) = crate::bundles::reason(&bundle_unknown, &i.name) {
-            i.unhandled.push(why.clone());
         }
         if let Some(v) = super::layer2::svi_vlan(&i.name) {
             let has = |ranges: &[(u16, u16)]| ranges.iter().any(|(a, b)| (*a..=*b).contains(&v));
@@ -934,7 +999,9 @@ pub fn lower_state(
     for i in &active {
         let gate = vxlan_gate(i);
         let filtered = i.acl_in.is_some()
+            || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
             || i.acl6_in.is_some()
+            || !i.epbr.is_empty()
             || !i.unhandled.is_empty()
             || !i.gates.is_empty()
             || !l.gates.is_empty()
@@ -1116,7 +1183,7 @@ pub fn lower_state(
         tables.insert(VrfId::new(v), fib);
     }
     if !st.ipv6_routes {
-        l.note("IPv6 not lowered".into());
+        l.note("IPv6 route tables not collected".into());
     }
     let dev = l.dev;
     let bd = move |v: u16| super::layer2::bd_of(dev, v);
@@ -1189,7 +1256,8 @@ pub fn lower_state(
             unknown,
         });
     }
-    l.local_input(&cfg.gates, None);
+    let policer = control_plane(&mut l, &st, &names);
+    l.local_input_with(&cfg.gates, policer);
 
     // The NAT, the next hops and the routed egress exist when a route
     // sends packets to the NAT.
@@ -1273,28 +1341,49 @@ pub fn lower_state(
         .filter(|i| l.iface_gated(&i.name))
         .map(|i| i.name.clone())
         .collect();
+    let pending_bundles: BTreeSet<String> = active
+        .iter()
+        .filter(|i| crate::bundles::reason(&l.channels.uncertain, &i.name).is_some())
+        .map(|i| i.name.clone())
+        .collect();
     let filtered_out = |i: &Interface| {
         i.acl_out.is_some()
             || i.acl6_out.is_some()
             || !i.unhandled.is_empty()
             || gated.contains(&i.name)
+            || pending_bundles.contains(&i.name)
     };
     // The next hops of the outer header of a VXLAN packet. An egress with an
     // output ACL, a NAT role or a line not lowered gives Unknown
     // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
     for i in &active {
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
-            let why = if gated.contains(&i.name) {
-                format!("{}: collected links row not read", i.name)
+            let (why, span) = if gated.contains(&i.name) {
+                (
+                    format!("{}: collected links row not read", i.name),
+                    l.span(i.lines),
+                )
+            } else if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
+                (
+                    format!("{}: {why}", i.name),
+                    l.channels
+                        .spans(&i.name)
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| l.span(i.lines)),
+                )
             } else if let Some(why) = unnumbered_problem(&cfg.interfaces, i) {
-                format!("{}: {why}", i.name)
+                (format!("{}: {why}", i.name), l.span(i.lines))
             } else {
-                format!(
-                    "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
-                    i.name
+                (
+                    format!(
+                        "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
+                        i.name
+                    ),
+                    l.span(i.lines),
                 )
             };
-            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, l.span(i.lines));
+            let s = l.sink(&format!("vxlan/acl-out/{}", i.name), why, span);
             l.add(s);
         }
     }
@@ -1591,6 +1680,7 @@ fn vxlan_mcast_out(
                     && (i.acl_out.is_some()
                         || i.acl6_out.is_some()
                         || !i.unhandled.is_empty()
+                        || crate::bundles::reason(&l.channels.uncertain, &i.name).is_some()
                         || i.nat.is_some()
                         || l.iface_gated(&i.name))
             });
@@ -1826,7 +1916,7 @@ fn nat_acl_gates(
 
 /// The protocol number of a protocol of an ACL entry, or `None` for all
 /// IPv4 protocols.
-fn protocol_number(p: &str) -> Result<Option<u8>, String> {
+pub(crate) fn protocol_number(p: &str) -> Result<Option<u8>, String> {
     let n = match p {
         "ip" => return Ok(None),
         "icmp" => 1,
@@ -2034,8 +2124,25 @@ fn port(p: &str) -> Result<u16, String> {
         .ok_or_else(|| format!("port {p}"))
 }
 
+/// The Cisco IOS Security Command Reference, permit (IP), defines
+/// established as ACK or RST. Keep both alternatives in the same entry.
+pub(crate) fn tcp_flag_alternatives(e: &super::config::Ace) -> Vec<rsim_core::FlagsCond> {
+    use rsim_core::FlagsCond::Bits;
+    let mut flags = e.tcp_flags.clone();
+    if e.established {
+        flags.extend([
+            Bits {
+                mask: 16,
+                value: 16,
+            },
+            Bits { mask: 4, value: 4 },
+        ]);
+    }
+    flags
+}
+
 /// A match of all IPv4 packets.
-fn ipv4() -> MatchFields {
+pub(crate) fn ipv4() -> MatchFields {
     MatchFields {
         src_ip: AddrCond::In(vec!["0.0.0.0/0".parse().expect("a valid prefix")]),
         ..MatchFields::any()
@@ -2078,7 +2185,7 @@ fn wildcard_prefix(addr: &str, wildcard: &str) -> Option<Prefix> {
 impl L<'_> {
     /// The prefixes of an address of an ACL entry, or `None` for any
     /// address.
-    fn addr(&self, a: &AddrSpec, depth: u8) -> Result<Option<Vec<Prefix>>, String> {
+    pub(crate) fn addr(&self, a: &AddrSpec, depth: u8) -> Result<Option<Vec<Prefix>>, String> {
         match a {
             AddrSpec::Any => Ok(None),
             AddrSpec::Prefix(p) => p
@@ -2109,7 +2216,7 @@ impl L<'_> {
 
     /// The port ranges of a port condition of an ACL entry, or `None` for
     /// any port.
-    fn ports(&self, p: &PortSpec, depth: u8) -> Result<Option<Vec<(u16, u16)>>, String> {
+    pub(crate) fn ports(&self, p: &PortSpec, depth: u8) -> Result<Option<Vec<(u16, u16)>>, String> {
         let v = match p {
             PortSpec::Any => return Ok(None),
             PortSpec::Eq(list) => {
@@ -2294,21 +2401,10 @@ impl L<'_> {
                 None => problems.push("ICMP type".into()),
             }
         }
-        let mut flags = e.tcp_flags.clone();
-        if e.established {
-            if !flags.is_empty() {
-                unsupported = Some("established with other TCP flags");
-            }
-            // An established packet has ACK or RST set (Cisco IOS XE 17,
-            // Creating an IP Access List and Applying It to an Interface).
-            flags.extend([
-                FlagsCond::Bits {
-                    mask: 16,
-                    value: 16,
-                },
-                FlagsCond::Bits { mask: 4, value: 4 },
-            ]);
+        if e.established && !e.tcp_flags.is_empty() {
+            unsupported = Some("established with other TCP flags");
         }
+        let mut flags = tcp_flag_alternatives(e);
         if flags.is_empty() {
             flags.push(FlagsCond::Any);
         }
@@ -2393,6 +2489,17 @@ impl L<'_> {
             out.push(rule);
         }
         out
+    }
+
+    pub(crate) fn observed_rules(&mut self, name: &str, bind: Lines) -> Vec<FRule<RuleAction>> {
+        self.acl_rules_in(
+            name,
+            bind,
+            Some(RuleAction::Permit),
+            Some(RuleAction::Deny),
+            AclUse::Ipv4,
+            None,
+        )
     }
 
     /// The rules of an interface or NAT ACL up to the optional tail.
@@ -2511,14 +2618,21 @@ impl L<'_> {
         out
     }
 
-    /// The function of a QoS policy of an interface. It forwards the
-    /// packets, and the marking and the class become unknown.
-    pub(crate) fn qos(&self, f: &str, policy: &str, lines: Lines, next: &str) -> QosNotEvaluated {
-        QosNotEvaluated {
+    /// Bind the class definitions to this policy attachment. The rule
+    /// spans refer to the source of each class and write.
+    pub(crate) fn qos(
+        &self,
+        f: &str,
+        policy: &str,
+        lines: Lines,
+        next: &str,
+    ) -> rsim_functions::qos::MarkingPolicy {
+        let attachment = QosNotEvaluated {
             meta: self.meta(f, vec![self.span(lines)]),
             stanza: ObjectId::new(format!("{}:qos:{policy}", self.dev)),
             next: self.id(next),
-        }
+        };
+        self.cfg.marking.lower(self, policy, attachment)
     }
 
     /// The ACL function of an interface in one direction. In the `in`
@@ -2544,6 +2658,19 @@ impl L<'_> {
                 rules.push(FRule::unhandled(
                     format!("{}: {why}", self.dev),
                     span.clone(),
+                ));
+            }
+            for binding in &i.epbr {
+                let msg = format!(
+                    "{}: unsupported ePBR service chain: {}",
+                    i.name, binding.text
+                );
+                self.note(msg.clone());
+                let family = if binding.ipv6 { ipv6() } else { ipv4() };
+                rules.push(FRule::unhandled_within(
+                    msg,
+                    RulePredicate::exact(family),
+                    self.span(binding.lines),
                 ));
             }
             for g in &i.gates {
@@ -2573,7 +2700,13 @@ impl L<'_> {
             if dir == "in" {
                 self.note(msg.clone());
             }
-            rules.push(FRule::unhandled(msg, self.span(i.lines)));
+            let span = self
+                .channels
+                .spans(&i.name)
+                .first()
+                .cloned()
+                .unwrap_or_else(|| self.span(i.lines));
+            rules.push(FRule::unhandled(msg, span));
         }
         let bound6 = if dir == "in" { &i.acl6_in } else { &i.acl6_out }.clone();
         let bound6 = bound6.as_ref();
@@ -2698,7 +2831,28 @@ impl L<'_> {
             || format!("{}:{fname}", self.dev),
             |(n, _)| format!("{}:acl:{n}", self.dev),
         );
+        let observed = if self.observed_acls.is_empty() {
+            None
+        } else {
+            self.observed_acls
+                .get(&(i.name.clone(), dir.to_owned()))
+                .cloned()
+        };
+        let pending_link = crate::bundles::reason(&self.channels.uncertain, &i.name).map(|why| {
+            Box::new(rsim_functions::policy::PendingLink {
+                interface: InterfaceId::new(&i.name),
+                reason: why.clone(),
+                spans: self.channels.spans(&i.name).to_vec(),
+            })
+        });
+        if dir == "in"
+            && let Some(link) = &pending_link
+        {
+            self.note(format!("{}: {}", i.name, link.reason));
+        }
         rsim_functions::InterfaceAcl {
+            pending_link,
+            observed,
             dependencies,
             filter_local,
             filter: AclMatch {
@@ -3473,15 +3627,19 @@ impl L<'_> {
                 }
             }
         }
+        let mut owners = Vec::new();
         let mut locals = Vec::new();
         let mut local = |prefix, route| locals.push((prefix, route));
+        let local_route = |name: &str, span| {
+            let mut spans = vec![span];
+            spans.extend_from_slice(self.channels.spans(name));
+            Route::new(RouteKind::Local, Vec::new(), spans)
+        };
         for i in active.iter().filter(|i| vrf_of(i) == vrf) {
             for a in &i.addresses {
                 if let Some((ip, _)) = iface_addr(&a.prefix) {
-                    local(
-                        Prefix::host(ip),
-                        Route::new(RouteKind::Local, Vec::new(), vec![self.span(a.lines)]),
-                    );
+                    owners.push((Prefix::host(ip), i.name.as_str(), self.span(a.lines)));
+                    local(Prefix::host(ip), local_route(&i.name, self.span(a.lines)));
                 }
             }
         }
@@ -3494,22 +3652,33 @@ impl L<'_> {
         if v6 {
             for i in active.iter().filter(|i| vrf_of(i) == vrf) {
                 for (ip, _, lines) in ipv6_addresses(i) {
-                    local(
-                        Prefix::host(ip),
-                        Route::new(RouteKind::Local, Vec::new(), vec![self.span(lines)]),
-                    );
+                    owners.push((Prefix::host(ip), i.name.as_str(), self.span(lines)));
+                    local(Prefix::host(ip), local_route(&i.name, self.span(lines)));
                 }
             }
         }
         // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
         if unread.is_empty() && !v6 {
             let v6: Prefix = "::/0".parse().expect("a valid prefix");
-            t.insert(v6, Route::new(RouteKind::Static, Vec::new(), Vec::new()));
+            let span = self
+                .cfg
+                .vrfs
+                .get(vrf)
+                .map_or_else(|| self.first_line(), |lines| self.span(*lines));
+            t.insert(
+                v6,
+                Route::unknown_with(
+                    RouteKind::Static,
+                    rsim_core::ReasonCode::NotCollected,
+                    TABLE_NOT_COLLECTED,
+                    vec![span],
+                ),
+            );
         }
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
-        if (collected || v6) && unread.is_empty() {
+        let withdrawals = if (collected || v6) && unread.is_empty() {
             self.guard(
                 &mut t,
                 locals,
@@ -3522,12 +3691,13 @@ impl L<'_> {
                 vx,
                 guard,
                 collected,
-            );
+            )
         } else {
             for (p, r) in locals {
                 t.insert(p, r);
             }
-        }
+            Default::default()
+        };
         if let Some(paths) = vx.st.unread_paths.get(vrf) {
             for (&prefix, spans) in paths {
                 let detail = vx
@@ -3562,6 +3732,8 @@ impl L<'_> {
                 t.insert(all, unknown);
             }
         }
+        self.channels.attach_svis(vx.pass);
+        self.channels.apply(&mut t, vx.pass, &owners, &withdrawals);
         t
     }
 
@@ -3660,7 +3832,7 @@ impl L<'_> {
                     .cfg
                     .interfaces
                     .iter()
-                    .any(|x| x.name == i && !x.addresses.is_empty())
+                    .any(|x| x.name == i && (!x.addresses.is_empty() || !x.ipv6.is_empty()))
                 {
                     continue;
                 } else {
@@ -3718,7 +3890,7 @@ impl L<'_> {
         vx: &Vx<'_>,
         record: bool,
         v4: bool,
-    ) {
+    ) -> crate::bundles::Withdrawals {
         let (pass, bgp) = (vx.pass, vx.bgp.get(vrf).cloned());
         let notes = self.out.notes.len();
         let v6 = ipv6_table(vx.st, col, vrf);
@@ -3951,6 +4123,8 @@ impl L<'_> {
             }
         }
         crate::scenario::finish_imports(pass, bgp.as_ref(), t, &sides, PLATFORM);
+        self.channels
+            .withdrawals(pass, vrf, &cands, vx.rules, PLATFORM)
     }
 }
 

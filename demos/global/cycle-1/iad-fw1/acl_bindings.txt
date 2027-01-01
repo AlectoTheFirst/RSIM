@@ -1,0 +1,27 @@
+Loopback0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+TenGigabitEthernet0/1/0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is PROD-IN
+TenGigabitEthernet0/1/1 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is DEV-IN
+TenGigabitEthernet0/1/2 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is PCI-IN
+TenGigabitEthernet0/1/3 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is SHARED-SVC-IN
+TenGigabitEthernet0/1/4 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is DMZ-IN
+GigabitEthernet0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is not set
+GigabitEthernet0/0/0 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is OUTSIDE-IN
+GigabitEthernet0/0/1 is up, line protocol is up
+  Outgoing access list is not set
+  Inbound  access list is OUTSIDE-IN

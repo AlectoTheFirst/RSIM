@@ -1,8 +1,9 @@
 //! The summary of each edge for the link join of the estate: its ports with
 //! their entry functions and their layer 3 addresses, the addresses that
 //! its ports name as their BGP neighbours and their gateways, and its next
-//! hops. An edge gives no MAC, no ARP row and no neighbour record, so the
-//! join links its ports by address.
+//! hops. The orchestrator provides no local MAC or neighbour discovery
+//! records. The join uses addresses. The optional Edge ARP dump resolves
+//! next hops on the resulting LAN links.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;

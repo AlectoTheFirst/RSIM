@@ -126,6 +126,27 @@ fn tunnel_path(s: &Summary, v: u16, t: &Summary, w: u16) -> Result<bool, String>
         match flood {
             Flood::Down => Ok(false),
             Flood::Peers(ps) => Ok(b.address.is_some_and(|p| ps.contains(&p))),
+            Flood::PartialPeers {
+                up,
+                unresolved,
+                missing,
+            } => {
+                let Some(peer) = b.address else {
+                    return Ok(false);
+                };
+                if up.contains(&peer) {
+                    return Ok(true);
+                }
+                if let Some(why) = unresolved.get(&peer) {
+                    return Err(why.clone());
+                }
+                if let Some((down, why)) = missing
+                    && !down.contains(&peer)
+                {
+                    return Err(why.clone());
+                }
+                Ok(false)
+            }
             Flood::Multicast(g) => {
                 Ok(matches!(b.flood.get(&w),Some((Flood::Multicast(h),_)) if h==g))
             }
@@ -442,7 +463,7 @@ impl Components {
             let mut gap = None;
             let mut links = BTreeSet::new();
             while let Some(n) = todo.pop() {
-                if seen.insert(n.clone()) {
+                if seen.insert(n.clone()) && (n == start || n.bridge().is_some()) {
                     todo.extend(net.neighbours(&n, possible, &mut gap, &mut links));
                 }
             }
@@ -451,8 +472,14 @@ impl Components {
                 gap,
                 links: links.into_iter().collect(),
             };
-            for n in seen {
-                cache.insert(n, id.clone());
+            if start.bridge().is_some() {
+                for n in seen {
+                    if n.bridge().is_some() {
+                        cache.insert(n, id.clone());
+                    }
+                }
+            } else {
+                cache.insert(start.clone(), id.clone());
             }
             id
         };

@@ -14,6 +14,7 @@
 //! `ipv6_neighbors`, the summaries `bgp_sessions_ipv6` and
 //! `bgp_vrf_sessions_ipv6`, and the `ipv6 unicast` tables of a neighbour.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use rsim_store::{Class, Format};
 
 use crate::bgp::{self, CaptureBgp};
 use crate::cli::CliRules;
+use crate::ospf;
 use crate::{BoxFuture, Device, RawSection, SectionSpec, Source, Ssh, Timeouts, Vendor};
 
 /// The CLI rules of IOS XR: the Cisco rules.
@@ -139,7 +141,7 @@ const SPECS: &[Spec] = {
 /// The section of the session summary of each VRF of the BGP process. Each
 /// answer follows a line `VRF: <name>`, and a VRF whose command fails has
 /// the line `VRF: <name> failed`.
-pub const BGP_VRF_SESSIONS: &str = "bgp_vrf_sessions";
+pub const BGP_VRF_SESSIONS: &str = bgp::VRF_SESSIONS;
 
 /// The section of the neighbour detail of the VRFs.
 pub const BGP_VRF_NEIGHBORS: &str = "bgp_vrf_neighbors";
@@ -179,8 +181,8 @@ pub fn bgp_route_command(vrf: &str, peer: IpAddr, direction: usize) -> String {
 }
 
 /// The numbers and the ages of a session summary: the table versions, the
-/// message counters, the queues, the prefix counts and the up and down
-/// times. The change hash covers addresses, AS numbers and state words.
+/// message counters, queues and up and down times. The classifier
+/// retains St/PfxRcd separately.
 const BGP_COUNTERS: &[&str] = volatile![
     "^VRF: *",
     "^BGP router identifier * local AS number *",
@@ -355,7 +357,7 @@ impl Source for IosxrSource {
                 let ssh = self.ssh.clone();
                 Box::pin(async move { ssh.run(device, &command).await })
             };
-            bgp::fetch_text(
+            let mut out = bgp::fetch_text(
                 self.sections(device),
                 &DERIVED,
                 &RULES,
@@ -373,9 +375,118 @@ impl Source for IosxrSource {
                     _ => bgp::text_route_plan(view, BGP_VRF_SESSIONS, bgp_route_command),
                 },
             )
-            .await
+            .await;
+            let Ok(config) = bgp::text_of(&out, "config") else {
+                return out;
+            };
+            let (v2, v3) = ospf_vrfs(&config);
+            if v2.is_empty() && v3.is_empty() {
+                return out;
+            }
+            // IOS XR excludes the default VRF from "vrf all". Keep
+            // the default reads, including their original bytes when no
+            // named process exists. A named response needs its command
+            // scope even when the process header omits the VRF.
+            let vrfs = |name| if ospf::V2.contains(&name) { &v2 } else { &v3 };
+            let specs: Vec<_> = ospf::iosxr()
+                .into_iter()
+                .filter(|s| !vrfs(s.name).is_empty())
+                .collect();
+            let derived: Vec<_> = specs.iter().map(|s| s.name).collect();
+            let named = bgp::fetch_text(
+                specs,
+                &derived,
+                &RULES,
+                self.ssh.banner_each_command(device),
+                timeouts,
+                self.ssh.serial(device),
+                read,
+                |spec, _| {
+                    let prefix = if ospf::V2.contains(&spec.name) {
+                        "show ospf"
+                    } else {
+                        "show ospfv3"
+                    };
+                    bgp::Plan {
+                        parts: Ok(vrfs(spec.name)
+                            .iter()
+                            .map(|name| bgp::Part {
+                                head: name.clone(),
+                                command: spec.command.replacen(
+                                    prefix,
+                                    &format!("{prefix} vrf {name}"),
+                                    1,
+                                ),
+                            })
+                            .collect()),
+                        what: "the OSPF config",
+                        line: "OSPF VRF: ",
+                    }
+                },
+            )
+            .await;
+            for named_section in named {
+                let base = out
+                    .iter_mut()
+                    .find(|raw| raw.spec.name == named_section.spec.name)
+                    .expect("OSPF default command");
+                let scopes = vrfs(base.spec.name);
+                if base.result.is_err() && named_section.result.is_err() {
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                match &base.result {
+                    Ok(answer) => {
+                        bytes.extend_from_slice(b"OSPF VRF: default\n");
+                        bytes.extend_from_slice(answer);
+                        if !bytes.ends_with(b"\n") {
+                            bytes.push(b'\n');
+                        }
+                    }
+                    // An XR process may consist solely of VRF stanzas.
+                    Err(crate::TransportError::NotFound(_)) => {}
+                    Err(_) => bytes.extend_from_slice(b"OSPF VRF: default failed\n"),
+                }
+                match named_section.result {
+                    Ok(answers) => bytes.extend(answers),
+                    Err(_) => {
+                        for vrf in scopes {
+                            bytes.extend_from_slice(format!("OSPF VRF: {vrf} failed\n").as_bytes());
+                        }
+                    }
+                }
+                base.result = Ok(bytes);
+            }
+            out
         })
     }
+}
+
+/// Restrict discovery to the direct VRF children of each process.
+/// A repeated name in two processes requires one read for that VRF.
+fn ospf_vrfs(config: &str) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut v2, mut v3) = (BTreeSet::new(), BTreeSet::new());
+    let mut process = None;
+    for line in config.lines() {
+        if !line.starts_with(' ') {
+            let mut words = line.split_whitespace();
+            process = match (words.next(), words.next()) {
+                (Some("router"), Some("ospf")) => Some(false),
+                (Some("router"), Some("ospfv3")) => Some(true),
+                _ => None,
+            };
+        } else if let Some(ipv6) = process
+            && let Some(name) = line.trim_end().strip_prefix(" vrf ")
+            && !matches!(name, "" | "all" | "default")
+            && name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b':'))
+        {
+            let set = if ipv6 { &mut v3 } else { &mut v2 };
+            set.insert(name.to_string());
+        }
+    }
+    (v2, v3)
 }
 
 /// The VRFs of the `router bgp` block: the lines `vrf <name>` one space in.

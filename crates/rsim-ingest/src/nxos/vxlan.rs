@@ -63,16 +63,14 @@ pub(super) struct Tunnel {
     pub l2: BTreeMap<u16, L2Vni>,
     /// The layer 3 VNI of each VRF.
     pub l3: BTreeMap<String, L3Vni>,
-    /// The peer tunnel ends that are up, or why they are not known.
-    pub peers: Result<Vec<(IpAddr, SourceSpan)>, String>,
+    /// Evidence for VNIs excluded from the receiving L3 table.
+    inactive_l3: Vec<SourceSpan>,
+    /// Rows grouped by tunnel address. A missing section affects all peers.
+    peers: Result<BTreeMap<IpAddr, Peer>, String>,
     /// The ingress replication peers of each VNI, if the section was
     /// collected.
     pub ir: Option<Result<super::state::IrPeers, String>>,
-    /// The peer tunnel ends with a `Down` row of the NVE peer section.
-    pub down: BTreeSet<IpAddr>,
-    /// The router MAC of each peer of the NVE peer section that has one,
-    /// with the span of its row.
-    pub peer_rmacs: BTreeMap<IpAddr, (Mac, SourceSpan)>,
+    partial_ir: BTreeMap<u32, super::state::PartialIr>,
     /// The router MAC of a peer tunnel end of the twin in each VRF of a
     /// layer 3 VNI, or why it is not known. A device of an add-device layer
     /// has each peer of the twin. Another device has each peer on a device
@@ -82,40 +80,97 @@ pub(super) struct Tunnel {
     pub twin_spans: Vec<SourceSpan>,
 }
 
+/// Keep all reports for one peer. A missing state or MAC cannot overrule
+/// a reported value. Two incompatible values need separate reconciliation.
+#[derive(Clone, Debug, Default)]
+struct Peer {
+    states: BTreeSet<bool>,
+    macs: BTreeSet<Mac>,
+    spans: Vec<SourceSpan>,
+}
+
+impl Peer {
+    fn up(&self, address: IpAddr) -> Result<bool, String> {
+        match (self.states.first(), self.states.last()) {
+            (Some(first), Some(last)) if first == last => Ok(*first),
+            (Some(_), _) => Err(format!(
+                "conflicting Up and Down reports for NVE peer {address}"
+            )),
+            _ => Err(format!("state of NVE peer {address} not known")),
+        }
+    }
+
+    fn router_mac(&self, address: IpAddr) -> Option<Result<Mac, String>> {
+        let mac = self.macs.first()?;
+        Some(self.up(address).and_then(|up| {
+            if !up {
+                Err(format!("NVE peer {address} down"))
+            } else if self.macs.len() > 1 {
+                Err(format!("conflicting router MACs for NVE peer {address}"))
+            } else {
+                Ok(*mac)
+            }
+        }))
+    }
+}
+
+/// One copy per listed address, with the cause if its status is unresolved.
+type Copies = Vec<(IpAddr, Option<String>)>;
+
 impl Tunnel {
-    /// Flood forwarding and election membership use the same per-VNI
-    /// replication list and operational peer state.
-    fn ingress_copies(&self, x: &L2Vni) -> Result<Vec<IpAddr>, String> {
-        let mut copies = Vec::new();
-        let up: BTreeSet<_> = self
+    fn peer(&self, address: IpAddr, vni: Option<u32>) -> Result<bool, String> {
+        let peers = self
             .peers
             .as_ref()
-            .map_err(Clone::clone)?
-            .iter()
-            .map(|(p, _)| *p)
-            .collect();
-        let mut include = |p: &IpAddr| {
-            if up.contains(p) {
-                copies.push(*p);
-            } else if !self.down.contains(p) {
-                return Err(format!(
-                    "ingress replication peer {p} of VNI {} not in the NVE peers",
-                    x.vni
-                ));
+            .map_err(|why| format!("NVE peer {address}: {why}"))?;
+        match peers.get(&address) {
+            Some(p) => p.up(address),
+            None => Err(match vni {
+                Some(vni) => {
+                    format!("ingress replication peer {address} of VNI {vni} not in the NVE peers")
+                }
+                None => format!("NVE peer {address} not in the NVE peers"),
+            }),
+        }
+    }
+
+    fn peer_spans(&self, address: IpAddr) -> &[SourceSpan] {
+        self.peers
+            .as_ref()
+            .ok()
+            .and_then(|ps| ps.get(&address))
+            .map_or(&[], |p| p.spans.as_slice())
+    }
+
+    /// Flood forwarding and election membership use the same per-VNI
+    /// replication list and operational peer state. A missing list leaves
+    /// the fanout unknown. A missing peer affects just one copy.
+    fn ingress_copies(&self, x: &L2Vni) -> Result<Copies, String> {
+        let vni = (x.replication == Replication::Ingress).then_some(x.vni);
+        let mut copies = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut include = |address: IpAddr| {
+            if seen.insert(address) {
+                match self.peer(address, vni) {
+                    Ok(false) => {}
+                    Ok(true) => copies.push((address, None)),
+                    Err(why) => copies.push((address, Some(why))),
+                }
             }
-            Ok(())
         };
         match &x.replication {
             Replication::Static(ps) => {
-                for p in ps {
-                    include(p)?;
+                for &p in ps {
+                    include(p);
                 }
             }
-            _ => {
-                for (p, _) in ir_peers(&self.ir, x.vni)? {
-                    include(p)?;
+            Replication::Ingress => {
+                for (p, _) in ir_peers(self, x.vni)? {
+                    include(*p);
                 }
             }
+            Replication::Multicast(g) => return Err(format!("multicast group {g} not read")),
+            Replication::Unstated => return Err(format!("VNI {}: replication not stated", x.vni)),
         }
         Ok(copies)
     }
@@ -147,12 +202,12 @@ impl Tunnel {
 /// The ingress replication peers of the VNI `vni`, or why they are not
 /// known. A section that is not collected, a section that is not read and
 /// a VNI with no row give the reason.
-fn ir_peers(
-    ir: &Option<Result<super::state::IrPeers, String>>,
-    vni: u32,
-) -> Result<&[(IpAddr, SourceSpan)], String> {
+fn ir_peers(t: &Tunnel, vni: u32) -> Result<&[(IpAddr, SourceSpan)], String> {
+    if let Some(partial) = t.partial_ir.get(&vni) {
+        return Ok(&partial.known);
+    }
     let base = format!("ingress replication peer list for VNI {vni} not collected");
-    match ir {
+    match &t.ir {
         None => Err(base),
         Some(Err(why)) => Err(format!("{base}: {why}")),
         Some(Ok(m)) => match m.get(&vni) {
@@ -335,6 +390,7 @@ pub(super) fn plan(
         );
     }
     let mut l3 = BTreeMap::new();
+    let mut inactive_l3 = Vec::new();
     for m in n.members.iter().filter(|m| m.l3) {
         let Some((vrf, (_, vrf_lines))) = cfg.vrf_vnis.iter().find(|(_, (v, _))| *v == m.vni)
         else {
@@ -352,7 +408,11 @@ pub(super) fn plan(
                 Some(r) if r.up.is_none() => {
                     return unknown(format!("state of VNI {} not known", m.vni));
                 }
-                _ => {
+                inactive => {
+                    inactive_l3.extend(vspans);
+                    if let Some(row) = inactive {
+                        inactive_l3.push(row.span.clone());
+                    }
                     l.note(format!("VNI {}: collected state not up", m.vni));
                     continue;
                 }
@@ -446,14 +506,16 @@ pub(super) fn plan(
         _ if changed && !added => Err(TUNNEL_CHANGED.to_string()),
         None => Err("no NVE peer section, flood peers not known".to_string()),
         Some(Err(why)) => Err(why.clone()),
-        Some(Ok(ps)) => match ps.iter().find(|p| p.up.is_none()) {
-            Some(p) => Err(format!("state of NVE peer {} not known", p.address)),
-            None => Ok(ps
-                .iter()
-                .filter(|p| p.up == Some(true))
-                .map(|p| (p.address, p.span.clone()))
-                .collect()),
-        },
+        Some(Ok(ps)) => {
+            let mut rows = BTreeMap::<_, Peer>::new();
+            for p in ps {
+                let peer = rows.entry(p.address).or_default();
+                peer.states.extend(p.up);
+                peer.macs.extend(p.router_mac);
+                peer.spans.push(p.span.clone());
+            }
+            Ok(rows)
+        }
     };
     // A device of an add-device layer, and each device of a twin with a
     // changed tunnel end, takes the router MACs of each tunnel end of the
@@ -491,24 +553,10 @@ pub(super) fn plan(
         spans,
         l2,
         l3,
+        inactive_l3,
         peers,
         ir: st.nve_ir.clone(),
-        down: st
-            .nve_peers
-            .iter()
-            .flatten()
-            .flatten()
-            .filter(|p| p.up == Some(false))
-            .map(|p| p.address)
-            .collect(),
-        peer_rmacs: st
-            .nve_peers
-            .iter()
-            .flatten()
-            .flatten()
-            .filter(|_| !changed)
-            .filter_map(|p| Some((p.address, (p.router_mac?, p.span.clone()))))
-            .collect(),
+        partial_ir: st.partial_ir.clone(),
         twin_rmacs,
         twin_spans,
     }))
@@ -622,27 +670,59 @@ pub(super) fn summary(
                     let copies = match &x.replication {
                         Replication::Ingress | Replication::Static(_) => {
                             if x.replication == Replication::Ingress
-                                && let Ok(rows) = ir_peers(&t.ir, x.vni)
+                                && let Ok(rows) = ir_peers(t, x.vni)
                             {
                                 spans.extend(rows.iter().map(|(_, s)| s.clone()));
                             }
-                            t.ingress_copies(x)
-                                .map(|p| Flood::Peers(p.into_iter().collect()))
+                            t.ingress_copies(x).map(|copies| {
+                                let mut up = BTreeSet::new();
+                                let mut unresolved = BTreeMap::new();
+                                for (address, why) in copies {
+                                    spans.extend_from_slice(t.peer_spans(address));
+                                    if let Some(why) = why {
+                                        unresolved.insert(address, why);
+                                    } else {
+                                        up.insert(address);
+                                    }
+                                }
+                                let missing = if x.replication == Replication::Ingress
+                                    && let Some(partial) = t.partial_ir.get(&x.vni)
+                                {
+                                    spans.push(partial.span.clone());
+                                    let down = t
+                                        .peers
+                                        .iter()
+                                        .flatten()
+                                        .filter_map(|(&p, evidence)| {
+                                            (evidence.up(p) == Ok(false)).then_some(p)
+                                        })
+                                        .collect();
+                                    Some((
+                                        down,
+                                        format!(
+                                            "VNI {} has unread replication addresses at {:?}",
+                                            x.vni, partial.missing
+                                        ),
+                                    ))
+                                } else {
+                                    None
+                                };
+                                if unresolved.is_empty() && missing.is_none() {
+                                    Flood::Peers(up)
+                                } else {
+                                    Flood::PartialPeers {
+                                        up,
+                                        unresolved,
+                                        missing,
+                                    }
+                                }
+                            })
                         }
                         Replication::Multicast(g) => group(g)
                             .map(Flood::Multicast)
                             .ok_or_else(|| format!("multicast group {g} not read")),
                         Replication::Unstated => Err(format!("VNI {id} replication not stated")),
                     };
-                    if let Ok(Flood::Peers(ps)) = &copies {
-                        spans.extend(
-                            t.peers
-                                .iter()
-                                .flatten()
-                                .filter(|(p, _)| ps.contains(p))
-                                .map(|(_, s)| s.clone()),
-                        );
-                    }
                     copies.unwrap_or_else(Flood::Unknown)
                 } else {
                     Flood::Down
@@ -747,14 +827,19 @@ impl L<'_> {
                     .iter()
                     .filter_map(|r| tunnel_port(&t.nve, r.port.as_deref()?))
                     .collect();
-                peers.extend(t.peers.iter().flatten().map(|p| p.0));
+                peers.extend(
+                    t.peers
+                        .iter()
+                        .flatten()
+                        .filter_map(|(&p, evidence)| (evidence.up(p) == Ok(true)).then_some(p)),
+                );
                 peers.extend(remote);
                 // The span of the ingress replication row of each VNI that
                 // names a peer.
                 let mut ir_spans: BTreeMap<IpAddr, Vec<SourceSpan>> = BTreeMap::new();
                 for x in t.l2.values() {
                     if x.replication == Replication::Ingress
-                        && let Ok(ps) = ir_peers(&t.ir, x.vni)
+                        && let Ok(ps) = ir_peers(t, x.vni)
                     {
                         for (p, s) in ps {
                             ir_spans.entry(*p).or_default().push(s.clone());
@@ -770,24 +855,22 @@ impl L<'_> {
                 }
                 for peer in &peers {
                     let f = format!("vxlan/encap/{peer}");
-                    let not_up = match &t.peers {
-                        Ok(up) if up.iter().any(|p| p.0 == *peer) => None,
-                        Ok(_) if t.down.contains(peer) => Some(format!("NVE peer {peer} down")),
-                        Ok(_) => Some(format!("NVE peer {peer} not in the NVE peers")),
-                        Err(why) => Some(format!("NVE peer {peer}: {why}")),
+                    let mut spans = t.spans.clone();
+                    spans.extend_from_slice(t.peer_spans(*peer));
+                    spans.extend(ir_spans.get(peer).into_iter().flatten().cloned());
+                    let not_up = match t.peer(*peer, None) {
+                        Ok(true) => None,
+                        Ok(false) => Some(format!("NVE peer {peer} down")),
+                        Err(why) => Some(why),
                     };
                     if let Some(why) = not_up {
-                        let s = self.sink(&f, why, t.spans[0].clone());
+                        let mut s = self.sink(&f, why, t.spans[0].clone());
+                        s.meta.provenance = spans;
                         self.add(s);
                         out.egress
                             .insert(PortId::new(format!("{}({peer})", t.nve)), self.id(&f));
                         continue;
                     }
-                    let mut spans = t.spans.clone();
-                    if let Some((_, s)) = t.peers.iter().flatten().find(|p| p.0 == *peer) {
-                        spans.push(s.clone());
-                    }
-                    spans.extend(ir_spans.get(peer).into_iter().flatten().cloned());
                     let meta = self.meta(&f, spans);
                     let next = self.id(VXLAN_ENTRY);
                     self.add(VxlanEncap {
@@ -837,41 +920,49 @@ impl L<'_> {
                             .push((PortId::new(format!("{}({g})", t.nve)), self.id(&f)));
                         continue;
                     }
-                    // The ingress replication peers of the VNI with an `Up`
-                    // row of the NVE peer section. A peer with a `Down` row
-                    // gets no copy, and a peer with no row is not known.
-                    let ir = t.ingress_copies(x);
-                    let copies: Vec<(PortId, FunctionId)> = match (&x.replication, &ir) {
-                        (Replication::Ingress, Ok(ps)) => ps
-                            .iter()
-                            .map(|p| {
-                                (
-                                    PortId::new(format!("{}({p})", t.nve)),
-                                    self.id(&format!("vxlan/encap/{p}")),
-                                )
-                            })
-                            .collect(),
-                        (Replication::Static(ps), _) => ps
-                            .iter()
-                            .filter(|p| !t.down.contains(*p))
-                            .map(|p| {
-                                (
-                                    PortId::new(format!("{}({p})", t.nve)),
-                                    self.id(&format!("vxlan/encap/{p}")),
-                                )
-                            })
-                            .collect(),
-                        (rep, ir) => {
-                            let why = match rep {
-                                Replication::Ingress => ir.clone().err().unwrap_or_default(),
-                                Replication::Static(_) => unreachable!(),
-                                Replication::Multicast(g) => {
-                                    format!("multicast group {g} not read")
+                    let copies = out.flood.entry(bd(*v)).or_default();
+                    match t.ingress_copies(x) {
+                        Ok(ps) => {
+                            for (address, why) in ps {
+                                let f = if let Some(why) = why {
+                                    let f = format!("vxlan/flood/vlan{v}/{address}");
+                                    let mut sink = self.sink(&f, why, t.spans[0].clone());
+                                    sink.meta.provenance.extend_from_slice(&x.spans);
+                                    sink.meta
+                                        .provenance
+                                        .extend_from_slice(t.peer_spans(address));
+                                    // Every destination in this list comes from one VNI row.
+                                    if x.replication == Replication::Ingress
+                                        && let Ok([(_, span), ..]) = ir_peers(t, x.vni)
+                                    {
+                                        sink.meta.provenance.push(span.clone());
+                                    }
+                                    self.add(sink);
+                                    f
+                                } else {
+                                    format!("vxlan/encap/{address}")
+                                };
+                                copies.push((
+                                    PortId::new(format!("{}({address})", t.nve)),
+                                    self.id(&f),
+                                ));
+                            }
+                            if x.replication == Replication::Ingress
+                                && let Some(partial) = t.partial_ir.get(&x.vni)
+                            {
+                                for i in &partial.missing {
+                                    let f = format!("vxlan/flood/vlan{v}/unread/{i}");
+                                    let why = format!("peer {i} of VNI {} has no address", x.vni);
+                                    let sink = self.sink(&f, why, partial.span.clone());
+                                    self.add(sink);
+                                    copies.push((
+                                        PortId::new(format!("{}(unread peer {i})", t.nve)),
+                                        self.id(&f),
+                                    ));
                                 }
-                                Replication::Unstated => {
-                                    format!("VNI {}: replication not stated", x.vni)
-                                }
-                            };
+                            }
+                        }
+                        Err(why) => {
                             let f = format!("vxlan/flood/vlan{v}");
                             let span = x
                                 .spans
@@ -880,10 +971,9 @@ impl L<'_> {
                                 .unwrap_or_else(|| self.span(Lines::default()));
                             let s = self.sink(&f, why, span);
                             self.add(s);
-                            vec![(PortId::new(&t.nve), self.id(&f))]
+                            copies.push((PortId::new(&t.nve), self.id(&f)));
                         }
-                    };
-                    out.flood.entry(bd(*v)).or_default().extend(copies);
+                    }
                 }
             }
         }
@@ -1027,6 +1117,13 @@ impl L<'_> {
         }
         let mut spans = t.spans.clone();
         spans.push(guide);
+        // Only the stage that looks up routed VNIs can reject an absent
+        // VNI or encounter an active VNI with no matching SVI.
+        let l3_spans = t.inactive_l3.iter().chain(
+            t.l3.values()
+                .filter(|v| v.svi.is_none())
+                .flat_map(|v| &v.spans),
+        );
         let plain = Some(self.id(local));
         let (first, second) = match (l2.is_empty(), l3.is_empty()) {
             (false, false) => (l2, Some(l3)),
@@ -1045,6 +1142,10 @@ impl L<'_> {
                     .map(|(v, x)| (VrfId::new(v), x.accept.clone()))
                     .collect()
             });
+        let mut l3_spans = l3_spans.cloned();
+        if second.is_none() {
+            spans.extend(&mut l3_spans);
+        }
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
             meta,
@@ -1061,6 +1162,7 @@ impl L<'_> {
             },
         });
         if let Some(l3) = second {
+            spans.extend(l3_spans);
             let meta = self.meta("vxlan-decap-l3", spans);
             self.add(VxlanDecap {
                 meta,
@@ -1091,7 +1193,12 @@ impl L<'_> {
         let f = "vxlan/encap-l3";
         let mut spans = t.spans.clone();
         spans.extend(t.l3.values().flat_map(|x| x.spans.iter().cloned()));
-        spans.extend(t.peer_rmacs.values().map(|(_, s)| s.clone()));
+        spans.extend(
+            t.peers
+                .iter()
+                .flatten()
+                .flat_map(|(_, p)| p.spans.iter().cloned()),
+        );
         spans.extend(t.twin_spans.iter().cloned());
         let meta = self.meta(f, spans);
         let next = self.id(VXLAN_ENTRY);
@@ -1115,17 +1222,10 @@ impl L<'_> {
                     .map(|(v, x)| (VrfId::new(v), x.rmac.clone()))
                     .collect(),
                 peers: t
-                    .peer_rmacs
+                    .peers
                     .iter()
-                    .map(|(a, (m, _))| {
-                        let state = match &t.peers {
-                            Err(why) => Err(format!("NVE peer {a}: {why}")),
-                            Ok(up) if up.iter().any(|p| p.0 == *a) => Ok(*m),
-                            Ok(_) if t.down.contains(a) => Err(format!("NVE peer {a} down")),
-                            Ok(_) => Err(format!("NVE peer {a} not in the NVE peers")),
-                        };
-                        (*a, state)
-                    })
+                    .flatten()
+                    .filter_map(|(&address, p)| Some((address, p.router_mac(address)?)))
                     .collect(),
                 twin: t
                     .twin_rmacs

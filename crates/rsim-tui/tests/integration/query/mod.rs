@@ -1,6 +1,8 @@
 //! The frames of the query view on the stored answers of
 //! `crates/rsim-cli/tests/golden/`.
 
+mod reference;
+
 use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::Arc;
@@ -573,6 +575,7 @@ fn exit_view() -> QueryView {
         "--source.ip 192.0.2.59 --destination.ip 198.51.100.1".into(),
     );
     q.answer = Some(Answer {
+        acl_warning: None,
         set: false,
         full: true,
         paths: vec![AnswerPath {

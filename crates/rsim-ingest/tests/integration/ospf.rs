@@ -677,7 +677,7 @@ mod estate_paths {
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::new();
         let twin = assemble(inputs.clone()).builder.build().unwrap();
-        let base = estate::assemble_base(inputs.clone(), &sessions, &twin);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &twin).unwrap();
         let fresh = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers).unwrap();
         let held = estate::assemble_scenario_on(&base, &twin, inputs, &sessions, &hashes, &layers)
             .unwrap();
@@ -1470,5 +1470,310 @@ fn a_malformed_frr_area_body_is_distinct_from_an_empty_router_list() {
         if expected == Outcome::Partial {
             assert!(result.detail.as_ref().unwrap().contains("ospf_lsdb_router"));
         }
+    }
+}
+
+#[test]
+fn editing_a_filled_device_withdraws_only_the_expired_external() {
+    use rsim_ingest::ospf::routes::{OspfRoutes, fill};
+    use rsim_routing::ospf::MAX_AGE;
+
+    let original = ospf::read("nxos", &sections("nxos"));
+    let routes = |o: &DeviceOspf| OspfRoutes::of(Some(o), "default", Platform::Nxos);
+    let expire = |o: &mut DeviceOspf| {
+        let db = o
+            .databases
+            .iter_mut()
+            .find(|d| d.version == Version::V2)
+            .unwrap();
+        db.lsas
+            .values_mut()
+            .find(|l| l.lsa_type == LsaType::External)
+            .unwrap()
+            .age = Some(MAX_AGE);
+    };
+    let mut fresh = ospf::read("nxos", &sections("nxos"));
+    expire(&mut fresh);
+    let expected = routes(&fresh);
+    let reference = routes(&original);
+    assert_eq!(reference.metrics().len(), expected.metrics().len() + 1);
+    fill(&[(&original, Platform::Nxos)]);
+    let mut copy = original.clone();
+    assert!(OspfRoutes::shared(&routes(&copy), &routes(&original)));
+    expire(&mut copy);
+    assert_eq!(routes(&copy).metrics(), expected.metrics());
+    assert_eq!(routes(&original).metrics(), reference.metrics());
+    fill(&[(&copy, Platform::Nxos)]);
+    copy.databases = original.databases.clone();
+    assert_eq!(routes(&copy).metrics(), reference.metrics());
+    copy.outcomes.get_mut(&Version::V2).unwrap().outcome = Outcome::Failed;
+    assert!(routes(&copy).metrics().iter().all(|(p, _)| !p.is_ipv4()));
+}
+
+#[test]
+fn observed_checksums_preserve_platform_encoding_and_missingness() {
+    for vendor in VENDORS {
+        let sections = sections(vendor);
+        let d = ospf::read(vendor, &sections);
+        for version in [Version::V2, Version::V3] {
+            let db = d.of(version, "default").next().unwrap();
+            let lsa = db
+                .lsas
+                .values()
+                .find(|l| l.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(
+                lsa.checksum,
+                (vendor != "nxos").then_some(0x1a2b),
+                "{vendor} {version:?}"
+            );
+            assert_eq!(lsa.seq, Some(0x8000_0001));
+            assert!(!lsa.generated);
+        }
+    }
+    for key in ["checksum", "cksum", "lsa_cksum"] {
+        let inputs = edited(
+            "nxos",
+            "ospf_lsdb_external",
+            "\"age\": \"100\"",
+            &format!("\"age\": \"100\", \"{key}\": \"0xfe17\""),
+        );
+        let d = ospf::read("nxos", &inputs);
+        let db = d.of(Version::V2, "default").next().unwrap();
+        assert_eq!(
+            db.lsas
+                .values()
+                .find(|l| l.lsa_type == LsaType::External)
+                .unwrap()
+                .checksum,
+            Some(0xfe17)
+        );
+    }
+}
+
+#[test]
+fn malformed_external_type_preserves_common_forwarding_and_both_costs() {
+    use rsim_ingest::ospf::routes::OspfRoutes;
+    use rsim_routing::ospf::PathType;
+    let prefix = "203.0.113.64/26".parse().unwrap();
+    let section = "ospf_lsdb_external";
+    for (vendor, needle, replacement) in [
+        ("iosxe", "Metric Type: 1", "Metric Type: 12"),
+        ("iosxr", "Metric Type: 1", "Metric Type: 12"),
+        ("vyos", "\"metricType\": \"E1\"", "\"metricType\": \"E12\""),
+        ("nxos", "\"metrictype\": \"1\"", "\"metrictype\": \"12\""),
+    ] {
+        for missing in [false, true] {
+            let inputs = if missing {
+                let mut inputs = sections(vendor);
+                let text = String::from_utf8(fixture(vendor, section)).unwrap();
+                assert!(text.contains(needle));
+                let omitted = text
+                    .lines()
+                    .filter(|l| !l.contains(needle))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                inputs.insert(
+                    section.into(),
+                    Collected::Fresh(omitted.into_bytes(), format!("r1/{section}")),
+                );
+                inputs
+            } else {
+                edited(vendor, section, needle, replacement)
+            };
+            let d = ospf::read(vendor, &inputs);
+            let result = calc(vendor, &d, Version::V2);
+            let r = result.route(prefix).unwrap();
+            assert!(r.unknown.is_none(), "{vendor} {r:?}");
+            assert_eq!(r.next_hops[0].gateway.to_string(), "192.0.2.2");
+            assert_eq!(r.known_metric(), None);
+            assert_eq!(r.known_type(), None);
+            let outcomes = r
+                .alternatives
+                .iter()
+                .flatten()
+                .map(|r| (r.path_type, r.metric))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                outcomes,
+                BTreeMap::from([(PathType::External1, 40), (PathType::External2, 20)]),
+                "{vendor}"
+            );
+            assert!(result.notes.iter().any(|n| n.detail.contains(section)));
+            let installed = OspfRoutes::of(Some(&d), "default", platform(vendor));
+            assert!(
+                installed
+                    .metrics()
+                    .into_iter()
+                    .find(|(p, _)| *p == prefix)
+                    .unwrap()
+                    .1
+                    .is_err()
+            );
+            assert!(
+                installed
+                    .route_types()
+                    .into_iter()
+                    .find(|(p, _)| *p == prefix)
+                    .unwrap()
+                    .1
+                    .is_err()
+            );
+            assert_eq!(
+                calc(vendor, &d, Version::V3),
+                calc(vendor, &ospf::read(vendor, &sections(vendor)), Version::V3)
+            );
+        }
+    }
+}
+
+#[test]
+fn every_readable_metric_type_field_constrains_the_external_cost() {
+    for (vendor, needle, field, second) in [
+        (
+            "iosxe",
+            "Metric Type: 1",
+            "Metric Type: ",
+            "\n        Metric Type: ",
+        ),
+        (
+            "iosxr",
+            "Metric Type: 1",
+            "Metric Type: ",
+            "\n        Metric Type: ",
+        ),
+        (
+            "nxos",
+            r#""metrictype": "1""#,
+            r#""metrictype": "#,
+            r#", "ext_type": "#,
+        ),
+        (
+            "vyos",
+            r#""metricType": "E1""#,
+            r#""metricType": "#,
+            r#", "externalMetricType": "#,
+        ),
+    ] {
+        for (a, b, cost) in [
+            ("E1", "12", Some(40)),
+            ("12", "type-2", Some(20)),
+            ("1", "E1", Some(40)),
+            ("1", "2", None),
+            ("E2", "E1", None),
+        ] {
+            let quote = if vendor.starts_with("ios") { "" } else { "\"" };
+            let replacement = format!("{field}{quote}{a}{quote}{second}{quote}{b}{quote}");
+            let inputs = edited(vendor, "ospf_lsdb_external", needle, &replacement);
+            let d = ospf::read(vendor, &inputs);
+            let result = calc(vendor, &d, Version::V2);
+            let route = result.route("203.0.113.64/26".parse().unwrap()).unwrap();
+            assert_eq!(route.known_metric(), cost, "{vendor} {a} {b}");
+            assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+            assert_eq!(
+                result
+                    .notes
+                    .iter()
+                    .any(|n| n.kind == "conflicting-metric-type"
+                        && n.detail.contains("r1/ospf_lsdb_external")),
+                cost.is_none()
+            );
+        }
+    }
+}
+
+#[test]
+fn frr_v3_e_bit_and_v2_sequence_prefix_survive_companion_fields() {
+    for (bits, field, cost) in [
+        ("---", "E1", Some(40)),
+        ("E--", "E2", Some(20)),
+        ("---", "E2", None),
+    ] {
+        let replacement = format!(
+            r#""bits": "{bits}", "metricType": "invalid", "externalMetricType": "{field}""#
+        );
+        let inputs = edited(
+            "vyos",
+            "ospfv3_lsdb_external",
+            r#""bits": "---""#,
+            &replacement,
+        );
+        let d = ospf::read("vyos", &inputs);
+        let c = calc("vyos", &d, Version::V3);
+        let route = c.route("2001:db8:98::/64".parse().unwrap()).unwrap();
+        assert_eq!(route.known_metric(), cost);
+        assert_eq!(route.next_hops[0].gateway.to_string(), "fe80::2");
+    }
+    let inputs = edited("vyos", "ospf_lsdb_external", "80000001", "0X80000001");
+    let d = ospf::read("vyos", &inputs);
+    let db = d.of(Version::V2, "default").next().unwrap();
+    let external = db
+        .lsas
+        .values()
+        .find(|l| l.lsa_type == LsaType::External)
+        .unwrap();
+    assert_eq!(external.seq, Some(0x8000_0001));
+}
+
+#[test]
+fn a_mismatched_frr_envelope_cannot_supply_another_vrfs_external() {
+    let mut inputs = sections("vyos");
+    let section = "ospf_lsdb_external";
+    let raw: serde_json::Value = serde_json::from_slice(&fixture("vyos", section)).unwrap();
+    // Make RED's other database reads explicitly empty. Omitting a
+    // requested VRF from an answer cannot prove its table was empty.
+    for &(name, _) in V2.lsdb {
+        if name != section {
+            let mut answer: serde_json::Value =
+                serde_json::from_slice(&fixture("vyos", name)).unwrap();
+            answer["RED"] = serde_json::json!({"answer": {}});
+            inputs.insert(
+                name.into(),
+                Collected::Fresh(answer.to_string().into_bytes(), format!("r1/{name}")),
+            );
+        }
+    }
+    for vrf in ["RED", "BLUE", "RED"] {
+        let mut v = raw.clone();
+        let mut answer = serde_json::Value::Object(Default::default());
+        answer[vrf] = raw["default"]["answer"].clone();
+        v["RED"] = serde_json::json!({"answer":answer});
+        inputs.insert(
+            section.into(),
+            Collected::Fresh(v.to_string().into_bytes(), format!("r1/{section}")),
+        );
+        let d = ospf::read("vyos", &inputs);
+        let outcome = &d.outcomes[&Version::V2];
+        if vrf == "BLUE" {
+            assert_eq!(outcome.outcome, Outcome::Partial);
+            assert!(outcome.detail.as_ref().unwrap().contains("VRF RED"));
+            assert_eq!(d.of(Version::V2, "RED").count(), 0);
+        } else {
+            assert_eq!(outcome.outcome, Outcome::Complete);
+            assert_eq!(d.of(Version::V2, "RED").next().unwrap().lsas.len(), 1);
+        }
+        assert_eq!(d.of(Version::V2, "BLUE").count(), 0);
+        assert_eq!(d.of(Version::V2, "default").next().unwrap().lsas.len(), 11);
+    }
+}
+
+#[test]
+fn an_equally_recent_copy_cannot_settle_contradictory_e_bits_by_repetition() {
+    let name = "ospf_lsdb_external";
+    let good = String::from_utf8(fixture("iosxe", name)).unwrap();
+    let conflict = good.replace("Metric Type: 1", "Metric Type: 2\n        Metric Type: 1");
+    for answer in [format!("{conflict}\n{good}"), format!("{good}\n{conflict}")] {
+        let mut inputs = sections("iosxe");
+        inputs.insert(
+            name.into(),
+            Collected::Fresh(answer.into_bytes(), format!("r1/{name}")),
+        );
+        let d = ospf::read("iosxe", &inputs);
+        let c = calc("iosxe", &d, Version::V2);
+        let r = c.route("203.0.113.64/26".parse().unwrap()).unwrap();
+        assert_eq!(r.known_type(), None);
+        assert_eq!(r.known_metric(), None);
+        assert_eq!(r.next_hops[0].gateway.to_string(), "192.0.2.2");
+        assert!(c.notes.iter().any(|n| n.kind == "conflicting-metric-type"));
     }
 }

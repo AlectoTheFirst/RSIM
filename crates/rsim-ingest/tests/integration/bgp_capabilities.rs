@@ -111,7 +111,7 @@ router bgp 64501
         );
     }
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(devices.clone(), &tables, &twin);
+    let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();
     let hashes = BTreeMap::from([(("edge".into(), "config".into()), "original".into())]);
     let command = "capability additional-paths receive";
     for affected in [Some("ipv4"), Some("ipv6"), None] {

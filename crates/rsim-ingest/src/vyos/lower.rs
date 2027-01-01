@@ -84,6 +84,7 @@ pub struct Lowered {
     /// The parts that lowering could not change into a definite function,
     /// with the reason.
     pub notes: Vec<String>,
+    pub validation: Vec<crate::estate::Validation>,
     /// The RIB guard rows of each VRF with collected route rows.
     pub guard: Vec<rsim_guard::Row>,
     /// The reason of each VRF of a route lookup whose table the RIB guard
@@ -425,6 +426,7 @@ pub type Layer2Links = BTreeMap<String, (FunctionId, Vec<SourceSpan>, Option<Lin
 pub fn interface_facts(col: &Collected, iface: &str) -> Option<LinkEnd> {
     let r = col.read_speeds().iter().find(|r| *r.interface == *iface)?;
     Some(LinkEnd {
+        endpoint: None,
         speed_mbps: r.mbps,
         full_duplex: r.duplex.as_deref().map(|d| d == "full"),
         media: None,
@@ -521,6 +523,11 @@ pub fn lower_in(
         .iter()
         .filter(|i| !i.disabled && i.name != "lo")
         .collect();
+    // Only an ingress supplies the device and interface to the VRF,
+    // zone and session lookups. A disconnected router has no such path.
+    if active.is_empty() {
+        return l.out;
+    }
     let addrs = addresses(cfg, col);
     let main_addrs = main_addresses(cfg, &addrs);
     let local_zone = cfg.zones.iter().find(|z| z.local).map(|z| z.name.clone());

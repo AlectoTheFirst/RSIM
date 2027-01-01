@@ -673,6 +673,13 @@ impl BgpPeerFact {
 pub enum Flood {
     Down,
     Peers(BTreeSet<IpAddr>),
+    /// Some destinations lack a usable address or peer state.
+    PartialPeers {
+        up: BTreeSet<IpAddr>,
+        unresolved: BTreeMap<IpAddr, String>,
+        /// Unread addresses could refer to any other peer except one known down.
+        missing: Option<(BTreeSet<IpAddr>, String)>,
+    },
     Multicast(IpAddr),
     Unknown(String),
 }
@@ -2197,7 +2204,16 @@ pub(crate) fn join_ports(devices: &BTreeMap<String, Summary>) -> (Joined, Placem
     }
 
     let mut l2_far: L2Far = BTreeMap::new();
-    let facts = |e: &End| -> Option<LinkEnd> { switches.get(&e.0)?.facts.get(&e.1).cloned() };
+    let facts = |e: &End| -> Option<LinkEnd> {
+        let mut end = switches
+            .get(&e.0)?
+            .facts
+            .get(&e.1)
+            .cloned()
+            .unwrap_or_default();
+        end.endpoint = Some((e.0.clone(), e.1.clone()));
+        Some(end)
+    };
     for (a, b, spans) in links {
         if doubled.contains(&a) || doubled.contains(&b) {
             continue;
@@ -4576,7 +4592,10 @@ fn tunnels(switches: &BTreeMap<String, Summary>) -> (Tunnels, Tunnels) {
         // peers. Reuse the address and segment indexes without adding
         // unicast reachability to endpoint placement.
         for (v, (flood, _)) in &ta.flood {
-            let Flood::Peers(peers) = flood else { continue };
+            let peers = match flood {
+                Flood::Peers(ps) | Flood::PartialPeers { up: ps, .. } => ps,
+                _ => continue,
+            };
             let Some(id) = ta.segments.get(v) else {
                 continue;
             };

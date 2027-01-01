@@ -239,3 +239,33 @@ fn a_refresh_replaces_the_claim_and_ignores_failures_from_the_previous_model() {
     );
     assert_eq!(a.claim_results["path-mtu"], current);
 }
+
+#[test]
+fn the_claim_view_keeps_return_validation_separate_from_request_counts() {
+    use rsim_contract::claim::{ClaimResult, Evidence};
+    let (mut a, api) = started(false);
+    command(&mut a, &api, &format!("claim run reachable {QUERY}"));
+    let out = a.claim.as_mut().unwrap().out.as_mut().unwrap();
+    let count = out.evidence.len();
+    assert_eq!(out.result, ClaimResult::Confirmed);
+    out.validation.push(Evidence {
+        subject: "reply 0".into(),
+        result: ClaimResult::Refuted,
+        reason: "acl_conflict".into(),
+        expected: Some(serde_json::json!({"configured":"permit"})),
+        observed: Some(serde_json::json!({"observed":"deny"})),
+        detail: "Configured permit. Observed deny.".into(),
+        provenance: vec!["r1/config:10-10".into(), "r1/acls:5-5".into()],
+    });
+    let text = frame_text(&draw(&mut a, 180, 30));
+    assert!(text.contains("validation reply 0"), "{text}");
+    assert!(text.contains("acl_conflict"), "{text}");
+    press_run(&mut a, &api, KeyCode::End);
+    let view = a.claim.as_ref().unwrap();
+    assert_eq!(view.row, count);
+    assert_eq!(view.out.as_ref().unwrap().counts.refuted, 0);
+    press_run(&mut a, &api, KeyCode::Enter);
+    let panel = frame_text(&draw(&mut a, 180, 30));
+    assert!(panel.contains("r1/config:10-10"), "{panel}");
+    assert!(panel.contains("r1/acls:5-5"), "{panel}");
+}

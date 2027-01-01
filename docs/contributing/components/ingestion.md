@@ -16,6 +16,8 @@ Keep the [structural reader](../../../crates/rsim-ingest/src/stanza.rs) independ
 
 Classify every stanza in the [coverage table](../../../crates/rsim-ingest/src/coverage.rs). A `Handled` entry needs a reader that records the lines it consumes. Use `Irrelevant` only when the stanza cannot affect the result. Unmatched paths are `Unhandled`. Prefer `Node` when children need separate checks. The longest path wins, then the most literal words, then the first entry. Preserve this order when combining indexed entries and wildcards. Register handled VRF nodes before the routing subtrees of equal rank. Shared routing lines depend on coverage in every VRF with a dynamic protocol.
 
+Within a parsing pass, share the immutable classification rules for devices with the same vendor profile and route table inputs. Include the observed VRFs and dynamic protocol scopes in the key. Classify each document separately so its lines, unread stanzas and masked sources stay with the device.
+
 For indented Cisco configurations, [`gate::find`](../../../crates/rsim-ingest/src/gate.rs) uses the longest matching `GATE` path in the profile. Gate an unhandled top-level stanza at device scope by default. Within a VRF, gate the first unhandled stanza of each subtree at VRF scope by default. An unhandled child of another handled or irrelevant top-level stanza needs an explicit two-segment entry. Keep the masked path, the reason `<path> not lowered` and the stanza span.
 
 | Scope | Where the gate applies |
@@ -135,7 +137,9 @@ Use [`forward_with_attributes`](../../../crates/rsim-ingest/src/scenario.rs) to 
 
 ## Reuse and verification
 
-Build a held base with `estate::base`. Use `build_scenario_on` without rereading the store. Check `Estate::reused` at each boundary.
+Use `estate::build_for_changes` to prepare a snapshot and its base together. For lazy preparation pass the original twin to `estate::base`. Keep that twin and base together for `build_scenario_on` and sweeps. The generation owns a store pin and the resolved snapshot, including inherited devices. A reopened store must resolve the same snapshot. A cycle number or display time alone cannot identify it. Check `Estate::reused` at each boundary.
+
+For an in-memory model, pass the same device inputs and session sections to `assemble_with` and `assemble_base`. The latter now returns `Result<Base, String>`. Handle the error before reusing a base. Editing the builder invalidates its link to the original inputs.
 
 - A [sweep](../../../crates/rsim-ingest/src/estate/sweep.rs) pins one base, one snapshot and the exact ordered prefix of enabled layers and labels. Share the source images, vendor parses and filter checks only across link failures on that prefix. Recalculate fault interactions for each member. A parsed edit never qualifies as an unchanged snapshot input.
 - Match the full input key, including device, vendor, section bytes, file names and collected state. Reuse classification only for unchanged configuration and unread results only for the same consumed lines. Rebuild summaries affected by failed interfaces or added links.

@@ -120,6 +120,7 @@ fn from_estate(estate: Estate, sections: &Sections) -> Loaded {
         mtu: estate.mtu,
         guard: estate.guard,
         unguarded: estate.unguarded,
+        validation: estate.validation,
         ospf_guard: estate.ospf_guard,
         guests: estate.guests,
         tables: Default::default(),
@@ -200,7 +201,24 @@ fn stale_hub_settings_cannot_supply_a_live_tunnel_and_recovery_restores_the_rows
     let fresh = states(&m);
     assert!(!fresh.is_empty());
     m.insert("edge_modules".into(), fixture("edge_modules"));
-    assert!(states(&m).is_empty());
+    assert_eq!(states(&m), [json!([null, "stale_modules", null])]);
+    let t = loaded(&m);
+    let issue = t
+        .validation
+        .iter()
+        .find(|v| v.device == HUB && v.section == "edge_modules")
+        .unwrap();
+    assert_eq!(issue.problem, estate::EvidenceProblem::Stale);
+    let out = table(&t, "sdwan-paths");
+    let row = select_rows(&out, SELECT, &["far", "provenance"]);
+    assert_eq!(row[0][0], HUB);
+    assert_eq!(
+        row[0][1][0],
+        format!(
+            "{STORE}/edge_modules@b1:{}-{}",
+            issue.spans[0].first_line, issue.spans[0].last_line
+        )
+    );
     m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["stale"] = json!(false);
     assert_eq!(states(&m), fresh);
 }
@@ -355,7 +373,7 @@ fn wan_loss_preserves_peer_evidence() {
             sections: s.clone(),
         }];
         let snapshot = from_estate(assemble(inputs.clone()), &s);
-        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot);
+        let base = estate::assemble_base(inputs.clone(), &sessions, &snapshot).unwrap();
         let before = table(&snapshot, "sdwan-paths");
         let original = path(&snapshot, hub);
         for (device, failed) in [(BR, "GE1"), (BR, "GE2"), (HUB, "GE2"), (BR, "")] {
@@ -470,13 +488,25 @@ fn a_link_state_that_is_not_known_makes_each_state_not_known() {
 }
 
 #[test]
-fn a_hub_with_no_peer_row_has_each_tunnel_down_with_no_path() {
+fn an_omitted_hub_peer_has_no_count_but_a_recorded_outage_has_zero_paths() {
     let mut m = base();
-    m.get_mut("sdwan_peers").unwrap()["e-br"]
+    let active = m.get_mut("sdwan_peers").unwrap()["e-br"]
         .as_array_mut()
         .unwrap()
         .remove(0);
+    let want = json!([null, "paths_not_collected", null]);
+    assert_eq!(states(&m), [want.clone(), want]);
+    let mut outage = active.clone();
+    outage["pathStatusCount"] =
+        json!({"stable":0,"unstable":0,"standby":0,"dead":2,"unknown":0,"total":2});
+    m.get_mut("sdwan_peers").unwrap()["e-br"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, outage);
     let want = json!(["down", null, 0]);
+    assert_eq!(states(&m), [want.clone(), want]);
+    m.get_mut("sdwan_peers").unwrap()["e-br"][0] = active;
+    let want = json!(["up", null, 2]);
     assert_eq!(states(&m), [want.clone(), want]);
 }
 

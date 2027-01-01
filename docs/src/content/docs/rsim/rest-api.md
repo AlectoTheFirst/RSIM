@@ -152,6 +152,8 @@ To read current site assignments, use `rsim.inventory.read` and `rsim.twin.table
 
 Read `config_collected_at` and `failed_sections` in the `devices` table before relying on retained configuration. A fresh section can still be unreadable. The MCP tool `list_devices` marks such sections as `unread`. These records omit collector and parser messages.
 
+In a query, `answer.acl_validation` identifies a disagreement or an unread IPv4 interface policy for the requested packets. A listed reply carries its checks in its own `answer`, alongside its `forward_branch` owner. When a cut omits a return, the top-level check uses `unlisted_reply` to identify the reply record. That index is independent of branch numbering. The full, compact, steps and summary forms use the same checks. Older responses can omit these fields.
+
 Use [masked source lines](/RSIM/rsim/api-reference/operations/getsourcelines/) with `rsim.twin.sources` for trace evidence. [Stored configuration](/RSIM/rsim/api-reference/operations/getconfigtext/) requires `rsim.twin.config` when sign-in is enabled and can include secrets in clear text.
 
 For a rule with missing members, inspect `reason.code`, `reason.detail` and `provenance` on the trace step. A missing group can leave `match_unknown` on only the packets that reach it. An unsupported match option gives `unhandled_stanza`. The detail identifies both causes if they coincide.
@@ -168,7 +170,9 @@ For errors with `application/problem+json`, use `code` to choose the next action
 | 412 `twin_changed` | Fetch the current layer and review the change. Send its new `ETag` in `If-Match` when editing or deleting the layer. |
 | 422 `invalid_query` or `invalid_filter` | Correct the query or filter using the [operation reference](/RSIM/rsim/api-reference/). |
 | 428 `precondition_required` | Include the layer’s `ETag` in `If-Match` when sending `PATCH` or `DELETE` for a scenario or draft layer. |
-| 503 | Wait for the interval in `Retry-After` before retrying a read. |
+| 503 | Check the cause. For temporary model pressure, wait for the interval in `Retry-After` before retrying a read. |
+
+For a scenario budget refusal, HTTP 503 retains the `resource_limit` code. The optional `capacity` object gives the `phase` (preparation, change or retention), `required_bytes`, `budget_bytes`, `held_bytes` and `retryable`. The requirement includes any parent and comparison model that the operation must keep. Held bytes include active reservations and may already include those models. When `retryable` is false, reduce the model or provision more capacity with `rsim-api --model-budget <bytes>`. The default is 536870912 bytes. A sweep preview counts combinations and reserves no worker for their execution.
 
 The server buffers a complete response before sending it. A response over 64 MiB returns HTTP 503 with `resource_limit`. Narrow the query or export, use a smaller batch or request the compact trace. Retrying an unchanged oversized request will reach the same limit. The server reserves 512 MiB for concurrent query responses and 128 MiB separately for other reads. Slow readers keep capacity in use until their buffered bytes are sent or the connection closes.
 

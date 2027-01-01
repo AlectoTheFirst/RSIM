@@ -6,10 +6,10 @@
 //! interface section the interfaces with their address, interface ID and
 //! cost, and each database section the LSAs of one type with the span of
 //! each LSA. NX-OS answers with JSON for all VRFs, IOS-XE and IOS-XR with
-//! text, VyOS with the FRR JSON of each VRF for OSPFv2 and of the default
-//! VRF for OSPFv3. The OSPF commands and their fields are not confirmed on
-//! a device.
+//! text, VyOS with the FRR JSON of each configured VRF. The OSPF commands
+//! and their fields are not confirmed on a device.
 
+mod companions;
 pub mod inputs;
 mod json;
 pub mod routes;
@@ -17,6 +17,7 @@ mod text;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 use rsim_routing::ospf::{
@@ -114,13 +115,37 @@ pub type OspfSections = BTreeMap<String, Collected>;
 /// version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceOspf {
+    inputs: Arc<DeviceInputs>,
+    routes: routes::Cache,
+}
+
+/// The inputs to one generation of device routes.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceInputs {
     /// The databases by version, VRF and process.
     pub databases: Vec<Database>,
     pub(crate) neighbor_tables: BTreeSet<(String, Version, String)>,
     pub outcomes: BTreeMap<Version, SectionOutcome>,
-    /// The OSPF routes of each VRF and platform that [`routes::fill`]
-    /// computes. The clones of the value share it.
-    routes: routes::Cache,
+    // A partial version can still contain complete per-VRF reads. Bind
+    // this evidence to the summary that was produced from the same read.
+    complete_vrfs: BTreeMap<Version, (SectionOutcome, BTreeSet<String>)>,
+}
+
+impl std::ops::Deref for DeviceOspf {
+    type Target = DeviceInputs;
+
+    fn deref(&self) -> &DeviceInputs {
+        &self.inputs
+    }
+}
+
+impl std::ops::DerefMut for DeviceOspf {
+    fn deref_mut(&mut self) -> &mut DeviceInputs {
+        // Detach before exposing any mutable field, even when this is the
+        // only remaining owner of a filled cache.
+        self.routes = routes::Cache::default();
+        Arc::make_mut(&mut self.inputs)
+    }
 }
 
 impl DeviceOspf {
@@ -132,13 +157,21 @@ impl DeviceOspf {
             scope: Scope(BTreeSet::new()),
             detail: None,
         };
-        DeviceOspf {
+        let inputs = DeviceInputs {
             neighbor_tables: databases
                 .iter()
                 .map(|d| (d.vrf.clone(), d.version, d.process.clone()))
                 .collect(),
             databases,
             outcomes: BTreeMap::from([(V2.version, complete()), (V3.version, complete())]),
+            complete_vrfs: BTreeMap::new(),
+        };
+        DeviceOspf::new(inputs)
+    }
+
+    pub fn new(inputs: DeviceInputs) -> Self {
+        Self {
+            inputs: Arc::new(inputs),
             routes: routes::Cache::default(),
         }
     }
@@ -147,6 +180,19 @@ impl DeviceOspf {
     /// clones of a value share its cache and hold its databases.
     pub(crate) fn same(&self, other: &DeviceOspf) -> bool {
         self.routes.shared(&other.routes) || self == other
+    }
+
+    /// Whether this VRF supplied the full set of database answers.
+    pub(crate) fn complete(&self, version: Version, vrf: &str) -> bool {
+        let Some(summary) = self.outcomes.get(&version) else {
+            return false;
+        };
+        if let Some((read, vrfs)) = self.complete_vrfs.get(&version)
+            && read == summary
+        {
+            return vrfs.contains(vrf);
+        }
+        matches!(summary.outcome, Outcome::Complete | Outcome::CompleteEmpty)
     }
 
     /// The databases of a version in a VRF.
@@ -160,12 +206,7 @@ impl DeviceOspf {
 /// The databases of a device of a vendor from its OSPF sections.
 pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
     let a = |name: &str| s.get(name).map_or(Answer::NotCollected, Collected::answer);
-    let mut out = DeviceOspf {
-        neighbor_tables: BTreeSet::new(),
-        databases: Vec::new(),
-        outcomes: BTreeMap::new(),
-        routes: routes::Cache::default(),
-    };
+    let mut out = DeviceInputs::default();
     for v in [V2, V3] {
         let mut b = match vendor {
             "nxos" => json::nxos(&v, &a),
@@ -174,12 +215,16 @@ pub fn read(vendor: &str, s: &OspfSections) -> DeviceOspf {
             "iosxr" => text::cisco(&v, &a, None),
             _ => Build::default(),
         };
+        let complete = b.complete_vrfs(&v);
         let o = outcome(&v, &a, &mut b);
+        if !b.answers.is_empty() {
+            out.complete_vrfs.insert(v.version, (o.clone(), complete));
+        }
         out.neighbor_tables.extend(b.neighbor_tables);
         out.outcomes.insert(v.version, o);
         out.databases.extend(b.dbs.into_values());
     }
-    out
+    DeviceOspf::new(out)
 }
 
 /// The OSPF sections of each device of a snapshot.
@@ -215,7 +260,7 @@ pub fn of_snapshot(
     snap: &Snapshot,
 ) -> Result<BTreeMap<String, DeviceOspf>, StoreError> {
     let sections = inputs(store, snap)?;
-    Ok(snap
+    let mut devices = snap
         .devices
         .iter()
         .filter(|(_, m)| !self::sections(&m.vendor).is_empty())
@@ -223,7 +268,9 @@ pub fn of_snapshot(
             let none = OspfSections::new();
             (d.clone(), read(&m.vendor, sections.get(d).unwrap_or(&none)))
         })
-        .collect())
+        .collect();
+    companions::corroborate(&mut devices);
+    Ok(devices)
 }
 
 fn short(h: &Hash) -> String {
@@ -236,12 +283,49 @@ fn short(h: &Hash) -> String {
 pub(crate) struct Build {
     neighbor_tables: BTreeSet<(String, Version, String)>,
     pub dbs: BTreeMap<(String, String), Database>,
-    pub unread: Vec<String>,
+    // Only transports that identify each answer by VRF populate this map.
+    answers: BTreeMap<String, BTreeSet<&'static str>>,
+    unread: Vec<(Option<String>, String)>,
     pub vrf_unread: Vec<String>,
     pub lsas: usize,
 }
 
 impl Build {
+    fn missed(&mut self, vrf: &str, detail: String) {
+        self.unread.push((Some(vrf.to_string()), detail));
+    }
+
+    fn complete_vrfs(&mut self, v: &VersionSections) -> BTreeSet<String> {
+        let mut complete = BTreeSet::new();
+        if !self.vrf_unread.is_empty() || self.unread.iter().any(|(vrf, _)| vrf.is_none()) {
+            return complete;
+        }
+        // A missing envelope is different from an explicit empty answer.
+        for (vrf, answers) in &self.answers {
+            if self
+                .unread
+                .iter()
+                .any(|(scope, _)| scope.as_ref() == Some(vrf))
+            {
+                continue;
+            }
+            let missing: Vec<_> = v
+                .lsdb
+                .iter()
+                .filter_map(|(name, _)| (!answers.contains(name)).then_some(*name))
+                .collect();
+            if missing.is_empty() {
+                complete.insert(vrf.clone());
+            } else {
+                self.unread.push((
+                    Some(vrf.clone()),
+                    format!("VRF {vrf} missing {}", missing.join(", ")),
+                ));
+            }
+        }
+        complete
+    }
+
     pub fn db(&mut self, version: Version, vrf: &str, process: &str) -> &mut Database {
         self.dbs
             .entry((vrf.to_string(), process.to_string()))
@@ -254,23 +338,36 @@ impl Build {
             Ok(lsa) => {
                 self.lsas += 1;
                 let db = self.db(version, &raw.vrf, &raw.process);
-                if version == Version::V2
-                    && lsa_type == LsaType::Router
-                    && let Some(area) = lsa.area
-                    && db.lsas.get(&lsa.key()).is_none_or(|held| lsa.fresher(held))
+                if raw.metric_type == ExternalType::Conflict
+                    && matches!(lsa.body, Body::External { .. })
                 {
-                    let endpoint = (area, lsa.adv_router);
-                    if raw.virtual_link_endpoint && !lsa.expired() {
-                        db.virtual_link_endpoints.insert(endpoint);
-                    } else {
-                        db.virtual_link_endpoints.remove(&endpoint);
+                    db.notes.push(rsim_routing::ospf::Note::new(
+                        "conflicting-metric-type",
+                        lsa.lsid.to_string(),
+                        format!(
+                            "{} at {} reports both E1 and E2",
+                            lsa.describe(version),
+                            raw.span
+                        ),
+                    ));
+                    // This is a contradiction, not an omitted field. Keep
+                    // both reported values so a third copy repeating one
+                    // of them cannot erase the other.
+                    for kind in [1, 2] {
+                        let mut report = lsa.clone();
+                        if let Body::External { metric_type, .. } = &mut report.body {
+                            *metric_type = Some(kind);
+                            db.insert(report);
+                        }
                     }
+                } else {
+                    db.insert(lsa);
                 }
-                db.insert(lsa);
             }
-            Err(e) => self
-                .unread
-                .push(format!("{} at {}: {e}", lsa_type.name(version), raw.span)),
+            Err(e) => self.missed(
+                &raw.vrf,
+                format!("{} at {}: {e}", lsa_type.name(version), raw.span),
+            ),
         }
     }
 }
@@ -334,7 +431,14 @@ fn outcome<'a>(
         notes.push(format!("not on the device: {}", absent.join(", ")));
     }
     if !b.unread.is_empty() {
-        notes.push(format!("not read: {}", b.unread.join(", ")));
+        notes.push(format!(
+            "not read: {}",
+            b.unread
+                .iter()
+                .map(|(_, detail)| detail.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
     }
     let lost = !notes.is_empty();
     if !b.vrf_unread.is_empty() {
@@ -378,6 +482,7 @@ pub(crate) struct RawLsa {
     pub lsid: Option<String>,
     pub adv: Option<String>,
     pub seq: Option<String>,
+    pub checksum: Option<String>,
     pub age: Option<String>,
     pub links: Vec<RawLink>,
     /// An attached router is empty when its row has no router field.
@@ -386,7 +491,7 @@ pub(crate) struct RawLsa {
     pub prefix: Option<String>,
     pub prefix_len: Option<String>,
     pub metric: Option<String>,
-    pub metric_type: Option<String>,
+    metric_type: ExternalType,
     pub forwarding: Option<String>,
     pub tag: Option<String>,
     pub p_bit: bool,
@@ -410,6 +515,7 @@ impl RawLsa {
             lsid: None,
             adv: None,
             seq: None,
+            checksum: None,
             age: None,
             links: Vec::new(),
             attached: Vec::new(),
@@ -417,7 +523,7 @@ impl RawLsa {
             prefix: None,
             prefix_len: None,
             metric: None,
-            metric_type: None,
+            metric_type: ExternalType::Absent,
             forwarding: None,
             tag: None,
             p_bit: false,
@@ -501,11 +607,38 @@ pub(crate) fn link_kind(s: &str) -> Option<LinkKind> {
     }
 }
 
+/// One row can report the E bit through several fields. An unread
+/// field supplies no evidence. Two contradictory readings remain a
+/// conflict even when another occurrence repeats one of the values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ExternalType {
+    Absent,
+    Known(u8),
+    Conflict,
+}
+
+impl ExternalType {
+    fn observe(&mut self, value: &str) {
+        let Some(kind) = metric_type(value) else {
+            return;
+        };
+        match *self {
+            Self::Absent => *self = Self::Known(kind),
+            Self::Known(old) if old != kind => *self = Self::Conflict,
+            Self::Known(_) | Self::Conflict => {}
+        }
+    }
+}
+
 /// The metric type 1 or 2 of a word such as `2`, `E2` or `type-2`.
-pub(crate) fn metric_type(s: &str) -> Option<String> {
-    s.chars()
-        .find(|c| *c == '1' || *c == '2')
-        .map(|c| c.to_string())
+fn metric_type(s: &str) -> Option<u8> {
+    let normalized = s.trim().to_ascii_lowercase();
+    let value = normalized.strip_prefix("type ").unwrap_or(&normalized);
+    match value.split_whitespace().next()?.trim_end_matches(',') {
+        "1" | "e1" | "type-1" => Some(1),
+        "2" | "e2" | "type-2" => Some(2),
+        _ => None,
+    }
 }
 
 /// True for a JSON or text flag that is set.
@@ -674,11 +807,10 @@ pub(crate) fn to_lsa(version: Version, lsa_type: LsaType, raw: &RawLsa) -> Resul
                 Version::V3 => v3_prefix(raw)?,
             },
             metric: number(&raw.metric, "metric")?,
-            metric_type: raw
-                .metric_type
-                .as_deref()
-                .and_then(metric_type)
-                .and_then(|t| t.parse().ok()),
+            metric_type: match raw.metric_type {
+                ExternalType::Known(kind) => Some(kind),
+                ExternalType::Absent | ExternalType::Conflict => None,
+            },
             forwarding: match &raw.forwarding {
                 Some(f) => Some(
                     f.split_whitespace()
@@ -752,7 +884,21 @@ pub(crate) fn to_lsa(version: Version, lsa_type: LsaType, raw: &RawLsa) -> Resul
         area,
         lsid,
         adv_router: adv,
-        seq: raw.seq.as_deref().and_then(num),
+        seq: raw
+            .seq
+            .as_deref()
+            .and_then(num)
+            .filter(|s| *s != 0x8000_0000),
+        checksum: raw
+            .checksum
+            .as_deref()
+            .and_then(num)
+            .and_then(|v| u16::try_from(v).ok())
+            .filter(|v| *v != 0),
+        generated: false,
+        virtual_link_endpoint: version == Version::V2
+            && lsa_type == LsaType::Router
+            && raw.virtual_link_endpoint,
         age: raw.age.as_deref().and_then(num),
         body,
         span: raw.span.clone(),

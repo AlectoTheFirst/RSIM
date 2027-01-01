@@ -622,8 +622,9 @@ fn the_typed_config_of_the_router() {
     );
     let edge = &cfg.acls["EDGE-IN"];
     let seqs: Vec<&str> = edge.entries.iter().map(|e| e.seq.as_str()).collect();
-    assert_eq!(seqs, ["10", "20", "30", "40", "50", "70"]);
-    assert_eq!(edge.unreadable, ["60 permit ip object-group TRUSTED any"]);
+    assert_eq!(seqs, ["10", "20", "30", "40", "50", "60", "70"]);
+    assert!(edge.unreadable.is_empty());
+    assert_eq!(edge.entries[5].source, AddrSpec::Group("TRUSTED".into()));
     assert_eq!(
         edge.entries[0].destination,
         AddrSpec::Prefix("198.51.100.2/32".into())
@@ -635,7 +636,7 @@ fn the_typed_config_of_the_router() {
     assert_eq!(edge.entries[2].protocol, "esp");
     assert_eq!(edge.entries[3].icmp, Some(("echo-reply".to_string(), None)));
     assert!(edge.entries[4].established);
-    assert_eq!(edge.entries[5].action, AclAction::Deny);
+    assert_eq!(edge.entries[6].action, AclAction::Deny);
     let std = &cfg.acls["NAT-INSIDE"];
     let entries: Vec<(&str, AclAction, &AddrSpec, &AddrSpec)> = std
         .entries

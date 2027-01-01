@@ -15,7 +15,6 @@ use rsim_routing::ospf::{
 use rsim_routing::{Candidate, Platform};
 
 use super::DeviceOspf;
-use crate::bgp::Outcome;
 
 /// The OSPF calculations of one VRF, for each version: the calculations, or
 /// the reason that the version is not computed. The clones of a value share
@@ -99,23 +98,21 @@ fn plan<'a>(ospf: Option<&'a DeviceOspf>, vrf: &str) -> Plan<'a> {
         .map(|v| {
             let r = match ospf {
                 None => Err(format!("{} not collected", v.name())),
-                Some(o) => match o.outcomes.get(&v).map(|s| s.outcome) {
-                    Some(Outcome::Complete | Outcome::CompleteEmpty) => {
-                        let dbs: Vec<_> = o.of(v, vrf).collect();
-                        if dbs.is_empty() {
-                            Err("no OSPF database of the VRF".to_string())
-                        } else {
-                            dbs.into_iter()
-                                .map(|db| {
-                                    db.router_id
-                                        .map(|id| (db, id))
-                                        .ok_or_else(|| format!("{} router ID not known", v.name()))
-                                })
-                                .collect()
-                        }
+                Some(o) if o.complete(v, vrf) => {
+                    let dbs: Vec<_> = o.of(v, vrf).collect();
+                    if dbs.is_empty() {
+                        Err("no OSPF database of the VRF".to_string())
+                    } else {
+                        dbs.into_iter()
+                            .map(|db| {
+                                db.router_id
+                                    .map(|id| (db, id))
+                                    .ok_or_else(|| format!("{} router ID not known", v.name()))
+                            })
+                            .collect()
                     }
-                    _ => Err(format!("{} database not read in full", v.name())),
-                },
+                }
+                Some(_) => Err(format!("{} database not read in full", v.name())),
             };
             (v, r)
         })
@@ -627,6 +624,9 @@ impl OspfRoutes {
                         let r = &calcs[*i].routes[*j];
                         match &r.unknown {
                             Some(why) => Err(why.clone()),
+                            None if r.known_type().is_none() => {
+                                Err(format!("OSPF route types differ for {prefix}"))
+                            }
                             None => {
                                 let nssa = r.lsa_type == Some(LsaType::NssaExternal);
                                 let route_type = match (r.path_type, nssa) {
@@ -683,8 +683,8 @@ impl OspfRoutes {
                     [(i, j)] => {
                         let r = &calcs[*i].routes[*j];
                         let c = Candidate::new(*prefix, distance, route(r, hop, interface_of));
-                        if r.unknown.is_none() {
-                            c.with_metric(r.metric)
+                        if let Some(metric) = r.known_metric() {
+                            c.with_metric(metric)
                         } else {
                             c
                         }
@@ -756,6 +756,37 @@ impl OspfRoutes {
         out
     }
 
+    /// One fully resolved intra-area result, with no ambiguity about
+    /// the process, path limit, or route selection.
+    pub(crate) fn intra_area(&self, prefix: Prefix, version: Version, process: &str) -> bool {
+        let Some([name]) = self.0.processes.get(&version).map(Vec::as_slice) else {
+            return false;
+        };
+        let Some([calc]) = self
+            .0
+            .by_version
+            .get(&version)
+            .and_then(|r| r.as_deref().ok())
+        else {
+            return false;
+        };
+        let Some([(0, index)]) = self
+            .0
+            .by_prefix
+            .get(&version)
+            .and_then(|by_prefix| by_prefix.get(&prefix))
+            .map(Vec::as_slice)
+        else {
+            return false;
+        };
+        let route = &calc.routes[*index];
+        name == process
+            && route.path_type == PathType::IntraArea
+            && route.unknown.is_none()
+            && route.selection.is_none()
+            && route.alternatives.is_empty()
+    }
+
     /// The selected metric when a single process computes the route.
     pub(crate) fn metric(&self, prefix: Prefix) -> Option<u32> {
         let version = if prefix.is_ipv4() {
@@ -767,7 +798,7 @@ impl OspfRoutes {
             return None;
         };
         let route = &self.0.by_version.get(&version)?.as_ref().ok()?[*calc].routes[*index];
-        route.unknown.is_none().then_some(route.metric)
+        route.known_metric()
     }
 
     /// The metric of each computed route of each version that is computed,
@@ -782,7 +813,9 @@ impl OspfRoutes {
                         let r = &calcs[*i].routes[*j];
                         match &r.unknown {
                             Some(why) => Err(why.clone()),
-                            None => Ok(r.metric),
+                            None => r
+                                .known_metric()
+                                .ok_or_else(|| format!("OSPF metrics differ for {prefix}")),
                         }
                     }
                     _ => Err("more than one OSPF process gives the route".to_string()),
@@ -894,6 +927,14 @@ impl OspfRoutes {
                 let found: Vec<_> = calcs.iter().filter_map(|c| c.route(prefix)).collect();
                 if let Some(why) = found.iter().find_map(|r| r.unknown.as_ref()) {
                     return rsim_guard::Class::NotComputed(why.clone());
+                }
+                if found
+                    .iter()
+                    .any(|r| r.known_metric().is_none() || r.known_type().is_none())
+                {
+                    return rsim_guard::Class::NotComputed(format!(
+                        "OSPF route attributes differ for {prefix}"
+                    ));
                 }
                 if !found.is_empty() {
                     return rsim_guard::Class::Compared;

@@ -460,6 +460,11 @@ fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
     );
     assert_eq!(br["kind"], "blast_radius");
     assert_eq!(br["twin"]["id"], scen_twin);
+    assert_eq!(
+        br["scenario_view"],
+        json!({"scenario":"uplink","revision":"r2","origin":"workspace",
+        "layers_total":1,"disabled_layers":[]})
+    );
     assert_eq!(br["against"]["id"], base);
     check_trunk(&br);
 
@@ -523,8 +528,32 @@ fn rest_blast_radius_and_sweep_run_on_named_and_unnamed_scenarios() {
     );
     assert_eq!(sw["kind"], "sweep");
     assert_eq!(sw["twin"]["id"], scen_twin);
+    assert_eq!(sw["scenario_view"], br["scenario_view"]);
     assert_eq!(sw["links_total"], 80);
     check_trunk_sweep(&sw["members"]);
+
+    let mut pair = sweep_body.clone();
+    pair["depth"] = json!(2);
+    let response = expect(
+        send(
+            &state,
+            "POST",
+            &format!("/v1/twins/{scen_twin}/sweep"),
+            Some(&pair),
+        ),
+        200,
+    );
+    assert_eq!(response["twin"]["id"], scen_twin);
+    assert_eq!(response["scenario_view"], sw["scenario_view"]);
+    assert_eq!(response["completion"]["requested"], 3);
+    assert_eq!(response["completion"]["refused"], 0);
+    let members = response["members"].as_array().unwrap();
+    assert_eq!(members.len(), 3);
+    for member in members {
+        assert_ne!(member["result"], "refused", "{member}");
+        assert_eq!(member["layers"].as_array().unwrap().len(), 2);
+        assert_ne!(member["layers"][0], member["layers"][1]);
+    }
 
     // Sweep on the base snapshot has 79 links total and 2 on par-acc4.
     let sw_base = expect(

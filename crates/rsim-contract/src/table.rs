@@ -179,6 +179,12 @@ pub const TABLES: &[TableDef] = &[
                 "section",
                 "Failed sections",
             ),
+            col(
+                "acl_validation",
+                ColumnType::Text,
+                "json",
+                "IPv4 ACL checks as a JSON array",
+            ),
         ],
         verbs: BASE_VERBS,
         needs: "the twin and a store snapshot for the facts",
@@ -486,7 +492,7 @@ pub const TABLES: &[TableDef] = &[
     },
     TableDef {
         name: "bgp-sessions",
-        description: "BGP peers",
+        description: "Observed BGP peers and simulated session state",
         key: &["device", "vrf", "peer"],
         columns: &[
             DEVICE,
@@ -532,24 +538,29 @@ pub const TABLES: &[TableDef] = &[
             col("policy_out", ColumnType::Text, "policy", "Outbound policy"),
             col("inherits", ColumnType::List, "bgp_template", "Inheritance"),
             col("gaps", ColumnType::List, "reason", "Inheritance gaps"),
-            col("state", ColumnType::List, "bgp_state", "Session states"),
+            col(
+                "state",
+                ColumnType::List,
+                "bgp_state",
+                "Observed session states",
+            ),
             col(
                 "established",
                 ColumnType::Boolean,
                 "bgp_state",
-                "Established",
+                "Observed established",
             ),
             col(
                 "prefixes_received",
                 ColumnType::Integer,
                 "count",
-                "Received prefixes",
+                "Observed received prefixes",
             ),
             col(
                 "prefixes_sent",
                 ColumnType::Integer,
                 "count",
-                "Sent prefixes",
+                "Observed sent prefixes",
             ),
             col("router_id", ColumnType::Address, "address", "Router ID"),
             col(
@@ -564,6 +575,42 @@ pub const TABLES: &[TableDef] = &[
                 ColumnType::List,
                 "source_span",
                 "Source spans",
+            ),
+            col(
+                "route_capture_mode",
+                ColumnType::Text,
+                "bgp_scope",
+                "Requested route collection",
+            ),
+            col(
+                "route_section",
+                ColumnType::Text,
+                "section_outcome",
+                "Observed route section",
+            ),
+            col(
+                "route_commands",
+                ColumnType::List,
+                "bgp_scope",
+                "Observed route commands and path counts",
+            ),
+            col(
+                "simulated_state",
+                ColumnType::Text,
+                "bgp_state",
+                "Simulated session state",
+            ),
+            col(
+                "simulation_reason",
+                ColumnType::Text,
+                "reason",
+                "Simulated state reason",
+            ),
+            col(
+                "state_agreement",
+                ColumnType::Boolean,
+                "bgp_state",
+                "Observed and simulated states agree",
             ),
         ],
         verbs: BASE_VERBS,
@@ -657,7 +704,7 @@ pub const TABLES: &[TableDef] = &[
     },
     TableDef {
         name: "routes",
-        description: "Collected routes",
+        description: "Collected route rows and IOS-XE and IOS-XR IPv4 RIB paths",
         key: &[
             "device",
             "vrf",

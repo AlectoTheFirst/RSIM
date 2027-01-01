@@ -266,11 +266,8 @@ impl Extract for ClientExtract {
 
     fn rows(&self, bytes: &[u8]) -> Result<Vec<Row>, String> {
         let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-        let data = v
-            .get("data")
-            .unwrap_or(&v)
-            .as_array()
-            .ok_or("the reply has no array of clients")?;
+        let data =
+            rsim_store::transport::unifi_rows(&v).ok_or("invalid UniFi response for clients")?;
         data.iter()
             .map(|c| {
                 let mac = c

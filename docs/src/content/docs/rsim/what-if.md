@@ -185,7 +185,15 @@ A guardrail suite checks a set of requirements. Each assertion names a claim, it
 | `min` | The minimum MTU of `path-mtu` |
 | `expect` | `confirmed`, `refuted` or `unknown`. The default is `confirmed`. |
 
-An assertion passes when the claim matches the expected result. An unexpected `unknown` makes the assertion unknown. Any other mismatch fails.
+An assertion first compares the claim with its expected result. A match passes, an unexpected `unknown` makes the assertion unknown and any other mismatch fails.
+
+An expected `unknown` can pass when the available evidence leaves a network decision open. A resource limit, an unfinished path comparison, an internal routing error or a required reply that did not run blocks approval even if the same calculation stopped on the baseline. The claim keeps completed outcomes and lists the affected request or reply, terminal, reason and available source spans in `validation`.
+
+A long list of paths can share a terminal edge. The `no-unknown` assertion checks each terminal and summary even when listing all paths would exceed the evidence budget. A single counterexample still refutes a universal claim. A symmetry check also needs the devices on each path and the reply to its sender. Disabling replies leaves that comparison incomplete.
+
+For a query, the suite also checks the configured IPv4 interface filters against the collected actions on the packets in each direction. An `acl_conflict` fails the assertion even when the expected claim result matches. An `acl_unverified` blocks a pass until a capture resolves the filter. A difference that leaves the actions unchanged does not block the assertion.
+
+For example, a request can reach its destination while the return filter disagrees. The `reachable` result and its counts still describe forward delivery. The claim lists the return check in `validation`. The suite includes that check in the assertion evidence and fails the gate. Use `stateful-symmetry` to check the return path itself.
 
 A suite fails if any assertion fails. If none fail and at least one assertion is unknown, the result is unknown. Otherwise the suite passes.
 
@@ -219,7 +227,9 @@ The cause `S4` identifies uncertain spanning tree state. If a link loss and a to
 
 Each route list has a maximum of 1,000 rows by default and of 100,000 rows with `limit`. The field `routes_total` holds the count.
 
-An impact report with assertions includes `candidate` and `regression`. The candidate result includes unchanged failures. The regression gate returns 1 for a new failure on a passing baseline. Otherwise it returns 3 for an unknown candidate result or a failure on an unknown baseline. It returns 0 for the other cases.
+An impact report with assertions includes `candidate` and `regression`. The candidate result includes unchanged failures. The regression gate returns 1 for a new failure on a passing baseline or a conflicting ACL action on any candidate query. An existing conflict also blocks approval. Otherwise the gate returns 3 for an unfinished calculation, an unverified ACL check, an unknown candidate result or a failure on an unknown baseline. It returns 0 for the other cases.
+
+An assertion's `validation` lists candidate checks that block approval, including persistent checks with no changed evidence in `rows`. The optional `acl_validation` at report level compares snapshot checks on both sides, even without a suite. Only checks on the actual suite queries affect the gate.
 
 The impact report lists `forwarding` changes for distinct suite queries by their first assertion, even if a check still passes. A null `changes` value means the comparison exceeded its limit. The number of changes is then unknown. Each sweep member lists its `forwarding` changes separately from the result counts. The same link failure can reroute one flow and change the verdict for another.
 
@@ -256,9 +266,17 @@ A query difference, blast radius or sweep member lists missing evidence in `inco
 
 A sweep member reports `changed` for a proven difference, `same` for a complete match and `unknown` when the evidence cannot establish either result. A refused layer reports `refused` with its cause. A store failure, internal error or contract violation stops the sweep.
 
+A preview returns `combinations` and runs no comparisons. After execution, `completion.requested` equals `completed` plus `incomplete`. The latter includes `refused` members and any comparison with missing work, even if it already proves a change. A completed comparison can still give an uncertain network result. The CLI prints all member results and exits with status 3 if any member is incomplete.
+
+For a saved scenario or private draft, blast radius and sweep return `scenario_view` with the name, revision, origin, total layer count and disabled layer numbers starting at one. Blast radius includes `against_view` when the comparison target is also a saved scenario or draft. Disabling every layer lets the comparison use the original snapshot. Edits to disabled layers can leave the twin ID unchanged. A request by twin ID uses the latest matching revision at the time the server resolves it.
+
 ## Routing after a change
 
+An OSPF route can keep its next hops after a cost increase on one router or a cut to one or more point-to-point cables between the same two routers. Each failed port must have a unique peer. A link selector has the same effect as the explicit cuts and keeps its original label. For the collected intra-area route to survive, it must use none of the changed exits, its destination must be separate from every removed subnet, and the new calculation must select exactly the collected next hops. The trace keeps any original difference in next hops or metric and the sources for both paths. Restoring the original costs restores the collected route.
+
 A link failure can split a VLAN while both switched virtual interfaces (SVIs) or routed ports stay up. For routed ports, rsim uses the switch port and VLAN at each end of the link. OSPF forms adjacencies only within each connected part of the VLAN. For BGP peers, rsim checks the spanning tree in both directions. If either peer must use a connected route across the split, both ends of the session go down. A surviving bridge path keeps the peers connected. Missing evidence about the bridge path makes the session state uncertain. Routes through another interface keep their usual routing checks.
+
+Taking down an iBGP session can leave one possible route through a directly connected eBGP peer. When that peer originates the same observed connected or discard route before and after the withdrawal, rsim checks for competing sources and compares the surviving route to the collected next hop and attributes. An original route disagreement stays visible in the trace.
 
 A BGP listen range accepts observed peers in its VRF. Each dynamic peer needs one matching range, resolved group settings, a known source address and a configured remote AS or `internal`. An explicit neighbour takes precedence. A link failure affects the session through its transport path. A session summary alone can leave a route uncertain when the calculation needs path attributes from the peer tables.
 

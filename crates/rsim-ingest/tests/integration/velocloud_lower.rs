@@ -2807,3 +2807,39 @@ fn direct_dhcp_traffic_needs_a_wan_gateway_before_an_external_handoff() {
         }
     }
 }
+
+#[test]
+fn a_cluster_requires_current_modules_only_for_the_selected_hubs() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    second_hub(&mut m);
+    backhaul_to_the_cluster(&mut m);
+    m.get_mut("edge_modules").unwrap()["e-hub2"] = json!({"_freshness":{"stale":true}});
+    for stale in [false, true, false] {
+        m.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"] =
+            json!({"modules":{"stale":stale}});
+        let a = run(&twin(&m), "198.51.100.200");
+        if stale {
+            assert_eq!(a.branches().count(), 1);
+            let b = a.branches().next().unwrap();
+            assert!(
+                matches!(b.verdict,Verdict::Unknown(r) if r.detail.contains("stale") && r.detail.contains(HUB))
+            );
+            assert!(
+                b.steps
+                    .last()
+                    .unwrap()
+                    .provenance
+                    .iter()
+                    .any(|p| p.file.contains("edge_modules"))
+            );
+            assert!(a.reply_for(&b).is_none());
+        } else {
+            assert_eq!(a.branches().count(), 2);
+            for i in 0..2 {
+                has(&functions(&a, i), &format!("{HUB}/vcmp/decap"));
+            }
+        }
+    }
+}

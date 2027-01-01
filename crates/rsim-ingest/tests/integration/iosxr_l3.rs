@@ -430,6 +430,74 @@ fn a_vrf_static_route_resolves_through_the_connected_network() {
 }
 
 #[test]
+fn signed_tcp_flags_match_with_or_without_spaces_and_keep_the_dscp_condition() {
+    let permit = " 30 permit tcp any host 203.0.113.10 eq 443\n";
+    let line = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .lines()
+        .position(|s| s == permit.trim_end())
+        .unwrap()
+        + 1;
+    let query = |t: &Twin, bits, dscp| {
+        let header = Header::request(ip("198.51.100.77"), ip("203.0.113.10"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(bits)
+            .with_dscp(dscp);
+        Executor::new(t)
+            .run(
+                &Query::path(t, &header)
+                    .with_ingress("pe1", "GigabitEthernet0/0/0/3")
+                    .without_reply(),
+            )
+            .unwrap()
+    };
+
+    for mode in ["match-all", "match-any"] {
+        for signs in ["+ syn - ack", "+syn -ack", "- ack +syn"] {
+            let rule =
+                format!(" 25 deny tcp any host 203.0.113.10 eq 443 {mode} {signs} dscp ef\n");
+            let t = twin_of_config(permit, &format!("{rule}{permit}"));
+            for bits in [0, 2, 6, 16, 18, 255] {
+                for dscp in [0, 46] {
+                    let syn = bits & 2 != 0;
+                    let ack = bits & 16 != 0;
+                    let matched = if mode == "match-all" {
+                        syn && !ack
+                    } else {
+                        syn || !ack
+                    };
+                    let answer = query(&t, bits, dscp);
+                    let (verdict, steps) = only(&answer);
+                    let source = if dscp == 46 && matched {
+                        assert_eq!(verdict, VerdictKind::Drop, "{rule} {bits} {steps:#?}");
+                        assert!(has(&steps, "denied, ACL pe1:acl:EDGE-IN rule EDGE-IN/25"));
+                        line
+                    } else {
+                        assert!(has(
+                            &steps,
+                            "permitted, ACL pe1:acl:EDGE-IN rule EDGE-IN/30"
+                        ));
+                        assert!(has(&steps, "nexthop 203.0.113.10,"));
+                        line + 1
+                    };
+                    assert!(
+                        spans_of(&answer, "pe1/acl-in/GigabitEthernet0/0/0/3")
+                            .contains(&format!("pe1/config:{source}-{source}"))
+                    );
+                }
+            }
+        }
+    }
+
+    let broken = " 25 deny tcp any host 203.0.113.10 eq 443 match-all + syn - dscp ef\n";
+    let t = twin_of_config(permit, &format!("{broken}{permit}"));
+    assert_eq!(only(&query(&t, 2, 46)).0, VerdictKind::Unknown);
+    assert!(has(&only(&query(&t, 2, 0)).1, "EDGE-IN/30"));
+    assert!(has(&only(&query(&twin(), 2, 46)).1, "EDGE-IN/30"));
+}
+
+#[test]
 fn a_later_fragment_matches_the_first_permit_with_matching_ip_conditions() {
     let t = twin();
     for (protocol, dst, entry) in [
@@ -1037,6 +1105,28 @@ fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
     let e = estate_with(ipv6_sections());
     assert!(!e.notes["pe1"].iter().any(|n| n == "IPv6 not lowered"));
     let t = e.builder.build().expect("the twin builds");
+    let local = Header::request(ip("2001:db8:10::9"), ip("2001:db8:10::1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let inferred = Executor::new(&t)
+        .run(&Query::path(&t, &local).without_reply())
+        .unwrap();
+    let (_, steps) = only(&inferred);
+    assert!(has(&steps, "pe1/in/Bundle-Ether10"), "{steps:#?}");
+    assert!(
+        has(&steps, "pe1/route 2001:db8:10::1/128, address of pe1"),
+        "{steps:#?}"
+    );
+    let routed = Header::request(ip("2001:db8:10::9"), ip("2001:db8:ffff::1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let inferred_routed = Executor::new(&t)
+        .run(&Query::path(&t, &routed).without_reply())
+        .unwrap();
+    let (kind, steps) = only(&inferred_routed);
+    assert_eq!(kind, VerdictKind::Drop, "{steps:#?}");
+    assert!(has(&steps, "pe1/in/Bundle-Ether10"), "{steps:#?}");
+    assert!(has(&steps, "no route in VRF default"), "{steps:#?}");
     let from = "GigabitEthernet0/0/0/3";
     let (verdict, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
     assert!(has(&steps, "route 2001:db8:100::/48"), "{steps:#?}");

@@ -236,10 +236,14 @@ fn a_rule() -> impl Strategy<Value = Rule<RuleAction>> {
     ]
 }
 
-/// The oracle: the actions of all possible first-match rules, from the
-/// regions `F_i^+ = M_i^+ minus the union of M_k^- for k < i`. The packet
-/// has a definite action if all possible first-match rules agree.
-fn oracle(rules: &[Rule<RuleAction>], default: RuleAction, h: &Header) -> Option<RuleAction> {
+/// The oracle for a fixed marking: the actions of all possible first-match
+/// rules, from the regions `F_i^+ = M_i^+ minus the union of M_k^- for k < i`.
+/// The packet has a definite action if all possible first-match rules agree.
+fn oracle_for_header(
+    rules: &[Rule<RuleAction>],
+    default: RuleAction,
+    h: &Header,
+) -> Option<RuleAction> {
     let mut possible: Vec<Option<RuleAction>> = Vec::new();
     for r in rules {
         match &r.body {
@@ -266,6 +270,25 @@ fn oracle(rules: &[Rule<RuleAction>], default: RuleAction, h: &Header) -> Option
     }
     possible.push(Some(default));
     agree(&possible)
+}
+
+/// Ordered-rule evaluation correlates an unknown DSCP marking across rules so a
+/// miss on an earlier rule constrains the same field on later rules. The packet
+/// has a definite action if every legal DSCP assignment gives the same action.
+fn oracle(rules: &[Rule<RuleAction>], default: RuleAction, h: &Header) -> Option<RuleAction> {
+    if h.dscp != FieldValue::Unknown {
+        return oracle_for_header(rules, default, h);
+    }
+    let mut candidate = h.clone();
+    candidate.dscp = FieldValue::Known(0);
+    let first = oracle_for_header(rules, default, &candidate)?;
+    for dscp in 1..64u8 {
+        candidate.dscp = FieldValue::Known(dscp);
+        if oracle_for_header(rules, default, &candidate) != Some(first) {
+            return None;
+        }
+    }
+    Some(first)
 }
 
 fn agree(v: &[Option<RuleAction>]) -> Option<RuleAction> {

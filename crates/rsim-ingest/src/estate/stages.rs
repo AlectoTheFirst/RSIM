@@ -20,6 +20,7 @@ pub(super) fn read(
     let (mut inputs, skipped) = inputs_with_facts(store, snap, &facts)?;
     let mut ospf = crate::ospf::of_snapshot(store, snap)?;
     for i in &mut inputs {
+        rsim_core::work::tick();
         match i {
             Input::Vyos {
                 name, collected, ..
@@ -55,7 +56,7 @@ pub(super) struct Parser<'a> {
     keep: bool,
     held: Option<&'a HeldParsed>,
     candidates: Option<&'a sweep::Candidates>,
-    pub(super) nxos_tables: NxosTables,
+    pub(super) rules: CoverageTables,
     retained: HeldParsed,
     reused: BTreeSet<String>,
 }
@@ -70,7 +71,7 @@ impl<'a> Parser<'a> {
             keep,
             held,
             candidates,
-            nxos_tables: Default::default(),
+            rules: Default::default(),
             retained: Default::default(),
             reused: Default::default(),
         }
@@ -90,7 +91,7 @@ impl<'a> Parser<'a> {
         }
         let keep = self.keep;
         let held_inputs = self.held;
-        let nxos_tables = &mut self.nxos_tables;
+        let rules = &mut self.rules;
         let retained = &mut self.retained;
         let reused = &mut self.reused;
         let key = own
@@ -106,7 +107,7 @@ impl<'a> Parser<'a> {
                 reused.extend(own.map(str::to_string));
                 Some(Ok(p.clone()))
             }
-            None => Parsed::of(input, patches, nxos_tables).map(|r| r.map(std::sync::Arc::new)),
+            None => Parsed::of(input, patches, rules).map(|r| r.map(std::sync::Arc::new)),
         };
         if let (true, Some(d), Some(k), Some(Ok(p))) = (keep, own, key, &parsed) {
             retained.insert(d.to_string(), (k, p.clone()));
@@ -143,6 +144,7 @@ pub(super) fn protocol_inputs(
     let mut observations = BTreeMap::new();
     let mut bgp_devices: BTreeMap<String, crate::bgp_build::DeviceInput> = BTreeMap::new();
     for (device, (platform, bgp, collected)) in bgp_in {
+        rsim_core::work::tick();
         let vendor = vendors.get(&device).map_or("", String::as_str);
         let none = SessionSections::new();
         let device_sections = sessions.get(&device).unwrap_or(&none);
@@ -264,12 +266,18 @@ impl ProtocolState {
                 calls.build(&bgp_devices, peers, &resolving, None)
             }
         };
-        // The first round with an unknown route runs again with the routes of
-        // the calculation before that resolve a next hop, until these routes do
-        // not change.
+        // The first round with an unknown route or unresolved session runs
+        // again with the routes of the calculation before that resolve a next
+        // hop, until these routes do not change.
         for _ in calls.call..crate::bgp_build::FIRST_ROUND_CALCULATIONS {
             let next = crate::bgp_build::resolving(&first.installed);
-            if next == resolving || first.installed.values().all(|i| i.unknown.is_empty()) {
+            let unresolved_sessions = first
+                .changed
+                .iter()
+                .any(|c| c.state == crate::control::SessionState::Unknown);
+            if next == resolving
+                || (!unresolved_sessions && first.installed.values().all(|i| i.unknown.is_empty()))
+            {
                 break;
             }
             drop(first);
@@ -293,6 +301,7 @@ impl ProtocolState {
                 let state = &round.installed;
                 let mut ospf_changed = false;
                 for (d, input) in ospf_in.iter_mut() {
+                    rsim_core::work::tick();
                     let bgp = bgp_routes(state, d, bgp_vrfs.get(d), round.imports.get(d));
                     if input.bgp != bgp {
                         input.bgp = bgp;
@@ -348,6 +357,7 @@ impl ProtocolState {
                     let settled = settled_with_unknown(installed[0], &oscillating);
                     let imports = combined_imports(states.iter().map(|state| &state.imports));
                     for (d, input) in ospf_in.iter_mut() {
+                        rsim_core::work::tick();
                         input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
@@ -401,6 +411,7 @@ impl ProtocolState {
                     let settled = settled_with_unknown(&prev.installed, &oscillating);
                     let imports = earlier_imports.at_limit(&last_state);
                     for (d, input) in ospf_in.iter_mut() {
+                        rsim_core::work::tick();
                         input.bgp = bgp_routes(&settled, d, bgp_vrfs.get(d), imports.get(d));
                     }
                     ospf_notes = ospf_calls
@@ -482,6 +493,7 @@ impl ExternalNetworks<'_> {
         // with the peer of each bound Fabric port.
         let eq_profile = equinix::profile();
         for (device, account) in fabric_accounts {
+            rsim_core::work::tick();
             let ext = joined.devices.remove(device).unwrap_or_default();
             let peers: BTreeMap<String, rsim_core::FunctionId> = ext
                 .peers
@@ -511,6 +523,31 @@ impl ExternalNetworks<'_> {
         // The VeloCloud edges, with their links, and the transport networks.
         let vc_profile = velocloud::profile();
         for ent in ents {
+            rsim_core::work::tick();
+            for edge in &ent.edges {
+                rsim_core::work::tick();
+                if !edge.arp.damaged.is_empty() {
+                    e.validation.insert(Validation {
+                        device: edge.device.clone(),
+                        section: "edge_arp",
+                        object: edge.logical_id.clone(),
+                        problem: EvidenceProblem::Unavailable,
+                        spans: edge.arp.damaged.clone(),
+                    });
+                }
+                let problem = match edge.modules {
+                    velocloud::reader::Modules::Read { stale: false } => continue,
+                    velocloud::reader::Modules::Read { stale: true } => EvidenceProblem::Stale,
+                    _ => EvidenceProblem::Unavailable,
+                };
+                e.validation.insert(Validation {
+                    device: edge.device.clone(),
+                    section: "edge_modules",
+                    object: edge.logical_id.clone(),
+                    problem,
+                    spans: edge.module_span.iter().cloned().collect(),
+                });
+            }
             if let Plan::Scenario(sc) = plan {
                 velocloud::apply_down(ent, scenario_down, off, &sc.spans);
             }
@@ -532,6 +569,12 @@ impl ExternalNetworks<'_> {
             e.unguarded.extend(low.unguarded);
             for f in low.functions {
                 e.builder.add_arc(f);
+            }
+            for x in low.endpoints {
+                e.builder.endpoint(x);
+            }
+            for a in low.attachments {
+                e.builder.attachment(a);
             }
             for x in low.edges {
                 e.builder.edge_interface(x);

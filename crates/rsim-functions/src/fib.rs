@@ -23,6 +23,8 @@ pub struct NextHopGroup {
     pub next_hops: Vec<RouteNextHop>,
     /// True if the forwarding group also has a discard alternative.
     pub discard: bool,
+    /// If this egress is unavailable there is no matching route.
+    pub may_withdraw: bool,
     pub unknown: Option<(ReasonCode, String)>,
     /// The assumption of a selection of the next hops that is not collected.
     pub selection: Option<String>,
@@ -69,6 +71,8 @@ pub struct Fib {
     entries: Vec<Entry>,
     groups: Vec<NextHopGroup>,
     group_ids: BTreeMap<NextHopGroup, u32>,
+    /// A replacement may have retired an interned group or file.
+    replaced: bool,
     files: Vec<Arc<str>>,
     file_ids: BTreeMap<Arc<str>, u32>,
     extra_spans: BTreeMap<u32, Vec<SourceSpan>>,
@@ -116,6 +120,7 @@ impl PartialEq for Fib {
             entries,
             groups,
             group_ids,
+            replaced: _,
             files,
             file_ids,
             extra_spans,
@@ -143,6 +148,7 @@ impl Clone for Fib {
             entries: self.entries.clone(),
             groups: self.groups.clone(),
             group_ids: self.group_ids.clone(),
+            replaced: self.replaced,
             files: self.files.clone(),
             file_ids: self.file_ids.clone(),
             extra_spans: self.extra_spans.clone(),
@@ -188,6 +194,51 @@ pub struct GroupRoutes<'a> {
     pub packets: PacketSet,
 }
 
+/// Remove unused interned values and rewrite their references. Retain
+/// the first-use order of the surviving values and the original entries
+/// and trie order. An absent span never references a file.
+fn retain_used<T: Ord>(
+    entries: &mut [Entry],
+    field: fn(&mut Entry) -> &mut u32,
+    values: &mut Vec<T>,
+    ids: &mut BTreeMap<T, u32>,
+) {
+    if values.is_empty() {
+        return;
+    }
+    let mut remap = vec![NONE; values.len()];
+    for entry in &mut *entries {
+        let id = *field(entry);
+        if id != NONE {
+            remap[id as usize] = 0;
+        }
+    }
+    let mut next = 0;
+    let mut used = remap.iter_mut();
+    values.retain(|_| {
+        let id = used.next().expect("one slot per interned value");
+        if *id == NONE {
+            return false;
+        }
+        *id = next;
+        next += 1;
+        true
+    });
+    if values.len() == remap.len() {
+        return;
+    }
+    ids.retain(|_, id| {
+        *id = remap[*id as usize];
+        *id != NONE
+    });
+    for entry in entries {
+        let id = field(entry);
+        if *id != NONE {
+            *id = remap[*id as usize];
+        }
+    }
+}
+
 impl Fib {
     pub fn new() -> Self {
         Fib::default()
@@ -226,6 +277,7 @@ impl Fib {
             kind: route.kind.forwarding(),
             next_hops: route.next_hops().to_vec(),
             discard: route.has_discard(),
+            may_withdraw: route.may_withdraw(),
             unknown: route.unknown_code().map(|(c, why)| (c, why.to_string())),
             selection: route.selection().map(str::to_string),
         });
@@ -249,7 +301,15 @@ impl Fib {
         };
         let id = match self.trie.index_of(&prefix) {
             Some(i) => {
-                self.entries[i] = entry;
+                let old = std::mem::replace(&mut self.entries[i], entry);
+                self.replaced |= old.group != group || old.span.file != span.file;
+                // At least half the slots are unused at this threshold.
+                // A scan is amortised over at least one table's worth of
+                // distinct replacements. Append-only builds never scan.
+                let threshold = self.entries.len().saturating_mul(2);
+                if self.groups.len() >= threshold || self.files.len() >= threshold {
+                    self.compact_interns();
+                }
                 i as u32
             }
             None => {
@@ -301,6 +361,7 @@ impl Fib {
                     index.insert(p, false);
                 }
             }
+            index.shrink_to_fit();
             index
         });
         input
@@ -376,6 +437,9 @@ impl Fib {
 
     /// The next-hop groups referenced by at least one current route entry.
     pub fn active_groups(&self) -> Vec<&NextHopGroup> {
+        if !self.replaced {
+            return self.groups.iter().collect();
+        }
         let mut used = vec![false; self.groups.len()];
         for e in &self.entries {
             used[e.group as usize] = true;
@@ -466,6 +530,7 @@ impl Fib {
                 let r = Route::new(kind, g.next_hops.clone(), self.spans_of(id))
                     .with_discard(g.discard);
                 match &g.selection {
+                    Some(why) if g.may_withdraw => r.with_withdrawal(why.clone()),
                     Some(why) => r.with_selection(why.clone()),
                     None => r,
                 }
@@ -513,12 +578,36 @@ impl Fib {
 
     /// The bytes that the table holds, for the memory benchmark.
     pub fn heap_bytes(&self) -> usize {
-        self.trie.heap_bytes()
-            + self.computed_only.capacity() * std::mem::size_of::<Prefix>()
+        self.route_bytes()
             + self
                 .guard_index
                 .get()
                 .map_or(0, TriePrefixTable::heap_bytes)
+            + self
+                .summary
+                .get()
+                .map_or(0, |s| s.capacity() * std::mem::size_of::<Summary>())
+    }
+
+    /// Reading a table may allocate both indexes. Charge them before the
+    /// first read so that a query cannot change the cost of a later edit.
+    pub(crate) fn cache_bytes(&self) -> usize {
+        let guards = if self.computed_only.is_empty() {
+            0
+        } else {
+            self.trie
+                .compact_index_bytes::<bool>(self.computed_only.len())
+        };
+        self.route_bytes().saturating_add(guards).saturating_add(
+            self.trie
+                .node_count()
+                .saturating_mul(std::mem::size_of::<Summary>()),
+        )
+    }
+
+    fn route_bytes(&self) -> usize {
+        self.trie.heap_bytes()
+            + self.computed_only.capacity() * std::mem::size_of::<Prefix>()
             + self.entries.capacity() * std::mem::size_of::<Entry>()
             + self.groups.capacity() * std::mem::size_of::<NextHopGroup>()
             + self
@@ -537,8 +626,30 @@ impl Fib {
                 .sum::<usize>()
     }
 
-    /// Frees the room of the vectors of the table beyond their length.
+    fn compact_interns(&mut self) {
+        if !std::mem::take(&mut self.replaced) {
+            return;
+        }
+        // The summary records interned group numbers.
+        self.summary = OnceLock::new();
+        retain_used(
+            &mut self.entries,
+            |e| &mut e.group,
+            &mut self.groups,
+            &mut self.group_ids,
+        );
+        retain_used(
+            &mut self.entries,
+            |e| &mut e.span.file,
+            &mut self.files,
+            &mut self.file_ids,
+        );
+    }
+
+    /// Retire obsolete groups and files at the builder boundary, then
+    /// free vector capacity beyond the length of the live data.
     pub fn shrink_to_fit(&mut self) {
+        self.compact_interns();
         self.trie.shrink_to_fit();
         self.entries.shrink_to_fit();
         self.groups.shrink_to_fit();
@@ -779,7 +890,7 @@ impl Fib {
         }
     }
 
-    /// Splits a packet set by the next-hop group of its longest-prefix
+    /// Splits a packet set by the next-hop group and guard of its longest-prefix
     /// match on the destination. Each group has the number of its routes and
     /// the first `sample` of them in prefix order.
     pub fn split(
@@ -787,12 +898,18 @@ impl Fib {
         input: &PacketSet,
         sample: usize,
     ) -> (Vec<GroupRoutes<'_>>, PacketSet, PacketSet) {
-        let key = |id: usize, _: &()| self.entries[id].group;
+        // A shared action can carry different evidence. The trie walker
+        // also checks this key against the inherited fallback before
+        // collapsing a subtree with no entry at its root.
+        let key = |id: usize, _: &()| {
+            let e = &self.entries[id];
+            (e.group, 1u8 << (e.guard as u8))
+        };
         let uniform = |n: u32| {
             let s = self.summary()[n as usize];
-            (s.uniform != NONE).then_some(s.uniform)
+            (s.uniform != NONE && s.guards.is_power_of_two()).then_some((s.uniform, s.guards))
         };
-        let part: GroupPartition<u32> =
+        let part: GroupPartition<(u32, u8)> =
             input.partition_by_group(AddrField::Dst, &self.trie, &key, &uniform);
         let groups = part
             .groups
@@ -807,8 +924,7 @@ impl Fib {
                     routes.pop_last();
                 }
                 let exact = g.subtrees.is_empty();
-                let flag = |id: u32| 1u8 << (self.entries[id as usize].guard as u8);
-                let mut guards = g.entries.iter().fold(0u8, |mask, i| mask | flag(*i as u32));
+                let (group, guards) = g.key;
                 let mut count = g.entries.len();
                 let mut subtrees: Vec<(Prefix, u32)> = g
                     .subtrees
@@ -822,27 +938,12 @@ impl Fib {
                 for (_, n) in subtrees {
                     let summary = self.summary()[n as usize];
                     count += summary.count as usize;
-                    let mut possible = summary.guards;
-                    if self.trie.walk_node(n).entry.is_none()
-                        && let Some((_, id)) = self.ancestor_entry(n)
-                    {
-                        possible |= flag(id);
-                    }
-                    if possible.is_power_of_two() {
-                        guards |= possible;
-                    } else {
-                        // Only the longest matches count. A shadowed ancestor
-                        // or an untouched sibling cannot change the guard.
-                        let mut all = std::collections::BTreeMap::new();
-                        self.subtree_matched(n, &g.packets, usize::MAX, &mut all);
-                        guards |= all.values().fold(0u8, |mask, id| mask | flag(*id));
-                    }
                     self.subtree_matched(n, &g.packets, sample, &mut routes);
                 }
                 let routes: Vec<(Prefix, u32)> = routes.into_iter().collect();
                 count = count.max(routes.len());
                 GroupRoutes {
-                    group: &self.groups[g.key as usize],
+                    group: &self.groups[group as usize],
                     count,
                     exact,
                     differs: guards & (1 << (RibGuardFlag::DiffersFromCollected as u8)) != 0,
@@ -895,6 +996,94 @@ mod tests {
             }],
             vec![SourceSpan::line("r1/routes", 1)],
         )
+    }
+
+    #[test]
+    fn a_conditional_miss_is_distinct_from_a_discard_and_an_installed_route() {
+        let p: Prefix = "198.51.100.0/24".parse().unwrap();
+        let stable = route("Po3");
+        let conditional = stable.clone().with_withdrawal("missing carrier");
+        let discard = stable
+            .clone()
+            .with_discard(true)
+            .with_selection("missing carrier");
+        let mut table = Fib::new();
+        for r in [&conditional, &discard, &stable, &conditional] {
+            table.insert(p, r.clone());
+            table.shrink_to_fit();
+            assert_eq!(table.get(&p).as_ref(), Some(r));
+            let (_, g) = table.lookup(p.addr()).unwrap();
+            assert_eq!(g.may_withdraw, *r == conditional);
+            assert_eq!(g.discard, *r == discard);
+        }
+    }
+
+    #[test]
+    fn repeated_replacement_bounds_groups_and_keeps_only_live_files() {
+        let prefix: Prefix = "203.0.113.0/24".parse().unwrap();
+        let mut table = Fib::new();
+        let version = |i: u32| {
+            let mut r = route(&format!("port-{i}"));
+            r.spans = vec![SourceSpan::line(format!("routes-{i}"), i + 1)];
+            r
+        };
+        for i in 0..128 {
+            table.insert(prefix, version(i));
+            assert_eq!(table.get(&prefix), Some(version(i)));
+            assert_eq!(table.groups().len(), 1);
+            assert_eq!(table.files.len(), 1);
+        }
+        let mut reference: Fib = [(prefix, version(127))].into_iter().collect();
+        reference.shrink_to_fit();
+        table.shrink_to_fit();
+        assert_eq!(table, reference);
+        assert_eq!(table.heap_bytes(), reference.heap_bytes());
+        assert_eq!(table.spare_capacity(), 0);
+    }
+
+    #[test]
+    fn compacting_preserves_shared_groups_guard_flags_and_span_order() {
+        let a: Prefix = "10.0.0.0/25".parse().unwrap();
+        let b: Prefix = "10.0.0.128/25".parse().unwrap();
+        let c: Prefix = "2001:db8::/32".parse().unwrap();
+        let mut fib = Fib::new();
+        let mut old = route("gone");
+        old.spans[0] = SourceSpan::line("stale", 99);
+        fib.insert(a, old);
+        fib.insert(b, route("shared"));
+        let mut learned = route("shared");
+        learned.kind = RouteKind::Learned(RouteProtocol::Ospf);
+        learned.spans.push(SourceSpan::new("evidence", 2, 4));
+        fib.insert(c, learned.clone());
+        fib.set_guard(&a, RibGuardFlag::DiffersFromCollected);
+        fib.set_guard(&b, RibGuardFlag::MatchesCollected);
+        fib.set_guard(&c, RibGuardFlag::DiffersFromCollected);
+        fib.insert(a, route("new"));
+        let before = fib.clone();
+        let _ = fib.summary();
+        assert!(fib.summary.get().is_some());
+        fib.shrink_to_fit();
+        assert!(fib.same_routes(&before));
+        assert_eq!(fib.groups().len(), 2);
+        assert_eq!(fib.group_ids.len(), 2);
+        assert_eq!(fib.file_ids.len(), 1);
+        assert_eq!(fib.get(&c), Some(learned));
+        assert_eq!(fib.guard(&a), Some(RibGuardFlag::NotChecked));
+        assert_eq!(fib.guard(&b), Some(RibGuardFlag::MatchesCollected));
+        assert_eq!(fib.guard(&c), Some(RibGuardFlag::DiffersFromCollected));
+        let interfaces: Vec<_> = fib
+            .groups()
+            .iter()
+            .map(|g| g.next_hops[0].interface.as_str())
+            .collect();
+        assert_eq!(interfaces, ["shared", "new"]);
+        assert_eq!(fib.split(&set("10.0.0.0/24"), 5).0.len(), 2);
+        fib.insert(a, route("shared"));
+        fib.shrink_to_fit();
+        assert_eq!(fib.groups().len(), 1);
+        assert_eq!(fib.get(&a), Some(route("shared")));
+        fib.insert(a, route("new"));
+        assert!(fib.same_routes(&before));
     }
 
     #[test]
@@ -1071,7 +1260,34 @@ mod tests {
     }
 
     #[test]
-    fn a_group_differs_with_a_differing_route_after_its_sample() {
+    fn lazy_route_indexes_preserve_the_cache_charge() {
+        let mut fib = Fib::new();
+        fib.insert("0.0.0.0/0".parse().unwrap(), route("default"));
+        fib.insert("192.0.2.0/26".parse().unwrap(), route("specific"));
+        let whole = set("192.0.2.0/24");
+        let initial = fib.cache_bytes();
+        assert!(fib.computed_difference(&whole).is_none());
+        fib.set_computed_only(["192.0.2.0/25".parse().unwrap()].into_iter());
+        let charge = fib.cache_bytes();
+        assert!(charge > initial);
+        assert!(fib.summary.get().is_none() && fib.guard_index.get().is_none());
+        let cold = fib.heap_bytes();
+        let expected = whole.in_prefix(AddrField::Dst, &"192.0.2.64/26".parse().unwrap());
+        assert_eq!(fib.computed_difference(&whole), Some(expected));
+        assert!(fib.heap_bytes() > cold);
+        assert_eq!(fib.cache_bytes(), charge);
+        let indexed = fib.heap_bytes();
+        fib.summary();
+        assert!(fib.heap_bytes() > indexed);
+        assert!(fib.heap_bytes() <= charge);
+        assert_eq!(fib.cache_bytes(), charge);
+        fib.set_computed_only(std::iter::empty());
+        assert_eq!(fib.cache_bytes(), initial);
+        assert!(fib.computed_difference(&whole).is_none());
+    }
+
+    #[test]
+    fn a_differing_route_after_the_sample_keeps_its_own_guard() {
         let mut f = Fib::new();
         for second in 0..10u8 {
             let p: Prefix = format!("10.{second}.0.0/16").parse().unwrap();
@@ -1083,16 +1299,60 @@ mod tests {
             RibGuardFlag::DiffersFromCollected,
         );
         let (groups, _, _) = f.split(&set("10.0.0.0/8"), 5);
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].sample.len(), 5);
-        assert!(groups[0].differs);
+        assert_eq!(groups.len(), 2);
+        let matching = groups.iter().find(|g| g.matches_collected).unwrap();
+        assert_eq!(matching.sample.len(), 5);
+        assert!(!matching.differs);
+        let different = groups.iter().find(|g| g.differs).unwrap();
+        assert_eq!(different.sample, ["10.9.0.0/16".parse().unwrap()]);
         let (groups, _, _) = f.split(&set("10.0.0.0/13"), 5);
         assert!(!groups[0].differs);
         assert!(groups[0].matches_collected);
         f.set_guard(&"10.7.0.0/16".parse().unwrap(), RibGuardFlag::NotChecked);
         let (groups, _, _) = f.split(&set("10.0.0.0/13"), 5);
-        assert!(!groups[0].matches_collected);
-        assert!(!groups[0].differs);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups.iter().filter(|g| g.matches_collected).count(), 1);
+        assert!(groups.iter().all(|g| !g.differs));
+    }
+
+    #[test]
+    fn shared_actions_keep_prefix_specific_guard_evidence() {
+        let mut f = Fib::new();
+        let whole = set("192.0.2.0/24");
+        let inputs = [
+            ("192.0.2.0/25", RibGuardFlag::MatchesCollected, 7),
+            ("192.0.2.128/25", RibGuardFlag::DiffersFromCollected, 9),
+        ];
+        for (prefix, flag, line) in inputs {
+            let p = prefix.parse().unwrap();
+            let mut r = route("eth1");
+            r.spans = vec![SourceSpan::line("r1/routes", line)];
+            f.insert(p, r);
+            f.set_guard(&p, flag);
+        }
+        let (groups, missed, unknown) = f.split(&whole, 1);
+        assert_eq!(groups.len(), 2);
+        assert!(missed.is_empty() && unknown.is_empty());
+        for (prefix, flag, line) in inputs {
+            let p = prefix.parse().unwrap();
+            let packets = whole.in_prefix(AddrField::Dst, &p);
+            let one = f.split(&packets, 1).0;
+            assert_eq!(one.len(), 1);
+            let both = groups.iter().find(|g| g.sample == [p]).unwrap();
+            assert_eq!(both.packets, packets);
+            assert_eq!(both.guards, [flag]);
+            assert_eq!(both.spans, [SourceSpan::line("r1/routes", line)]);
+            assert_eq!(both.differs, one[0].differs);
+            assert_eq!(both.matches_collected, one[0].matches_collected);
+            assert_eq!(both.differs, flag == RibGuardFlag::DiffersFromCollected);
+        }
+        f.set_guard(
+            &"192.0.2.128/25".parse().unwrap(),
+            RibGuardFlag::MatchesCollected,
+        );
+        let (groups, _, _) = f.split(&whole, 1);
+        assert_eq!(groups.len(), 1);
+        assert!(groups[0].matches_collected);
     }
 
     #[test]

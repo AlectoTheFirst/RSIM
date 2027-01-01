@@ -40,6 +40,15 @@ pub struct Address {
     pub lines: Lines,
 }
 
+/// A layer 3 ePBR attachment. Both forward and reverse policies match
+/// packets entering this interface. The service chain is unsupported.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpbrBinding {
+    pub ipv6: bool,
+    pub text: String,
+    pub lines: Lines,
+}
+
 /// A layer 3 interface.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Interface {
@@ -60,6 +69,7 @@ pub struct Interface {
     /// The IPv6 access list of each direction.
     pub acl6_in: Option<(String, Lines)>,
     pub acl6_out: Option<(String, Lines)>,
+    pub epbr: Vec<EpbrBinding>,
     pub nat: Option<(NatRole, Lines)>,
     /// The QoS policies of the input and the output.
     pub qos_in: Option<(String, Lines)>,
@@ -288,7 +298,7 @@ pub enum OptionArgs {
     Words(usize),
     /// An operator: `range` with 2 words, or another operator with 1 word.
     Operator,
-    /// The words that start with `+` or `-`.
+    /// TCP flags with a leading sign, as in `+syn -ack` or `+ syn - ack`.
     Flags,
 }
 
@@ -314,15 +324,25 @@ fn option_len(w: &[&str], i: usize, args: OptionArgs) -> Option<usize> {
             "range" => 3,
             _ => 2,
         },
-        OptionArgs::Flags => w[i + 1..]
-            .iter()
-            .take_while(|x| x.starts_with('+') || x.starts_with('-'))
-            .count(),
+        OptionArgs::Flags => {
+            let mut n = 0;
+            while let Some(word) = w.get(i + n + 1)
+                && word.starts_with(['+', '-'])
+            {
+                n += 1;
+                // IOS-XR can separate the sign from the flag. A dangling
+                // sign must leave the following ACL option for its reader.
+                if word.len() == 1 && w.get(i + n + 1).is_some_and(|s| flag_bit(s).is_some()) {
+                    n += 1;
+                }
+            }
+            n
+        }
     };
     (i + n < w.len()).then_some(n + 1)
 }
 
-fn dscp_value(word: &str) -> Option<u8> {
+pub(super) fn dscp_value(word: &str) -> Option<u8> {
     match word.as_bytes() {
         b"default" => Some(0),
         b"ef" => Some(46),
@@ -362,8 +382,14 @@ fn flag_options(words: &[&str]) -> Option<Vec<rsim_core::FlagsCond>> {
     let mut mask = 0;
     let mut value = 0;
     let mut flags = Vec::new();
-    for arg in args {
-        let bit = flag_bit(arg.get(1..)?)?;
+    let mut args = args.iter();
+    while let Some(&arg) = args.next() {
+        let name = if arg.len() == 1 {
+            *args.next()?
+        } else {
+            arg.get(1..)?
+        };
+        let bit = flag_bit(name)?;
         if mask & bit != 0 {
             return None;
         }
@@ -538,6 +564,12 @@ pub struct NatPool {
 /// The typed structures of a running config.
 #[derive(Clone, Debug, Default)]
 pub struct Config {
+    /// VLAN instances for a current MST observation.
+    pub mst: Option<crate::stp::Mst>,
+    /// Lines selecting the strict system control-plane policy.
+    pub copp_strict: Vec<Lines>,
+    /// Marking policies and class maps defined in the same running config.
+    pub marking: crate::nxos::marking::Policies,
     /// The IPv6 access lists by name.
     pub acls6: BTreeMap<String, Acl>,
     /// The ICMPv6 types with an implicit rule of an IPv6 access list after
@@ -651,6 +683,8 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         read: BTreeSet::new(),
     };
     let mut cfg = Config {
+        mst: crate::stp::Mst::read(doc, &mut r.read),
+        marking: super::marking::Policies::read(doc),
         acl6_implicit: super::profile::ACL6_IMPLICIT,
         ..Config::default()
     };
@@ -658,6 +692,20 @@ pub fn read(doc: &Document, table: &Table) -> Config {
     for s in doc.root.children() {
         let w = words(&s.key);
         match w.as_slice() {
+            ["copp", "profile", "strict"] => {
+                r.mark(s);
+                cfg.copp_strict.push(Lines::of(s));
+            }
+            ["control-plane"] => {
+                for binding in s.children() {
+                    if words(&binding.key)
+                        == ["service-policy", "input", super::profile::STRICT_COPP]
+                    {
+                        r.mark(binding);
+                        cfg.copp_strict.push(Lines::of(binding));
+                    }
+                }
+            }
             ["spanning-tree", ..] if table.state(&[&s.key]) == State::Handled => r.mark(s),
             ["no", "spanning-tree", "vlan", list] => {
                 let ranges = vlan_list(list).unwrap_or_else(|| vec![(1, 4094)]);
@@ -975,6 +1023,15 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
     for c in s.children() {
         let lines = Lines::of(c);
         let handled = match words(&c.key).as_slice() {
+            ["epbr", family @ ("ip" | "ipv6"), "policy", _]
+            | ["epbr", family @ ("ip" | "ipv6"), "policy", _, "reverse"] => {
+                i.epbr.push(EpbrBinding {
+                    ipv6: *family == "ipv6",
+                    text: r.table.report_key(&c.key),
+                    lines,
+                });
+                true
+            }
             ["spanning-tree", ..] => r.table.state(&[&s.key, &c.key]) == State::Handled,
             // The scenario applies the effective SVI setting in Plan::svi_down.
             ["autostate"] | ["no", "autostate"] if super::layer2::svi_vlan(&i.name).is_some() => {

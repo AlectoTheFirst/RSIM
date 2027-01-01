@@ -338,7 +338,7 @@ fn build_on(inputs: Vec<Input>, solved: bool) -> impl Fn(&[Layer], bool) -> Pair
     let sessions = BTreeMap::new();
     let hashes = BTreeMap::new();
     let t = estate::assemble(inputs.clone()).builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &sessions, &t);
+    let base = estate::assemble_base(inputs.clone(), &sessions, &t).unwrap();
     move |layers, filter| {
         let full = estate::assemble_scenario(inputs.clone(), &sessions, &hashes, layers).unwrap();
         let held =
@@ -1435,8 +1435,7 @@ fn a_member_loss_applies_the_minimum_of_the_remote_bridge() {
     }
 }
 
-#[test]
-fn pruning_a_vlan_cannot_create_a_new_tree_within_an_mst_instance() {
+fn mst_snapshot() -> Vec<Input> {
     let mut inputs = snapshot("rstp");
     for input in &mut inputs {
         let Input::Iosxe {
@@ -1469,6 +1468,94 @@ fn pruning_a_vlan_cannot_create_a_new_tree_within_an_mst_instance() {
         )
         .into_bytes();
     }
+    inputs
+}
+
+#[test]
+fn observed_mst_forwarding_uses_each_regions_own_mapping_on_a_boundary() {
+    // The trunk between A and C carries VLANs 10 and 20. Instance 1
+    // provides both rows on A. The same instance number on C would
+    // describe a different region. Its correct mappings are 2 and 3.
+    for missing in [false, true, false] {
+        let mut inputs = mst_snapshot();
+        let c = inputs
+            .iter_mut()
+            .find(|i| matches!(i,Input::Iosxe{name,..} if name=="c"))
+            .unwrap();
+        let Input::Iosxe {
+            config, sections, ..
+        } = c
+        else {
+            unreachable!()
+        };
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replace(
+                "name LAB\n revision 1\n instance 1 vlan 10,20",
+                "name EAST\n revision 2\n instance 2 vlan 10\n instance 3 vlan 20",
+            )
+            .into_bytes();
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        let (ist, msti) = std::str::from_utf8(tree)
+            .unwrap()
+            .split_once("MST1")
+            .unwrap();
+        let boundary = msti.replace("Root FWD", "Mstr FWD");
+        let mut text = format!("{ist}MST2{}", boundary.replace("32769", "32770"));
+        if !missing {
+            writeln!(text, "\nMST3{}", boundary.replace("32769", "32771")).unwrap();
+        }
+        *tree = text.into_bytes();
+
+        let pair = build_on(inputs, false)(&[], false);
+        for (src, dst) in [(11, 13), (21, 23)] {
+            let a = pair.path(src, dst);
+            if missing && src == 21 {
+                no_delivery(&a, VerdictKind::Unknown);
+                no_delivery(&pair.path(dst, src), VerdictKind::Unknown);
+                assert!(a.branches().flat_map(|b| b.steps).any(|s| {
+                    s.reason
+                        .detail
+                        .contains("MST port state or mapping not known in VLAN 20")
+                }));
+                continue;
+            }
+            let reply = round_trip(&a, src, dst, &["a/mac", "c/mac"], &["c/mac", "a/mac"]);
+            let far = if src == 11 {
+                "MST2 forwarding"
+            } else {
+                "MST3 forwarding"
+            };
+            for answer in [&a, reply] {
+                for (bridge, why) in [("a", "MST1 forwarding"), ("c", far)] {
+                    let step = answer
+                        .branches()
+                        .flat_map(|b| b.steps)
+                        .find(|s| {
+                            s.function
+                                .as_str()
+                                .starts_with(&format!("{bridge}/port/GigabitEthernet1/0/5/stp-"))
+                        })
+                        .unwrap();
+                    assert!(step.reason.detail.contains(why), "{step:?}");
+                    for section in ["config", "spanning_tree"] {
+                        assert!(
+                            step.provenance
+                                .iter()
+                                .any(|s| s.file.as_ref() == format!("{bridge}/{section}")),
+                            "{step:?}"
+                        );
+                    }
+                }
+            }
+        }
+        pair.island();
+    }
+}
+
+#[test]
+fn pruning_a_vlan_cannot_create_a_new_tree_within_an_mst_instance() {
+    let inputs = mst_snapshot();
     let prune = Layer::Source(SourcePatch::MergeSnippet {
         device: "a".into(),
         section: "config".into(),

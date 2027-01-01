@@ -464,6 +464,9 @@ pub fn channel_summary(dev: &Dev, short: fn(&str) -> String) -> String {
                 .push(format!("{}(P)", short(&i.name)));
         }
     }
+    if groups.is_empty() && dev.os == Os::Iosxe {
+        return "Number of channel-groups in use: 0\nNumber of aggregators: 0\nGroup  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n".into();
+    }
     let mut out = String::from(
         "Group Port-       Type     Protocol  Member Ports\n      Channel\n--------------------------------------------------------------------------------\n",
     );

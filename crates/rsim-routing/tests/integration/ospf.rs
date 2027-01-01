@@ -40,6 +40,9 @@ fn lsa(lsa_type: LsaType, lsid: &str, adv: &str, area: Option<&str>, body: Body)
         lsid: ip(lsid),
         adv_router: ip(adv),
         seq: Some(0x8000_0001),
+        checksum: Some(0x1a2b),
+        generated: false,
+        virtual_link_endpoint: false,
         age: Some(100),
         body,
         span: SourceSpan::line("lsdb", 1),
@@ -1395,7 +1398,7 @@ fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
     let none_seq = make(None, Some(10));
     assert!(wrapped.fresher(&initial));
     assert!(!initial.fresher(&wrapped));
-    assert!(initial.fresher(&none_seq));
+    assert!(!initial.fresher(&none_seq));
     assert!(!none_seq.fresher(&initial));
 
     let max_age = make(Some(0x8000_0005), Some(MAX_AGE));
@@ -1403,7 +1406,7 @@ fn lsa_fresher_uses_signed_sequence_numbers_and_max_age() {
     let older = make(Some(0x8000_0005), Some(20));
     assert!(max_age.fresher(&fresh));
     assert!(!fresh.fresher(&max_age));
-    assert!(fresh.fresher(&older));
+    assert!(!fresh.fresher(&older));
     assert!(!older.fresher(&fresh));
 }
 
@@ -1446,6 +1449,9 @@ fn external_ecmp_deduplicates_per_forwarding_address_without_clobbering_other_ho
             adv_router: ip(adv),
             area: None,
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::External {
                 prefix: pfx("203.0.113.0/26"),
@@ -1491,6 +1497,9 @@ fn external_tie_ranks_type7_p_bit_over_type5_over_type7_without_p_bit() {
         lsid: ip("203.0.113.0"),
         adv_router: ip(adv),
         seq: None,
+        checksum: None,
+        generated: true,
+        virtual_link_endpoint: false,
         age: None,
         body: Body::External {
             prefix: pfx("203.0.113.0/26"),
@@ -1992,4 +2001,267 @@ fn a_border_router_in_a_transit_area_takes_the_better_path_of_its_summaries() {
     d.virtual_link_endpoints.clear();
     d.virtual_link_endpoints.insert((ip(AREA_1), ip(R4)));
     assert_eq!(gateways(&run(&d, R1, Platform::Nxos), net), ["192.0.2.2"]);
+}
+
+#[test]
+fn the_younger_lsa_does_not_win_within_max_age_diff() {
+    let mut young = external("203.0.113.0/24", 10, R2, 2, None);
+    young.age = Some(10);
+    for difference in [10, 899, 900, 901] {
+        let mut old = young.clone();
+        old.age = Some(10 + difference);
+        assert_eq!(
+            young.fresher(&old),
+            difference > 900,
+            "difference {difference}"
+        );
+        assert!(!old.fresher(&young));
+    }
+}
+
+#[test]
+fn checksum_precedes_expiry_and_an_unknown_header_does_not_break_a_tie() {
+    let dst = "203.0.113.0/26";
+    let mut withdrawn = external(dst, 10, R2, 2, None);
+    withdrawn.age = Some(MAX_AGE);
+    withdrawn.checksum = Some(0x7fff);
+    let mut live = withdrawn.clone();
+    live.age = Some(10);
+    live.checksum = Some(0x8000);
+    live.span = SourceSpan::line("live", 8);
+    assert!(live.fresher(&withdrawn));
+    for reverse in [false, true] {
+        let mut d = db(single_area());
+        for lsa in if reverse {
+            [live.clone(), withdrawn.clone()]
+        } else {
+            [withdrawn.clone(), live.clone()]
+        } {
+            d.insert(lsa);
+        }
+        let c = run(&d, R1, Platform::Nxos);
+        assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+        let mut unknown = withdrawn.clone();
+        unknown.checksum = None;
+        assert_eq!(unknown.recency(&live), None);
+        d.insert(unknown);
+        let c = run(&d, R1, Platform::Nxos);
+        let result = route(&c, dst);
+        assert!(result.unknown.as_ref().unwrap().contains("withdraw"));
+        assert!(result.next_hops.is_empty());
+        assert_eq!(result.alternatives.len(), 2);
+        assert_eq!(result.spans.len(), 2);
+        assert!(route(&c, "198.51.100.128/26").unknown.is_none());
+        let mut restored = live.clone();
+        restored.seq = Some(0x8000_0002);
+        d.insert(restored);
+        assert_eq!(d.conflicts().count(), 0);
+        assert_eq!(gateways(&run(&d, R1, Platform::Nxos), dst), ["192.0.2.2"]);
+    }
+}
+
+#[test]
+fn same_instance_with_conflicting_costs_preserves_the_next_hop() {
+    let dst = "203.0.113.0/26";
+    let mut d = db(single_area());
+    d.insert(external(dst, 10, R2, 2, None));
+    d.insert(external(dst, 20, R2, 2, None));
+    let c = run(&d, R1, Platform::Nxos);
+    let r = route(&c, dst);
+    assert!(r.unknown.is_none());
+    assert_eq!(r.known_metric(), None);
+    assert_eq!(r.known_type(), Some(PathType::External2));
+    assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+    assert_eq!(
+        r.alternatives
+            .iter()
+            .flatten()
+            .map(|r| r.metric)
+            .collect::<Vec<_>>(),
+        [10, 20]
+    );
+}
+
+#[test]
+fn an_unread_external_type_keeps_the_two_winners_separate() {
+    let dst = "203.0.113.0/26";
+    let evaluate = |kind| {
+        let mut lsas = single_area();
+        lsas.push(external(dst, 10, R2, 2, None));
+        let mut candidate = external(dst, 30, R3, 1, None);
+        if let Body::External { metric_type, .. } = &mut candidate.body {
+            *metric_type = kind;
+        }
+        lsas.push(candidate);
+        calc(lsas, R1)
+    };
+    let e1 = evaluate(Some(1));
+    let e2 = evaluate(Some(2));
+    assert_eq!(route(&e1, dst).advertising_router, Some(ip(R3)));
+    assert_eq!(route(&e1, dst).metric, 50);
+    assert_eq!(route(&e2, dst).advertising_router, Some(ip(R2)));
+    assert_eq!(route(&e2, dst).metric, 10);
+    for kind in [None, Some(3)] {
+        let unresolved = evaluate(kind);
+        let uncertain = route(&unresolved, dst);
+        assert!(uncertain.unknown.is_some(), "{uncertain:?}");
+        assert!(uncertain.next_hops.is_empty());
+        assert_eq!(uncertain.advertising_router, None);
+        assert_eq!(
+            route(&unresolved, "198.51.100.128/26"),
+            route(&e1, "198.51.100.128/26")
+        );
+    }
+}
+
+#[test]
+fn one_unread_external_keeps_the_gateway_and_only_a_matching_copy_settles_the_type() {
+    let dst = "203.0.113.0/26";
+    let confirmed = external(dst, 20, R2, 1, None);
+    let mut missing = confirmed.clone();
+    if let Body::External { metric_type, .. } = &mut missing.body {
+        *metric_type = None;
+    }
+    let mut d = db(single_area());
+    d.insert(missing.clone());
+    let c = run(&d, R1, Platform::Nxos);
+    let r = route(&c, dst);
+    assert!(r.unknown.is_none());
+    assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+    assert_eq!(r.known_type(), None);
+    assert_eq!(r.known_metric(), None);
+    let mut costs = r
+        .alternatives
+        .iter()
+        .flatten()
+        .map(|r| r.metric)
+        .collect::<Vec<_>>();
+    costs.sort();
+    assert_eq!(costs, [20, 30]);
+    for reverse in [false, true] {
+        let mut copy = db(single_area());
+        for lsa in if reverse {
+            [confirmed.clone(), missing.clone()]
+        } else {
+            [missing.clone(), confirmed.clone()]
+        } {
+            copy.insert(lsa);
+        }
+        let fixed = run(&copy, R1, Platform::Nxos);
+        assert_eq!(route(&fixed, dst).known_metric(), Some(30));
+        assert_eq!(route(&fixed, dst).known_type(), Some(PathType::External1));
+    }
+    let mut stale = confirmed;
+    stale.seq = Some(0x8000_0001);
+    missing.seq = Some(0x8000_0002);
+    d.insert(missing);
+    d.insert(stale);
+    assert_eq!(
+        route(&run(&d, R1, Platform::Nxos), dst).known_metric(),
+        None
+    );
+}
+
+#[test]
+fn a_dominating_internal_route_does_not_depend_on_the_external_type() {
+    let dst = "198.51.100.128/26";
+    let mut entries = single_area();
+    let mut offered = external(dst, 1, R2, 2, None);
+    if let Body::External { metric_type, .. } = &mut offered.body {
+        *metric_type = None;
+    }
+    entries.push(offered);
+    assert_eq!(
+        route(&calc(entries, R1), dst),
+        route(&calc(single_area(), R1), dst)
+    );
+}
+
+#[test]
+fn corroborating_the_metric_type_preserves_the_younger_header_in_every_order() {
+    let dst = "203.0.113.0/26";
+    let mut partial = external(dst, 20, R2, 1, None);
+    if let Body::External { metric_type, .. } = &mut partial.body {
+        *metric_type = None;
+    }
+    let complete = Lsa {
+        age: Some(1000),
+        span: SourceSpan::line("lsdb", 2),
+        ..external(dst, 20, R2, 1, None)
+    };
+    for age in [1001, 1000, 1001] {
+        let other = Lsa {
+            age: Some(age),
+            span: SourceSpan::line("lsdb", 3),
+            ..external(dst, 30, R2, 1, None)
+        };
+        let observed = [&partial, &complete, &other];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let mut d = db(single_area());
+            for i in order {
+                d.insert(observed[i].clone());
+            }
+            let c = run(&d, R1, Platform::Nxos);
+            let r = route(&c, dst);
+            // The age-100 report ties the complete copy at age 1000.
+            // It defeats only the age-1001 report, even though the
+            // latter differs from the complete copy by a single second.
+            assert_eq!(r.known_metric(), (age == 1001).then_some(30), "{order:?}");
+            assert_eq!(r.known_type(), Some(PathType::External1));
+            assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+            assert!(r.spans.contains(&partial.span));
+            assert!(r.spans.contains(&complete.span));
+            assert_eq!(r.spans.contains(&other.span), age == 1000);
+            let control = run(&db(single_area()), R1, Platform::Nxos);
+            assert_eq!(
+                route(&c, "198.51.100.128/26"),
+                route(&control, "198.51.100.128/26")
+            );
+        }
+    }
+}
+
+#[test]
+fn corroborating_an_external_tag_preserves_the_younger_header_and_detects_conflicts() {
+    let dst = "203.0.113.0/26";
+    let partial = external(dst, 20, R2, 2, None);
+    let mut complete = Lsa {
+        age: Some(1000),
+        span: SourceSpan::line("lsdb", 2),
+        ..external(dst, 20, R2, 2, None)
+    };
+    if let Body::External { tag, .. } = &mut complete.body {
+        *tag = Some(42);
+    }
+    for order in [[0, 1], [1, 0]] {
+        let mut d = db(single_area());
+        for i in order {
+            d.insert([&partial, &complete][i].clone());
+        }
+        assert!(d.conflicts().next().is_none(), "{order:?}");
+        let c = run(&d, R1, Platform::Nxos);
+        let r = route(&c, dst);
+        assert_eq!(r.tag, Some(42), "{order:?}");
+        assert!(r.spans.contains(&partial.span), "{order:?}");
+        assert!(r.spans.contains(&complete.span), "{order:?}");
+    }
+    let mut disputed = complete.clone();
+    disputed.span = SourceSpan::line("lsdb", 3);
+    if let Body::External { tag, .. } = &mut disputed.body {
+        *tag = Some(7);
+    }
+    let mut d = db(single_area());
+    d.insert(partial);
+    d.insert(complete);
+    d.insert(disputed);
+    let conflicts: Vec<_> = d.conflicts().collect();
+    assert_eq!(conflicts.len(), 1);
+    assert_eq!(conflicts[0].1.len(), 2);
 }

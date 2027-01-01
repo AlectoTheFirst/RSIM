@@ -709,3 +709,147 @@ fn route_ownership_requires_a_fresh_address_on_the_same_device() {
     check(&old, false);
     check(&original, true);
 }
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn text_rib_paths_come_from_the_pinned_fresh_section() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-text-rib");
+    let _ = std::fs::remove_dir_all(&dir);
+    fixture_store::write_xe_single_trunk(&dir);
+    let topology = format!("store:{}", dir.display());
+    let original = commands::load(&topology).unwrap();
+    let before = rows(&topology, &original, "routes");
+    assert_eq!(before.len(), 8);
+    let route = before
+        .iter()
+        .find(|r| r[0] == "r1" && r[2] == "192.0.2.0/24")
+        .unwrap();
+    assert_eq!(route[3], "C");
+    assert_eq!(route[4], true);
+    assert_eq!(route[8], "GigabitEthernet1/0/2");
+    assert!(route[11][0].as_str().unwrap().starts_with("r1/rib_global@"));
+    let mut failed = commands::load(&topology).unwrap();
+    let source = failed.source.as_mut().unwrap();
+    let r1 = source.snapshot.devices.get_mut("r1").unwrap();
+    let rib = r1
+        .sections
+        .iter_mut()
+        .find(|s| s.name == "rib_global")
+        .unwrap();
+    rib.status = rsim_store::SectionStatus::Old {
+        error: "timeout".into(),
+    };
+    let current = rows(&topology, &failed, "routes");
+    assert_eq!(current.len(), 4);
+    assert!(current.iter().all(|r| r[0] == "r2"));
+    assert_eq!(before, rows(&topology, &original, "routes"));
+    drop((failed, original));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mtu_uses_the_cable_end_selected_before_ingress_handoffs() {
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("triangle");
+    fixture_store::write_triangle(&dir);
+    let topology = format!("store:{}", dir.display());
+    let twin = commands::load(&topology).unwrap();
+    let links = rsim_cli::tables::twin_links(&twin);
+    let all = rsim_cli::tables::collected_mtu(&twin).unwrap();
+    assert_eq!(links.len(), 6);
+    for ((a, p), (b, q)) in [
+        (("r1", 1), ("r2", 1)),
+        (("r1", 2), ("r3", 1)),
+        (("r2", 2), ("r3", 2)),
+    ] {
+        for ((local, i), (far, j)) in [((a, p), (b, q)), ((b, q), (a, p))] {
+            let from = format!("Ethernet1/{i}");
+            let to = format!("Ethernet1/{j}");
+            let link = links
+                .iter()
+                .find(|l| l.device.as_deref() == Some(local) && l.interface == from)
+                .unwrap();
+            let endpoint = (far.to_owned(), to.clone());
+            assert_eq!(link.peer_device.as_deref(), Some(far));
+            assert_eq!(link.peer_interface.as_ref(), Some(&to));
+            let joined = link.facts.as_ref().unwrap().remote.as_ref().unwrap();
+            assert_eq!(joined.endpoint.as_ref(), Some(&endpoint));
+            let claim = path_mtu(link, &all, Some(1500));
+            assert_eq!(claim.result, ClaimResult::Confirmed);
+            for name in [local, far] {
+                assert!(
+                    claim
+                        .provenance
+                        .iter()
+                        .any(|span| span.starts_with(&format!("{name}/links@")))
+                );
+            }
+            let mut varied = all.clone();
+            varied.get_mut(&endpoint).unwrap().0 = Some(1492);
+            assert_eq!(path_mtu(link, &varied, None).result, ClaimResult::Refuted);
+            varied.remove(&endpoint);
+            assert_eq!(path_mtu(link, &varied, None).result, ClaimResult::Unknown);
+            assert_eq!(
+                path_mtu(link, &varied, Some(1501)).result,
+                ClaimResult::Refuted
+            );
+        }
+    }
+}
+
+#[test]
+fn the_device_parquet_export_preserves_masked_acl_checks() {
+    use arrow_array::cast::AsArray;
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use rsim_core::SourceSpan;
+    use rsim_ingest::estate::{EvidenceProblem, Validation};
+
+    let (_root, dir) = fixture_store::temporary();
+    let mut t = commands::load(&format!("store:{}", dir.display())).unwrap();
+    // Insert at the boundary under test. Scheduled acquisition is exercised
+    // by the collector's IOS XE integration test.
+    let item = Validation {
+        device: "r1".into(),
+        section: "acls",
+        object: "RETURN".into(),
+        problem: EvidenceProblem::Acl {
+            rule: Some(30),
+            interface: Some("eth0".into()),
+            direction: Some("out"),
+            fields: vec!["action", "source"],
+            unread: false,
+        },
+        spans: vec![
+            SourceSpan::line("r1/config", 8),
+            SourceSpan::line("r1/acls", 4),
+        ],
+    };
+    assert!(t.validation.insert(item.clone()));
+    assert!(!t.validation.insert(item));
+    let selection = Selection {
+        columns: Some(vec!["device".into(), "acl_validation".into()]),
+        filters: [("device".into(), vec!["r1".into()])].into(),
+        ..Selection::default()
+    };
+    let (bytes, _) = rsim_cli::tables::export(&t, "devices", "parquet", &selection).unwrap();
+    let mut reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(bytes))
+        .unwrap()
+        .build()
+        .unwrap();
+    let batch = reader.next().unwrap().unwrap();
+    assert!(reader.next().is_none());
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch.column(0).as_string::<i32>().value(0), "r1");
+    let checks: Vec<rsim_contract::json::AclValidationJson> =
+        serde_json::from_str(batch.column(1).as_string::<i32>().value(0)).unwrap();
+    let [c] = checks.as_slice() else {
+        panic!("unexpected ACL checks {checks:?}")
+    };
+    assert_eq!(c.rule, Some(30));
+    assert_eq!(c.list, "RETURN");
+    assert_eq!(c.fields, ["action", "source"]);
+    assert_eq!(c.direction.as_deref(), Some("out"));
+    assert!(c.observed.is_none() && c.configured.is_none());
+    assert_eq!(c.provenance[0].file, "r1/config");
+    assert_eq!(c.provenance[1].file, "r1/acls");
+}

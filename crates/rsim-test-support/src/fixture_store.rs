@@ -357,10 +357,16 @@ fn write_with(dir: &Path, l2: bool, failed: Option<&str>, hop: bool) {
 /// `rsim-ingest`.
 #[allow(dead_code, clippy::disallowed_methods)]
 pub fn write_triangle(dir: &Path) {
+    write_triangle_with_config(dir, None);
+}
+
+/// Write a first observation with a device-specific configuration change.
+#[allow(dead_code, clippy::disallowed_methods)]
+pub fn write_triangle_with_config(dir: &Path, change: Option<(&str, &str)>) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
     let mut c = store.begin(TIME).unwrap();
-    for u in triangle_updates(&store, None, None) {
+    for u in triangle_updates(&store, change, None) {
         c.add(u).unwrap();
     }
     c.prepare()

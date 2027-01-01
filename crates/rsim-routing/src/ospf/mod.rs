@@ -16,6 +16,7 @@ mod change;
 pub mod config;
 mod spf;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -38,6 +39,8 @@ pub const BACKBONE: AreaId = Ipv4Addr::UNSPECIFIED;
 pub const LS_INFINITY: u32 = 0xFF_FFFF;
 /// An LSA at this age is flushed and is not used (RFC 2328 appendix B).
 pub const MAX_AGE: u32 = 3600;
+/// Equal instance headers tolerate 15 minutes of age dispersion.
+pub const MAX_AGE_DIFF: u32 = 900;
 /// The highest metric of a link (RFC 2328 A.4.2).
 pub const MAX_LINK_COST: u32 = 65_535;
 
@@ -211,6 +214,11 @@ pub struct Lsa {
     pub lsid: Ipv4Addr,
     pub adv_router: RouterId,
     pub seq: Option<u32>,
+    pub checksum: Option<u16>,
+    /// An instance built from a model has no observed header.
+    pub generated: bool,
+    /// The V bit of an OSPFv2 Router LSA.
+    pub virtual_link_endpoint: bool,
     pub age: Option<u32>,
     pub body: Body,
     pub span: SourceSpan,
@@ -247,18 +255,173 @@ impl Lsa {
         )
     }
 
-    /// True if this LSA is a newer instance than `other` (RFC 2328 13.1):
-    /// the higher signed sequence number, then `MAX_AGE` over a non-expired
-    /// age, then the lower age.
+    /// RFC 2328 section 13.1 and RFC 5340 section 4.4. The comparison
+    /// applies only to the same scoped key. An absent discriminator yields
+    /// no order. A tie in age is not transitive.
+    pub fn recency(&self, other: &Lsa) -> Option<Ordering> {
+        if self.key() != other.key() {
+            return None;
+        }
+        if self.generated || other.generated {
+            return (self.generated && other.generated).then_some(Ordering::Equal);
+        }
+        let seq = (self.seq? as i32).cmp(&(other.seq? as i32));
+        if !seq.is_eq() {
+            return Some(seq);
+        }
+        let sum = self.checksum?.cmp(&other.checksum?);
+        if !sum.is_eq() {
+            return Some(sum);
+        }
+        let (a, b) = (self.age?, other.age?);
+        Some(match (a >= MAX_AGE, b >= MAX_AGE) {
+            (false, false) if a.abs_diff(b) > MAX_AGE_DIFF => b.cmp(&a),
+            (x, y) => x.cmp(&y),
+        })
+    }
+
     pub fn fresher(&self, other: &Lsa) -> bool {
-        let rank = |l: &Lsa| {
-            (
-                l.seq.map_or(i64::MIN, |s| i64::from(s as i32)),
-                l.expired(),
-                -i64::from(l.age.unwrap_or(0)),
-            )
+        self.recency(other) == Some(Ordering::Greater)
+    }
+
+    /// A complete copy of the same instance settles a missing E bit.
+    /// Neither a different instance nor an unrelated body is evidence.
+    /// The caller establishes the flooding domain before comparing peers.
+    pub fn supplies_metric_type(&self, incomplete: &Lsa) -> bool {
+        let Body::External {
+            metric_type: Some(kind @ (1 | 2)),
+            ..
+        } = self.body
+        else {
+            return false;
         };
-        rank(self) > rank(other)
+        let Body::External { metric_type, .. } = incomplete.body else {
+            return false;
+        };
+        if matches!(metric_type, Some(1 | 2))
+            || self.generated
+            || self.recency(incomplete) != Some(Ordering::Equal)
+        {
+            return false;
+        }
+        let mut completed = incomplete.body.clone();
+        if let Body::External { metric_type, .. } = &mut completed {
+            *metric_type = Some(kind);
+        }
+        completed == self.body
+    }
+
+    /// True when `self` is a compatible same-instance observation that supplies
+    /// at least one external field (`metric_type` or `tag`) missing from
+    /// `incomplete`, without losing any valid field `incomplete` already has.
+    pub fn supplies_external(&self, incomplete: &Lsa) -> bool {
+        let (
+            Body::External {
+                prefix: p_a,
+                metric: m_a,
+                metric_type: mt_a,
+                forwarding: f_a,
+                tag: t_a,
+                p_bit: pr_a,
+            },
+            Body::External {
+                prefix: p_b,
+                metric: m_b,
+                metric_type: mt_b,
+                forwarding: f_b,
+                tag: t_b,
+                p_bit: pr_b,
+            },
+        ) = (&self.body, &incomplete.body)
+        else {
+            return false;
+        };
+        if self.generated
+            || incomplete.generated
+            || self.expired()
+            || incomplete.expired()
+            || self.recency(incomplete) != Some(Ordering::Equal)
+            || (p_a, m_a, f_a, pr_a) != (p_b, m_b, f_b, pr_b)
+        {
+            return false;
+        }
+        let has_mt_a = matches!(mt_a, Some(1 | 2));
+        let has_mt_b = matches!(mt_b, Some(1 | 2));
+        if has_mt_b && (!has_mt_a || mt_a != mt_b) {
+            return false;
+        }
+        if t_b.is_some() && t_a != t_b {
+            return false;
+        }
+        (has_mt_a && !has_mt_b) || (t_a.is_some() && t_b.is_none())
+    }
+
+    /// Merge missing external fields (`metric_type` and/or `tag`) from `self`
+    /// into a compatible same-instance `incomplete` observation.
+    pub fn complete_external(&self, incomplete: &Lsa) -> Option<Lsa> {
+        let (
+            Body::External {
+                prefix: p_a,
+                metric: m_a,
+                metric_type: mt_a,
+                forwarding: f_a,
+                tag: t_a,
+                p_bit: pr_a,
+            },
+            Body::External {
+                prefix: p_b,
+                metric: m_b,
+                metric_type: mt_b,
+                forwarding: f_b,
+                tag: t_b,
+                p_bit: pr_b,
+            },
+        ) = (&self.body, &incomplete.body)
+        else {
+            return None;
+        };
+        if self.generated
+            || incomplete.generated
+            || self.expired()
+            || incomplete.expired()
+            || self.recency(incomplete) != Some(Ordering::Equal)
+            || (p_a, m_a, f_a, pr_a) != (p_b, m_b, f_b, pr_b)
+        {
+            return None;
+        }
+        let has_mt_a = matches!(mt_a, Some(1 | 2));
+        let has_mt_b = matches!(mt_b, Some(1 | 2));
+        if has_mt_a && has_mt_b && mt_a != mt_b {
+            return None;
+        }
+        if t_a.is_some() && t_b.is_some() && t_a != t_b {
+            return None;
+        }
+        let adds_mt = !has_mt_b && has_mt_a;
+        let adds_tag = t_b.is_none() && t_a.is_some();
+        if !adds_mt && !adds_tag {
+            return None;
+        }
+        let mut completed = self.clone();
+        if let Body::External {
+            metric_type, tag, ..
+        } = &mut completed.body
+        {
+            if !has_mt_a && has_mt_b {
+                *metric_type = *mt_b;
+            }
+            if t_a.is_none() && t_b.is_some() {
+                *tag = *t_b;
+            }
+        }
+        Some(completed)
+    }
+
+    fn same_effect(&self, other: &Lsa) -> bool {
+        (self.expired() && other.expired())
+            || (self.expired() == other.expired()
+                && self.body == other.body
+                && self.virtual_link_endpoint == other.virtual_link_endpoint)
     }
 }
 
@@ -417,6 +580,9 @@ pub struct Database {
     pub interfaces: Vec<Interface>,
     pub neighbors: Vec<Neighbor>,
     pub lsas: BTreeMap<LsaKey, Lsa>,
+    /// Additional instances with no proven order relative to the retained
+    /// instance. Only different effects require separate calculations.
+    alternatives: BTreeMap<LsaKey, Vec<Lsa>>,
     /// Immutable shared area and AS link-state stores from [`build::build`].
     pub shared: Vec<SharedLsas>,
     /// The LSAs that the build of the twin leaves out in the flooding scope
@@ -455,6 +621,7 @@ impl Database {
             interfaces: Vec::new(),
             neighbors: Vec::new(),
             lsas: BTreeMap::new(),
+            alternatives: BTreeMap::new(),
             shared: Vec::new(),
             gaps: Vec::new(),
             own_gaps: Vec::new(),
@@ -491,19 +658,98 @@ impl Database {
         }
     }
 
-    /// Adds an LSA. Of 2 instances of one LSA, the database keeps the newer
-    /// (RFC 2328 13.1). An AS-external LSA has no area.
+    /// Retain the undominated instances of this key. A subsequent
+    /// observation can settle a prior conflict in either arrival order.
     pub fn insert(&mut self, mut lsa: Lsa) {
         if !lsa.lsa_type.area_scoped() {
             lsa.area = None;
         }
         let key = lsa.key();
-        match self.lsas.get(&key) {
-            Some(held) if !lsa.fresher(held) => {}
-            _ => {
-                self.lsas.insert(key, lsa);
+        if let Some(held) = self.lsas.get(&key) {
+            let other = self.alternatives.get(&key).into_iter().flatten();
+            if std::iter::once(held)
+                .chain(other)
+                .any(|l| *l == lsa || l.fresher(&lsa))
+            {
+                return;
+            }
+            let mut candidates = self.alternatives.remove(&key).unwrap_or_default();
+            candidates.push(self.lsas.remove(&key).unwrap());
+            candidates.retain(|l| !lsa.fresher(l));
+            candidates.push(lsa);
+            // Prefer a complete representative, but keep the incomplete
+            // header. A later instance may be older than that header by
+            // more than MaxAgeDiff even when it ties the complete copy.
+            candidates.sort_by(|a, b| {
+                let missing = |l: &Lsa| -> u8 {
+                    match l.body {
+                        Body::External {
+                            metric_type, tag, ..
+                        } => {
+                            u8::from(!matches!(metric_type, Some(1 | 2))) + u8::from(tag.is_none())
+                        }
+                        _ => 0,
+                    }
+                };
+                missing(a)
+                    .cmp(&missing(b))
+                    .then_with(|| a.span.cmp(&b.span))
+            });
+            lsa = candidates.remove(0);
+            if !candidates.is_empty() {
+                self.alternatives.insert(key, candidates);
             }
         }
+        self.select(key, lsa);
+    }
+
+    fn select(&mut self, key: LsaKey, lsa: Lsa) {
+        if self.version == Version::V2 && key.lsa_type == LsaType::Router {
+            let endpoint = (key.area, key.adv_router);
+            let active = |l: &Lsa| l.virtual_link_endpoint && !l.expired();
+            if active(&lsa)
+                && self
+                    .alternatives
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .all(active)
+            {
+                self.virtual_link_endpoints.insert(endpoint);
+            } else {
+                self.virtual_link_endpoints.remove(&endpoint);
+            }
+        }
+        self.lsas.insert(key, lsa);
+    }
+
+    /// The incomplete reports whose external fields this instance settles.
+    /// Include their evidence in the route and guard comparison.
+    pub fn companion_spans<'a>(&'a self, lsa: &'a Lsa) -> impl Iterator<Item = SourceSpan> + 'a {
+        self.alternatives
+            .get(&lsa.key())
+            .into_iter()
+            .flatten()
+            .filter(move |other| lsa.supplies_external(other))
+            .map(|other| other.span.clone())
+    }
+
+    /// The instances whose order could affect the calculation.
+    pub fn conflicts(&self) -> impl Iterator<Item = (LsaKey, Vec<&Lsa>)> {
+        self.alternatives.iter().filter_map(|(key, others)| {
+            let first = self.lsas.get(key)?;
+            let mut choices = vec![first];
+            for l in others {
+                if !choices.iter().any(|c| c.same_effect(l))
+                    && !std::iter::once(first)
+                        .chain(others)
+                        .any(|c| c.supplies_external(l))
+                {
+                    choices.push(l);
+                }
+            }
+            (choices.len() > 1).then_some((*key, choices))
+        })
     }
 
     /// The areas of the area-scoped LSAs, in order.
@@ -834,6 +1080,10 @@ impl fmt::Display for NextHop {
 /// One route that the OSPF process offers the main route table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Route {
+    /// Distinct outcomes when a comparison is unresolved, including a
+    /// possible withdrawal. Scalar ranking fields describe the first
+    /// present outcome. Use the agreement methods for installation.
+    pub alternatives: Vec<Option<Route>>,
     pub prefix: Prefix,
     pub path_type: PathType,
     /// The total cost for an intra-area, inter-area or type 1 external
@@ -856,6 +1106,29 @@ pub struct Route {
     /// installs. The router installs some of the next hops, and the
     /// collected data does not show which.
     pub selection: Option<String>,
+}
+
+impl Route {
+    /// The selected cost, when all admissible databases agree.
+    pub fn known_metric(&self) -> Option<u32> {
+        (self.unknown.is_none()
+            && self.alternatives.iter().all(|choice| {
+                choice
+                    .as_ref()
+                    .is_some_and(|r| r.known_metric() == Some(self.metric))
+            }))
+        .then_some(self.metric)
+    }
+
+    pub fn known_type(&self) -> Option<PathType> {
+        (self.unknown.is_none()
+            && self.alternatives.iter().all(|choice| {
+                choice.as_ref().is_some_and(|r| {
+                    (r.known_type(), r.lsa_type) == (Some(self.path_type), self.lsa_type)
+                })
+            }))
+        .then_some(self.path_type)
+    }
 }
 
 /// A permitted range of BGP routes whose receipt cannot be verified.

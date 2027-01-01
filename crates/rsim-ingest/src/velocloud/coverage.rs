@@ -15,7 +15,7 @@ use Reach::{Node as N, Subtree as S};
 use State::{Handled as H, Irrelevant as I};
 
 /// The sections whose root is an object keyed by edge logicalId.
-const BY_EDGE: &[&str] = &["edge_modules", "sdwan_peers"];
+const BY_EDGE: &[&str] = &["edge_modules", "sdwan_peers", "edge_arp"];
 
 /// The keys whose members are keyed by a name.
 const MAPS: &[&str] = &["loopbackInterfaces"];
@@ -616,6 +616,24 @@ pub fn table(section: &str) -> Table {
                 ("*/controlPlane/data/memberCluster/members/*/edgeId", I, N),
             ],
         ),
+        "edge_arp" => add(
+            &mut t,
+            "",
+            &[
+                ("*", H, N),
+                ("*/_capability", H, S),
+                ("*/count", I, N),
+                ("*/unread", H, S),
+                ("*/rows", H, N),
+                ("*/rows/*", H, N),
+                ("*/rows/*/interface", H, N),
+                ("*/rows/*/ip", H, N),
+                ("*/rows/*/mac", H, N),
+                ("*/rows/*/state", H, N),
+                ("*/rows/*/line", I, N),
+                ("*/rows/*/age", I, N),
+            ],
+        ),
         "sdwan_peers" => add(
             &mut t,
             "",
@@ -678,7 +696,7 @@ const EDGE_ROWS: &[&str] = &["edges", "edge_state", "edges_v2"];
 pub enum Part<'a> {
     All,
     /// The stanzas of one edge, by its logicalId: its rows of `edges`,
-    /// `edge_state` and `edges_v2`, and its members of `edge_modules` and
+    /// `edge_state` and `edges_v2`, and its members of `edge_arp`, `edge_modules` and
     /// `sdwan_peers`.
     Edge(&'a str),
     /// The stanzas of no single edge.

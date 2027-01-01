@@ -339,6 +339,7 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
     let profile = generic_router();
     let wan1 = BTreeSet::from(["WAN1".to_string()]);
     let sel = OverlaySelect {
+        stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
         far: "hub1".to_string(),
         segment: 0,
@@ -1031,6 +1032,7 @@ fn overlay_select_disambiguates_same_named_steering_rules() {
         spans: Vec::new(),
     };
     let sel = OverlaySelect {
+        stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &profile),
         far: "hub1".to_string(),
         segment: 0,
@@ -1133,6 +1135,162 @@ fn qos_not_evaluated_clears_all_qos_fields() {
         branches[0].packets.witness().unwrap().current.l2_priority,
         FieldValue::Unknown
     );
+}
+
+#[test]
+fn one_unresolved_marking_survives_every_acl_miss() {
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let ctx = Context::default();
+    let state = FlowState::new();
+    let original = single(
+        &arena,
+        udp("192.0.2.1", 40000, "198.51.100.1", 53)
+            .with_dscp(14)
+            .with_ecn(3)
+            .untagged(),
+    );
+    let function = rsim_functions::QosNotEvaluated {
+        meta: Meta::new("r/qos", "r", &profile),
+        stanza: "policy".into(),
+        next: "r/acl".into(),
+    };
+    let marked = function
+        .apply(&original, &ctx, &state)
+        .pop()
+        .unwrap()
+        .packets;
+    let pair = marked.witness().unwrap();
+    assert_eq!(pair.original.dscp, FieldValue::Known(14));
+    assert_eq!(pair.current.dscp, FieldValue::Unknown);
+    assert_eq!(pair.current.l2_priority, FieldValue::Absent);
+    for (upper, singletons, reverse) in [
+        (63, false, false),
+        (63, false, true),
+        (63, true, false),
+        (62, true, true),
+    ] {
+        let mut groups: Vec<_> = if singletons {
+            (0..=upper).map(|n| (n, n)).collect()
+        } else {
+            vec![(0, 31), (32, upper)]
+        };
+        if reverse {
+            groups.reverse();
+        }
+        let rules: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(i, &(lo, hi))| {
+                Rule::new(
+                    format!("allow-{lo}"),
+                    RulePredicate::exact(MatchFields {
+                        dscp: ValueCond::In((lo..=hi).collect()),
+                        ..MatchFields::any()
+                    }),
+                    RuleAction::Permit,
+                )
+                .with_span(SourceSpan::line("policy", u32::try_from(i + 1).unwrap()))
+            })
+            .collect();
+        let mut acl = AclMatch {
+            meta: Meta::new("r/acl", "r", &profile),
+            acl: "CODES".into(),
+            rules,
+            default: RuleAction::Deny,
+            next: fid("r/next"),
+            skips_local: false,
+        };
+        let apply = |acl: &AclMatch, set: &PacketSet| {
+            let out = acl.apply(set, &ctx, &state);
+            check_partition(set, &out).unwrap();
+            assert_eq!(out.len(), 1);
+            out.into_iter().next().unwrap()
+        };
+        for code in 0..64 {
+            let assignment = marked.rewrite(&Rewrite {
+                dscp: Some(FieldValue::Known(code)),
+                ..Rewrite::default()
+            });
+            assert_eq!(
+                apply(&acl, &assignment).outcome,
+                if code <= upper {
+                    Outcome::Forward(fid("r/next"))
+                } else {
+                    Outcome::Drop
+                }
+            );
+        }
+        let branch = apply(&acl, &marked);
+        assert_eq!(branch.packets, marked);
+        if upper == 63 {
+            assert_eq!(branch.outcome, Outcome::Forward(fid("r/next")));
+            assert_eq!(branch.spans.len(), groups.len());
+        } else {
+            assert_eq!(branch.outcome, Outcome::Unknown);
+            assert!(branch.reason.detail.contains("DSCP 63 gives Deny"));
+            assert!(branch.reason.detail.contains("gives Permit"));
+        }
+        acl.rules.insert(
+            0,
+            Rule::new(
+                "earlier deny",
+                RulePredicate::exact(Match::any().with_dscp(ValueCond::one(46))),
+                RuleAction::Deny,
+            ),
+        );
+        assert_eq!(apply(&acl, &marked).outcome, Outcome::Unknown);
+        acl.rules.clear();
+        assert_eq!(apply(&acl, &marked).outcome, Outcome::Drop);
+    }
+}
+
+#[test]
+fn a_second_marking_dimension_and_an_absent_tag_keep_their_own_domains() {
+    let arena = SetArena::standalone();
+    let mut packet = udp("192.0.2.1", 40000, "198.51.100.1", 53).untagged();
+    packet.dscp = FieldValue::Unknown;
+    packet.ecn = FieldValue::Unknown;
+    let input = single(&arena, packet);
+    let mut rules = vec![Rule::new(
+        "tagged",
+        RulePredicate::exact(MatchFields {
+            l2_priority: ValueCond::one(3),
+            ..MatchFields::any()
+        }),
+        RuleAction::Deny,
+    )];
+    for ecn in 0..4 {
+        for lo in [0, 32] {
+            rules.push(Rule::new(
+                format!("{lo}-{ecn}"),
+                RulePredicate::exact(MatchFields {
+                    dscp: ValueCond::In((lo..=lo + 31).collect()),
+                    ecn: ValueCond::one(ecn),
+                    ..MatchFields::any()
+                }),
+                RuleAction::Permit,
+            ));
+        }
+    }
+    let evaluate = |rules: &[Rule<RuleAction>]| {
+        let result = rsim_functions::rules::evaluate(rules, &RuleAction::Deny, &input, &|_| {
+            rsim_core::Tri::True
+        });
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, input);
+        result[0].1.clone()
+    };
+    use rsim_functions::rules::Decision;
+    assert!(matches!(
+        evaluate(&rules),
+        Decision::Action {
+            action: RuleAction::Permit,
+            ..
+        }
+    ));
+    rules.pop();
+    assert!(matches!(evaluate(&rules), Decision::Unknown { .. }));
 }
 
 #[test]
@@ -3330,6 +3488,7 @@ fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
     let arena = SetArena::standalone();
     let input = single(&arena, udp("192.0.2.1", 40000, "198.51.100.1", 53));
     let mut sel = OverlaySelect {
+        stale_modules: Default::default(),
         meta: Meta::new("edge1/sdwan/select", "edge1", &generic_router()),
         far: "hub1".into(),
         segment: 0,
@@ -3462,4 +3621,136 @@ fn route_choices_and_multicast_copies_are_admitted_as_complete_groups() {
         assert_eq!(refused.state, state);
     }
     assert_eq!(arena.fault(), None);
+}
+
+#[test]
+fn ip_ingress_splits_families_and_keeps_conflicting_reports_as_candidates() {
+    use rsim_core::PROTO_TCP;
+    use rsim_functions::forwarding::{Ingress as RoutedIngress, IpIngress, IpProcessing};
+
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let span = SourceSpan::line("edge1/acl_bindings", 2);
+    let v4 = PacketSet::single(
+        &arena,
+        &Header::request(ip("192.0.2.20"), ip("192.0.2.1"), PROTO_TCP),
+    );
+    let v6 = PacketSet::single(
+        &arena,
+        &Header::request(ip("2001:db8::1"), ip("2001:db8::2"), PROTO_TCP),
+    );
+    let both = v4.union(&v6);
+    let ctx = Context::default();
+    let state = FlowState::new();
+    for (ipv4, ipv6, expected) in [
+        (
+            IpProcessing::Disabled(vec![span.clone()]),
+            IpProcessing::Enabled,
+            2,
+        ),
+        (
+            IpProcessing::Conflict(vec![span.clone()]),
+            IpProcessing::Observed(vec![span.clone()]),
+            3,
+        ),
+        (
+            IpProcessing::Unsupported(vec![span.clone()]),
+            IpProcessing::Disabled(vec![span]),
+            2,
+        ),
+    ] {
+        let f = IpIngress {
+            entry: RoutedIngress {
+                meta: Meta::new("edge1/in/Gi0/0/1", "edge1", &profile),
+                interface: InterfaceId::new("GigabitEthernet0/0/1"),
+                next: fid("edge1/vrf"),
+            },
+            ipv4,
+            ipv6,
+        };
+        let branches = f.apply(&both, &ctx, &state);
+        assert_eq!(branches.len(), expected);
+        check_contract(&f, &both, &ctx, &branches).unwrap();
+    }
+}
+
+#[test]
+fn conditional_route_withdrawal_and_pending_link_satisfy_the_contract() {
+    use rsim_core::{ObjectId, PROTO_TCP, VrfId};
+    use rsim_functions::policy::PendingLink;
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteNextHop};
+
+    let arena = SetArena::standalone();
+    let profile = generic_router();
+    let span = SourceSpan::line("acc1/interfaces", 2);
+    let mut fib = Fib::new();
+    fib.insert(
+        "0.0.0.0/0".parse().unwrap(),
+        Route::new(
+            RouteKind::Static,
+            vec![RouteNextHop {
+                interface: InterfaceId::new("port-channel30"),
+                gateway: Some(ip("192.0.2.1")),
+                next: fid("acc1/nexthop"),
+            }],
+            vec![span.clone()],
+        )
+        .with_withdrawal("no member state of Ethernet1/2"),
+    );
+    let lookup = RouteLookup {
+        meta: Meta::new("acc1/route", "acc1", &profile).with_span(span.clone()),
+        tables: BTreeMap::from([(VrfId::new("default"), fib)]),
+        fallback: None,
+        local: None,
+    };
+    let packets = PacketSet::single(
+        &arena,
+        &Header::request(ip("198.51.100.2"), ip("10.9.9.9"), PROTO_TCP),
+    );
+    let ctx = Context {
+        device: Attr::Known("acc1".into()),
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let state = FlowState::new();
+    let branches = lookup.apply(&packets, &ctx, &state);
+    assert_eq!(branches.len(), 2);
+    check_contract(&lookup, &packets, &ctx, &branches).unwrap();
+    let active = branches
+        .iter()
+        .find(|b| matches!(b.outcome, Outcome::Forward(_)))
+        .unwrap();
+    assert!(
+        active
+            .state
+            .selected_link(&"acc1".into(), &InterfaceId::new("port-channel30"))
+    );
+
+    let acl = rsim_functions::InterfaceAcl {
+        pending_link: Some(Box::new(PendingLink {
+            interface: InterfaceId::new("port-channel30"),
+            reason: "no member state of Ethernet1/2".into(),
+            spans: vec![span.clone()],
+        })),
+        observed: None,
+        dependencies: Vec::new(),
+        filter_local: None,
+        filter: AclMatch {
+            meta: Meta::new("acc1/acl-out/port-channel30", "acc1", &profile).with_span(span),
+            acl: ObjectId::new("acc1:acl-out/port-channel30"),
+            rules: Vec::new(),
+            default: RuleAction::Permit,
+            next: fid("acc1/out/port-channel30"),
+            skips_local: false,
+        },
+    };
+    let unselected = acl.apply(&packets, &ctx, &state);
+    check_contract(&acl, &packets, &ctx, &unselected).unwrap();
+    assert_eq!(unselected[0].outcome, Outcome::Unknown);
+    let selected = acl.apply(&packets, &ctx, &active.state);
+    check_contract(&acl, &packets, &ctx, &selected).unwrap();
+    assert_eq!(
+        selected[0].outcome,
+        Outcome::Forward(fid("acc1/out/port-channel30"))
+    );
 }

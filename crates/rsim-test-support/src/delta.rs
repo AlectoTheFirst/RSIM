@@ -4,10 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
 use std::time::{Duration, Instant};
 
-use rsim_engine::Twin;
+use rsim_core::Prefix;
+use rsim_engine::{Answer, ReplyResult, Twin};
+use rsim_functions::Fib;
 use rsim_ingest::bgp::SessionSections;
 use rsim_ingest::estate::{self, Estate, Input, Reused, SectionHashes};
 use rsim_ingest::scenario::Layer;
+use rsim_routing::InstalledSource;
+use rsim_store::{Snapshot, Store};
 
 /// The scenario of `estate::assemble_scenario`. The build on a held base of
 /// the same inputs must give the same error or the same estate.
@@ -83,7 +87,7 @@ fn builds(
     let full = estate::assemble_scenario(inputs.clone(), sessions, hashes, layers);
     let snapshot = estate::assemble_with(inputs.clone(), sessions);
     let twin = require_snapshot(snapshot);
-    let base = estate::assemble_base(inputs.clone(), sessions, &twin);
+    let base = estate::assemble_base(inputs.clone(), sessions, &twin).unwrap();
     let on = estate::assemble_scenario_on(&base, &twin, inputs.clone(), sessions, hashes, layers);
     match (full, on) {
         (Err(a), Err(b)) => {
@@ -190,6 +194,7 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
         coverage,
         unread,
         unread_sections,
+        validation,
         notes,
         bgp,
         bgp_coverage,
@@ -257,12 +262,85 @@ pub fn same_measured(full: &Estate, on: &Estate, base: &Twin) -> Option<(Twin, C
     Some((on, cost))
 }
 
-/// Compare small path queries from separate builds in a fresh arena.
-/// An import fault would otherwise make distinct packet sets compare empty.
-pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
+/// Compare one device and VRF from two calls to `install_with_sources`.
+/// Inspect the installed groups directly to retain next-hop multiplicity.
+pub fn same_routes(
+    expected: &(Fib, BTreeMap<Prefix, InstalledSource>),
+    actual: &(Fib, BTreeMap<Prefix, InstalledSource>),
+) {
+    assert_eq!(expected.1, actual.1, "selected sources");
+    let (a, b) = (&expected.0, &actual.0);
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.ordered().zip(b.ordered()) {
+        assert_eq!(x.prefix, y.prefix);
+        assert_eq!(x.kind, y.kind, "{}", x.prefix);
+        assert_eq!(x.group, y.group, "{}", x.prefix);
+        assert_eq!(a.guard(&x.prefix), b.guard(&y.prefix), "{}", x.prefix);
+        assert!(x.spans().eq(y.spans()), "route spans for {}", x.prefix);
+    }
+    assert!(a.same_routes(b), "table coverage or computed prefixes");
+}
+
+/// Resolve the expected filename for a synthetic section independently in
+/// each store. Check the entire blob before using its abbreviated name.
+pub fn stored_source(
+    store: &Store,
+    snapshot: &Snapshot,
+    device: &str,
+    section: &str,
+    bytes: &[u8],
+) -> String {
+    let entry = snapshot.devices[device].section(section).unwrap();
+    let hash = store.keys().hash(bytes);
+    assert_eq!(entry.blob, Some(hash), "{device}/{section}");
+    assert!(
+        store.read_blob(&hash).unwrap() == bytes,
+        "{device}/{section}"
+    );
+    format!("{device}/{section}@{}", &hash.to_string()[..12])
+}
+
+/// Compare the owners of each reply without depending on node numbers
+/// across builds. A shared terminal has one entry for all of its walks.
+fn reply_owners(answer: &Answer) -> Vec<Vec<usize>> {
+    let mut slots = BTreeMap::new();
+    let mut owners = vec![Vec::new(); answer.replies.len()];
+    for (index, reply) in answer.replies.iter().enumerate() {
+        let old = slots.insert((reply.run, reply.end), index);
+        assert!(old.is_none(), "duplicate reply for a terminal");
+    }
+    for branch in answer.branches() {
+        let slot = branch.end.and_then(|end| slots.get(&(branch.run, end)));
+        assert_eq!(
+            slot.is_some(),
+            matches!(branch.verdict, rsim_core::Verdict::Deliver(_)),
+            "reply for branch {}",
+            branch.index
+        );
+        if let Some(&slot) = slot {
+            owners[slot].push(branch.index);
+        }
+    }
+    assert!(owners.iter().all(|v| !v.is_empty()), "unowned reply");
+    owners
+}
+
+/// Require a reply or explicit refusal for each delivered terminal.
+/// Use this for queries with automatic replies enabled.
+pub fn assert_reply_coverage(answer: &Answer) {
+    reply_owners(answer);
+}
+
+pub fn same_path(full: &Answer, held: &Answer) {
+    assert_eq!(full.mode, rsim_engine::Mode::Path);
+    same_answer(full, held);
+}
+
+/// Compare small path or set queries in a fresh arena. An import fault
+/// would otherwise make distinct packet sets compare empty. Preserve raw
+/// session state, including any requests outside the branch.
+pub fn same_answer(full: &Answer, held: &Answer) {
     use rsim_core::{SetArena, TraceStep};
-    use rsim_engine::{Mode, ReplyResult};
-    assert_eq!(full.mode, Mode::Path);
     assert_eq!(full.mode, held.mode);
     let arena = &SetArena::standalone();
     assert_eq!(full.input.copy_to(arena), held.input.copy_to(arena));
@@ -278,7 +356,10 @@ pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
         assert_eq!(a.summary, b.summary);
         assert_eq!(a.packets.copy_to(arena), b.packets.copy_to(arena));
     }
-    assert_eq!(full.branch_count(), held.branch_count());
+    assert_eq!(
+        full.checked_branch_count().unwrap(),
+        held.checked_branch_count().unwrap()
+    );
     assert_eq!(full.replies.len(), held.replies.len());
     for (a, b) in full.branches().zip(held.branches()) {
         assert_eq!((a.run, a.index), (b.run, b.index));
@@ -313,9 +394,15 @@ pub fn same_path(full: &rsim_engine::Answer, held: &rsim_engine::Answer) {
         for (x, y) in a.steps.iter().zip(&b.steps) {
             assert_eq!(step(x), step(y));
         }
-        match (full.reply_for(&a), held.reply_for(&b)) {
-            (Some(ReplyResult::Ran(x)), Some(ReplyResult::Ran(y))) => same_path(x, y),
-            (x, y) => assert_eq!(x, y),
+    }
+    if !full.replies.is_empty() {
+        assert_eq!(reply_owners(full), reply_owners(held));
+    }
+    for (a, b) in full.replies.iter().zip(&held.replies) {
+        match (&a.result, &b.result) {
+            (ReplyResult::Ran(x), ReplyResult::Ran(y)) => same_answer(x, y),
+            (ReplyResult::NotRun(x), ReplyResult::NotRun(y)) => assert_eq!(x, y),
+            _ => panic!("reply execution differs"),
         }
     }
     assert_eq!(arena.fault(), None, "path comparison fault");
@@ -369,3 +456,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod evidence;

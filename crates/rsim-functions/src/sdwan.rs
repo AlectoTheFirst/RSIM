@@ -114,6 +114,8 @@ pub struct OverlaySelect {
     /// The segment of the packets.
     pub segment: u32,
     pub tunnels: Vec<OverlayTunnel>,
+    /// Retained module settings cannot establish a tunnel to these edges.
+    pub stale_modules: BTreeMap<String, SourceSpan>,
     /// The steering rules, in rule order. The action of a rule is the set
     /// of the local links to which it pins its packets; an empty set keeps
     /// each tunnel.
@@ -162,6 +164,24 @@ impl OverlaySelect {
             b.spans.extend(spans.iter().cloned());
             b
         };
+        if !self.stale_modules.is_empty() {
+            let edges = self
+                .stale_modules
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let detail = format!(
+                "stale edge modules on {edges}, WAN settings may allow or prevent the tunnel to {}",
+                self.far
+            );
+            let spans = self.stale_modules.values().cloned().collect();
+            let branch = self
+                .meta
+                .unknown(set, ReasonCode::NotCollected, detail, ctx, state);
+            out.push(attach(branch.with_spans(spans)));
+            return;
+        }
         if kept.iter().any(|t| t.state == TunnelState::NotCollected) {
             let evidence = kept
                 .iter()
@@ -311,6 +331,9 @@ impl NetFunction for OverlaySelect {
 
     fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
         for s in &self.meta.provenance {
+            f(s);
+        }
+        for s in self.stale_modules.values() {
             f(s);
         }
         for s in self.tunnels.iter().flat_map(|t| &t.spans) {

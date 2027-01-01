@@ -257,10 +257,8 @@ impl Source for VyosSource {
     /// unreadable answer of the sessions makes the section of the tables
     /// absent, except a connect error or a timeout, which the section takes
     /// as its error, as it does when each of its commands ends in one. Each
-    /// OSPFv2 section combines the answers of the VRFs with `protocols ospf`
-    /// in the config of the same cycle, and the OSPFv3 sections are read
-    /// when the main table has `protocols ospfv3`; else the sections are
-    /// absent.
+    /// OSPF section reads the VRFs with the matching version in this
+    /// cycle's config. A default-only OSPFv3 answer keeps its raw shape.
     fn fetch<'a>(
         &'a self,
         device: &'a Device,
@@ -289,7 +287,7 @@ impl Source for VyosSource {
             let plan = out.iter().find(|s| s.spec.name == "config").map(|s| {
                 s.result
                     .clone()
-                    .and_then(|b| ospf::vyos_plan(&b).map_err(TransportError::NotFound))
+                    .and_then(|b| ospf::vyos_vrfs(&b).map_err(TransportError::NotFound))
             });
             for spec in derived {
                 if spec.name == LLDP {
@@ -327,19 +325,20 @@ impl Source for VyosSource {
                         Some(Err(e)) => {
                             Err(TransportError::NotFound(format!("the config failed: {e}")))
                         }
-                        Some(Ok((vrfs, v3))) => {
-                            if ospf::V3.contains(&spec.name) {
-                                if *v3 {
-                                    let mut a =
-                                        fetch_sections(vec![spec.clone()], timeouts, serial, read)
-                                            .await;
-                                    a.iter_mut().for_each(ospf_answer);
-                                    a.remove(0).result
-                                } else {
-                                    Err(TransportError::NotFound("no OSPFv3 in the config".into()))
-                                }
-                            } else if vrfs.is_empty() {
-                                Err(TransportError::NotFound("no OSPF in the config".into()))
+                        Some(Ok((v2, v3))) => {
+                            let ipv6 = ospf::V3.contains(&spec.name);
+                            let vrfs = if ipv6 { v3 } else { v2 };
+                            if vrfs.is_empty() {
+                                let protocol = if ipv6 { "OSPFv3" } else { "OSPF" };
+                                Err(TransportError::NotFound(format!(
+                                    "no {protocol} in the config"
+                                )))
+                            } else if ipv6 && vrfs.as_slice() == [bgp::DEFAULT_VRF] {
+                                let mut a =
+                                    fetch_sections(vec![spec.clone()], timeouts, serial, read)
+                                        .await;
+                                a.iter_mut().for_each(ospf_answer);
+                                a.remove(0).result
                             } else {
                                 let parts = ospf::vyos_parts(spec.name, vrfs);
                                 let mut answers =
@@ -407,10 +406,9 @@ pub fn bgp_route_command(vrf: &str, peer: Ipv4Addr, direction: usize) -> String 
 }
 
 /// The members of the BGP sessions that the change hash covers: the local
-/// AS and the router ID of each VRF and address family, and the AS and the
-/// state of each neighbour, under a VRF or, in the form with no VRF level,
-/// at the top. The VRF, the address family and the address are the keys on
-/// these paths. The counters and the up times are not in the list.
+/// AS and router ID of each VRF and address family, and each neighbour's
+/// AS, state and prefix counts. The VRF, address family and peer address
+/// are keys. Ignore message counters and up times.
 const BGP_SESSION_KEEP: &[&str] = &[
     "/*/*/as",
     "/*/*/routerId",
@@ -419,12 +417,16 @@ const BGP_SESSION_KEEP: &[&str] = &[
     "/*/*/peers/*/localAs",
     "/*/*/peers/*/state",
     "/*/*/peers/*/peerState",
+    "/*/*/peers/*/pfxRcd",
+    "/*/*/peers/*/pfxSnt",
     "/*/as",
     "/*/routerId",
     "/*/peers/*/remoteAs",
     "/*/peers/*/localAs",
     "/*/peers/*/state",
     "/*/peers/*/peerState",
+    "/*/peers/*/pfxRcd",
+    "/*/peers/*/pfxSnt",
     "/warning",
 ];
 

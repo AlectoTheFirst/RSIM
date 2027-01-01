@@ -71,22 +71,13 @@ pub fn classify(
     out
 }
 
-fn validate_inventory(bytes: &[u8]) -> Result<(), String> {
-    let invalid = || "the UniFi device inventory is invalid".to_owned();
+/// A failed controller read can carry an empty data array with HTTP 200.
+/// Check every endpoint before either hashing the body or deriving rows.
+fn validate_unifi_section(section: &str, bytes: &[u8]) -> Result<(), String> {
+    let invalid = || format!("invalid UniFi response for {section}");
     let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
-    if value.get("error").is_some()
-        || value
-            .get("meta")
-            .is_some_and(|meta| meta.get("rc").and_then(|rc| rc.as_str()) != Some("ok"))
-    {
-        return Err(invalid());
-    }
-    let devices = value
-        .get("data")
-        .unwrap_or(&value)
-        .as_array()
-        .ok_or_else(invalid)?;
-    if devices.iter().all(serde_json::Value::is_object) {
+    let rows = rsim_store::transport::unifi_rows(&value).ok_or_else(invalid)?;
+    if rows.iter().all(serde_json::Value::is_object) {
         Ok(())
     } else {
         Err(invalid())
@@ -139,7 +130,7 @@ fn classify_sections<'a, E>(
     put: &mut impl FnMut(usize, &[u8]) -> Result<(), E>,
     mut load: impl FnMut(&'a [u8]) -> Result<std::borrow::Cow<'a, [u8]>, E>,
 ) -> Result<Classified, E> {
-    let prev = prev.filter(|m| m.vendor == capture.device.vendor.name());
+    let prev = prev.filter(|m| capture.device.owns(m));
     let mut out = Classified {
         device: capture.device.clone(),
         collected_at: capture.collected_at,
@@ -153,6 +144,12 @@ fn classify_sections<'a, E>(
     // The rows of the new bytes of each section and table.
     let mut new_rows: BTreeMap<(usize, &str), Vec<Row>> = BTreeMap::new();
     let mut refresh = Vec::new();
+    // The store cannot inherit unscoped tables when we first persist a
+    // selector. Rebuild only this device's contributors from their scoped
+    // blobs, including unchanged sections proven by the legacy commands.
+    if capture.device.console_site().is_some() && prev.is_some_and(|m| m.console_site.is_none()) {
+        refresh.extend(0..capture.sections.len());
+    }
     for (i, raw) in capture.sections.iter().enumerate() {
         let spec = &raw.spec;
         let old = prev.and_then(|m| m.section(spec.name));
@@ -209,15 +206,24 @@ fn classify_sections<'a, E>(
             .as_ref()
             .map_err(|e| e.to_string())
             .and_then(|b| {
-                if capture.device.vendor == crate::Vendor::Unifi && spec.name == "devices" {
-                    validate_inventory(b)?;
+                if capture.device.vendor == crate::Vendor::Unifi {
+                    validate_unifi_section(spec.name, b)?;
                 }
                 #[cfg(feature = "vyos")]
                 if capture.device.vendor == crate::Vendor::Vyos && spec.name == "neighbours" {
                     return crate::vyos::neighbour_hash(keys, b).map(|h| (b, h, true));
                 }
+                #[cfg(feature = "velocloud")]
+                if capture.device.vendor == crate::Vendor::Velocloud && spec.name == "edge_modules"
+                {
+                    return crate::velocloud::module_hash(keys, b).map(|h| (b, h, true));
+                }
                 let h = change_hash_kept(keys, spec.format, b, spec.volatile, spec.keep)
                     .map_err(|e| format!("the reply is not valid: {e}"))?;
+                #[cfg(feature = "ssh")]
+                let h = crate::ospf::instance_hash(keys, spec, b, h)?;
+                #[cfg(feature = "ssh")]
+                let h = crate::bgp::summary_hash(keys, capture.device.vendor, spec.name, b, h);
                 // Recheck affected captures even if the device returns the same bytes.
                 #[cfg(feature = "vyos")]
                 let versioned = capture.device.vendor == crate::Vendor::Vyos
@@ -272,6 +278,8 @@ fn classify_sections<'a, E>(
                     .extend(errors.into_iter().map(|e| (spec.name.to_string(), e)));
                 Err(error)
             });
+        #[cfg(feature = "ssh")]
+        let kept = matches!(&read, Ok((_, _, None)));
         let entry = match read {
             Err(error) => match old {
                 Some(o) if o.blob.is_some() => SectionEntry {
@@ -333,6 +341,20 @@ fn classify_sections<'a, E>(
                 }
             },
         };
+        // A peer may need this report's age to compare two copies.
+        // The owned scheduler path defers only a locally suppressed
+        // external observation, never a table contributor. The ordinary
+        // classifier still returns exactly its own blob writes.
+        #[cfg(feature = "ssh")]
+        if kept
+            && crate::ospf::peers::external(spec.name)
+            && entry.status == SectionStatus::Fresh
+            && let Ok(std::borrow::Cow::Owned(bytes)) = body
+            && entry.blob != Some(keys.hash(&bytes))
+        {
+            debug_assert!(spec.extracts.is_empty());
+            out.blobs.push((i, bytes));
+        }
         // A legacy table can already contain a withdrawn route if a
         // retained section failed extraction. Recheck it on the first
         // full collection even when no contributor supplied new bytes.
@@ -471,6 +493,7 @@ mod tests {
             sections: c.sections.clone(),
             tables: BTreeMap::new(),
             management_address: None,
+            console_site: None,
             ssh_host_key: None,
             other_names: Vec::new(),
             ha: rsim_store::HaSetting::None,

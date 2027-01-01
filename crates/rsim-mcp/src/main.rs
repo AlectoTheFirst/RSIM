@@ -22,13 +22,20 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let usage = || {
         eprintln!(
-            "usage: rsim-mcp [--store <data folder>] [--scenarios <folder>] [--suites <folder>]"
+            "usage: rsim-mcp [--store <data folder>] [--model-budget <bytes>] [--scenarios <folder>] [--suites <folder>]"
         );
         ExitCode::FAILURE
     };
     let (mut store, mut scenarios, mut suites) = (None, None, None);
+    let mut budget = None;
     for pair in args.chunks(2) {
         match pair {
+            [flag, value] if flag == "--model-budget" && budget.is_none() => {
+                let Ok(bytes) = value.parse::<usize>() else {
+                    return usage();
+                };
+                budget = Some(bytes);
+            }
             [flag, folder] if flag == "--store" && store.is_none() => store = Some(folder.clone()),
             [flag, folder] if flag == "--scenarios" && scenarios.is_none() => {
                 scenarios = Some(folder.clone());
@@ -40,7 +47,14 @@ fn main() -> ExitCode {
         }
     }
     let mut tools = match &store {
-        Some(folder) => tools::Tools::with_store(folder.clone()).reload_store(),
+        Some(folder) => tools::Tools::from_application(rsim_cli::application::Application {
+            models: rsim_cli::lifecycle::Models::with_store_budget(
+                folder.clone(),
+                budget.unwrap_or(rsim_cli::lifecycle::CACHE_BYTES),
+            ),
+            ..Default::default()
+        })
+        .reload_store(),
         None => tools::Tools::default(),
     };
     if let Some(folder) = &scenarios {

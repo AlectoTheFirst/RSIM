@@ -8,6 +8,7 @@ rib.txt	show ip route vrf *
 rib_global.txt	show ip route
 arp.txt	show ip arp
 acls.txt	show ip access-lists
+acl_bindings.txt	show ip interface
 inventory.txt	show inventory
 hsrp.txt	show standby brief
 vrrp.txt	show vrrp brief
@@ -40,6 +41,8 @@ ospfv3_lsdb_nssa.txt	show ipv6 ospf database nssa-external
 ospfv3_lsdb_link.txt	show ipv6 ospf database link
 ospfv3_lsdb_intra_area_prefix.txt	show ipv6 ospf database prefix
 arp_vrfs.Mgmt-intf.txt	show ip arp vrf Mgmt-intf
+rib_ipv6_vrfs.Mgmt-intf.txt	show ipv6 route vrf Mgmt-intf
+ipv6_neighbors_vrfs.Mgmt-intf.txt	show ipv6 neighbors vrf Mgmt-intf
 bgp_routes.default.10.1.101.10.received-routes.txt	show ip bgp neighbors 10.1.101.10 received-routes
 bgp_routes.default.10.1.101.10.routes.txt	show ip bgp neighbors 10.1.101.10 routes
 bgp_routes.default.10.1.101.10.advertised-routes.txt	show ip bgp neighbors 10.1.101.10 advertised-routes

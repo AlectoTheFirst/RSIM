@@ -276,6 +276,7 @@ fn main() {
             mtu: BTreeMap::new(),
             guard: BTreeMap::new(),
             unguarded: BTreeMap::new(),
+            validation: Default::default(),
             ospf_guard: BTreeMap::new(),
             guests: Vec::new(),
             tables: Default::default(),

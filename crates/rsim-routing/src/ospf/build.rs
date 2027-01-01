@@ -180,6 +180,9 @@ pub struct CollectedProcess {
     /// The metric and the metric type of the AS-external LSA of the default
     /// route that the process originates in the collected database.
     pub default_originate: Option<(u32, ExternalType)>,
+    /// External tag of that default. Zero is a reported tag. An unread
+    /// or disputed tag leaves the metric and external type usable.
+    pub default_originate_tag: Option<u32>,
 }
 
 /// The metric type of an AS-external LSA, the E bit.
@@ -241,6 +244,8 @@ impl RouterInput {
 /// The installed BGP routes of a VRF for a redistribution of BGP.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BgpRoutes {
+    /// Remote ASN when all installed eBGP paths agree on the source AS.
+    pub remote_as: BTreeMap<Prefix, u32>,
     pub imports: std::sync::Arc<[super::ImportRange]>,
     /// The prefix of each installed BGP route, with true for a route from
     /// an iBGP or a confederation session.
@@ -527,6 +532,7 @@ impl UnionFind {
 /// One external route of an ASBR.
 #[derive(Clone, Debug)]
 struct Ext {
+    tag: Option<u32>,
     metric: u32,
     metric_type: u8,
     /// True for a connected route. The next hop of a static route or of the
@@ -659,6 +665,9 @@ fn new_lsa(
         lsid,
         adv_router,
         seq: None,
+        checksum: None,
+        generated: true,
+        virtual_link_endpoint: false,
         age: None,
         body,
         span,
@@ -2654,6 +2663,13 @@ impl<'a> Builder<'a> {
             for (prefix, forwarding) in with_fa {
                 let gateways = gateways(&prefix).cloned().unwrap_or_default();
                 out.entry(prefix).or_insert(Ext {
+                    tag: r.tag.or_else(|| {
+                        if platform == Platform::Iosxe && r.source == Source::Bgp {
+                            bgp?.remote_as.get(&prefix).copied()
+                        } else {
+                            Some(0)
+                        }
+                    }),
                     metric,
                     metric_type: r.metric_type.unwrap_or(2),
                     connected: r.source == Source::Connected,
@@ -2667,7 +2683,11 @@ impl<'a> Builder<'a> {
             .input
             .collected
             .get(&(vrf.clone(), version, p.cfg.process.clone()))
-            .and_then(|c| c.default_originate);
+            .filter(|c| c.router_id.is_none_or(|id| id == rid))
+            .and_then(|c| {
+                let (metric, kind) = c.default_originate?;
+                Some((metric, kind, c.default_originate_tag))
+            });
         if let Some(d) = &p.cfg.default_originate {
             let key = (vrf.clone(), version);
             let prefix = default_prefix(version);
@@ -2690,13 +2710,14 @@ impl<'a> Builder<'a> {
                     GapReach::Prefixes(vec![default_prefix(version)]),
                     format!("the external LSA of the default route by {rid} is left out"),
                 ));
-            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind))) =
+            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind, tag))) =
                 (&d.route_map, platform, active, collected_default)
             {
                 out.insert(
                     default_prefix(version),
                     Ext {
                         metric,
+                        tag,
                         metric_type: kind.number(),
                         connected: false,
                         forwarding: None,
@@ -2727,6 +2748,7 @@ impl<'a> Builder<'a> {
                             default_prefix(version),
                             Ext {
                                 metric,
+                                tag: Some(0),
                                 metric_type: d.metric_type.unwrap_or(2),
                                 connected: false,
                                 forwarding: None,
@@ -2941,7 +2963,7 @@ impl<'a> Builder<'a> {
                         metric: e.metric,
                         metric_type: Some(e.metric_type),
                         forwarding,
-                        tag: Some(0),
+                        tag: e.tag,
                         p_bit,
                     },
                     e.span.clone(),
@@ -4468,6 +4490,7 @@ mod tests {
             )],
         );
         asbr1.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Connected,
             metric: Some(20),
             metric_type: Some(2),
@@ -4488,6 +4511,7 @@ mod tests {
             )],
         );
         asbr2.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Connected,
             metric: Some(20),
             metric_type: Some(2),
@@ -4588,6 +4612,7 @@ mod tests {
             ],
         );
         r1.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Static,
             metric: Some(20),
             metric_type: Some(2),
@@ -4761,6 +4786,7 @@ mod tests {
             )],
         );
         r1.redistribute.push(Redistribute {
+            tag: None,
             source: Source::Static,
             metric: Some(20),
             metric_type: Some(2),

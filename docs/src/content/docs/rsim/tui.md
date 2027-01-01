@@ -44,9 +44,9 @@ RSIM_URL=http://127.0.0.1:8787 RSIM_TOKEN= cargo run --locked -p rsim-tui
 
 `--twin <id>` selects the starting twin, `--motion on|off` controls animations, and `--scheme light|dark|darcula|mono` selects the colour scheme.
 
-On a large network, the first build can take time. Check [snapshot status](/RSIM/rsim/rest-api/#choose-a-snapshot) and wait for `held` to show a snapshot before running a query.
+You can start a trace on `store` before the server reports a held snapshot. The first trace pins the snapshot that the server selected. The map, reply and step details use that same snapshot. On a large network, the first build can take time. Check [snapshot status](/RSIM/rsim/rest-api/#choose-a-snapshot) to follow its progress.
 
-If the server returns 410 `snapshot_replaced`, the client refreshes the twin list. Check the selected snapshot and its predecessor before repeating a comparison.
+Use `--twin` with a snapshot ID or a named scenario revision ID to pin it explicitly. If a query reference expires with HTTP 410, the terminal leaves the original pin in place. Select a current twin and run the trace again to use newer observations. For a table on `store`, the terminal refreshes the snapshot list after `snapshot_replaced`. Check the selected snapshot and its predecessor before repeating a comparison.
 
 ## Trace a connection
 

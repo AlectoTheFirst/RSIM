@@ -1139,3 +1139,220 @@ fn nxos_requires_the_redistribution_route_map_before_originating_the_prefix() {
         assert!(selected(&permitted, device, "default", prefix).is_some());
     }
 }
+
+#[test]
+fn the_redistribution_round_limit_cannot_identify_a_cycle_or_a_fixed_point_early() {
+    // At round one, x = (advertising, installed) is identical with
+    // either policy. Only the next transition distinguishes them.
+    let absent = (false, false);
+    let present = (true, true);
+    for deny in [false, true, false] {
+        let run = |budget| rounds::run(absent, budget, |s| redistribution_round(s, deny));
+        assert_eq!(
+            run(1),
+            Rounds::NotSettled {
+                rounds: 1,
+                prev: absent,
+                last: present
+            }
+        );
+        let expected = if deny {
+            Rounds::Converged {
+                rounds: 2,
+                state: present,
+            }
+        } else {
+            Rounds::Cycle {
+                first: 0,
+                states: vec![absent, present],
+            }
+        };
+        for budget in [2, 3, rounds::MAX_ROUNDS] {
+            assert_eq!(run(budget), expected);
+        }
+    }
+}
+
+#[test]
+fn removing_a_recursive_gateway_in_one_vrf_keeps_the_other_vrfs_identical_prefix() {
+    use rsim_core::{FunctionId, InterfaceId, SourceSpan};
+    use rsim_functions::{Fib, Route, RouteKind, RouteNextHop, RouteProtocol};
+    use rsim_routing::bgp::{BaseBgp, NetworkRoute, Seed, compute_on};
+    use rsim_routing::{Candidate, install};
+    use std::collections::BTreeMap;
+
+    // Both VRFs use the same iBGP neighbour, NLRI and NEXT_HOP. The
+    // recursive /32 uses a different physical port in each. The
+    // neighbour itself remains connected on a separate link.
+    const PREFIX: &str = "203.0.113.0/25";
+    const PEER: &str = "192.0.2.2";
+    const NEXT: &str = "198.51.100.9";
+    const REPLACEMENT: &str = "198.51.100.10";
+    const VRFS: [&str; 2] = ["RED", "BLUE"];
+    struct Underlay(BTreeMap<&'static str, Fib>);
+    impl IgpView for Underlay {
+        fn resolve(&self, device: &str, vrf: &str, hop: IpAddr) -> Resolution {
+            assert_eq!(device, "edge");
+            if self.0[vrf].lookup(hop).is_some() {
+                Resolution::Resolved { cost: 1 }
+            } else {
+                Resolution::Unresolved
+            }
+        }
+        fn network_route(&self, _: &str, _: &str, _: Prefix) -> NetworkRoute {
+            NetworkRoute::Absent
+        }
+    }
+    let mut input = BgpInput::default();
+    for vrf in VRFS {
+        let mut p = BgpProcess::new(
+            "edge",
+            vrf,
+            Some(Platform::Iosxe),
+            Asn(65000),
+            v4("192.0.2.1"),
+        );
+        p.neighbors
+            .insert(ip(PEER), neighbor(PEER, 65000, "192.0.2.1"));
+        input.processes.push(p);
+        let mut path = ibgp(PEER, &[]);
+        path.next_hop = Some(ip(NEXT));
+        input.seeds.push(Seed {
+            device: "edge".into(),
+            vrf: vrf.into(),
+            neighbor: ip(PEER),
+            key: key(PREFIX),
+            path,
+            received: false,
+        });
+    }
+    let link = |vrf: &str, port: &str| RouteNextHop {
+        interface: InterfaceId::new(format!("{vrf}/{port}")),
+        gateway: None,
+        next: FunctionId::new(format!("edge/{vrf}/{port}")),
+    };
+    let rows = |vrf: &str, up: bool| {
+        let connected = |network, port| {
+            Candidate::new(
+                pfx(network),
+                0,
+                Route::new(RouteKind::Connected, vec![link(vrf, port)], vec![]),
+            )
+        };
+        let mut rows = vec![
+            connected("192.0.2.0/30", "peer"),
+            Candidate::via(
+                pfx("198.51.100.9/32"),
+                1,
+                RouteKind::Static,
+                vec![ip("10.0.0.2")],
+                vec![SourceSpan::line(format!("edge/{vrf}/config"), 8)],
+            ),
+            Candidate::via(
+                pfx("198.51.100.10/32"),
+                1,
+                RouteKind::Static,
+                vec![ip("10.0.0.1")],
+                vec![SourceSpan::line(format!("edge/{vrf}/config"), 9)],
+            ),
+        ];
+        if up {
+            rows.push(connected("10.0.0.0/29", "uplink"));
+        }
+        rows
+    };
+    let underlay = |down: Option<&str>| {
+        Underlay(
+            VRFS.into_iter()
+                .map(|vrf| (vrf, install(rows(vrf, down != Some(vrf)), false)))
+                .collect(),
+        )
+    };
+    let mut previous = underlay(None);
+    let mut base = compute(&input, &previous).unwrap();
+    // Change the accepted NEXT_HOP and the interface reachability in
+    // the same transition. Restore each cause first in turn.
+    for (down, change) in [
+        (None, false),
+        (Some("RED"), true),
+        (None, true),
+        (None, false),
+        (Some("RED"), true),
+        (Some("RED"), false),
+        (Some("BLUE"), false),
+        (None, false),
+    ] {
+        let mut edited = input.clone();
+        let red = edited
+            .seeds
+            .iter_mut()
+            .find(|seed| seed.vrf == "RED")
+            .unwrap();
+        red.path.next_hop = Some(ip(if change { REPLACEMENT } else { NEXT }));
+        let current = underlay(down);
+        let full = compute(&edited, &current).unwrap();
+        let held = compute_on(
+            &edited,
+            &current,
+            &BaseBgp {
+                input: &input,
+                igp: &previous,
+                result: &base,
+            },
+        )
+        .unwrap();
+        assert_eq!(held, full, "{down:?}");
+        let mut learned = install_candidates(&held, &edited.processes);
+        for vrf in VRFS {
+            let up = down != Some(vrf);
+            let replaced = vrf == "RED" && change;
+            let hop = if replaced { REPLACEMENT } else { NEXT };
+            let gateway = if replaced { "10.0.0.1" } else { "10.0.0.2" };
+            assert!(current.0[vrf].lookup(ip(PEER)).is_some());
+            assert_eq!(current.0[vrf].lookup(ip(hop)).is_some(), up);
+            let route = get(&held, &at("edge", vrf, PREFIX));
+            let candidates = learned
+                .remove(&("edge".into(), vrf.into()))
+                .unwrap_or_default();
+            if up {
+                let Some(RouteState::Selected(selected)) = route else {
+                    panic!("{vrf} {route:?}")
+                };
+                assert_eq!(selected.best.next_hop, Some(ip(hop)));
+                assert_eq!(candidates.len(), 1);
+                assert_eq!(candidates[0].gateways, [ip(hop)]);
+            } else {
+                assert!(route.is_none(), "{vrf} {route:?}");
+                assert!(candidates.is_empty());
+            }
+            let mut all = rows(vrf, up);
+            all.extend(candidates);
+            let fib = install(all, false);
+            let lookup = fib.lookup(ip("203.0.113.8"));
+            if up {
+                let (prefix, group) = lookup.unwrap();
+                assert_eq!(prefix, pfx(PREFIX));
+                // The selected prefix owns its protocol. Recursive
+                // resolution shares a forwarding group with the /32.
+                let installed = fib.get_ref(&prefix).unwrap();
+                assert_eq!(installed.kind, RouteKind::Learned(RouteProtocol::Bgp));
+                assert_eq!(group.kind, RouteKind::Static);
+                assert_eq!(installed.group, group);
+                assert_eq!(fib.lookup(ip(hop)).unwrap().1, group);
+                assert_eq!(
+                    group.next_hops,
+                    [RouteNextHop {
+                        gateway: Some(ip(gateway)),
+                        ..link(vrf, "uplink")
+                    }]
+                );
+            } else {
+                assert!(lookup.is_none());
+            }
+        }
+        assert!(learned.is_empty());
+        input = edited;
+        previous = current;
+        base = full;
+    }
+}

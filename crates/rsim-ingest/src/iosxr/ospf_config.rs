@@ -898,6 +898,7 @@ pub fn router_config(cfg: &Config, file: SourceFile<'_>) -> RouterConfig {
             continue;
         }
         let export = |e: &Export| Redistribute {
+            tag: None,
             source: e.source.clone().unwrap_or(Source::Connected),
             metric: e.metric,
             metric_type: e.metric_type,

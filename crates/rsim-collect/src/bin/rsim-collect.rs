@@ -104,7 +104,10 @@
 //! orchestrator and of a Proxmox VE device reads `<P>_TOKEN`. A Proxmox VE
 //! device takes an API key credential as its token. The settings `orchestrator_release`,
 //! `api_base`, `concurrency` and `refresh_seconds` of a VeloCloud device
-//! give its orchestrator; a device with no release fails before any read.
+//! give its orchestrator. A device with no release fails before any read.
+//! The optional `run --edge-arp FILE` authorises bounded Edge CLI reads.
+//! Each JSON array entry selects one device, enterprise, edge, serial,
+//! address, SSH credential and positive count. See the collection guide.
 //! The client certificate of the UniFi consoles stays in
 //! `UNIFI_CLIENT_CERT` and `UNIFI_CLIENT_KEY`.
 //! `--inventory-ca-file`, `RSIM_INVENTORY_CA_FILE` or the env key of the same
@@ -112,6 +115,9 @@
 //! read fails, or whose secret does not open, writes nothing; with
 //! `--repeat` the next cycle reads again. A device of a vendor with no
 //! collector is skipped.
+
+#[path = "rsim-collect/edge_arp.rs"]
+mod edge_arp;
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -195,6 +201,9 @@ enum Command {
         /// Rejects a host key or a certificate with no pin.
         #[arg(long)]
         strict_pins: bool,
+        /// JSON file authorising bounded Edge CLI ARP reads for named VeloCloud edges.
+        #[arg(long, value_name = "FILE")]
+        edge_arp: Option<PathBuf>,
     },
     /// Shows the sections of each device in the newest snapshot.
     Status,
@@ -263,6 +272,7 @@ struct Setup {
     api_servers: Vec<(String, ApiServer)>,
     /// The orchestrator settings of each VeloCloud device.
     orchestrators: Vec<(String, Orchestrator)>,
+    edge_arp: Vec<edge_arp::Bound>,
     /// The settings of each Equinix account.
     accounts: Vec<(String, Account)>,
     /// The settings of each Infrahub branch.
@@ -283,6 +293,7 @@ impl Setup {
             request_timeouts: Vec::new(),
             api_servers: Vec::new(),
             orchestrators: Vec::new(),
+            edge_arp: Vec::new(),
             accounts: Vec::new(),
             instances: Vec::new(),
         }
@@ -1616,7 +1627,7 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
     }
     let vyos = VyosSource::new(ssh.clone());
     let iosxr = IosxrSource::new(ssh.clone());
-    let iosxe = IosxeSource::new(ssh);
+    let iosxe = IosxeSource::new(ssh.clone());
     let clock: Arc<dyn Clock> = Arc::new(TokioClock::system());
     let mut https = HttpsTransport::new(credentials, trust.clone(), HttpsLimits::default())
         .with_default_profile(setup.https)
@@ -1643,10 +1654,12 @@ fn sources(setup: Setup, trust: &Arc<TrustStore>, memory: &Arc<VelocloudMemory>)
     for (id, i) in setup.instances {
         infrahub = infrahub.with_instance(&id, i);
     }
-    let mut vco = VelocloudSource::new(https.clone(), memory.clone(), clock);
-    for (id, o) in setup.orchestrators {
-        vco = vco.with_orchestrator(&id, o);
-    }
+    let vco = edge_arp::source(
+        VelocloudSource::new(https.clone(), memory.clone(), clock),
+        setup.orchestrators,
+        setup.edge_arp,
+        ssh,
+    );
     let sources: Vec<Arc<dyn Source>> = vec![
         Arc::new(vyos),
         Arc::new(nxos),
@@ -1797,12 +1810,18 @@ fn ha_setting(ha: Ha) -> HaSetting {
     }
 }
 
+/// The local inputs retained across inventory revisions.
+struct LocalSettings<'a> {
+    env: &'a BTreeMap<String, String>,
+    key: Option<&'a SecretKey>,
+    edge_arp: &'a [edge_arp::Permit],
+}
+
 /// Reads the inventory and sets the collector up for one cycle. Gives the
 /// inventory, so that the caller sees its version.
 async fn configure_from_inventory(
     db: &rsim_inventory::Db,
-    env: &BTreeMap<String, String>,
-    key: Option<&SecretKey>,
+    local: &LocalSettings<'_>,
     trust: &Arc<TrustStore>,
     memory: &Arc<VelocloudMemory>,
     collector: &mut Collector,
@@ -1810,12 +1829,24 @@ async fn configure_from_inventory(
 ) -> Result<(Inventory, Vec<Device>), String> {
     let (inv, sealed) = db.load_with_secrets().await.map_err(|e| e.to_string())?;
     let secrets = Secrets {
-        env,
-        key,
+        env: local.env,
+        key: local.key,
         sealed: &sealed,
     };
     let resolved = inv.resolve()?;
-    let (setup, notes) = setup_from_resolved(&inv, &resolved, &secrets)?;
+    let (mut setup, notes) = setup_from_resolved(&inv, &resolved, &secrets)?;
+    edge_arp::bind(&mut setup, local.edge_arp, &secrets, Some(&inv))?;
+    let rotated: Vec<_> = setup
+        .edge_arp
+        .iter()
+        .filter_map(|target| {
+            let c = inv.credential(&target.device.credential)?;
+            secret_revisions
+                .get(&c.name)
+                .is_some_and(|prior| *prior != c.secret_revision)
+                .then(|| target.permit.device.clone())
+        })
+        .collect();
     for n in notes {
         eprintln!("{n}");
     }
@@ -1857,6 +1888,9 @@ async fn configure_from_inventory(
         {
             collector.forget(&d.id);
         }
+    }
+    for device in rotated {
+        collector.forget(&device);
     }
     *secret_revisions = next_revs;
     collector.set_history(Duration::from_secs(
@@ -1968,7 +2002,7 @@ fn inventory_db(
         .map_err(|e| e.to_string())
 }
 
-async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
+async fn run(cli: &Cli, repeat: bool, strict: bool, permits: Option<&Path>) -> Result<(), String> {
     let env = match &cli.env {
         Some(p) => {
             parse_env(&std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?)
@@ -1982,6 +2016,12 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
         );
     }
     let key = SecretKey::from_env(&env)?;
+    let permits = edge_arp::read(permits)?;
+    let local = LocalSettings {
+        env: &env,
+        key: key.as_ref(),
+        edge_arp: &permits,
+    };
     let data = data(cli)?;
     let store = open_store(data)?;
     let policy = if strict {
@@ -2007,11 +2047,18 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
     }
     match db {
         None => {
+            let mut setup = setup(&env)?;
+            let secrets = Secrets {
+                env: &env,
+                key: None,
+                sealed: &BTreeMap::new(),
+            };
+            edge_arp::bind(&mut setup, &permits, &secrets, None)?;
             let Collection {
                 devices,
                 sources,
                 times,
-            } = sources(setup(&env)?, &trust, &memory);
+            } = sources(setup, &trust, &memory);
             print_devices(&devices);
             collector.reconfigure(Box::new(devices), sources, times);
             if repeat {
@@ -2055,8 +2102,7 @@ async fn run(cli: &Cli, repeat: bool, strict: bool) -> Result<(), String> {
                 if needs_reload {
                     match configure_from_inventory(
                         &db,
-                        &env,
-                        key.as_ref(),
+                        &local,
                         &trust,
                         &memory,
                         &mut collector,
@@ -2254,11 +2300,12 @@ fn main() -> ExitCode {
         Command::Run {
             repeat,
             strict_pins,
+            edge_arp,
         } => tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())
-            .and_then(|rt| rt.block_on(run(&cli, *repeat, *strict_pins))),
+            .and_then(|rt| rt.block_on(run(&cli, *repeat, *strict_pins, edge_arp.as_deref()))),
         Command::Status => data(&cli).and_then(read_store).and_then(|s| status(&s)),
         Command::Show { device, section } => data(&cli)
             .and_then(read_store)
@@ -2287,6 +2334,10 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "tests/inventory_rollover.rs"]
+mod inventory_rollover;
 
 #[cfg(test)]
 #[path = "tests/inventory_sites.rs"]

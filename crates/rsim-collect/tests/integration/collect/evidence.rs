@@ -4,16 +4,20 @@ use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_ingest::{collected, estate};
 use serde_json::{Value, json};
 
+fn site_fixture(section: &str) -> Value {
+    let path = format!(
+        "{}/../rsim-ingest/tests/fixtures/unifi/{section}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
 fn joined_site() -> Env {
     let router = vyos("r1");
     let controller = site("site1");
     let e = env(vec![router.clone(), controller.clone()], Limits::default());
     for section in ["networks", "wlans", "devices", "clients", "port_profiles"] {
-        let path = format!(
-            "{}/../rsim-ingest/tests/fixtures/unifi/{section}.json",
-            env!("CARGO_MANIFEST_DIR")
-        );
-        let mut data: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let mut data = site_fixture(section);
         if section == "clients" {
             // The reported native network conflicts with the active guest WLAN.
             data["data"][1]["network_id"] = json!("n-default");
@@ -176,6 +180,329 @@ async fn ordinary_and_forced_reads_agree_on_wireless_confirmation_and_router_res
         let forced = e.c.run_cycle().await.unwrap();
         assert!(forced.changed.is_empty());
         check_station(&e, confirmed, resolved);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_site_sections_keep_the_last_valid_rows_until_an_authoritative_empty_read() {
+    let d = site("site-a");
+    let mut e = env(vec![d.clone()], Limits::default());
+    let sections = rsim_collect::unifi::sections("default");
+    const VALID: &str = r#"{"meta":{"rc":"ok"},"data":[{"mac":"00:00:5e:00:53:11"}]}"#;
+    for (body, failed) in [
+        (VALID, false),
+        (r#"{"meta":{"rc":"error"},"data":[]}"#, true),
+        (r#"{"error":"unavailable","data":[]}"#, true),
+        (r#"{"meta":{"rc":"ok"},"data":[]}"#, false),
+    ] {
+        for spec in &sections {
+            set(&e.t, &d, spec.name, body.as_bytes().to_vec());
+        }
+        tokio::time::advance(MINUTE).await;
+        e.c.request([d.id.clone()]);
+        e.c.run_cycle().await.unwrap();
+        let snap = latest(&e);
+        let device = &snap.devices["site-a"];
+        for spec in &sections {
+            let item = device.section(spec.name).unwrap();
+            let bytes = e.c.store().read_blob(&item.blob.unwrap()).unwrap();
+            if failed {
+                assert!(
+                    matches!(item.status, SectionStatus::Old { .. }),
+                    "{}",
+                    spec.name
+                );
+                assert_eq!(bytes, VALID.as_bytes(), "{}", spec.name);
+            } else {
+                assert_eq!(item.status, SectionStatus::Fresh, "{}", spec.name);
+                assert_eq!(bytes, body.as_bytes());
+            }
+        }
+    }
+}
+
+/// AP1 and AP2 have identical WLANs and distinct switch uplinks. A
+/// current station row selects exactly one of the two, including for the
+/// return traffic. A port profile read is irrelevant on these ports.
+#[tokio::test(start_paused = true)]
+async fn station_moves_follow_the_current_ap_through_partial_site_refreshes() {
+    let mut e = joined_site();
+    let controller = site("site1");
+    let mut devices = site_fixture("devices");
+    let switch = &mut devices["data"][0]["port_table"];
+    let mut uplink = switch[2].clone();
+    uplink["port_idx"] = json!(5);
+    switch.as_array_mut().unwrap().push(uplink);
+    let mut ap = devices["data"][1].clone();
+    ap["name"] = json!("ap2");
+    ap["mac"] = json!("00:00:5e:00:53:b2");
+    ap["ip"] = json!("198.51.100.13");
+    ap["uplink"]["uplink_remote_port"] = json!(5);
+    devices["data"].as_array_mut().unwrap().push(ap);
+    set(
+        &e.t,
+        &controller,
+        "devices",
+        devices.to_string().into_bytes(),
+    );
+    let neighbours = json!([
+        {"dev":"eth0.110","dst":"192.0.2.70","lladdr":"00:00:5e:00:53:52","state":["REACHABLE"]},
+        {"dev":"eth0.110","dst":"192.0.2.71","lladdr":"00:00:5e:00:53:54","state":["REACHABLE"]},
+        {"dev":"eth0.10","dst":"192.0.2.50","lladdr":"00:00:5e:00:53:51","state":["REACHABLE"]},
+        {"dev":"eth1","dst":"198.51.100.10","lladdr":"00:00:5e:00:53:20","state":["REACHABLE"]}
+    ]);
+    let mut clients = site_fixture("clients");
+    clients["data"][1]["network_id"] = json!("n-default");
+    let mut first = None;
+    for (number, missing, guest, arp) in [
+        (1, None, false, true),
+        (2, Some("port_profiles"), false, true),
+        (1, Some("wlans"), false, true),
+        (2, Some("wlans"), false, true),
+        (2, Some("wlans"), false, false),
+        (2, Some("wlans"), false, true),
+        (2, None, false, true),
+        (2, None, true, true),
+        (1, None, false, true),
+    ] {
+        e.t.clear_log();
+        let mut current = neighbours.clone();
+        if !arp {
+            current.as_array_mut().unwrap().remove(0);
+        }
+        set(
+            &e.t,
+            &e.devices[0],
+            "neighbours",
+            current.to_string().into_bytes(),
+        );
+        let ap_mac = format!("00:00:5e:00:53:b{number}");
+        clients["data"][1]["ap_mac"] = json!(ap_mac);
+        set(
+            &e.t,
+            &controller,
+            "clients",
+            clients.to_string().into_bytes(),
+        );
+        for section in ["port_profiles", "wlans"] {
+            let mut data = site_fixture(section);
+            if missing == Some(section) {
+                data = json!({"meta":{"rc":"error"},"data":[]});
+            } else if guest && section == "wlans" {
+                data["data"][0]["is_guest"] = json!(true);
+            }
+            set(&e.t, &controller, section, data.to_string().into_bytes());
+        }
+        tokio::time::advance(MINUTE).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        for path in [
+            "stat/device",
+            "stat/sta",
+            "rest/networkconf",
+            "rest/wlanconf",
+            "rest/portconf",
+        ] {
+            assert!(e.t.log().contains(&(
+                "site1".into(),
+                format!("/proxy/network/api/s/default/{path}")
+            )));
+        }
+        assert!(
+            e.t.log()
+                .iter()
+                .any(|(device, cmd)| device == "r1" && cmd.ends_with("ip -j neigh show"))
+        );
+        let snap = latest(&e);
+        let manifest = &snap.devices["site1"];
+        for section in ["devices", "clients", "networks", "wlans", "port_profiles"] {
+            let status = &manifest.section(section).unwrap().status;
+            if missing == Some(section) {
+                assert!(
+                    matches!(status, SectionStatus::Old { .. }),
+                    "{section} {status:?}"
+                );
+            } else {
+                assert_eq!(status, &SectionStatus::Fresh, "{section}");
+            }
+        }
+        let client_rows = rows(&e, table("clients").unwrap(), "site1");
+        for (mac, ap) in [
+            ("00:00:5e:00:53:52", ap_mac.as_str()),
+            ("00:00:5e:00:53:54", "00:00:5e:00:53:b1"),
+        ] {
+            let matches: Vec<_> = client_rows.iter().filter(|row| row[0] == mac).collect();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0][6], ap);
+        }
+        let twin = estate::build(e.c.store(), &snap)
+            .unwrap()
+            .builder
+            .build()
+            .unwrap();
+        let hash = snap.devices["r1"]
+            .section("neighbours")
+            .unwrap()
+            .blob
+            .unwrap()
+            .to_string();
+        let row = |section: &str, n: u32| {
+            let hash = manifest.section(section).unwrap().blob.unwrap().to_string();
+            rsim_core::SourceSpan::row(format!("site1/{section}@{}", &hash[..12]), n)
+        };
+        let direct = query(&twin, "192.0.2.50", "198.51.100.10");
+        assert!(
+            direct
+                .branches()
+                .flat_map(|b| b.steps)
+                .any(|s| s.function.as_str() == "r1/nexthop"
+                    && s.reason.code == ReasonCode::Resolved)
+        );
+        for (ip, id, ap, client_row, neighbour_row) in [
+            ("192.0.2.70", "g1-005352", number, 2, arp.then_some(0)),
+            ("192.0.2.71", "g2-005354", 1, 3, Some(u64::from(arp))),
+        ] {
+            let owner = format!("ap{ap}");
+            let other = format!("ap{}/", 3 - ap);
+            let port = if ap == 1 { 3 } else { 5 };
+            let attachments: Vec<_> = twin
+                .attachments()
+                .iter()
+                .filter(|a| a.address.to_string() == ip)
+                .collect();
+            assert_eq!(attachments.len(), 1);
+            let a = attachments[0];
+            assert_eq!(a.device.as_str(), owner);
+            let client = row("clients", client_row);
+            let device = row("devices", if ap == 1 { 2 } else { 4 });
+            assert!(a.provenance.contains(&client));
+            assert!(a.provenance.contains(&device));
+            assert_eq!(
+                a.provenance.contains(&row("wlans", 1)),
+                missing != Some("wlans")
+            );
+            let out = query(&twin, ip, "192.0.2.50");
+            let back = query(&twin, "192.0.2.50", ip);
+            if guest || missing == Some("wlans") {
+                let reason = if guest {
+                    "guest policy not lowered"
+                } else {
+                    "WLAN section unavailable"
+                };
+                let unresolved = format!("{owner}/unplaced/{id}");
+                assert!(
+                    matches!(out.verdict(),Some(Verdict::Unknown(r)) if r.detail.contains(reason)),
+                    "{:?}",
+                    out.verdict()
+                );
+                assert_eq!(out.branch_count(), 1);
+                assert!(out.replies.is_empty());
+                assert_eq!(
+                    out.branches().next().unwrap().steps[0].function.as_str(),
+                    unresolved
+                );
+                assert_eq!(back.branch_count(), 1);
+                assert!(back.replies.is_empty());
+                let b = back.branches().next().unwrap();
+                let last = b.steps.last().unwrap();
+                let Some(index) = neighbour_row else {
+                    // Without the router row there is no observed unicast to direct.
+                    // An unplaced station cannot supply a synthetic neighbour.
+                    assert_eq!(last.function.as_str(), "r1/nexthop");
+                    assert!(
+                        matches!(back.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::IncompleteTable && r.detail.contains(ip))
+                    );
+                    continue;
+                };
+                let neighbour = collected::row_span("r1", "neighbours", &hash, index);
+                assert!(a.provenance.contains(&neighbour));
+                assert!(
+                    matches!(back.verdict(),Some(Verdict::Unknown(r)) if r.detail.contains(reason)),
+                    "{:?}",
+                    back.verdict()
+                );
+                assert_eq!(last.function.as_str(), unresolved);
+                for span in [&client, &device, &neighbour, &row("networks", 3)] {
+                    assert!(last.provenance.contains(span), "{last:?}");
+                }
+                assert!(
+                    b.steps
+                        .iter()
+                        .any(|s| s.function.as_str() == format!("sw1/port/{port}/out"))
+                );
+                assert!(
+                    !b.steps
+                        .iter()
+                        .any(|s| s.function.as_str().starts_with(&other))
+                );
+                // The first switch visit resolves the LAN gateway. Only
+                // after routing does the switch resolve the station.
+                let routed = b
+                    .steps
+                    .iter()
+                    .position(|s| s.function.as_str() == "r1/nexthop")
+                    .unwrap();
+                let gateway = b.steps[..routed]
+                    .iter()
+                    .find(|s| s.function.as_str() == "sw1/mac")
+                    .unwrap();
+                assert!(gateway.reason.detail.contains("00:00:5e:00:53:01"));
+                assert!(!gateway.provenance.contains(&client));
+                let lookups: Vec<_> = b.steps[routed + 1..]
+                    .iter()
+                    .filter(|s| s.function.as_str().ends_with("/mac"))
+                    .collect();
+                assert_eq!(lookups.len(), 2);
+                for (mac, step) in ["sw1/mac".to_string(), format!("{owner}/mac")]
+                    .iter()
+                    .zip(lookups)
+                {
+                    assert_eq!(step.function.as_str(), mac);
+                    assert!(step.provenance.contains(&client), "{mac} {ip} {missing:?}");
+                    assert!(step.provenance.contains(&neighbour));
+                }
+                continue;
+            }
+            delivered(&out, "h1-005351", id);
+            delivered(&back, id, "h1-005351");
+            assert_eq!(
+                out.branches().next().unwrap().steps[0].function.as_str(),
+                format!("{owner}/host/wlan/guest")
+            );
+            for (answer, direction) in [
+                (&out, "in"),
+                (out.reply_of(0).unwrap(), "out"),
+                (&back, "out"),
+                (back.reply_of(0).unwrap(), "in"),
+            ] {
+                let paths: Vec<_> = answer
+                    .branches()
+                    .flat_map(|b| b.steps)
+                    .map(|s| s.function.as_str())
+                    .collect();
+                for step in [
+                    format!("{owner}/wlan/guest/{direction}"),
+                    format!("sw1/port/{port}/{direction}"),
+                ] {
+                    assert!(paths.contains(&step.as_str()), "{paths:?}");
+                }
+                assert!(!paths.iter().any(|f| f.starts_with(&other)), "{paths:?}");
+            }
+        }
+        first.get_or_insert(snap);
+        let old = estate::build(e.c.store(), first.as_ref().unwrap())
+            .unwrap()
+            .builder
+            .build()
+            .unwrap();
+        for (ip, id) in [("192.0.2.70", "g1-005352"), ("192.0.2.71", "g2-005354")] {
+            let pinned = query(&old, ip, "192.0.2.50");
+            delivered(&pinned, "h1-005351", id);
+            delivered(&query(&old, "192.0.2.50", ip), id, "h1-005351");
+            assert_eq!(
+                pinned.branches().next().unwrap().steps[0].function.as_str(),
+                "ap1/host/wlan/guest"
+            );
+        }
     }
 }
 

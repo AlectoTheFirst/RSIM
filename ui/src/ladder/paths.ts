@@ -19,6 +19,22 @@ import {
 } from "./layout";
 import { tunnelOf } from "./setLayout";
 
+/** Keep a reply warning with its forward owner even when paths are filtered. */
+export function aclChecks(answer: Answer) {
+  return [
+    ...(answer.acl_validation ?? []).map((check) => ({
+      check,
+      leg: check.unlisted_reply == null ? "Request" : "Unlisted reply " + check.unlisted_reply,
+    })),
+    ...answer.replies.flatMap((r) =>
+      (r.answer?.acl_validation ?? []).map((check) => ({
+        check,
+        leg: "Reply of branch " + r.forward_branch,
+      })),
+    ),
+  ];
+}
+
 /** One path of an answer. */
 export interface PathItem {
   ref: PathRef;

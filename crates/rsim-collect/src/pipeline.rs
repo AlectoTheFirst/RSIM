@@ -1,3 +1,5 @@
+#[cfg(feature = "ssh")]
+mod external;
 mod payload;
 #[cfg(all(test, feature = "vyos"))]
 mod peer_capture;
@@ -10,8 +12,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rsim_store::{
-    Class, DeviceManifest, DeviceUpdate, HaSetting, Hash, HostKeyPin, Pruned, Row, Snapshot, Store,
-    StoreError,
+    Class, DeviceManifest, DeviceUpdate, HaSetting, Hash, HostKeyPin, Pruned, QueuedBytes, Row,
+    Snapshot, Store, StoreError,
 };
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinSet;
@@ -462,12 +464,7 @@ impl Collector {
         }
         // A manual replacement has no manifest until its first request.
         for d in &devices {
-            if self
-                .state
-                .get(&d.id)
-                .is_some_and(|m| m.vendor != d.vendor.name())
-                && !due.contains_key(&d.id)
-            {
+            if self.state.get(&d.id).is_some_and(|m| !d.owns(m)) && !due.contains_key(&d.id) {
                 ids.remove(&d.id);
             }
         }
@@ -887,17 +884,18 @@ fn store_stage(
     for d in &removed {
         cycle.remove(d);
     }
+    #[cfg(feature = "ssh")]
+    let ages = crate::ospf::peers::Observations::new(cycle.base(), inventory, &expected);
     let mut results = BTreeMap::new();
-    while let Some((c, attempt)) = rx.blocking_recv() {
-        let (c, mut staged, _credits) = c?.into_parts();
+    let mut add = |c: Classified, attempt: Attempt, mut staged: Option<&mut QueuedBytes>| {
         let unexpected =
             || StoreError::Invalid(format!("unexpected collection result for {}", c.device.id));
         if expected.get(&c.device.id) != Some(&attempt.forced) {
-            return Err(unexpected().into());
+            return Err(unexpected());
         }
         let std::collections::btree_map::Entry::Vacant(slot) = results.entry(c.device.id.clone())
         else {
-            return Err(unexpected().into());
+            return Err(unexpected());
         };
         let tables: BTreeMap<String, Vec<(Hash, Vec<Row>)>> = c
             .tables
@@ -916,7 +914,7 @@ fn store_stage(
             cycle
                 .base()
                 .and_then(|s| s.devices.get(&c.device.id))
-                .filter(|m| m.vendor == c.device.vendor.name())
+                .filter(|m| c.device.owns(m))
                 .and_then(|m| m.management_address.clone())
         } else {
             Some(c.device.address.clone())
@@ -926,7 +924,7 @@ fn store_stage(
             Vendor::Vyos | Vendor::Nxos | Vendor::Iosxe | Vendor::Iosxr
         )
         .then_some(c.device.capture_bgp);
-        cycle.add_with_bgp_batches(
+        cycle.add_capture_batches(
             DeviceUpdate {
                 device: c.device.id.clone(),
                 vendor: c.device.vendor.name().to_string(),
@@ -939,6 +937,7 @@ fn store_stage(
                 ha: ha_of(&c.device.id),
             },
             capture_bgp,
+            c.device.console_site().map(str::to_string),
             || {
                 let Some(file) = &mut staged else {
                     return Ok(None);
@@ -957,6 +956,14 @@ fn store_stage(
             changed: c.changed.into_iter().collect(),
             extract_errors: c.extract_errors,
         });
+        Ok(())
+    };
+    #[cfg(feature = "ssh")]
+    external::receive(&mut rx, store, ages, &mut add)?;
+    #[cfg(not(feature = "ssh"))]
+    while let Some((c, attempt)) = rx.blocking_recv() {
+        let (c, mut staged, _credits) = c?.into_parts();
+        add(c, attempt, staged.as_mut())?;
     }
     approval
         .blocking_recv()
@@ -984,7 +991,7 @@ fn store_stage(
         })
         .unwrap_or_default();
     for (d, m) in restated {
-        cycle.add_with_bgp(
+        cycle.add_capture_batches(
             DeviceUpdate {
                 other_names: names_of(&d),
                 ha: ha_of(&d),
@@ -997,6 +1004,8 @@ fn store_stage(
                 ssh_host_key: m.ssh_host_key,
             },
             m.capture_bgp,
+            m.console_site,
+            || Ok(None),
         )?;
     }
     let snapshot = match cycle.prepare()? {

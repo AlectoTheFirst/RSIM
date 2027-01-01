@@ -32,6 +32,30 @@ use crate::{equinix, iosxe, iosxr, nxos, pve, unifi, velocloud, vyos};
 /// The addresses observed for declared MACs in the base pass, by twin device.
 type SeenAddresses = BTreeMap<String, pve::lower::NodeSeen>;
 
+/// A scoped disagreement or gap in a collected model. The enclosing twin
+/// owns the snapshot pin. Spans refer to its masked sources.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Validation {
+    pub device: String,
+    pub section: &'static str,
+    pub object: String,
+    pub problem: EvidenceProblem,
+    pub spans: Vec<SourceSpan>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EvidenceProblem {
+    Stale,
+    Unavailable,
+    Acl {
+        rule: Option<u64>,
+        interface: Option<String>,
+        direction: Option<&'static str>,
+        fields: Vec<&'static str>,
+        unread: bool,
+    },
+}
+
 /// The twin builder of a snapshot, with the coverage, the unread handled
 /// stanzas, the lowering notes, the BGP peers and the facts of each device.
 pub struct Estate {
@@ -41,6 +65,7 @@ pub struct Estate {
     /// Collected sections the parser could read only partly or not at all.
     /// Only known section names, never a collector or parser message.
     pub unread_sections: BTreeMap<String, BTreeSet<String>>,
+    pub validation: BTreeSet<Validation>,
     pub notes: BTreeMap<String, Vec<String>>,
     /// The BGP peer facts of each device with a BGP neighbour, a listen
     /// range or an observed peer.
@@ -426,6 +451,75 @@ struct OspfGap {
     span: SourceSpan,
 }
 
+/// Affected local VLANs and the ports that still have a possible carrier.
+/// Keep each port once even when a trunk carries many affected VLANs.
+#[derive(Default)]
+struct SviPorts {
+    vlans: BTreeSet<u16>,
+    remaining: BTreeMap<String, Membership>,
+}
+
+impl SviPorts {
+    /// A confirmed forwarding port suffices. Otherwise retain all possible
+    /// local carriers, with an empty set proving withdrawal.
+    fn unresolved(
+        &self,
+        vlan: u16,
+        channels: &crate::bundles::Selection,
+        config: &ParsedConfig,
+    ) -> Option<crate::scenario::SviCarrier> {
+        let mut carrier = crate::scenario::SviCarrier::default();
+        for (port, member) in &self.remaining {
+            if member.as_ref().is_some_and(|vlans| !vlans.contains(&vlan))
+                || channels.down.contains(port)
+            {
+                continue;
+            }
+            if let Some(reason) = channels.uncertain.get(port) {
+                carrier.reasons.push(format!("{port}: {reason}"));
+            } else if member.is_none() {
+                carrier
+                    .reasons
+                    .push(format!("{port} membership in VLAN {vlan} not known"));
+            } else {
+                let span = config.svi_alternate(port, vlan)?;
+                carrier
+                    .reasons
+                    .push(format!("{port} forwarding in VLAN {vlan} after the change"));
+                carrier.spans.push(span.clone());
+                carrier.alternates.push(port.clone());
+            }
+            carrier.spans.extend_from_slice(channels.spans(port));
+        }
+        Some(carrier)
+    }
+
+    /// Old alternate ports may forward after a cut. Only a fresh tree
+    /// decision on a known usable port can settle that before routing.
+    fn resolve_alternates(device: &str, change: &mut DeviceScenario) {
+        let restored: Vec<_> = change
+            .stp
+            .carriers()
+            .filter_map(|(name, carrier)| {
+                let vlan = nxos::layer2::svi_vlan(name)?;
+                let tree = change.stp.tree(vlan)?.as_ref().ok()?;
+                carrier
+                    .alternates
+                    .iter()
+                    .any(|port| {
+                        tree.decision(device, port, vlan)
+                            .is_some_and(|p| p.forwarding == Some(true))
+                    })
+                    .then(|| name.clone())
+            })
+            .collect();
+        for name in restored {
+            change.stp.ports_mut().carriers.remove(&name);
+            change.uncertain.remove(&name);
+        }
+    }
+}
+
 /// The inputs of the pass of a scenario.
 #[derive(Default)]
 struct ScenarioPlan {
@@ -442,11 +536,16 @@ struct ScenarioPlan {
     /// The cost layers in the order of the scenario. A later layer of an
     /// interface replaces the cost of an earlier one.
     costs: Vec<CostEdit>,
+    /// All original layers set OSPF costs, with no other kind of edit.
+    only_costs: bool,
+    /// The only changes are cuts to routed cables between the same two routers.
+    only_cables: Vec<[SwitchPort; 2]>,
+    /// A single administrative BGP withdrawal, without a transport change.
+    only_session_down: bool,
     ospf_gaps: Vec<OspfGap>,
     /// Surviving channels and peers whose observed bandwidth predates a member loss.
     partial: BTreeMap<SwitchPort, usize>,
-    /// VLANs with no surviving local port after the link layers.
-    lost_vlans: BTreeMap<String, BTreeSet<u16>>,
+    svi_ports: BTreeMap<String, SviPorts>,
     sessions: Vec<crate::bgp_build::SessionEdit>,
     graceful: Vec<crate::bgp_build::GracefulEdit>,
     /// The VLANs whose spanning tree the layers change.
@@ -592,29 +691,30 @@ impl Plan {
     /// the SVI. Apply this before the forwarding and routing inputs diverge.
     fn svi_down<'a>(
         &mut self,
-        device: &str,
-        doc: &Document,
+        parsed: &Parsed,
         names: impl Iterator<Item = &'a String>,
         default_autostate: bool,
         overlay: impl Fn(u16) -> bool,
     ) {
         let Self::Scenario(sc) = self else { return };
-        let Some(vlans) = sc.lost_vlans.get(device) else {
+        let Some(ports) = sc.svi_ports.get(&parsed.name) else {
             return;
         };
-        let Some(change) = sc.devices.get_mut(device) else {
+        let Some(change) = sc.devices.get_mut(&parsed.name) else {
             return;
         };
+        let selection = std::cell::OnceCell::new();
         for name in names {
             let Some(vlan) = nxos::layer2::svi_vlan(name) else {
                 continue;
             };
-            if !vlans.contains(&vlan) || overlay(vlan) {
+            if !ports.vlans.contains(&vlan) || overlay(vlan) || is_down(&change.down, name) {
                 continue;
             }
             // NX-OS 9.3(x) gives the individual SVI setting precedence
             // over the system default, in either direction.
-            let autostate = doc
+            let autostate = parsed
+                .doc
                 .root
                 .children()
                 .iter()
@@ -633,8 +733,25 @@ impl Plan {
                         current
                     }
                 });
-            if autostate {
+            if !autostate {
+                continue;
+            }
+            if ports.remaining.is_empty() {
                 change.down.insert(name.clone());
+                continue;
+            }
+            let channels = selection.get_or_init(|| parsed.config.svi_channels(&change.down));
+            if let Some(carrier) = ports.unresolved(vlan, channels, &parsed.config) {
+                if carrier.reasons.is_empty() {
+                    change.down.insert(name.clone());
+                } else {
+                    change.uncertain.insert(name.clone());
+                    change
+                        .stp
+                        .ports_mut()
+                        .carriers
+                        .insert(name.clone(), carrier);
+                }
             }
         }
     }
@@ -950,7 +1067,7 @@ pub use unavailable::Unavailable;
 
 mod bfd;
 /// The sections of one device.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Input {
     /// A VyOS router: its config section, the file name of the config for
     /// the provenance, and its collected state.
@@ -1059,6 +1176,7 @@ fn inputs_with_facts(
     let mut skipped = Vec::new();
     let mut unavailable = BTreeMap::new();
     for (device, manifest) in &snap.devices {
+        rsim_core::work::tick();
         if let Some(identity) = Unavailable::read(store, manifest)? {
             unavailable.insert(device.clone(), identity);
         }
@@ -1073,6 +1191,7 @@ fn inputs_with_facts(
         BTreeMap::new()
     };
     for (device, m) in &snap.devices {
+        rsim_core::work::tick();
         if let Some(site) = snap.manifest.sites.get(device) {
             out.push(Input::Site {
                 name: device.clone(),
@@ -1336,6 +1455,7 @@ pub fn session_inputs(
 ) -> Result<BTreeMap<String, SessionSections>, StoreError> {
     let mut out = BTreeMap::new();
     for (device, m) in &snap.devices {
+        rsim_core::work::tick();
         let mut sections = SessionSections::new();
         if m.vendor == "vyos"
             && let Some(entry) = m.section(rsim_store::transport::WIREGUARD)
@@ -1357,6 +1477,7 @@ pub fn session_inputs(
             sections.insert(key.into(), evidence);
         }
         for name in bgp::sections(&m.vendor) {
+            rsim_core::work::tick();
             let entry = m.section(name);
             if entry.is_none() && *name != crate::bgp_routes::ROUTES {
                 continue;
@@ -1396,6 +1517,7 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
         source_changes: BTreeSet::new(),
         unread: BTreeMap::new(),
         unread_sections: BTreeMap::new(),
+        validation: BTreeSet::new(),
         notes: BTreeMap::new(),
         bgp: BTreeMap::new(),
         bgp_coverage: BTreeMap::new(),
@@ -1447,7 +1569,8 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
 /// Only the metadata read by both the service and the next pass is copied.
 pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base), StoreError> {
     share_span_files(|| {
-        let (decoded, facts) = read(store, snap)?;
+        let pin = store.bind_snapshot(snap)?;
+        let (decoded, facts) = read(&pin, snap)?;
         let reuse = Reuse {
             keep: true,
             ..Default::default()
@@ -1464,6 +1587,7 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
         snapshot.unread = std::mem::take(&mut source.unread);
         snapshot.unread_sections = std::mem::take(&mut source.unread_sections);
         snapshot.notes = std::mem::take(&mut source.notes);
+        snapshot.validation = source.validation.clone();
         snapshot.bgp = std::mem::take(&mut source.bgp);
         snapshot.bgp_coverage = std::mem::take(&mut source.bgp_coverage);
         snapshot.cable_guard = std::mem::take(&mut source.cable_guard);
@@ -1491,8 +1615,10 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
                 .push(detail.clone());
         }
         let (parts, _) = BaseParts::of(source);
+        let generation = std::sync::Arc::new(Generation::Pinned(pin));
+        snapshot.builder.bind_origin(generation.clone());
         let base = Base {
-            cycle: Some(snap.manifest.cycle),
+            generation,
             parts,
             facts: snapshot.facts.clone(),
             read: Some(decoded),
@@ -1504,8 +1630,18 @@ pub fn build_for_changes(store: &Store, snap: &Snapshot) -> Result<(Estate, Base
 /// Builds the twin of the devices of a snapshot.
 pub fn build(store: &Store, snap: &Snapshot) -> Result<Estate, StoreError> {
     share_span_files(|| {
-        let (decoded, facts) = read(store, snap)?;
-        let mut e = assemble_with(decoded.inputs, &decoded.sessions);
+        let pin = store.bind_snapshot(snap)?;
+        let (decoded, facts) = read(&pin, snap)?;
+        let mut e = assemble_pass(
+            decoded.inputs,
+            &decoded.sessions,
+            Plan::Snapshot,
+            &Patches::new(),
+            Reuse::default(),
+        )
+        .0;
+        e.builder
+            .bind_origin(std::sync::Arc::new(Generation::Pinned(pin)));
         e.facts = facts;
         for s in decoded.skipped {
             e.notes.entry("estate".into()).or_default().push(s);
@@ -1538,6 +1674,9 @@ pub fn build_scenario_as(
     layers: &[Layer],
     labels: &[String],
 ) -> Result<Estate, ScenarioError> {
+    if layers.is_empty() && labels.is_empty() {
+        return Ok(build(store, snap)?);
+    }
     share_span_files(|| {
         let (decoded, facts) = read(store, snap)?;
         let hashes = section_hashes(snap);
@@ -1569,14 +1708,20 @@ pub fn assemble(inputs: Vec<Input>) -> Estate {
 /// edge is lowered with its links.
 pub fn assemble_with(inputs: Vec<Input>, sessions: &BTreeMap<String, SessionSections>) -> Estate {
     share_span_files(|| {
-        assemble_pass(
-            inputs,
+        let mut e = assemble_pass(
+            PassInputs::Shared(&inputs),
             sessions,
             Plan::Snapshot,
             &Patches::new(),
             Reuse::default(),
         )
-        .0
+        .0;
+        e.builder
+            .bind_origin(std::sync::Arc::new(Generation::Memory {
+                inputs,
+                sessions: sessions.clone(),
+            }));
+        e
     })
 }
 
@@ -1659,13 +1804,41 @@ fn assemble_on<'a>(
 /// The base of the scenarios of a snapshot: the base pass with no
 /// function.
 pub struct Base {
-    /// The cycle of the snapshot of a base of a store.
-    cycle: Option<u64>,
+    generation: std::sync::Arc<Generation>,
     parts: BaseParts,
     facts: BTreeMap<String, DeviceFacts>,
     /// The inputs, the skipped devices and the session sections of the
     /// snapshot of a base of a store.
     read: Option<Read>,
+}
+
+// Only this module creates these owners. The twin and all derived caches
+// share the exact same immutable input generation.
+enum Generation {
+    Pinned(Store),
+    Memory {
+        inputs: Vec<Input>,
+        sessions: BTreeMap<String, SessionSections>,
+    },
+}
+
+const WRONG_BASE: &str = "the base or twin is of another snapshot";
+
+fn pinned(
+    twin: &Twin,
+    store: &Store,
+    snapshot: &Snapshot,
+) -> Result<std::sync::Arc<Generation>, StoreError> {
+    let wrong = || StoreError::Invalid(WRONG_BASE.into());
+    let owner = twin.origin::<Generation>().ok_or_else(wrong)?;
+    let Generation::Pinned(original) = owner.as_ref() else {
+        return Err(wrong());
+    };
+    if original.bound_snapshot() != Some(snapshot) {
+        return Err(wrong());
+    }
+    store.bind_snapshot(snapshot)?;
+    Ok(owner)
 }
 
 impl Base {
@@ -1796,9 +1969,14 @@ impl BaseParts {
 /// [`build`] on the snapshot.
 pub fn base(store: &Store, snap: &Snapshot, twin: &Twin) -> Result<Base, StoreError> {
     share_span_files(|| {
+        let generation = pinned(twin, store, snap)?;
         let (decoded, facts) = read(store, snap)?;
-        let mut base = base_from(PassInputs::Shared(&decoded.inputs), &decoded.sessions, twin);
-        base.cycle = Some(snap.manifest.cycle);
+        let mut base = base_from(
+            PassInputs::Shared(&decoded.inputs),
+            &decoded.sessions,
+            twin,
+            generation,
+        );
         base.facts = facts;
         base.read = Some(decoded);
         Ok(base)
@@ -1811,14 +1989,20 @@ pub fn assemble_base(
     inputs: Vec<Input>,
     sessions: &BTreeMap<String, SessionSections>,
     twin: &Twin,
-) -> Base {
-    base_from(inputs.into(), sessions, twin)
+) -> Result<Base, String> {
+    let owner = twin.origin::<Generation>().ok_or(WRONG_BASE)?;
+    if !matches!(owner.as_ref(),Generation::Memory{inputs:old,sessions:prior} if old==&inputs && prior==sessions)
+    {
+        return Err(WRONG_BASE.into());
+    }
+    Ok(base_from(inputs.into(), sessions, twin, owner))
 }
 
 fn base_from(
     inputs: PassInputs<'_>,
     sessions: &BTreeMap<String, SessionSections>,
     twin: &Twin,
+    generation: std::sync::Arc<Generation>,
 ) -> Base {
     let reuse = Reuse {
         builder: twin.held_builder(),
@@ -1850,7 +2034,7 @@ fn base_from(
             .is_ok_and(|t| t.not_shared_with(twin).is_empty())
     );
     Base {
-        cycle: None,
+        generation,
         parts,
         facts: BTreeMap::new(),
         read: None,
@@ -1883,7 +2067,8 @@ fn build_on(
 ) -> Result<Estate, ScenarioError> {
     let positions = positions(layers);
     let labels = labels.unwrap_or(&positions);
-    if base.cycle != Some(snap.manifest.cycle) {
+    let owner = pinned(twin, store, snap)?;
+    if !std::sync::Arc::ptr_eq(&base.generation, &owner) {
         return Err(ScenarioError::Layer(Refused {
             layer: None,
             text: "the base is of another snapshot".into(),
@@ -1925,6 +2110,12 @@ pub fn assemble_scenario_on(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<Estate, String> {
+    let owner = twin.origin::<Generation>().ok_or(WRONG_BASE)?;
+    if !std::sync::Arc::ptr_eq(&base.generation, &owner)
+        || !matches!(owner.as_ref(),Generation::Memory{inputs:old,sessions:prior} if old==&inputs && prior==sessions)
+    {
+        return Err(WRONG_BASE.into());
+    }
     let labels = positions(layers);
     assemble_on(
         inputs,
@@ -2221,26 +2412,30 @@ fn assemble_layers(
             }
         }
     }
-    // Only a known membership can prove a VLAN lost its final port.
-    // A surviving access port keeps the SVI up even if the bridge splits.
-    let mut lost_vlans = BTreeMap::<String, BTreeSet<u16>>::new();
-    for end in first.keys() {
+    // Keep a partial aggregate until its surviving members have been
+    // selected. Cable identity by itself cannot establish VLAN carrier.
+    let mut svi_ports = BTreeMap::<String, SviPorts>::new();
+    for end in first.keys().chain(partial.keys()) {
         if let Some(Some(vlans)) = membership(end) {
-            lost_vlans.entry(end.0.clone()).or_default().extend(vlans);
+            svi_ports
+                .entry(end.0.clone())
+                .or_default()
+                .vlans
+                .extend(vlans);
         }
     }
     for (end, member) in effective.bridge_ports.iter().chain(&effective.access_ports) {
-        if let Some(lost) = lost_vlans.get_mut(&end.0)
+        if let Some(ports) = svi_ports.get_mut(&end.0)
             && !gone(end)
+            && member
+                .as_ref()
+                .is_none_or(|vs| !vs.is_disjoint(&ports.vlans))
         {
-            match member {
-                Some(vlans) => lost.retain(|v| !vlans.contains(v)),
-                None => lost.clear(),
-            }
+            ports.remaining.insert(end.1.clone(), member.clone());
         }
     }
-    lost_vlans.retain(|d, vlans| {
-        !vlans.is_empty()
+    svi_ports.retain(|d, ports| {
+        !ports.vlans.is_empty()
             && (edited.is_some() || !stacks.contains_key(d))
             && !added.iter().any(|a| &a.near.0 == d || &a.far.0 == d)
     });
@@ -2253,12 +2448,39 @@ fn assemble_layers(
             _ => None,
         })
         .collect();
+    // A selector and its explicit cuts remove the same directed edges.
+    // Keep the original layer ordinals in first and named for attribution.
+    let only_cables = if downs.len() == 2
+        && partial.is_empty()
+        && uncertain.is_empty()
+        && svi_ports.is_empty()
+        && flat
+            .iter()
+            .all(|(_, layer)| matches!(layer, Layer::State(StateOp::LinkDown { .. })))
+        && first.keys().all(|end| {
+            base.ospf_active.contains(end)
+                && membership(end).is_none()
+                && !base.channels.contains_key(end)
+                && !base.member_links.contains_key(end)
+        }) {
+        paired_cables(&topo, &first)
+    } else {
+        Vec::new()
+    };
     let mut plan = ScenarioPlan {
+        only_cables,
+        only_session_down: matches!(
+            layers,
+            [Layer::State(StateOp::SessionDown(Adjacency::Bgp { .. }))]
+        ),
+        only_costs: layers
+            .iter()
+            .all(|layer| matches!(layer, Layer::Semantic(SemanticPatch::OspfCost { .. }))),
         tree_base: parts.tree_base.clone(),
         gateways: parts.gateways.clone(),
         opaque_topology,
         stp,
-        lost_vlans,
+        svi_ports,
         named,
         spans: spans.clone(),
         base_bgp: parts.bgp.clone(),
@@ -2582,6 +2804,7 @@ fn assemble_layers(
                     routing,
                     ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
                     ospf_cost_conflicts: Default::default(),
+                    exits: None,
                 },
             )
         })
@@ -2834,6 +3057,34 @@ fn far_ends(topo: &Topology, key: &(String, String)) -> BTreeSet<(String, String
         }
     }
     far
+}
+
+/// Pair every disabled port of the two routers, including reports made
+/// only at the far end. One unpaired or shared port rules out the proof.
+fn paired_cables(topo: &Topology, down: &BTreeMap<SwitchPort, usize>) -> Vec<[SwitchPort; 2]> {
+    let mut peers = BTreeMap::new();
+    for (a, ends) in &topo.links {
+        for b in ends {
+            match (down.contains_key(a), down.contains_key(b)) {
+                (false, false) => continue,
+                (true, true) if a.0 != b.0 => {}
+                _ => return Vec::new(),
+            }
+            for (end, far) in [(a, b), (b, a)] {
+                if peers.insert(end, far).is_some_and(|p| p != far) {
+                    return Vec::new();
+                }
+            }
+        }
+    }
+    if peers.len() != down.len() {
+        return Vec::new();
+    }
+    peers
+        .into_iter()
+        .filter(|(a, b)| a.0 < b.0)
+        .map(|(a, b)| [a.clone(), b.clone()])
+        .collect()
 }
 
 /// The 2 ends of the link of the interface of an OSPF adjacency layer. The
@@ -3153,19 +3404,21 @@ fn layer_downs(
         if down.contains(*channel) {
             continue;
         }
-        let Some(n) = ms
+        let mut losses: Vec<_> = ms
             .iter()
-            .filter_map(|m| first.get(&(d.to_string(), m.to_string())))
-            .min()
-            .copied()
-        else {
+            .filter_map(|m| first.get(&(d.to_string(), m.to_string())).copied())
+            .collect();
+        losses.sort_unstable();
+        let Some(&n) = losses.first() else {
             continue;
         };
         let key = (d.to_string(), channel.to_string());
         let up_count = ms.iter().filter(|m| !down.contains(**m)).count();
         let req = min_links.get(&key).copied().unwrap_or(1) as usize;
         if up_count == 0 || up_count < req {
-            gone.push((key, n));
+            // The layer that crossed the threshold owns the withdrawal.
+            let crossing = ms.len().saturating_sub(req.max(1));
+            gone.push((key, losses.get(crossing).copied().unwrap_or(n)));
         } else {
             // The loss of a cable to one chassis does not reduce a
             // different chassis's bundle. On a shared port the physical
@@ -3977,8 +4230,7 @@ fn assemble_pass<'a>(
         };
         ospf_inputs::link_locals(input, o);
         for d in &o.databases {
-            if o.outcomes.get(&d.version).map(|x| x.outcome) != Some(crate::bgp::Outcome::Complete)
-            {
+            if !o.complete(d.version, &d.vrf) {
                 continue;
             }
             let c = input
@@ -3991,7 +4243,9 @@ fn assemble_pass<'a>(
                     .iter()
                     .filter_map(|f| Some((f.name.clone(), f.cost?))),
             );
-            c.default_originate = collected_default(d);
+            let default_lsa = collected_default(d);
+            c.default_originate = default_lsa.map(|(cost, kind, _)| (cost, kind));
+            c.default_originate_tag = default_lsa.and_then(|(_, _, tag)| tag);
         }
     }
     match &plan {
@@ -4134,9 +4388,6 @@ fn assemble_pass<'a>(
     // The addresses of the interfaces of each device that a layer takes
     // down.
     let mut down_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
-    // The addresses of the port channels whose state the scenario does not
-    // know, by device.
-    let mut uncertain_addresses: BTreeMap<String, BTreeSet<(String, IpAddr)>> = BTreeMap::new();
     let mut peer_addresses = Vec::new();
     let mut transport_interfaces = BTreeMap::new();
     let check_paths = bgp_devices.values().any(|d| !d.bgp.processes.is_empty());
@@ -4159,15 +4410,6 @@ fn assemble_pass<'a>(
             let set = on(&down);
             if !set.is_empty() {
                 down_addresses.insert(d.to_string(), set);
-            }
-        }
-        if let Plan::Scenario(sc) = &plan
-            && let Some(x) = sc.devices.get(d)
-            && !x.uncertain.is_empty()
-        {
-            let set = on(&x.uncertain);
-            if !set.is_empty() {
-                uncertain_addresses.insert(d.to_string(), set);
             }
         }
     };
@@ -4541,6 +4783,7 @@ fn assemble_pass<'a>(
         let membership =
             |end: &SwitchPort| e.bridge_ports.get(end).or_else(|| e.access_ports.get(end));
         for (d, ext) in &joined.devices {
+            rsim_core::work::tick();
             for (p, peers) in &ext.peers {
                 let Some(left) = membership(&(d.clone(), p.clone())) else {
                     continue;
@@ -4607,9 +4850,30 @@ fn assemble_pass<'a>(
                 &sc.opaque_topology,
                 &mut e.spanning_tree,
             );
+            for (device, change) in &mut sc.devices {
+                SviPorts::resolve_alternates(device, change);
+            }
         } else {
             network.validate_islands(&svis);
             e.tree_base = std::sync::Arc::new(network);
+        }
+    }
+    // A successful bridge election can restore a local BGP source address.
+    // Project uncertain addresses only after the new tree is available.
+    let mut uncertain_addresses = BTreeMap::new();
+    if let Plan::Scenario(sc) = &plan {
+        for (device, ports) in &transport_interfaces {
+            let Some(change) = sc.devices.get(device).filter(|c| !c.uncertain.is_empty()) else {
+                continue;
+            };
+            let addresses: BTreeSet<_> = ports
+                .iter()
+                .filter(|(name, _)| is_down(&change.uncertain, name))
+                .flat_map(|(_, (vrf, addresses))| addresses.iter().map(|a| (vrf.clone(), *a)))
+                .collect();
+            if !addresses.is_empty() {
+                uncertain_addresses.insert(device.clone(), addresses);
+            }
         }
     }
     if let Some(placement) = placement {
@@ -4821,6 +5085,7 @@ fn assemble_pass<'a>(
     }
     if matches!(plan, Plan::Base(_)) {
         for (d, ext) in &joined.devices {
+            rsim_core::work::tick();
             if !ext.endpoints.is_empty() {
                 e.endpoints.insert(d.clone(), ext.endpoints.clone());
             }
@@ -4899,6 +5164,7 @@ fn assemble_pass<'a>(
         }
     }
     for (d, ext) in &joined.devices {
+        rsim_core::work::tick();
         for (port, peers) in &ext.peers {
             e.links.insert(
                 (d.clone(), port.clone()),
@@ -5238,11 +5504,7 @@ fn assemble_pass<'a>(
             .or_else(|| ios_ospf.get(device));
         let mine = built.map(|b| b.databases.as_slice()).unwrap_or_default();
         let rows = compare_ospf(mine, collected, |db, row| {
-            use rsim_guard::ospf::Category;
-            if matches!(
-                row.category,
-                Category::Differ | Category::OnlyBuilt | Category::OnlyCollected
-            ) {
+            if row.affects_spf() {
                 let key = (
                     device.clone(),
                     db.vrf.clone(),
@@ -5380,6 +5642,20 @@ fn assemble_pass<'a>(
     }
     e.control.adjacencies.sort();
     e.control.adjacencies.dedup();
+    if let Plan::Scenario(sc) = &mut plan
+        && sc.only_session_down
+        && let [edit] = sc.sessions.as_slice()
+        && let (Some(before), Some(after)) = (sc.base_bgp.as_deref(), bgp_build.as_ref())
+    {
+        crate::scenario::withdrawal::check(before, after, &mut sc.devices, edit);
+    }
+    if let Plan::Scenario(sc) = &mut plan
+        && sc.spans.len() == 1
+        && let [edit] = sc.routes.as_slice()
+        && let (Some(before), Some(after)) = (sc.base_bgp.as_deref(), bgp_build.as_ref())
+    {
+        crate::scenario::withdrawal::external(before, after, &mut sc.devices, &edit.route);
+    }
     let mut bgp_vrfs = BTreeMap::new();
     if let Some(b) = &mut bgp_build {
         missing.extend(b.refused.iter().map(|(n, text)| (Some(*n), text.clone())));
@@ -6402,37 +6678,7 @@ fn selected_bgp_rows(
         .collect()
 }
 
-/// The metric and the metric type of the AS-external LSA of the default
-/// route that the router of the collected database `d` originates, or
-/// `None` when the LSA has a forwarding address.
-fn collected_default(
-    d: &rsim_routing::ospf::Database,
-) -> Option<(u32, rsim_routing::ospf::build::ExternalType)> {
-    let rid = d.router_id?;
-    d.iter_lsas()
-        .find_map(|l| match &l.body {
-            rsim_routing::ospf::Body::External {
-                prefix,
-                metric,
-                metric_type,
-                forwarding,
-                ..
-            } if l.lsa_type == rsim_routing::ospf::LsaType::External
-                && l.adv_router == rid
-                && prefix.len() == 0
-                && !l.expired() =>
-            {
-                Some((*metric, *metric_type, *forwarding))
-            }
-            _ => None,
-        })
-        .and_then(|(metric, kind, forwarding)| {
-            if forwarding.is_some_and(|a| !a.is_unspecified()) {
-                return None;
-            }
-            Some((metric, rsim_routing::ospf::build::ExternalType::of(kind?)?))
-        })
-}
+use ospf_inputs::collected_default;
 
 /// Adds to `changed` each prefix of each device and VRF whose installed
 /// route, unknown flag or next hops differ between `prev` and `next`.
@@ -6478,9 +6724,10 @@ fn oscillating_prefixes<S: std::borrow::Borrow<crate::bgp_build::Rounds>>(
                         i.unknown.contains(&p),
                         i.next_hops.get(&p).cloned(),
                         i.metrics.get(&p).copied(),
+                        i.remote_as.get(&p).copied(),
                     )
                 })
-                .unwrap_or((None, false, None, None))
+                .unwrap_or((None, false, None, None, None))
         };
         for p in prefixes {
             let base = status(first, p);
@@ -6504,6 +6751,7 @@ fn settled_with_unknown(
         for &p in prefixes {
             entry.routes.remove(&p);
             entry.metrics.remove(&p);
+            entry.remote_as.remove(&p);
             entry.next_hops.remove(&p);
             entry.unknown.insert(p);
         }
@@ -6899,6 +7147,7 @@ fn mark_oscillating(
                     .insert(p, rsim_guard::Class::NotComputed(why.to_string()));
                 inst.routes.remove(&p);
                 inst.metrics.remove(&p);
+                inst.remote_as.remove(&p);
                 inst.next_hops.remove(&p);
                 inst.unknown.insert(p);
             }
@@ -7018,6 +7267,7 @@ fn bgp_routes(
             (
                 v.clone(),
                 rsim_routing::ospf::build::BgpRoutes {
+                    remote_as: i.map(|x| x.remote_as.clone()).unwrap_or_default(),
                     imports: previous.and_then(|m| m.get(v)).cloned().unwrap_or_default(),
                     routes: i.map(|x| x.routes.clone()).unwrap_or_default(),
                     unknown: i.map(|x| x.unknown.clone()).unwrap_or_default(),
@@ -7226,15 +7476,22 @@ impl States {
                     ("cdp", unread(&s.cdp)),
                     ("hsrp", unread(&s.hsrp)),
                     ("vrrp", unread(&s.vrrp)),
-                    ("bundle_members", unread(&s.bundles)),
+                    (
+                        "bundle_members",
+                        unread(&s.bundles) || s.bundle_coverage.incomplete,
+                    ),
                 ],
             );
         }
         for (d, s) in &self.iosxe {
+            for section in s.ipv6_routes.unread.keys() {
+                add(d, &[(section, true)]);
+            }
             add(
                 d,
                 &[
                     ("acls", unread(&s.acls)),
+                    ("acl_bindings", unread(&s.acl_bindings)),
                     ("vrrp", unread(&s.vrrp)),
                     ("hsrp_detail", unread(&s.hsrp_detail)),
                     ("vrrp_detail", unread(&s.vrrp_detail)),
@@ -7250,14 +7507,24 @@ impl States {
             add(
                 d,
                 &[
-                    ("bundle_members", unread(&s.bundles)),
+                    (
+                        "bundle_members",
+                        unread(&s.bundles) || s.bundle_coverage.incomplete,
+                    ),
                     ("spanning_tree", s.stp_unread.is_some()),
                     ("lldp", s.neighbour_unread.contains("lldp")),
                     ("cdp", s.neighbour_unread.contains("cdp")),
                     ("vlans", unread(&s.vlan_ports)),
                     ("nve_peers", unread(&s.nve_peers)),
                     ("nve_vnis", unread(&s.nve_vnis)),
-                    ("nve_ir", unread(&s.nve_ir)),
+                    (
+                        "nve_ir",
+                        unread(&s.nve_ir)
+                            || s.nve_ir
+                                .iter()
+                                .flatten()
+                                .any(|rows| rows.values().any(Result::is_err)),
+                    ),
                     ("mroutes", unread(&s.mroutes)),
                 ],
             );
@@ -7321,6 +7588,7 @@ struct Added {
     endpoints: Vec<rsim_engine::Endpoint>,
     attachments: Vec<rsim_engine::AttachmentRecord>,
     notes: Vec<String>,
+    validation: Vec<Validation>,
 }
 
 impl Added {
@@ -7328,6 +7596,7 @@ impl Added {
     /// the attachment records to the estate, and gives them with the
     /// functions that the builder holds.
     fn put(self, e: &mut Estate, device: &str) -> Added {
+        e.validation.extend(self.validation.iter().cloned());
         e.notes
             .entry(device.to_string())
             .or_default()
@@ -7437,6 +7706,7 @@ fn add_lowering(e: &mut Estate, device: &str, low: vyos::Lowered) -> Added {
         endpoints: low.endpoints,
         attachments: low.attachments,
         notes: low.notes,
+        validation: low.validation,
     }
     .put(e, device)
 }
@@ -7796,16 +8066,31 @@ impl OspfCalls {
 /// of the input (`input_key`).
 pub(crate) type HeldParsed = BTreeMap<String, ([u8; 32], std::sync::Arc<Parsed>)>;
 
-/// One pass shares the immutable NX-OS rules across devices with equal
-/// route table inputs. Each device still classifies its own document.
-#[derive(Default)]
-struct NxosTables(BTreeMap<RouteTables, std::sync::Arc<Table>>);
+/// The inputs of a vendor's classification rules. Only the immutable
+/// rules are shared in a pass. Each document keeps its own classification.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CoverageProfile {
+    Vyos,
+    Nxos,
+    Iosxr,
+    Iosxe,
+}
 
-impl NxosTables {
-    fn get(&mut self, tables: RouteTables) -> std::sync::Arc<Table> {
+#[derive(Default)]
+struct CoverageTables(BTreeMap<(CoverageProfile, RouteTables), std::sync::Arc<Table>>);
+
+impl CoverageTables {
+    fn get(&mut self, profile: CoverageProfile, tables: RouteTables) -> std::sync::Arc<Table> {
         self.0
-            .entry(tables)
-            .or_insert_with_key(|t| std::sync::Arc::new(nxos::table(t)))
+            .entry((profile, tables))
+            .or_insert_with_key(|(profile, t)| {
+                std::sync::Arc::new(match profile {
+                    CoverageProfile::Vyos => vyos::table(t),
+                    CoverageProfile::Nxos => nxos::table(t),
+                    CoverageProfile::Iosxr => iosxr::table(t),
+                    CoverageProfile::Iosxe => iosxe::table(t),
+                })
+            })
             .clone()
     }
 }
@@ -7896,7 +8181,7 @@ impl Parsed {
     fn of(
         input: &Input,
         patches: &Patches,
-        nxos_tables: &mut NxosTables,
+        rules: &mut CoverageTables,
     ) -> Option<Result<Parsed, String>> {
         #[cfg(feature = "routing-metrics")]
         if input.device().is_some_and(|d| patches.contains_key(d)) {
@@ -7921,7 +8206,7 @@ impl Parsed {
                         .chain(col.route_vrfs_ipv6.iter().cloned()),
                     vyos::dynamic_vrfs(&doc),
                 );
-                let table = std::sync::Arc::new(vyos::table(&tables));
+                let table = rules.get(CoverageProfile::Vyos, tables);
                 let cfg = vyos::read(&doc);
                 let src = source(patches, name, file);
                 let ospf = vyos::ospf_config::read(&doc, src);
@@ -7961,7 +8246,7 @@ impl Parsed {
                         .chain(nxos::rib_vrfs(sections)),
                     nxos::dynamic_vrfs(&doc),
                 );
-                let table = nxos_tables.get(tables);
+                let table = rules.get(CoverageProfile::Nxos, tables);
                 let mut cfg = nxos::read(&doc, &table);
                 let st = nxos::lower::state_of(&cfg, col, sections);
                 // Running config omits defaults. Feed OSPF the same
@@ -8012,7 +8297,7 @@ impl Parsed {
                     _ => Default::default(),
                 };
                 let tables = RouteTables::new(vrfs, iosxr::dynamic_vrfs(&doc));
-                let table = std::sync::Arc::new(iosxr::table(&tables));
+                let table = rules.get(CoverageProfile::Iosxr, tables);
                 let cfg = iosxr::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = iosxr::ospf_router_config(&cfg, src);
@@ -8055,7 +8340,7 @@ impl Parsed {
                     _ => Default::default(),
                 };
                 let tables = RouteTables::new(vrfs, iosxe::dynamic_vrfs(&doc));
-                let table = std::sync::Arc::new(iosxe::table(&tables));
+                let table = rules.get(CoverageProfile::Iosxe, tables);
                 let cfg = iosxe::read(&doc, &table);
                 let src = source(patches, name, file);
                 let ospf = iosxe::router_config(src, &doc, &cfg, &table);
@@ -8066,7 +8351,12 @@ impl Parsed {
                     &|k| table.report_key(k),
                     &mut BTreeSet::new(),
                 );
-                let st = iosxe::state::read_with_routes(sections, &iosxe::names(&cfg), routes);
+                let st = iosxe::state::read_with_routes(
+                    sections,
+                    &iosxe::names(&cfg),
+                    routes,
+                    cfg.mst.as_ref(),
+                );
                 let collected_bgp = match &st.l3.rib {
                     Some(Ok(rib)) => iosxr::bgp_config::collected_of(rib),
                     _ => Vec::new(),
@@ -8802,25 +9092,17 @@ fn ospf_guard(
 /// database of that VRF and version and no other built database takes it,
 /// else an empty database.
 /// Then each collected database that no built database takes, against an
-/// empty database. A version whose collected sections are not read in full
-/// is not compared.
+/// empty database. Compare only VRFs read in full for this version.
 fn compare_ospf(
     built: &[rsim_routing::ospf::Database],
     collected: &crate::ospf::DeviceOspf,
     mut observe: impl FnMut(&rsim_routing::ospf::Database, &rsim_guard::ospf::LsaRow),
 ) -> Vec<rsim_guard::ospf::LsaRow> {
-    use crate::bgp::Outcome;
     use rsim_routing::ospf::Database;
-    let complete = |v: rsim_routing::ospf::Version| {
-        matches!(
-            collected.outcomes.get(&v).map(|o| o.outcome),
-            Some(Outcome::Complete | Outcome::CompleteEmpty)
-        )
-    };
     let mut rows = Vec::new();
     let mut taken: BTreeSet<usize> = BTreeSet::new();
     for b in built {
-        if !complete(b.version) {
+        if !collected.complete(b.version, &b.vrf) {
             continue;
         }
         let same: Vec<usize> = collected
@@ -8861,7 +9143,7 @@ fn compare_ospf(
         }
     }
     for (i, c) in collected.databases.iter().enumerate() {
-        if taken.contains(&i) || !complete(c.version) {
+        if taken.contains(&i) || !collected.complete(c.version, &c.vrf) {
             continue;
         }
         let empty = Database::new(c.version, &c.vrf, &c.process);
@@ -8877,18 +9159,34 @@ mod coverage_tests {
 
     #[test]
     fn nxos_tables_share_only_matching_inputs_in_one_pass() {
-        let mut pass = NxosTables::default();
+        use std::sync::Arc;
+        let mut pass = CoverageTables::default();
         let rows = RouteTables::new(["BLUE".into()], BTreeMap::new());
-        let table = pass.get(rows.clone());
-        assert!(std::sync::Arc::ptr_eq(&table, &pass.get(rows.clone())));
-        assert!(!std::sync::Arc::ptr_eq(
-            &table,
-            &pass.get(RouteTables::default())
-        ));
-        assert!(!std::sync::Arc::ptr_eq(
-            &table,
-            &NxosTables::default().get(rows)
-        ));
+        let dynamic = RouteTables::new(
+            ["BLUE".into()],
+            BTreeMap::from([("RED".into(), vec![(2, 4)])]),
+        );
+        let mut seen = Vec::new();
+        for profile in [
+            CoverageProfile::Nxos,
+            CoverageProfile::Vyos,
+            CoverageProfile::Iosxe,
+            CoverageProfile::Iosxr,
+        ] {
+            let table = pass.get(profile, rows.clone());
+            assert!(Arc::ptr_eq(&table, &pass.get(profile, rows.clone())));
+            assert!(!Arc::ptr_eq(
+                &table,
+                &pass.get(profile, RouteTables::default())
+            ));
+            assert!(!Arc::ptr_eq(&table, &pass.get(profile, dynamic.clone())));
+            assert!(!Arc::ptr_eq(
+                &table,
+                &CoverageTables::default().get(profile, rows.clone())
+            ));
+            assert!(seen.iter().all(|other| !Arc::ptr_eq(other, &table)));
+            seen.push(table);
+        }
     }
 
     #[test]
@@ -9001,6 +9299,32 @@ mod layer_tests {
             .iter()
             .map(|(d, ps)| (d.to_string(), ps.iter().map(|p| p.to_string()).collect()))
             .collect()
+    }
+
+    #[test]
+    fn a_cable_proof_needs_a_unique_peer_for_each_failed_port() {
+        let first = [end("a", "1"), end("b", "2")];
+        let second = [end("a", "2"), end("b", "1")];
+        let failed = first
+            .iter()
+            .chain(&second)
+            .cloned()
+            .map(|p| (p, 0))
+            .collect();
+        let mut topo = estate(&[
+            (("a", "1"), &[("b", "2")]),
+            (("b", "1"), &[("a", "2")]),
+            (("b", "2"), &[("a", "1")]),
+            (("c", "1"), &[("d", "1")]),
+        ]);
+        assert_eq!(paired_cables(&topo, &failed), [first, second]);
+        topo.links.insert(end("a", "2"), vec![end("b", "2")]);
+        assert!(paired_cables(&topo, &failed).is_empty());
+        topo.links.remove(&end("a", "2"));
+        topo.links.remove(&end("b", "1"));
+        assert!(paired_cables(&topo, &failed).is_empty());
+        topo.links.insert(end("b", "1"), vec![end("c", "1")]);
+        assert!(paired_cables(&topo, &failed).is_empty());
     }
 
     #[test]
@@ -9311,6 +9635,7 @@ mod layer_tests {
             Rounds::from([(
                 key.clone(),
                 Installed {
+                    remote_as: BTreeMap::new(),
                     routes,
                     unknown: BTreeSet::new(),
                     next_hops: BTreeMap::new(),
@@ -9427,6 +9752,9 @@ mod layer_tests {
             lsid: prefix.split('/').next().unwrap().parse().unwrap(),
             adv_router: adv.parse().unwrap(),
             seq: None,
+            checksum: None,
+            generated: true,
+            virtual_link_endpoint: false,
             age: None,
             body: Body::External {
                 prefix: prefix.parse().unwrap(),
@@ -9444,7 +9772,7 @@ mod layer_tests {
         d.insert(ext("192.0.2.1", "198.51.100.0/24", 40));
         assert_eq!(collected_default(&d), None);
         d.insert(ext("192.0.2.1", "0.0.0.0/0", 50));
-        assert_eq!(collected_default(&d), Some((50, ExternalType::E1)));
+        assert_eq!(collected_default(&d), Some((50, ExternalType::E1, None)));
         let mut with_fa = ext("192.0.2.1", "0.0.0.0/0", 50);
         with_fa.seq = Some(2);
         if let Body::External { forwarding, .. } = &mut with_fa.body {
@@ -9468,6 +9796,7 @@ mod layer_tests {
         let dv = |d: &str| (d.to_string(), "default".to_string());
         let (r1, r2, r3, r4) = (dv("r1"), dv("r2"), dv("r3"), dv("r4"));
         let inst = |ps: &[Prefix]| Installed {
+            remote_as: BTreeMap::new(),
             routes: ps.iter().map(|p| (*p, false)).collect(),
             unknown: BTreeSet::new(),
             next_hops: BTreeMap::new(),
@@ -9559,6 +9888,7 @@ mod layer_tests {
             v
         };
         let mut build = BgpBuild {
+            inactive_inputs: Default::default(),
             as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::new(),
@@ -9902,6 +10232,7 @@ mod layer_tests {
         s0.insert(
             ("r1".into(), "default".into()),
             Installed {
+                remote_as: BTreeMap::new(),
                 routes: BTreeMap::from([(p_osc, false), (p_stable, false)]),
                 unknown: BTreeSet::new(),
                 next_hops: BTreeMap::new(),
@@ -9912,6 +10243,7 @@ mod layer_tests {
         s1.insert(
             ("r1".into(), "default".into()),
             Installed {
+                remote_as: BTreeMap::new(),
                 routes: BTreeMap::from([(p_stable, false)]),
                 unknown: BTreeSet::new(),
                 next_hops: BTreeMap::new(),
@@ -9996,6 +10328,7 @@ mod layer_tests {
             Route::new(bgp_kind, vec![hop], Vec::new()),
         ));
         let mut build = BgpBuild {
+            inactive_inputs: Default::default(),
             as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::from([(("r1".into(), "default".into()), IgpTable::default())]),
@@ -10073,6 +10406,9 @@ mod layer_tests {
             lsid: rid,
             adv_router: rid,
             seq: Some(0x8000_0001),
+            checksum: Some(0x1a2b),
+            generated: false,
+            virtual_link_endpoint: false,
             age: Some(10),
             body: Body::Router {
                 links: vec![RouterLink {
@@ -10087,6 +10423,165 @@ mod layer_tests {
             span: SourceSpan::line("r1/ospf", 1),
         });
         db
+    }
+
+    #[test]
+    fn separately_read_ospfv3_databases_keep_the_other_vrfs_guard_and_cost() {
+        use crate::bgp::{Collected, Outcome};
+        use crate::ospf::{V3, read, routes::OspfRoutes};
+        use rsim_guard::ospf::Category;
+        use rsim_routing::Platform;
+        use rsim_routing::ospf::{Body, Database, Lsa, LsaType, Version};
+
+        // An external cost of 20 plus internal cost 20 gives 40. Only RED
+        // changes its external cost to 21. Either VRF can fail independently.
+        let prefix = "2001:db8:98::/64".parse().unwrap();
+        for (vendor, ext, process, platform) in [
+            ("iosxr", "txt", "1", Platform::Iosxr),
+            ("vyos", "json", "", Platform::FrrTraditional),
+        ] {
+            let built = ["default", "RED"].map(|vrf| {
+                let mut db = Database::new(Version::V3, vrf, process);
+                db.insert(Lsa {
+                    lsa_type: LsaType::External,
+                    area: None,
+                    lsid: "0.0.0.1".parse().unwrap(),
+                    adv_router: "198.51.100.3".parse().unwrap(),
+                    seq: Some(0x8000_0001),
+                    checksum: None,
+                    generated: true,
+                    virtual_link_endpoint: false,
+                    age: Some(0),
+                    body: Body::External {
+                        prefix,
+                        metric: 20,
+                        metric_type: Some(1),
+                        forwarding: None,
+                        tag: Some(42),
+                        p_bit: false,
+                    },
+                    span: SourceSpan::line(format!("built/{vrf}"), 7),
+                });
+                db
+            });
+            for (missing, denied) in [
+                (None, false),
+                (Some("RED"), true),
+                (Some("default"), true),
+                (Some("RED"), false),
+                (Some("default"), false),
+                (None, false),
+            ] {
+                let mut sections = crate::ospf::OspfSections::new();
+                for name in V3.names() {
+                    let raw = std::fs::read_to_string(format!(
+                        "{}/tests/fixtures/ospf/{vendor}/{name}.{ext}",
+                        env!("CARGO_MANIFEST_DIR")
+                    ))
+                    .unwrap();
+                    let external = name == "ospfv3_lsdb_external";
+                    let mut text = String::new();
+                    let mut json = serde_json::json!({});
+                    for vrf in ["default", "RED"] {
+                        if external && missing == Some(vrf) {
+                            if denied {
+                                text.push_str(&format!("OSPF VRF: {vrf} failed\n"));
+                                json[vrf] = serde_json::json!({"failed":"denied"});
+                            }
+                            continue;
+                        }
+                        let metric = if vrf == "RED" { 21 } else { 20 };
+                        if vendor == "iosxr" {
+                            let answer = if external {
+                                raw.replace(
+                                    "Metric: 20",
+                                    &format!("Metric: {metric}\n  External Route Tag: 42"),
+                                )
+                            } else {
+                                raw.clone()
+                            };
+                            text.push_str(&format!("OSPF VRF: {vrf}\n{answer}\n"));
+                        } else {
+                            let mut answer: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                            if external {
+                                let lsa = &mut answer["asScopedLinkStateDb"][0]["lsa"][0];
+                                lsa["metric"] = metric.into();
+                                lsa["bits"] = "--T".into();
+                                lsa["externalRouteTag"] = 42.into();
+                            }
+                            json[vrf] = serde_json::json!({"answer":answer});
+                        }
+                    }
+                    let data = if vendor == "iosxr" {
+                        text
+                    } else {
+                        json.to_string()
+                    };
+                    sections.insert(
+                        name.into(),
+                        Collected::Fresh(data.into_bytes(), format!("router/{name}")),
+                    );
+                }
+                let observed = read(vendor, &sections);
+                let summary = &observed.outcomes[&Version::V3];
+                if let Some(vrf) = missing {
+                    assert_eq!(summary.outcome, Outcome::Partial);
+                    assert!(
+                        summary
+                            .detail
+                            .as_ref()
+                            .unwrap()
+                            .contains(&format!("VRF {vrf}"))
+                    );
+                } else {
+                    assert_eq!(summary.outcome, Outcome::Complete, "{vendor} {summary:?}");
+                }
+                // No command was sent in BLUE. Its absence cannot establish
+                // a difference against a hypothetical database in BLUE.
+                let mut blue = built[0].clone();
+                blue.vrf = "BLUE".into();
+                let rows = ospf_guard(&[built[0].clone(), built[1].clone(), blue], &observed);
+                assert!(rows.iter().all(|row| row.vrf != "BLUE"));
+                for (vrf, cost, category) in [
+                    ("default", 40, Category::Match),
+                    ("RED", 41, Category::Differ),
+                ] {
+                    let routes = OspfRoutes::of(Some(&observed), vrf, platform);
+                    let actual: Vec<_> = routes
+                        .metrics()
+                        .into_iter()
+                        .filter(|(p, _)| *p == prefix)
+                        .map(|(_, m)| m.unwrap())
+                        .collect();
+                    let specific: Vec<_> = rows.iter().filter(|r| r.vrf == vrf).collect();
+                    if missing == Some(vrf) {
+                        assert!(specific.is_empty());
+                        assert!(actual.is_empty());
+                        continue;
+                    }
+                    assert_eq!(actual, [cost], "{vendor} {vrf} {missing:?}");
+                    let external: Vec<_> = specific
+                        .into_iter()
+                        .filter(|r| r.lsa_type == LsaType::External)
+                        .collect();
+                    assert_eq!(external.len(), 1);
+                    let row = external[0];
+                    assert_eq!(row.category, category, "{vendor} {vrf} {row:?}");
+                    if vrf == "RED" {
+                        assert_eq!(row.fields, ["metric"]);
+                    }
+                    assert_eq!(
+                        row.built_spans,
+                        [SourceSpan::line(format!("built/{vrf}"), 7)]
+                    );
+                    assert_eq!(row.collected_spans.len(), 1);
+                    assert_eq!(
+                        row.collected_spans[0].file.as_ref(),
+                        "router/ospfv3_lsdb_external"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -10235,6 +10730,7 @@ mod layer_tests {
         let moving: Prefix = "203.0.113.0/24".parse().unwrap();
         let dv = |d: &str| (d.to_string(), "default".to_string());
         let inst = |ps: &[Prefix]| Installed {
+            remote_as: BTreeMap::new(),
             routes: ps.iter().map(|p| (*p, false)).collect(),
             unknown: BTreeSet::new(),
             next_hops: BTreeMap::new(),
@@ -10303,6 +10799,7 @@ mod layer_tests {
             v
         };
         let mut build = BgpBuild {
+            inactive_inputs: Default::default(),
             as_path_sources: Default::default(),
             input: Default::default(),
             igp: BTreeMap::new(),

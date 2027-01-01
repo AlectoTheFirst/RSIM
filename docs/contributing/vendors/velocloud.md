@@ -10,6 +10,10 @@ The [module merge](../../../crates/rsim-ingest/src/velocloud/effective.rs) check
 
 If the profile is unavailable, keep the edge overrides and mark the remaining rules unknown. An empty module body gives `Policy::NotRead`. In [rule matches](../../../crates/rsim-ingest/src/velocloud/rules.rs), open values such as `any` and `-1` leave the field unrestricted. Ignore disabled pre-NAT flags. Preserve known match fields when an active condition is unsupported, a value is unreadable or an object group is missing or contains a domain. Limit uncertainty to packets within those bounds.
 
+An optional Edge CLI target uses the existing SSH transport. The collector reads the explicit mapping from `run --edge-arp FILE`. Bind it to the enterprise device, enterprise logical ID, edge logical ID and serial with `VelocloudSource::with_edge_arp`. See the [Edge CLI example](https://www.arista.com/assets/data/pdf/qsg/VC-SD-WAN-6.4-Operator-Guide.pdf#page=189). The collector issues `diag ARP_DUMP --count N` on each scheduled capture. Store row numbers and parsed columns in `edge_arp`. Exclude only the age column from change detection. A failed read, serial change or withdrawn target invalidates the old rows. Never derive SSH credentials or management addresses from Portal data.
+
+Resolve each LAN interface by name or by a unique mapped VLAN. Keep ARP evidence within the interface subnet and segment. Follow a joined link. On an open LAN, label the assumption that the observed neighbour owns its address. Use the [VeloCloud 6.4 ARP timeout rules](https://www.arista.com/en/admin-guide-vc-6-4/sd-wan-6-4-configure-device-settings-for-profiles) for ALIVE, REFRESH and DEAD. A missing row in a bounded read cannot prove a drop.
+
 ## Segment forwarding
 
 The [lowerer](../../../crates/rsim-ingest/src/velocloud/lower.rs) selects the LAN segment before session lookup. Established sessions bypass the stateful outbound firewall. A new SYN follows the ordinary rules. An unsolicited ACK drops in stateful mode and gives `Unknown` when the edge and segment state flags disagree. The [profile](../../../crates/rsim-ingest/src/velocloud/profile.rs) uses [`FirstPacket::TcpSyn`](../../../crates/rsim-functions/src/session.rs) for stateful traffic. ICMP and ICMPv6 errors without a session give `Unknown`. Commit stateful sessions before LAN forwarding or tunnel selection.
@@ -26,13 +30,15 @@ Use the edge-to-edge action for overlay steering and the edge-to-cloud action fo
 
 Group listing rows by link logical ID. Prefer the row whose `internalId` matches the WAN module. Without a match, multiple rows are ambiguous. If the WAN module lists links, exclude groups that match neither an internal ID nor a logical ID. Use the module's `mode` for the link kind. A supplied carrier name can identify a private link only when there are no WAN module rows.
 
+On an edge or cluster identity change, refresh that edge and any control plane that references the changed member or cluster. Keep unrelated edges on their normal schedule.
+
 If either `_freshness.stale` or `_freshness.modules.stale` is true, discard that edge's retained WAN and control plane settings from the calculation. Keep current listing data and unrelated LAN forwarding. Record a controller disconnect as an edge note. Use WAN states and peer paths to determine availability.
 
 Pair public links with public links and private links within the same known network. Check peer counts against the original link pairs before applying scenario outages. To confirm a live tunnel, the number of stable and unstable paths must match the number of pairs with both links up. All pair states must be known. An unresolved interface, VLAN or link setting can still make an affected tunnel uncertain.
 
 For a cluster, consider all hubs with live paths. If a readable peer table shows none, check every hub for evidence of an outage. Apply the enterprise [HA setting](../../src/content/docs/rsim/assumptions.md#velocloud-hub-selection) only when the peer read is missing or failed.
 
-In [tunnel selection](../../../crates/rsim-functions/src/sdwan.rs), `fixed` restricts traffic to the specified link. A missing link or no live pinned tunnel gives `Unknown`. Automatic steering keeps all candidates. Preserve other link policies in the trace and record a note. A retained tunnel with unknown state makes the selection unknown. An unpinned selection drops only when a nonempty inventory proves every candidate down. A missing peer row records zero paths without proving an outage.
+In [tunnel selection](../../../crates/rsim-functions/src/sdwan.rs), `fixed` restricts traffic to the specified link. A missing link or no live pinned tunnel gives `Unknown`. Automatic steering keeps all candidates. Preserve other link policies in the trace and record a note. A retained tunnel with unknown state makes the selection unknown. An unpinned selection drops only when a nonempty inventory proves every candidate down. A missing peer row leaves the path count unavailable. Keep the span of the edge's inventory. Reserve a zero path count for a reported zero.
 
 ## Direct traffic and WAN ingress
 

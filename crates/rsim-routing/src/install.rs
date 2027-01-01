@@ -218,6 +218,7 @@ fn unknown_cause(r: &Route) -> (ReasonCode, &str) {
 
 fn add_spans(spans: &mut Vec<SourceSpan>, sources: &[SourceSpan]) {
     for source in sources {
+        rsim_core::work::tick();
         if !spans.contains(source) {
             spans.push(source.clone());
         }
@@ -442,6 +443,7 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     let mut selection = c.route.selection().map(str::to_string);
     let mut null = c.route.has_discard();
     for gw in &c.gateways {
+        rsim_core::work::tick();
         match table.resolve(*gw, c.prefix, c.route.kind) {
             Resolved::Hops(h, s, d, sel, discard) => {
                 null |= discard;
@@ -558,6 +560,7 @@ fn by_metric(
 fn choose(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> {
     let mut i = 0;
     while i < list.len() {
+        rsim_core::work::tick();
         let distance = list[i].distance;
         let level: Vec<&Candidate> = list[i..]
             .iter()
@@ -689,6 +692,7 @@ fn select(list: &[Candidate], table: &Table<'_>) -> Option<(Installed, Winner)> 
         return Some(decision);
     }
     for candidate in list {
+        rsim_core::work::tick();
         let rule = table
             .through_default
             .of(candidate.route.kind, candidate.prefix);
@@ -797,6 +801,7 @@ pub fn installed_attributes(
 ) -> BTreeMap<Prefix, (BTreeSet<u8>, BTreeSet<Option<u32>>)> {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
+        rsim_core::work::tick();
         by_prefix.entry(c.prefix).or_default().push(c.clone());
     }
     for list in by_prefix.values_mut() {
@@ -1135,6 +1140,7 @@ fn install_recording(
 ) -> (Fib, BTreeMap<Prefix, Winner>) {
     let mut by_prefix: BTreeMap<Prefix, Vec<Candidate>> = BTreeMap::new();
     for c in candidates {
+        rsim_core::work::tick();
         by_prefix.entry(c.prefix).or_default().push(c);
     }
     let mut by_gateway: BTreeMap<IpAddr, Vec<Prefix>> = BTreeMap::new();

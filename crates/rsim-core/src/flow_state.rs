@@ -57,10 +57,15 @@ struct Binding {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowState {
+    /// Interfaces whose availability was selected on this path. This is a
+    /// property of the network, shared by every header and its reply.
+    selected_links: Option<Arc<BTreeSet<(DeviceId, InterfaceId)>>>,
     /// Inactive headers retain their own sessions, writers and pending NAT hooks.
     inactive: Arc<Suspended>,
     active: Option<Arc<HeaderScope>>,
     sessions: BTreeMap<DeviceId, Vec<Session>>,
+    /// The first slots on each device were created by the original walk.
+    inherited: Arc<BTreeMap<DeviceId, usize>>,
     /// The NAT functions that allocated addresses on this header.
     pools: Pools,
     writers: Writers,
@@ -90,6 +95,17 @@ pub struct TransportId {
 }
 
 impl FlowState {
+    pub fn selected_link(&self, device: &DeviceId, interface: &InterfaceId) -> bool {
+        self.selected_links
+            .as_ref()
+            .is_some_and(|links| links.iter().any(|(d, i)| d == device && i == interface))
+    }
+
+    pub fn select_link(&mut self, device: &DeviceId, interface: &InterfaceId) {
+        Arc::make_mut(self.selected_links.get_or_insert_with(Arc::default))
+            .insert((device.clone(), interface.clone()));
+    }
+
     fn switch_header(&self, target: Option<Arc<HeaderScope>>) -> Self {
         if self.active == target {
             return self.clone();
@@ -101,6 +117,7 @@ impl FlowState {
             .remove(&target)
             .map(Arc::unwrap_or_clone)
             .unwrap_or_default();
+        next.selected_links = current.selected_links.take();
         headers.insert(current.active.take(), Arc::new(current));
         next.active = target;
         next.inactive = saved;
@@ -274,6 +291,12 @@ impl FlowState {
 
     /// The packet headers of a reply have the source and destination swapped.
     pub fn start_reply(&mut self) {
+        self.inherited = Arc::new(
+            self.sessions
+                .iter()
+                .map(|(d, v)| (d.clone(), v.len()))
+                .collect(),
+        );
         for binding in Arc::make_mut(&mut self.bindings).values_mut() {
             binding.reversed = true;
         }
@@ -336,8 +359,10 @@ impl FlowState {
     /// Calls `f` with each packet set of the flow state.
     pub(crate) fn each_held_set(&self, f: &mut dyn FnMut(&PacketSet)) {
         let FlowState {
+            selected_links: _,
             inactive,
             active: _,
+            inherited: _,
             pools: _,
             sessions,
             writers: _,
@@ -631,42 +656,63 @@ impl FlowState {
         };
         if mixed {
             // Preserve first-fault order without acquiring a third lock.
-            return self.map_sets(&mut |s| s.copy_to(arena));
+            return self.map_sets(&mut |s, _| s.copy_to(arena));
         }
         if Arc::ptr_eq(&source, arena) {
             return self.clone();
         }
-        PacketSet::with_copier(&source, arena, |copy| self.map_sets(&mut |s| copy(s)))
+        PacketSet::with_copier(&source, arena, |copy| self.map_sets(&mut |s, _| copy(s)))
     }
 
     /// The binding state for a subset of the original forward requests.
     /// Keep session slots and writer identities stable across projections.
     pub fn for_requests(&self, requests: &PacketSet) -> FlowState {
         let keys = requests.flow_keys();
-        self.map_sets(&mut |set| set.intersect(&keys))
+        self.map_sets(&mut |set, _| set.intersect(&keys))
     }
 
-    fn map_sets<'a>(&'a self, map: &mut impl FnMut(&'a PacketSet) -> PacketSet) -> FlowState {
+    /// Restrict every header scope before a split branch can inspect a
+    /// session. Reply-created slots already use the reply orientation.
+    pub fn for_branch(&self, packets: &PacketSet) -> FlowState {
+        let mut keys = None;
+        let mut reverse = None;
+        self.map_sets(&mut |set, inherited| {
+            let domain = if inherited {
+                reverse.get_or_insert_with(|| packets.reverse_flow_keys())
+            } else {
+                keys.get_or_insert_with(|| packets.flow_keys())
+            };
+            set.intersect(domain)
+        })
+    }
+
+    fn map_sets<'a>(&'a self, map: &mut impl FnMut(&'a PacketSet, bool) -> PacketSet) -> FlowState {
         let sessions = self
             .sessions
             .iter()
             .map(|(dev, list)| {
                 let copied = list
                     .iter()
-                    .map(|s| Session {
-                        entry_flow: map(&s.entry_flow),
-                        commit_flow: map(&s.commit_flow),
-                        translated: s.translated,
-                        vrf: s.vrf.clone(),
-                        ingress_interface: s.ingress_interface.clone(),
-                        created_by: s.created_by.clone(),
+                    .enumerate()
+                    .map(|(index, s)| {
+                        let inherited = self.inherited.get(dev).is_some_and(|n| index < *n);
+                        Session {
+                            entry_flow: map(&s.entry_flow, inherited),
+                            commit_flow: map(&s.commit_flow, inherited),
+                            translated: s.translated,
+                            vrf: s.vrf.clone(),
+                            ingress_interface: s.ingress_interface.clone(),
+                            created_by: s.created_by.clone(),
+                        }
                     })
                     .collect();
                 (dev.clone(), copied)
             })
             .collect();
         FlowState {
+            selected_links: self.selected_links.clone(),
             active: self.active.clone(),
+            inherited: Arc::clone(&self.inherited),
             pools: self.pools.clone(),
             inactive: Arc::new(
                 self.inactive
@@ -680,7 +726,17 @@ impl FlowState {
             rebound: Arc::new(
                 self.rebound
                     .iter()
-                    .map(|(slot, keys)| (slot.clone(), map(keys)))
+                    .map(|(slot, keys)| {
+                        (
+                            slot.clone(),
+                            map(
+                                keys,
+                                self.inherited
+                                    .get(&slot.0)
+                                    .is_some_and(|n| (slot.1 as usize) < *n),
+                            ),
+                        )
+                    })
                     .collect(),
             ),
             writes: self.writes.clone(),
@@ -690,5 +746,120 @@ impl FlowState {
 
     pub fn session_count(&self) -> usize {
         self.sessions.values().map(Vec::len).sum()
+    }
+
+    /// True if `self` and `other` have the same non-packet-set fields and
+    /// session/rebound slot layout, so narrowing cannot distinguish them.
+    pub fn same_shape(&self, other: &FlowState) -> bool {
+        let FlowState {
+            selected_links,
+            inactive,
+            active,
+            sessions,
+            inherited,
+            pools,
+            writers,
+            bindings,
+            rebound,
+            writes,
+            deferred,
+        } = self;
+        selected_links == &other.selected_links
+            && active == &other.active
+            && inherited == &other.inherited
+            && pools == &other.pools
+            && writers == &other.writers
+            && bindings == &other.bindings
+            && writes == &other.writes
+            && deferred == &other.deferred
+            && sessions.len() == other.sessions.len()
+            && sessions
+                .iter()
+                .zip(other.sessions.iter())
+                .all(|((d1, v1), (d2, v2))| {
+                    d1 == d2
+                        && v1.len() == v2.len()
+                        && v1.iter().zip(v2.iter()).all(|(s1, s2)| {
+                            s1.translated == s2.translated
+                                && s1.vrf == s2.vrf
+                                && s1.ingress_interface == s2.ingress_interface
+                                && s1.created_by == s2.created_by
+                        })
+                })
+            && rebound.len() == other.rebound.len()
+            && rebound.keys().eq(other.rebound.keys())
+            && inactive.len() == other.inactive.len()
+            && inactive
+                .iter()
+                .zip(other.inactive.iter())
+                .all(|((k1, f1), (k2, f2))| k1 == k2 && f1.same_shape(f2))
+    }
+
+    /// Returns the subset of `packets` for which `self` and `other` hold
+    /// identical per-packet session and rebind state, ignoring entries that
+    /// belong only to other branches.
+    pub fn same_for_branch(&self, other: &FlowState, packets: &PacketSet) -> PacketSet {
+        if self == other {
+            return packets.clone();
+        }
+        if !self.same_shape(other) {
+            return packets.empty();
+        }
+        let mut remaining = packets.clone();
+        let mut keys = None;
+        let mut reverse = None;
+        self.restrict_same(other, &mut remaining, &mut keys, &mut reverse);
+        remaining
+    }
+
+    fn restrict_same(
+        &self,
+        other: &FlowState,
+        remaining: &mut PacketSet,
+        keys: &mut Option<PacketSet>,
+        reverse: &mut Option<PacketSet>,
+    ) {
+        let mut check = |a: &PacketSet, b: &PacketSet, inherited: bool| {
+            if remaining.is_empty() || a == b {
+                return;
+            }
+            let domain = if inherited {
+                reverse.get_or_insert_with(|| remaining.reverse_flow_keys())
+            } else {
+                keys.get_or_insert_with(|| remaining.flow_keys())
+            };
+            let a_dom = a.intersect(domain);
+            let b_dom = b.intersect(domain);
+            if a_dom == b_dom {
+                return;
+            }
+            let diff = a_dom.difference(&b_dom).union(&b_dom.difference(&a_dom));
+            let bad = if inherited {
+                diff.reverse_flow_keys()
+            } else {
+                diff.flow_keys()
+            };
+            *remaining = remaining.difference(&remaining.filter_original(&bad));
+            *keys = None;
+            *reverse = None;
+        };
+        for ((dev, v1), (_, v2)) in self.sessions.iter().zip(other.sessions.iter()) {
+            let inherited_count = self.inherited.get(dev).copied().unwrap_or(0);
+            for (index, (s1, s2)) in v1.iter().zip(v2.iter()).enumerate() {
+                let inherited = index < inherited_count;
+                check(&s1.entry_flow, &s2.entry_flow, inherited);
+                check(&s1.commit_flow, &s2.commit_flow, inherited);
+            }
+        }
+        for ((slot, r1), (_, r2)) in self.rebound.iter().zip(other.rebound.iter()) {
+            let inherited = self
+                .inherited
+                .get(&slot.0)
+                .is_some_and(|n| (slot.1 as usize) < *n);
+            check(r1, r2, inherited);
+        }
+        for ((_, f1), (_, f2)) in self.inactive.iter().zip(other.inactive.iter()) {
+            f1.restrict_same(f2, remaining, keys, reverse);
+        }
     }
 }

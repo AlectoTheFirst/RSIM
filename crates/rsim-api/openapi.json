@@ -42,6 +42,107 @@
         "title": "AccessTier",
         "type": "object"
       },
+      "AclComparison": {
+        "description": "ACL checks for each observation, independent of the packets in any suite.",
+        "properties": {
+          "after": {
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          },
+          "before": {
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "before",
+          "after"
+        ],
+        "type": "object"
+      },
+      "AclValidationJson": {
+        "properties": {
+          "configured": {
+            "description": "The local policy actions for this query. Snapshot checks have no packet.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "type": "string"
+          },
+          "direction": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "family": {
+            "type": "string"
+          },
+          "fields": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "interface": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "list": {
+            "type": "string"
+          },
+          "observed": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "provenance": {
+            "items": {
+              "$ref": "#/components/schemas/SpanJson"
+            },
+            "type": "array"
+          },
+          "rule": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unlisted_reply": {
+            "description": "Index of the reply record when the forward listing ends before\nthat reply. Listed replies carry checks inside their own answer.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "unread": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "device",
+          "family",
+          "list",
+          "fields",
+          "unread",
+          "provenance"
+        ],
+        "type": "object"
+      },
       "Action": {
         "description": "Change kind",
         "enum": [
@@ -169,6 +270,13 @@
       "AnswerBriefJson": {
         "description": "Brief answer",
         "properties": {
+          "acl_validation": {
+            "description": "Distinct IPv4 interface policy checks. A configured result can differ\nfrom the action in the collected list.",
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          },
           "branches": {
             "items": {
               "$ref": "#/components/schemas/BranchBriefJson"
@@ -278,6 +386,13 @@
       },
       "AnswerJson": {
         "properties": {
+          "acl_validation": {
+            "description": "Distinct IPv4 interface policy checks. A configured result can differ\nfrom the action in the collected list.",
+            "items": {
+              "$ref": "#/components/schemas/AclValidationJson"
+            },
+            "type": "array"
+          },
           "branches": {
             "items": {
               "$ref": "#/components/schemas/BranchJson"
@@ -401,7 +516,7 @@
         "type": "object"
       },
       "AssertionChange": {
-        "description": "Changed assertion",
+        "description": "Changed assertion or candidate validation that blocks approval",
         "properties": {
           "after": {
             "$ref": "#/components/schemas/SuiteResult",
@@ -440,6 +555,13 @@
           "suite": {
             "description": "Suite name",
             "type": "string"
+          },
+          "validation": {
+            "description": "Candidate policy checks and incomplete calculations that block approval, including issues\nalready present on the baseline. The rows above remain a diff.",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -473,7 +595,7 @@
             "type": "string"
           },
           "evidence": {
-            "description": "Evidence rows with a result other than confirmed",
+            "description": "Non-confirmed claim rows, incomplete work and additional policy checks for this query.\nCounts refer to the claimed fact alone.",
             "items": {
               "$ref": "#/components/schemas/Evidence"
             },
@@ -1246,6 +1368,16 @@
             "$ref": "#/components/schemas/TwinJson",
             "description": "Compared twin"
           },
+          "against_view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "causes": {
             "description": "Grouped causes of changed forwarding",
             "items": {
@@ -1297,6 +1429,16 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scenario_view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "symmetry": {
             "$ref": "#/components/schemas/SymmetryDiff"
@@ -1685,6 +1827,13 @@
           },
           "twin": {
             "$ref": "#/components/schemas/TwinJson"
+          },
+          "validation": {
+            "description": "Incomplete calculations and checks outside the claimed fact, such\nas a return filter on a forward claim. Excluded from the counts.",
+            "items": {
+              "$ref": "#/components/schemas/Evidence"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -4095,6 +4244,17 @@
       "ImpactOut": {
         "description": "Impact report",
         "properties": {
+          "acl_validation": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AclComparison"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Snapshot checks even for reports without suites."
+          },
           "against": {
             "$ref": "#/components/schemas/TwinJson",
             "description": "Compared twin"
@@ -4654,6 +4814,51 @@
           "current"
         ],
         "type": "object"
+      },
+      "ModelCapacity": {
+        "description": "Admission weights in bytes. Required includes the shared parent when\nthe operation depends on it. Held includes reservations by active workers.",
+        "properties": {
+          "budget_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "held_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "phase": {
+            "$ref": "#/components/schemas/ModelPhase"
+          },
+          "required_bytes": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "retryable": {
+            "description": "Releasing other readers or workers can make this operation fit.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "phase",
+          "required_bytes",
+          "budget_bytes",
+          "held_bytes",
+          "retryable"
+        ],
+        "title": "ModelCapacity",
+        "type": "object"
+      },
+      "ModelPhase": {
+        "description": "The operation blocked by the model budget.",
+        "enum": [
+          "preparation",
+          "change",
+          "retention"
+        ],
+        "type": "string"
       },
       "MtuBoundJson": {
         "properties": {
@@ -5450,6 +5655,9 @@
       "Problem": {
         "description": "Problem",
         "properties": {
+          "capacity": {
+            "$ref": "#/components/schemas/ModelCapacity"
+          },
           "code": {
             "type": "string"
           },
@@ -5775,6 +5983,16 @@
       "QueryError": {
         "description": "Query error",
         "properties": {
+          "capacity": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ModelCapacity"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "code": {
             "$ref": "#/components/schemas/ErrorCode"
           },
@@ -7021,6 +7239,43 @@
           "name"
         ],
         "title": "ScenarioSpec",
+        "type": "object"
+      },
+      "ScenarioView": {
+        "description": "Saved revision selected for this comparison. Disabled layers still\noccupy their original positions even though they do not enter the twin.",
+        "properties": {
+          "disabled_layers": {
+            "description": "Disabled user layers, numbered from one",
+            "items": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "layers_total": {
+            "description": "Number of user layers, including disabled ones",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ScenarioOrigin"
+          },
+          "revision": {
+            "type": "string"
+          },
+          "scenario": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "scenario",
+          "revision",
+          "origin",
+          "layers_total",
+          "disabled_layers"
+        ],
         "type": "object"
       },
       "ScenariosOut": {
@@ -9561,6 +9816,40 @@
         "title": "SweepArgs",
         "type": "object"
       },
+      "SweepCompletion": {
+        "description": "Completed and incomplete comparisons partition the requested members.\nA completed comparison can still expose genuine network uncertainty.",
+        "properties": {
+          "completed": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "incomplete": {
+            "description": "Members with a refusal or a missing part of the comparison",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "refused": {
+            "description": "Incomplete members whose build or query was refused",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "requested": {
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "requested",
+          "completed",
+          "incomplete",
+          "refused"
+        ],
+        "type": "object"
+      },
       "SweepMember": {
         "description": "Link failure of a sweep",
         "properties": {
@@ -9657,13 +9946,24 @@
         "description": "Sweep of the link failures",
         "properties": {
           "combinations": {
-            "description": "Number of scenarios selected in a preview",
+            "description": "Number of selected scenarios in a preview. Execution capacity is unchecked.",
             "format": "uint",
             "minimum": 0,
             "type": [
               "integer",
               "null"
             ]
+          },
+          "completion": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SweepCompletion"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Execution counts. Absent for a cardinality preview or older output."
           },
           "kind": {
             "type": "string"
@@ -9687,6 +9987,16 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scenario_view": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ScenarioView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "topology": {
             "type": "string"
@@ -9729,7 +10039,7 @@
             "type": "string"
           },
           "before": {
-            "description": "State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown",
+            "description": "State of the baseline, including policy disagreement on either leg",
             "type": "string"
           },
           "detail": {

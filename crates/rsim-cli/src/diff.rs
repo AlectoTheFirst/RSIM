@@ -123,10 +123,16 @@ pub fn evidence(before: &[Evidence], after: &[Evidence]) -> Vec<EvidenceChange> 
     out
 }
 
+pub(crate) fn claim_rows(before: &ClaimOut, after: &ClaimOut) -> Vec<EvidenceChange> {
+    let mut rows = evidence(&before.evidence, &after.evidence);
+    rows.extend(evidence(&before.validation, &after.validation));
+    rows
+}
+
 /// The difference of a claim from `before`, the answer on the twin
 /// `against`, to `after`.
 pub fn claim(before: &ClaimOut, after: ClaimOut) -> ClaimDiffOut {
-    let rows = evidence(&before.evidence, &after.evidence);
+    let rows = claim_rows(before, &after);
     ClaimDiffOut {
         rsim_json: VERSION,
         kind: "claim_diff".into(),
@@ -231,14 +237,68 @@ fn one_side(change: RowChange, b: &BranchJson) -> BranchChange {
     }
 }
 
-fn legs(a: &AnswerJson) -> Vec<Leg<'_>> {
-    a.branches
+/// Keep the order and multiplicity of the forward branches. The first
+/// response for each forward index wins even on out-of-order input.
+pub(crate) fn pair_replies<'a, B, R>(
+    branches: &'a [B],
+    replies: &'a [R],
+    index: impl Fn(&B) -> usize,
+    mut owner: impl FnMut(&R) -> usize,
+) -> Vec<(&'a B, Option<&'a R>)> {
+    if replies.len() <= 3 {
+        return branches
+            .iter()
+            .map(|b| {
+                let at = index(b);
+                (b, replies.iter().find(|r| owner(r) == at))
+            })
+            .collect();
+    }
+    let mut by_owner = std::collections::HashMap::with_capacity(replies.len());
+    for r in replies {
+        by_owner.entry(owner(r)).or_insert(r);
+    }
+    branches
         .iter()
-        .map(|b| {
-            let r = a.replies.iter().find(|r| r.forward_branch == b.index);
-            (b, r)
-        })
+        .map(|b| (b, by_owner.get(&index(b)).copied()))
         .collect()
+}
+
+#[test]
+fn pairing_keeps_original_order_duplicate_owners_and_missing_replies() {
+    let branches = [12, 4, 8, 4, usize::MAX];
+    let replies = [(8, "eight"), (4, "four"), (4, "duplicate"), (12, "twelve")];
+    let paired = pair_replies(&branches, &replies, |i| *i, |r| r.0);
+    assert_eq!(
+        paired
+            .iter()
+            .map(|(i, r)| (**i, r.map(|p| p.1)))
+            .collect::<Vec<_>>(),
+        [
+            (12, Some("twelve")),
+            (4, Some("four")),
+            (8, Some("eight")),
+            (4, Some("four")),
+            (usize::MAX, None)
+        ]
+    );
+    let owners: Vec<_> = (0..1024).rev().collect();
+    let mut lookups = 0;
+    let values = pair_replies(
+        &owners,
+        &owners,
+        |b| *b,
+        |r| {
+            lookups += 1;
+            *r
+        },
+    );
+    assert_eq!(lookups, owners.len());
+    assert!(values.iter().all(|(b, r)| *r == Some(*b)));
+}
+
+fn legs(a: &AnswerJson) -> Vec<Leg<'_>> {
+    crate::diff::pair_replies(&a.branches, &a.replies, |b| b.index, |r| r.forward_branch)
 }
 
 /// The difference of an answer from `before` to `after`.

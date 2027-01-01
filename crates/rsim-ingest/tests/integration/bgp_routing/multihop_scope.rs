@@ -66,7 +66,7 @@ fn scope(command: &str) {
         );
     }
     let twin = snapshot.builder.build().unwrap();
-    let base = estate::assemble_base(inputs.clone(), &tables, &twin);
+    let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     let hashes = BTreeMap::from([(("n1".into(), "config".into()), "original".into())]);
     let paths = [
         ("203.0.113.2", "203.0.113.70", "198.51.100.130"),

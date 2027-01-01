@@ -4,9 +4,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::claim::ClaimResult;
+use crate::claim::{ClaimResult, Evidence};
 use crate::diff::EvidenceChange;
-use crate::json::VERSION;
+use crate::json::{AclValidationJson, VERSION};
 use crate::suite::SuiteResult;
 use crate::table::RowChange;
 use crate::twin::TwinJson;
@@ -91,7 +91,7 @@ pub struct ConvergenceChange {
     pub detail: String,
 }
 
-/// Changed assertion
+/// Changed assertion or candidate validation that blocks approval
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AssertionChange {
     /// Suite name
@@ -111,6 +111,10 @@ pub struct AssertionChange {
     pub after: SuiteResult,
     /// Changed evidence rows
     pub rows: Vec<EvidenceChange>,
+    /// Candidate policy checks and incomplete calculations that block approval, including issues
+    /// already present on the baseline. The rows above remain a diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub validation: Vec<Evidence>,
 }
 
 /// Changed stateful symmetry of the flow of an assertion
@@ -120,7 +124,7 @@ pub struct SymmetryChange {
     pub suite: String,
     /// First assertion with the query of the flow
     pub assertion: String,
-    /// State of `against`: symmetric, asymmetric, reply fails, not delivered or unknown
+    /// State of the baseline, including policy disagreement on either leg
     pub before: String,
     /// State of the twin
     pub after: String,
@@ -198,6 +202,13 @@ pub struct Unchanged {
     pub vrfs: Vec<VrfRef>,
 }
 
+/// ACL checks for each observation, independent of the packets in any suite.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AclComparison {
+    pub before: Vec<AclValidationJson>,
+    pub after: Vec<AclValidationJson>,
+}
+
 /// Forwarding changes for a distinct query, named by its first assertion
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ForwardingChange {
@@ -218,6 +229,9 @@ pub struct ImpactOut {
     pub against: TwinJson,
     /// Suites
     pub suites: Vec<String>,
+    /// Snapshot checks even for reports without suites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acl_validation: Option<AclComparison>,
     /// Result of all assertions on the candidate
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<SuiteResult>,
@@ -244,6 +258,7 @@ impl ImpactOut {
             twin,
             against,
             suites: Vec::new(),
+            acl_validation: None,
             candidate: None,
             regression: None,
             forwarding: Vec::new(),
