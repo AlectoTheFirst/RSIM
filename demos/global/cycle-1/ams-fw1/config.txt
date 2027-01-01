@@ -1,6 +1,6 @@
 Building configuration...
 
-Current configuration : 6227 bytes
+Current configuration : 6233 bytes
 !
 ! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
 !
@@ -72,13 +72,13 @@ interface GigabitEthernet0
  ip address 10.255.1.20 255.255.255.0
  negotiation auto
 !
-interface GigabitEthernet0/0/0
+interface TenGigabitEthernet0/1/5
  description ams-edge1
  ip address 10.1.102.0 255.255.255.254
  ip access-group OUTSIDE-IN in
  negotiation auto
 !
-interface GigabitEthernet0/0/1
+interface TenGigabitEthernet0/1/6
  description ams-edge2
  ip address 10.1.102.4 255.255.255.254
  ip access-group OUTSIDE-IN in

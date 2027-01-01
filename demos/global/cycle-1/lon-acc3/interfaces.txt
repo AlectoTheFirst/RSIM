@@ -4,7 +4,7 @@ TenGigabitEthernet1/1/1 is up, line protocol is up (connected)
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
@@ -15,7 +15,7 @@ TenGigabitEthernet1/1/2 is up, line protocol is up (connected)
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer

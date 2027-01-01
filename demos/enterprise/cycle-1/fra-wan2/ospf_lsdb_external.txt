@@ -5,13 +5,13 @@ Mon Nov  2 08:00:00.000 UTC
                 Type-5 AS External Link States
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 0.0.0.0 (External Network Number )
   Advertising Router: 10.16.255.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2A6C
+  Length: 36
   Network Mask: /0
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -20,13 +20,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xACC9
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -35,13 +35,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xA6CE
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -50,13 +50,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3E2D
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -65,13 +65,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3832
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -80,13 +80,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.12 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3436
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -95,13 +95,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.12 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2E3B
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -110,13 +110,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.13 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2A3F
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -125,13 +125,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.13 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2444
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -140,13 +140,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.14 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2048
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -155,13 +155,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.10.14 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x1A4D
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -170,13 +170,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.20.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3E2E
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -185,13 +185,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.20.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3833
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -200,13 +200,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.20.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xCF91
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -215,13 +215,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.20.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xC996
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -230,13 +230,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.20.12 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xC59A
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -245,13 +245,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.20.12 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xBF9F
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -260,13 +260,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.30.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xCF92
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -275,13 +275,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.30.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xC997
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -290,13 +290,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.30.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x61F5
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -305,13 +305,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.30.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5BFA
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -320,13 +320,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.30.12 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x57FE
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -335,13 +335,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.30.12 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5104
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -350,13 +350,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x61F6
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -365,13 +365,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5BFB
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -380,13 +380,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.10 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xFC51
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -395,13 +395,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.10 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xF656
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -410,13 +410,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.53 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x4DD5
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -425,13 +425,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.53 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x47DA
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -440,13 +440,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.123 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x8E4E
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -455,13 +455,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.40.123 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x8853
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -470,13 +470,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xF25B
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -485,13 +485,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xEC60
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -500,13 +500,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x84BE
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -515,13 +515,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x7EC3
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -530,13 +530,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.12 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x7AC7
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -545,13 +545,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.12 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x74CC
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -560,13 +560,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.21 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2019
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -575,13 +575,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.50.21 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x1A1E
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -590,13 +590,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.90.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x39EC
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -605,13 +605,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.11.90.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x33F1
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -620,13 +620,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.10.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3438
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -635,13 +635,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.10.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2E3D
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -650,13 +650,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.10.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xC59B
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -665,13 +665,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.10.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xBFA0
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -680,13 +680,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.10.12 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xBBA4
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -695,13 +695,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.10.12 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xB5A9
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -710,13 +710,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.30.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5701
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -725,13 +725,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.30.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5106
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -740,13 +740,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.30.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xE864
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -755,13 +755,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.30.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xE269
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -770,13 +770,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.40.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xE865
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -785,13 +785,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.40.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xE26A
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -800,13 +800,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.40.10 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x84BF
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -815,13 +815,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.40.10 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x7EC4
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -830,13 +830,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.40.53 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xD444
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -845,13 +845,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.40.53 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xCE49
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -860,13 +860,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.60.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x0C2E
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -875,13 +875,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.60.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x0633
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -890,13 +890,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.60.11 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x9D91
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -905,13 +905,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.60.11 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x9796
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -920,13 +920,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.60.12 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x939A
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -935,13 +935,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.60.12 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x8D9F
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -950,13 +950,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.90.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xC05B
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -965,13 +965,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.21.90.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xBA60
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -980,13 +980,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.99.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x51C0
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -995,13 +995,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.99.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x4BC5
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1010,13 +1010,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.110.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xD72F
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1025,13 +1025,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.110.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xD134
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1040,13 +1040,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.120.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x6993
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1055,13 +1055,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.120.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x6398
+  Length: 36
   Network Mask: /24
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1070,13 +1070,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.250.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xA3DD
+  Length: 36
   Network Mask: /29
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1085,13 +1085,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.22.250.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x9DE2
+  Length: 36
   Network Mask: /29
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1100,13 +1100,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.26.0.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x6012
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1115,13 +1115,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.26.0.2 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x4629
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1130,13 +1130,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.26.255.1 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5C14
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1145,13 +1145,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.26.255.1 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x5619
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1160,13 +1160,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.27.0.1 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x501F
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1175,13 +1175,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.27.0.2 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x402D
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1190,13 +1190,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.27.1.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x4927
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1205,13 +1205,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.27.1.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x432C
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1220,13 +1220,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.28.0.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x4828
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1235,13 +1235,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.28.0.2 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x2E3F
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1250,13 +1250,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.28.255.1 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x442A
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1265,13 +1265,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.28.255.2 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3438
+  Length: 36
   Network Mask: /32
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1280,13 +1280,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.29.0.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3C33
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1295,13 +1295,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.29.0.2 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x224A
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1310,13 +1310,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.99.0.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xF038
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1325,13 +1325,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 10.99.0.2 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xD64F
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1340,13 +1340,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 198.51.100.0 (External Network Number )
   Advertising Router: 10.17.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x4DEA
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0
@@ -1355,13 +1355,13 @@ Mon Nov  2 08:00:00.000 UTC
         External Route Tag: 0
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: AS External Link
   Link State ID: 198.51.100.0 (External Network Number )
   Advertising Router: 10.17.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x47EF
+  Length: 36
   Network Mask: /31
         Metric Type: 2 (Larger than any link state path)
         MTID: 0

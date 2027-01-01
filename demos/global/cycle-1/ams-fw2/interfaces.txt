@@ -11,7 +11,7 @@ TenGigabitEthernet0/1/0 is up, line protocol is up
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
@@ -23,7 +23,7 @@ TenGigabitEthernet0/1/1 is up, line protocol is up
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
@@ -35,7 +35,7 @@ TenGigabitEthernet0/1/2 is up, line protocol is up
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
@@ -47,7 +47,7 @@ TenGigabitEthernet0/1/3 is up, line protocol is up
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
@@ -59,7 +59,7 @@ TenGigabitEthernet0/1/4 is up, line protocol is up
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
@@ -76,26 +76,26 @@ GigabitEthernet0 is up, line protocol is up
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
      17690455 packets output, 2005548221 bytes, 0 underruns
-GigabitEthernet0/0/0 is up, line protocol is up
-  Hardware is BUILT-IN-2T+6X1GE, address is 025e.000c.0008 (bia 025e.000c.0008)
+TenGigabitEthernet0/1/5 is up, line protocol is up
+  Hardware is Ten Gigabit Ethernet, address is 025e.000c.0008 (bia 025e.000c.0008)
   Description: ams-edge1
   Internet address is 10.1.102.2/31
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer
      17690455 packets output, 2005548221 bytes, 0 underruns
-GigabitEthernet0/0/1 is up, line protocol is up
-  Hardware is BUILT-IN-2T+6X1GE, address is 025e.000c.0009 (bia 025e.000c.0009)
+TenGigabitEthernet0/1/6 is up, line protocol is up
+  Hardware is Ten Gigabit Ethernet, address is 025e.000c.0009 (bia 025e.000c.0009)
   Description: ams-edge2
   Internet address is 10.1.102.6/31
   MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA, loopback not set
-  Full-duplex, 10Gb/s, media type is SFP
+  Full-duplex, 10Gb/s, media type is SFP+
   5 minute input rate 112000 bits/sec, 41 packets/sec
   5 minute output rate 98000 bits/sec, 37 packets/sec
      18422011 packets input, 2210643120 bytes, 0 no buffer

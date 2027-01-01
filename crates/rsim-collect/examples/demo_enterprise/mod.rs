@@ -146,12 +146,18 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
                     ),
                     Os::Iosxe => (
                         rsim_collect::iosxe::bgp_route_command(&n.vrf, n.addr.into(), i),
-                        bgp::iosxe(dev, paths),
+                        bgp::iosxe(dev, paths, t.history.devices[&dev.name].version),
                         "txt",
                     ),
                     Os::Iosxr => (
                         rsim_collect::iosxr::bgp_route_command(&n.vrf, n.addr.into(), i),
-                        bgp::iosxr(dev, i, paths, iosxr::TIME),
+                        bgp::iosxr(
+                            dev,
+                            i,
+                            paths,
+                            iosxr::TIME,
+                            t.history.devices[&dev.name].version,
+                        ),
                         "txt",
                     ),
                 };
@@ -193,8 +199,12 @@ fn device_files(e: &Estate, t: &route::Tables, d: usize) -> BTreeMap<String, Vec
 }
 
 /// The files of each device of an estate, and the list of the devices.
-fn cycle(e: Estate) -> (Files, String) {
-    let t = route::tables(&e);
+fn cycle(e: Estate, history: &mut bgp::History) -> (Files, String) {
+    let t = if history.hour == 0 {
+        route::tables(&e)
+    } else {
+        route::after(&e, history)
+    };
     let mut files = Files::new();
     let mut devices = String::new();
     let mut order: Vec<usize> = (0..e.devs.len()).collect();
@@ -210,6 +220,7 @@ fn cycle(e: Estate) -> (Files, String) {
         ));
         files.insert(dev.name.clone(), device_files(&e, &t, d));
     }
+    *history = t.history;
     (files, devices)
 }
 
@@ -245,10 +256,42 @@ fn generate_with(out: &Path, estate: fn(usize) -> Estate) -> io::Result<()> {
     write_cycles(out, estate)
 }
 
+/// Apply clocks only to actual observations. Identical replies are
+/// carried in the demo replay, retaining their previous acquisition time.
+fn measured(bytes: &[u8], name: &str, cycle: usize) -> Vec<u8> {
+    let hour = 7 + cycle;
+    if cycle == 1 {
+        return bytes.to_vec();
+    }
+    let Ok(input) = std::str::from_utf8(bytes) else {
+        return bytes.to_vec();
+    };
+    let mut result = input.to_string();
+    if input.starts_with(iosxr::TIME) {
+        result = result.replacen(
+            iosxr::TIME,
+            &format!("Mon Nov  2 {hour:02}:00:00.000 UTC\n"),
+            1,
+        );
+    }
+    if name == "config.txt" {
+        // The ACL edits are applied fifteen minutes before capture.
+        result = result
+            .replacen("07:30:00", &format!("{:02}:45:00", hour - 1), 1)
+            .replacen(
+                "!Time: Mon Nov  2 08:00:00",
+                &format!("!Time: Mon Nov  2 {hour:02}:00:00"),
+                1,
+            );
+    }
+    result.into_bytes()
+}
+
 fn write_cycles(out: &Path, estate: impl Fn(usize) -> Estate) -> io::Result<()> {
     let mut before: Option<Files> = None;
+    let mut history = bgp::History::default();
     for n in 1..=CYCLES {
-        let (files, devices) = cycle(estate(n));
+        let (files, devices) = cycle(estate(n), &mut history);
         if n == 1 {
             std::fs::write(out.join(DEVICES), devices)?;
         }
@@ -264,7 +307,7 @@ fn write_cycles(out: &Path, estate: impl Fn(usize) -> Estate) -> io::Result<()> 
                     continue;
                 }
                 std::fs::create_dir_all(dir.join(device))?;
-                std::fs::write(dir.join(device).join(name), bytes)?;
+                std::fs::write(dir.join(device).join(name), measured(bytes, name, n))?;
             }
         }
         std::fs::create_dir_all(&dir)?;

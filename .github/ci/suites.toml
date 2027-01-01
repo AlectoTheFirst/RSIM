@@ -93,6 +93,8 @@
 "rsim-collect::integration" = [
     "demo::a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_build",
     "demo::an_added_trunk_between_2_switches_builds_on_the_held_base",
+    "demo::generated_enterprise_preserves_guards_and_the_planned_queries",
+    "demo::generated_global_preserves_endpoint_ownership_and_the_provider_history",
     "demo::scale::scaled_global_replays_all_cycles",
     "demo::the_global_store_seeds_builds_and_answers_the_planned_queries",
     "demo::wan_withdrawal_checks_the_other_exit_and_the_shop_reply",

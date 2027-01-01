@@ -22,7 +22,7 @@ TenGigE0/0/0/1 is up, line protocol is up
   Hardware is TenGigE, address is 025e.0019.0003 (bia 025e.0019.0003)
   Description: par-wan1
   Internet address is 10.27.1.1/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -36,7 +36,7 @@ TenGigE0/0/0/3 is up, line protocol is up
   Hardware is TenGigE, address is 025e.0019.0004 (bia 025e.0019.0004)
   Description: par-dc-bl2
   Internet address is 10.29.0.2/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -50,7 +50,7 @@ TenGigE0/0/0/2 is up, line protocol is up
   Hardware is TenGigE, address is 025e.0019.0005 (bia 025e.0019.0005)
   Description: par-core2
   Internet address is 10.28.0.2/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -64,7 +64,7 @@ TenGigE0/0/0/4 is up, line protocol is up
   Hardware is TenGigE, address is 025e.0019.0006 (bia 025e.0019.0006)
   Description: par-inet1
   Internet address is 10.26.0.2/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -78,7 +78,7 @@ TenGigE0/0/0/0 is up, line protocol is up
   Hardware is TenGigE, address is 025e.0019.0007 (bia 025e.0019.0007)
   Description: fra-wan2
   Internet address is 10.250.0.3/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up

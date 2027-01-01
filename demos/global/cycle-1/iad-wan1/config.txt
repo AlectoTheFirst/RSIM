@@ -33,43 +33,43 @@ interface MgmtEth0/RP0/CPU0/0
 !
 interface TenGigE0/0/0/0
  description iad-wan2
- mtu 9216
+ mtu 1514
  ipv4 address 10.250.0.2 255.255.255.254
  load-interval 30
 !
 interface TenGigE0/0/0/1
  description iad-bl1
- mtu 9216
+ mtu 1514
  ipv4 address 10.2.103.0 255.255.255.254
  load-interval 30
 !
 interface TenGigE0/0/0/2
  description ams-wan1
- mtu 9216
+ mtu 1514
  ipv4 address 10.250.0.5 255.255.255.254
  load-interval 30
 !
 interface TenGigE0/0/0/3
  description lon-core1
- mtu 9216
+ mtu 1514
  ipv4 address 10.250.0.11 255.255.255.254
  load-interval 30
 !
 interface TenGigE0/0/0/4
  description sao-sw1
- mtu 9216
+ mtu 1514
  ipv4 address 10.250.0.21 255.255.255.254
  load-interval 30
 !
 interface TenGigE0/0/0/5
  description br01-sw1
- mtu 9216
+ mtu 1514
  ipv4 address 10.250.0.27 255.255.255.254
  load-interval 30
 !
 interface TenGigE0/0/0/6
  description br03-sw1
- mtu 9216
+ mtu 1514
  ipv4 address 10.250.0.33 255.255.255.254
  load-interval 30
 !

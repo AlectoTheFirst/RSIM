@@ -47,6 +47,8 @@ vrf context PROD
     route-target both auto evpn
 vrf context management
   ip route 0.0.0.0/0 10.255.1.1
+spanning-tree mode rapid-pvst
+spanning-tree pathcost method long
 vpc domain 109
   peer-switch
   role priority 100

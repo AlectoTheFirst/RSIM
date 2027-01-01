@@ -22,7 +22,7 @@ TenGigE0/0/0/0 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0003 (bia 025e.001f.0003)
   Description: iad-wan2
   Internet address is 10.250.0.2/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -36,7 +36,7 @@ TenGigE0/0/0/1 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0004 (bia 025e.001f.0004)
   Description: iad-bl1
   Internet address is 10.2.103.0/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -50,7 +50,7 @@ TenGigE0/0/0/2 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0005 (bia 025e.001f.0005)
   Description: ams-wan1
   Internet address is 10.250.0.5/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -64,7 +64,7 @@ TenGigE0/0/0/3 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0006 (bia 025e.001f.0006)
   Description: lon-core1
   Internet address is 10.250.0.11/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -78,7 +78,7 @@ TenGigE0/0/0/4 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0007 (bia 025e.001f.0007)
   Description: sao-sw1
   Internet address is 10.250.0.21/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -92,7 +92,7 @@ TenGigE0/0/0/5 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0008 (bia 025e.001f.0008)
   Description: br01-sw1
   Internet address is 10.250.0.27/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up
@@ -106,7 +106,7 @@ TenGigE0/0/0/6 is up, line protocol is up
   Hardware is TenGigE, address is 025e.001f.0009 (bia 025e.001f.0009)
   Description: br03-sw1
   Internet address is 10.250.0.33/31
-  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
+  MTU 1514 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)
      reliability 255/255, txload 1/255, rxload 1/255
   Encapsulation ARPA,
   Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up

@@ -87,6 +87,8 @@ vrf context DMZ
     route-target both 65000:50005 evpn
 vrf context management
   ip route 0.0.0.0/0 10.255.2.1
+spanning-tree mode rapid-pvst
+spanning-tree pathcost method long
 vpc domain 202
   peer-switch
   role priority 100

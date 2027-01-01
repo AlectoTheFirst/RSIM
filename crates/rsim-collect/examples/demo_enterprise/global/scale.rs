@@ -55,6 +55,7 @@ fn servers(b: &mut Builder, dc: usize, count: usize) {
     let leaves = devices(b, dc, Role::Leaf);
     let borders = devices(b, dc, Role::Border);
     let roles = PAIRS.iter().map(|p| p.len()).sum::<usize>();
+    assert!(count <= roles * 8 * GUESTS, "no spare guest subnet");
     let mut role = 0;
     for (pair, segments) in PAIRS.iter().enumerate() {
         let pair = &leaves[2 * pair..2 * pair + 2];
@@ -191,7 +192,6 @@ fn users(b: &mut Builder, site: usize, count: usize) {
             };
             let up = format!("TenGigabitEthernet1/0/{}", 47 + k);
             trunk(b, (core, down), (dist, up.clone()), &ids);
-            iface(b, dist, &up).blocked = k == 1;
         }
         for (j, &vlan) in ids.iter().enumerate() {
             let s = start + j;

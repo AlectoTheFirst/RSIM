@@ -658,11 +658,10 @@ pub fn estate(cycle: usize) -> Estate {
                 let up = format!("TenGigabitEthernet1/1/{}", k + 1);
                 let down = format!("TenGigabitEthernet1/0/{}", 10 + a);
                 let cn = b.e.devs[c].name.clone();
-                let i = b.add(
+                b.add(
                     acc,
                     Iface::new(&up, &cn, Mode::Trunk(campus_vlans.to_vec())),
                 );
-                i.blocked = k == 1;
                 b.add(
                     c,
                     Iface::new(&down, &an, Mode::Trunk(campus_vlans.to_vec())),
@@ -770,6 +769,7 @@ pub fn estate(cycle: usize) -> Estate {
             port: "GigabitEthernet0/0/0".into(),
             name: format!("isp-edge{}", site + 1),
             remote_port: "TenGigE0/0/0/7".into(),
+            speaker_id: ip(192, 0, 2, 100 + s),
             ip: isp,
             mac: 0x025e_ff00_0000 + u64::from(s),
             routes: Vec::new(),

@@ -130,11 +130,13 @@ The internet edges have a static default route to the ISP and originate 0.0.0.0/
 
 ## Cycles
 
-| Cycle | Change |
-|---|---|
-| 1 | The base estate |
-| 2 | `DEV-IN` of `ams-fw1` and `ams-fw2` permits TCP 5432 from DEV to PROD |
-| 3 | The provider link `GigabitEthernet0/0/0` of `ams-edge1` is down |
+| Cycle | Time on 2 November 2026 (UTC) | Change |
+|---|---|---|
+| 1 | 08:00 | The base estate |
+| 2 | 09:00 | `DEV-IN` of `ams-fw1` and `ams-fw2` permits TCP 5432 from DEV to PROD |
+| 3 | 10:00 | The provider link `GigabitEthernet0/0/0` of `ams-edge1` is down |
+
+The generator applies the firewall edit at 08:45 and the provider failure at 09:47:20. A BGP session that stays up between polls exchanges one keepalive per minute. The withdrawal of the default route adds an update from `ams-edge1` to each firewall. A replay of cycle 2 restores the earlier observation. Cycle 3 ends with the outage still in effect.
 
 ## Flows
 
@@ -157,7 +159,7 @@ The demo test runs these path queries on the snapshot of cycle 3.
 | DEV to Ashburn DNS 10.64.138.53, UDP 53 | Deliver over the DCI |
 | Singapore 10.21.110.20 to London printer 10.10.120.20, TCP 9100 | Deliver |
 | DMZ 10.80.10.10 to PROD app, TCP 8443 | Deliver |
-| PROD to internet 198.51.100.80, TCP 443 | Unknown at the internet edge |
+| PROD to internet 198.51.100.80, TCP 443 | Exit on `ams-edge2` through `GigabitEthernet0/0/0` |
 | London to cloud 10.200.1.10, TCP 443 | Unknown at the border leaf |
 
 In cycle 2, [`DEV-IN/60`](cycle-2/ams-fw1/config.txt#L151) permits the request to the database. [`PROD-IN/50`](cycle-2/ams-fw1/config.txt#L142) drops the reply.
@@ -166,6 +168,8 @@ In cycle 3, `ams-edge1` has no provider link, no static default route and no ses
 
 ## Twin boundary
 
-The ISPs and the cloud on-ramp are outside the twin. NX-OS and IOS-XE mark no interface as an exit, so a packet to the internet or to the cloud ends `Unknown` with `no link on interface GigabitEthernet0/0/0` at the internet edge or `no link on interface Ethernet1/4` at `*-bl2`. The path up to that interface is complete.
+The ISPs and the cloud on-ramp are outside the twin. In cycles 1 and 2, the request from `10.16.10.11:40000` to `198.51.100.80:443` exits on `ams-edge1` with source address `203.0.113.0`. In cycle 3 it exits on `ams-edge2` with source address `198.51.100.0`. Both exits use `GigabitEthernet0/0/0`. The allocated source port, delivery beyond the provider interface and the return from the internet remain unverified.
 
-The switches of the fabrics have the IPv6 route table, the IPv6 neighbour table and the IPv6 unicast tables of each neighbour. The IOS-XE and IOS-XR devices of the estate have no IPv6 address and no IPv6 section. A packet to a loopback of a switch ends `Unknown` at `local/gate`, because the `copp profile strict` line of the switch is not lowered. The path up to that function is complete.
+The cloud prefix `10.200.0.0/16` comes from the collected `PROD` tables on `ams-bl2` and `iad-bl2`. The RIB guard marks both entries `seeded`. The cloud query ends `Unknown` with `no link on interface Ethernet1/4` at the border leaf.
+
+The fabric switches have IPv6 routes, neighbours and per-neighbour unicast tables. The IOS-XE and IOS-XR devices use IPv4. A packet to the loopback of `iad-leaf3` ends `Unknown` at `local/policer` because the twin lacks the state of the strict control plane policer.

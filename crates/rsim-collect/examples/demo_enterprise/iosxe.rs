@@ -78,7 +78,7 @@ fn config_body(dev: &Dev) -> String {
     if sw {
         s.push_str("vtp domain DEMO\nvtp mode transparent\n!\n");
         let ids: Vec<u16> = dev.vlans.iter().map(|v| v.id).collect();
-        s.push_str("spanning-tree mode rapid-pvst\nspanning-tree extend system-id\n");
+        s.push_str("spanning-tree mode rapid-pvst\nspanning-tree pathcost method long\nspanning-tree extend system-id\n");
         if dev.stp_priority < 32768 {
             let _ = writeln!(
                 s,
@@ -98,6 +98,9 @@ fn config_body(dev: &Dev) -> String {
         let _ = writeln!(s, "interface {}", i.name);
         if !i.desc.is_empty() && i.mode != Mode::Mgmt {
             let _ = writeln!(s, " description {}", i.desc);
+        }
+        if let Some(cost) = i.stp_cost {
+            let _ = writeln!(s, " spanning-tree cost {cost}");
         }
         match &i.mode {
             Mode::PortChannel(v) | Mode::Trunk(v) => {
@@ -130,6 +133,12 @@ fn config_body(dev: &Dev) -> String {
                 );
             }
             Mode::Routed | Mode::Loopback | Mode::Svi(_) => {
+                if let Some(bandwidth) = i.bandwidth_kbps {
+                    let _ = writeln!(s, " bandwidth {bandwidth}");
+                }
+                if i.ip_mtu != 1500 {
+                    let _ = writeln!(s, " ip mtu {}", i.ip_mtu);
+                }
                 if sw && i.mode == Mode::Routed {
                     s.push_str(" no switchport\n");
                 }
@@ -158,6 +167,9 @@ fn config_body(dev: &Dev) -> String {
                         s.push_str(" ip ospf network point-to-point\n");
                     }
                     let _ = writeln!(s, " ip ospf 1 area 0\n ip ospf cost {}", i.ospf_cost);
+                    if i.ospf_priority != 1 {
+                        let _ = writeln!(s, " ip ospf priority {}", i.ospf_priority);
+                    }
                 }
                 if !sw && i.mode == Mode::Routed {
                     s.push_str(" negotiation auto\n");
@@ -379,8 +391,14 @@ fn version(dev: &Dev) -> String {
     } else {
         ("X86_64_LINUX_IOSD-UNIVERSALK9-M", "ASR1000 Software")
     };
+    let inventory = match dev.model {
+        "ASR1002-HX" => "8 Gigabit Ethernet interfaces\n8 Ten Gigabit Ethernet interfaces",
+        "ASR1001-X" => "6 Gigabit Ethernet interfaces\n2 Ten Gigabit Ethernet interfaces",
+        "C9300-48P" => "48 Gigabit Ethernet interfaces",
+        _ => "48 Ten Gigabit Ethernet interfaces",
+    };
     format!(
-        "Cisco IOS XE Software, Version {v}\nCisco IOS Software [Cupertino], {family} ({image}), Version 17.9.4a, RELEASE SOFTWARE (fc3)\nTechnical Support: http://www.cisco.com/techsupport\nCopyright (c) 1986-2026 by Cisco Systems, Inc.\n\nROM: IOS-XE ROMMON\n{n} uptime is 5 weeks, 6 days, 3 hours, 12 minutes\nUptime for this control processor is 5 weeks, 6 days, 3 hours, 14 minutes\nSystem returned to ROM by Reload Command\nSystem image file is \"bootflash:packages.conf\"\nLast reload reason: Reload Command\n\ncisco {m} ({cpu}) processor with 1863083K/6147K bytes of memory.\nProcessor board ID {sn}\n2 Virtual Ethernet interfaces\n48 Ten Gigabit Ethernet interfaces\n\nConfiguration register is 0x102\n",
+        "Cisco IOS XE Software, Version {v}\nCisco IOS Software [Cupertino], {family} ({image}), Version 17.9.4a, RELEASE SOFTWARE (fc3)\nTechnical Support: http://www.cisco.com/techsupport\nCopyright (c) 1986-2026 by Cisco Systems, Inc.\n\nROM: IOS-XE ROMMON\n{n} uptime is 5 weeks, 6 days, 3 hours, 12 minutes\nUptime for this control processor is 5 weeks, 6 days, 3 hours, 14 minutes\nSystem returned to ROM by Reload Command\nSystem image file is \"bootflash:packages.conf\"\nLast reload reason: Reload Command\n\ncisco {m} ({cpu}) processor with 1863083K/6147K bytes of memory.\nProcessor board ID {sn}\n2 Virtual Ethernet interfaces\n{inventory}\n\nConfiguration register is 0x102\n",
         v = dev.version,
         n = dev.name,
         m = dev.model,
@@ -451,23 +469,27 @@ fn interfaces(dev: &Dev) -> String {
         if let Some((a, l)) = i.addr {
             let _ = writeln!(s, "  Internet address is {a}/{l}");
         }
-        let bw = match i.mode {
-            Mode::PortChannel(_) => 2 * i.speed,
+        let rate = match i.mode {
+            Mode::PortChannel(_) => dev.rate(i),
             Mode::Loopback => 8_000_000 / 1000,
             _ => i.speed,
         };
         let _ = writeln!(
             s,
-            "  MTU 1500 bytes, BW {} Kbit/sec, DLY 10 usec,\n     reliability 255/255, txload 1/255, rxload 1/255\n  Encapsulation ARPA, loopback not set",
-            bw * 1000
+            "  MTU {} bytes, BW {} Kbit/sec, DLY 10 usec,\n     reliability 255/255, txload 1/255, rxload 1/255\n  Encapsulation ARPA, loopback not set",
+            i.ip_mtu,
+            i.bandwidth_kbps.unwrap_or(rate * 1000)
         );
-        if !matches!(i.mode, Mode::Loopback | Mode::Svi(_)) {
-            let speed = if bw >= 1000 {
-                format!("{}Gb/s", bw / 1000)
+        if !i.up {
+            s.push_str("  Last link flapped 00:12:40\n  5 minute input rate 0 bits/sec, 0 packets/sec\n  5 minute output rate 0 bits/sec, 0 packets/sec\n");
+        } else if !matches!(i.mode, Mode::Loopback | Mode::Svi(_)) {
+            let speed = if rate >= 1000 {
+                format!("{}Gb/s", rate / 1000)
             } else {
-                format!("{bw}Mb/s")
+                format!("{rate}Mb/s")
             };
-            let _ = writeln!(s, "  Full-duplex, {speed}, media type is SFP");
+            let media = if rate >= 10_000 { "SFP+" } else { "SFP" };
+            let _ = writeln!(s, "  Full-duplex, {speed}, media type is {media}");
             s.push_str("  5 minute input rate 112000 bits/sec, 41 packets/sec\n  5 minute output rate 98000 bits/sec, 37 packets/sec\n     18422011 packets input, 2210643120 bytes, 0 no buffer\n     17690455 packets output, 2005548221 bytes, 0 underruns\n");
         }
     }
@@ -565,7 +587,15 @@ fn major(a: Ipv4Addr) -> (Ipv4Addr, u8) {
     (network(a, len), len)
 }
 
-fn table(routes: &[&Route]) -> String {
+fn table(routes: &[&Route], view: Option<&super::bgp::Observation>) -> String {
+    let observed = |r: &Route, pad: &str| {
+        let line = line(r, pad);
+        if view.is_some_and(|v| v.changed_routes.contains(&r.prefix)) {
+            line.replace("5w6d", "00:12:40")
+        } else {
+            line
+        }
+    };
     let mut s = String::new();
     match routes.iter().find(|r| r.prefix.1 == 0) {
         Some(r) => {
@@ -582,7 +612,7 @@ fn table(routes: &[&Route]) -> String {
     let mut groups: BTreeMap<(Ipv4Addr, u8), Vec<&Route>> = BTreeMap::new();
     for r in routes {
         if r.prefix.1 == 0 {
-            s.push_str(&line(r, "  "));
+            s.push_str(&observed(r, "  "));
         } else {
             groups.entry(major(r.prefix.0)).or_default().push(r);
         }
@@ -596,7 +626,7 @@ fn table(routes: &[&Route]) -> String {
             masks.len()
         );
         for r in rs {
-            s.push_str(&line(r, "     "));
+            s.push_str(&observed(r, "     "));
         }
     }
     s
@@ -656,10 +686,10 @@ fn line(r: &Route, pad: &str) -> String {
     s
 }
 
-fn rib(dev: &Dev, routes: &[Route], all: bool) -> String {
+fn rib(dev: &Dev, routes: &[Route], all: bool, view: Option<&super::bgp::Observation>) -> String {
     let mut s = String::new();
     let global: Vec<&Route> = routes.iter().filter(|r| r.vrf == "default").collect();
-    let _ = write!(s, "{CODES}\n{}", table(&global));
+    let _ = write!(s, "{CODES}\n{}", table(&global, view));
     if all {
         let m: Vec<&Route> = routes.iter().filter(|r| r.vrf != "default").collect();
         if !m.is_empty() {
@@ -667,7 +697,7 @@ fn rib(dev: &Dev, routes: &[Route], all: bool) -> String {
                 s,
                 "\nRouting Table: {}\n{CODES}\n{}",
                 mgmt_vrf(dev),
-                table(&m)
+                table(&m, None)
             );
         }
     }
@@ -802,12 +832,7 @@ fn spanning_tree(e: &Estate, t: &Tables, d: usize) -> String {
     for (v, ports) in &t.stp[d] {
         let root_port = ports.iter().find(|p| p.root);
         let prio = dev.stp_priority + u32::from(*v);
-        let root = e
-            .devs
-            .iter()
-            .filter(|x| x.site == dev.site && x.os == Os::Iosxe && x.has_vlan(*v))
-            .min_by_key(|x| (x.stp_priority, x.base_mac))
-            .expect("a root");
+        let root = &e.devs[ports[0].root_device];
         let _ = writeln!(s, "\nVLAN{v:04}\n  Spanning tree enabled protocol rstp");
         let _ = writeln!(
             s,
@@ -819,8 +844,8 @@ fn spanning_tree(e: &Estate, t: &Tables, d: usize) -> String {
             Some(p) => {
                 let _ = writeln!(
                     s,
-                    "             Cost        2\n             Port        1 ({})",
-                    p.port
+                    "             Cost        {}\n             Port        {} ({})",
+                    p.distance, p.number, p.port
                 );
             }
             None => s.push_str("             This bridge is the root\n"),
@@ -831,7 +856,7 @@ fn spanning_tree(e: &Estate, t: &Tables, d: usize) -> String {
             dev.stp_priority,
             dotted(dev.base_mac)
         );
-        for (n, p) in ports.iter().enumerate() {
+        for p in ports {
             let (role, sts) = if p.blocked {
                 ("Altn", "BLK")
             } else if p.root {
@@ -843,8 +868,8 @@ fn spanning_tree(e: &Estate, t: &Tables, d: usize) -> String {
                 s,
                 "{:<19} {role} {sts} {:<9} 128.{:<4} P2p{}",
                 short(&p.port),
-                if p.edge { 4 } else { 2 },
-                n + 1,
+                p.cost,
+                p.number,
                 if p.edge { " Edge" } else { "" }
             );
         }
@@ -882,27 +907,27 @@ fn bgp_summary(e: &Estate, t: &Tables, d: usize) -> String {
     let Some(bgp) = &dev.bgp else {
         return "% BGP not active\n".to_string();
     };
+    let view = &t.history.devices[&dev.name];
+    let version = view.version;
     let mut s = format!(
-        "BGP router identifier {}, local AS number {}\nBGP table version is 14, main routing table version 14\n3 network entries using 744 bytes of memory\n3 path entries using 408 bytes of memory\n2/2 BGP path/bestpath attribute entries using 576 bytes of memory\n1 BGP AS-PATH entries using 24 bytes of memory\n0 BGP route-map cache entries using 0 bytes of memory\n0 BGP filter-list cache entries using 0 bytes of memory\nBGP using 1752 total bytes of memory\nBGP activity 3/0 prefixes, 3/0 paths, scan interval 60 secs\n3 networks peaked at 09:12:44 Sep 21 2026 (5w6d ago)\n\nNeighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd\n",
-        bgp.router_id, bgp.asn
+        "BGP router identifier {}, local AS number {}\nBGP table version is {version}, main routing table version {version}\n{} network entries\n{} path entries\n{} networks peaked at {:02}:00:00 Nov 2 2026\n\nNeighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd\n",
+        bgp.router_id, bgp.asn, view.networks, view.paths, view.peak, view.peak_hour
     );
-    for n in &bgp.neighbors {
-        if n.up {
-            let count = super::bgp::tables(e, t, d, n).accepted.len();
-            let _ = writeln!(
-                s,
-                "{:<15} 4 {:>12}   58211   58190       14    0    0 5w6d {count:>12}",
-                n.addr.to_string(),
-                n.remote_as
-            );
+    for n in bgp.neighbors.iter().filter(|n| n.vrf == "default") {
+        let messages = &view.peers[&n.addr];
+        let state = if n.up {
+            format!("5w6d {:>12}", messages.accepted.len())
         } else {
-            let _ = writeln!(
-                s,
-                "{:<15} 4 {:>12}   58211   58190        1    0    0 00:12:40 Idle",
-                n.addr.to_string(),
-                n.remote_as
-            );
-        }
+            "00:12:40 Idle".to_string()
+        };
+        let _ = writeln!(
+            s,
+            "{:<15} 4 {:>12} {:>7} {:>7} {version:>8}    0    0 {state}",
+            n.addr.to_string(),
+            n.remote_as,
+            messages.received,
+            messages.sent,
+        );
     }
     s
 }
@@ -924,8 +949,14 @@ pub fn render(
     out.insert("lldp", lldp(e, d));
     out.insert("cdp", NO_CDP.to_string());
     out.insert("vrfs", vrfs(dev));
-    out.insert("rib", rib(dev, &t.ribs[d], true));
-    out.insert("rib_global", rib(dev, &t.ribs[d], false));
+    out.insert(
+        "rib",
+        rib(dev, &t.ribs[d], true, t.history.devices.get(&dev.name)),
+    );
+    out.insert(
+        "rib_global",
+        rib(dev, &t.ribs[d], false, t.history.devices.get(&dev.name)),
+    );
     out.insert("arp", arp_rows(dev, t, d, "default"));
     out.insert("acls", acls(dev));
     out.insert("acl_bindings", acl_bindings(dev));
@@ -942,7 +973,7 @@ pub fn render(
     if dev.bgp.is_some() {
         out.insert(
             "bgp_neighbors",
-            super::bgp::neighbor_detail(dev, &|_| true, ""),
+            super::bgp::neighbor_detail(e, dev, &|_| true, ""),
         );
     }
     super::ospf::cisco(e, d, "", "1", &t.redistributed, &mut out);

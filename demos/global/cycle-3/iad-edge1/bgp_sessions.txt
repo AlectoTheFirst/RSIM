@@ -1,0 +1,10 @@
+BGP router identifier 10.2.0.51, local AS number 64500
+BGP table version is 5, main routing table version 5
+3 network entries
+4 path entries
+3 networks peaked at 08:00:00 Nov 2 2026
+
+Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
+10.2.102.0      4        65290   59163   59163        5    0    0 5w6d            1
+10.2.102.2      4        65290   59163   59163        5    0    0 5w6d            1
+203.0.113.3     4        64496   59164   59163        5    0    0 5w6d            0

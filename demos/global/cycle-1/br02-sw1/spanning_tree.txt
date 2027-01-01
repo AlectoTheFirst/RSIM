@@ -13,5 +13,5 @@ VLAN0110
 
 Interface           Role Sts Cost      Prio.Nbr Type
 ------------------- ---- --- --------- -------- --------------------------------
-Gi1/0/1             Desg FWD 4         128.1    P2p Edge
-Gi1/0/2             Desg FWD 4         128.2    P2p Edge
+Gi1/0/1             Desg FWD 20000     128.3    P2p Edge
+Gi1/0/2             Desg FWD 20000     128.4    P2p Edge

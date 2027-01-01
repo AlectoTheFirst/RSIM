@@ -1,0 +1,20 @@
+Mon Nov  2 10:00:00.000 UTC
+BGP router identifier 10.250.255.11, local AS number 65150
+BGP generic scan interval 60 secs
+Non-stop routing is enabled
+BGP table state: Active
+Table ID: 0xe0000000   RD version: 70
+BGP main routing table version 70
+BGP NSR Initial initsync version 4 (Reached)
+BGP NSR/ISSU Sync-Group versions 0/0
+BGP scan interval 60 secs
+
+BGP is operating in STANDALONE mode.
+
+
+Process       RcvTblVer   bRIB/RIB   LabelVer  ImportVer  SendTblVer  StandbyVer
+Speaker              70         70         70         70         70           0
+
+Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
+10.250.255.12     0 65150   59221   59220       70    0    0 5w6d             58
+10.1.103.1        0 65131   59173   59210       70    0    0 5w6d             10

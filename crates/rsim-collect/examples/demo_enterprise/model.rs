@@ -134,10 +134,16 @@ pub struct Iface {
     pub ospf_cost: u32,
     /// The OSPF interface is passive.
     pub ospf_passive: bool,
+    /// Negotiated line rate in Mb/s. Administrative bandwidth never changes it.
     pub speed: u32,
+    pub bandwidth_kbps: Option<u32>,
+    /// An IOS XE switch port can override its rate-derived contribution.
+    pub stp_cost: Option<u32>,
+    pub ip_mtu: u16,
+    pub ospf_priority: u8,
+    /// Order of activation. Equal values participate in the initial election.
+    pub joined: u8,
     pub peer_link: bool,
-    /// The spanning tree blocks the port in each VLAN.
-    pub blocked: bool,
     pub up: bool,
 }
 
@@ -160,11 +166,24 @@ impl Iface {
             ospf: false,
             ospf_cost: 1,
             ospf_passive: false,
-            speed: 10_000,
+            speed: if name.starts_with("GigabitEthernet") {
+                1000
+            } else {
+                10_000
+            },
+            bandwidth_kbps: None,
+            stp_cost: None,
+            ip_mtu: 1500,
+            ospf_priority: 1,
+            joined: 0,
             peer_link: false,
-            blocked: false,
             up: true,
         }
+    }
+
+    /// The untagged XR Ethernet MTU includes the 14-byte MAC header.
+    pub fn xr_mtu(&self) -> u16 {
+        self.ip_mtu + 14
     }
 
     pub fn is_l3(&self) -> bool {
@@ -315,6 +334,23 @@ impl Dev {
             .unwrap_or_else(|| panic!("{}: no interface {name}", self.name))
     }
 
+    /// The rate of a logical bundle excludes down members.
+    pub fn rate(&self, port: &Iface) -> u32 {
+        if matches!(port.mode, Mode::PortChannel(_)) {
+            return self
+                .ifaces
+                .iter()
+                .filter_map(|i| {
+                    let Mode::Member(n, _) = &i.mode else {
+                        return None;
+                    };
+                    (i.up && port.name.ends_with(&format!("channel{n}"))).then_some(i.speed)
+                })
+                .sum();
+        }
+        port.speed
+    }
+
     /// The layer 3 VNI of a VRF.
     pub fn l3vni(&self, vrf: &str) -> Option<u32> {
         self.l3vnis.iter().find(|x| x.0 == vrf).map(|x| x.1)
@@ -355,6 +391,7 @@ pub struct External {
     pub port: String,
     pub name: String,
     pub remote_port: String,
+    pub speaker_id: Ipv4Addr,
     pub ip: Ipv4Addr,
     pub mac: Mac,
     /// The prefixes that the router sends over BGP, for the BGP calculation.
@@ -398,9 +435,18 @@ impl Estate {
                 panic!("the address {a} is on {o} and on {who}");
             }
         };
+        for link in &self.links {
+            let sides = [&link.a, &link.b].map(|(d, p)| self.devs[*d].iface(p));
+            assert_eq!(sides[0].speed, sides[1].speed, "line rate on {link:?}");
+        }
         for d in &self.devs {
             let mut names = std::collections::BTreeSet::new();
             for i in &d.ifaces {
+                if i.name.starts_with("GigabitEthernet") {
+                    assert!(i.speed <= 1000, "{}/{} exceeds 1GE", d.name, i.name);
+                } else if i.name.starts_with("TenGigabitEthernet") {
+                    assert!(i.speed <= 10_000, "{}/{} exceeds 10GE", d.name, i.name);
+                }
                 assert!(names.insert(&i.name), "{}: 2 interfaces {}", d.name, i.name);
             }
             for i in &d.ifaces {
@@ -458,10 +504,11 @@ pub fn channel_summary(dev: &Dev, short: fn(&str) -> String) -> String {
     let mut groups: BTreeMap<u16, Vec<String>> = BTreeMap::new();
     for i in &dev.ifaces {
         if let Mode::Member(n, _) = &i.mode {
-            groups
-                .entry(*n)
-                .or_default()
-                .push(format!("{}(P)", short(&i.name)));
+            groups.entry(*n).or_default().push(format!(
+                "{}({})",
+                short(&i.name),
+                if i.up { "P" } else { "D" }
+            ));
         }
     }
     if groups.is_empty() && dev.os == Os::Iosxe {

@@ -1,0 +1,14 @@
+BGP router identifier 10.2.0.42, local AS number 65290
+BGP table version is 117, main routing table version 117
+115 network entries
+116 path entries
+115 networks peaked at 08:00:00 Nov 2 2026
+
+Neighbor        V           AS MsgRcvd MsgSent   TblVer  InQ OutQ Up/Down  State/PfxRcd
+10.2.101.10     4        65222   59235   59164      117    0    0 5w6d           73
+10.2.101.12     4        65222   59172   59164      117    0    0 5w6d           10
+10.2.101.14     4        65222   59172   59164      117    0    0 5w6d           10
+10.2.101.16     4        65222   59172   59164      117    0    0 5w6d           10
+10.2.101.18     4        65222   59172   59164      117    0    0 5w6d           10
+10.2.102.3      4        64500   59163   59163      117    0    0 5w6d            1
+10.2.102.7      4        64500   59163   59163      117    0    0 5w6d            1

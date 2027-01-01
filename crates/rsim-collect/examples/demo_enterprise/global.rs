@@ -542,7 +542,7 @@ fn data_centre(b: &mut Builder, dc: usize, cycle: usize) -> Dc {
         let prepend = if k == 0 { 0 } else { 2 };
         for (j, &fw) in firewalls.iter().enumerate() {
             let (fname, ename) = (name(b, fw), name(b, edge));
-            let fport = format!("GigabitEthernet0/0/{k}");
+            let fport = format!("TenGigabitEthernet0/1/{}", VRFS.len() + k);
             let eport = format!("TenGigabitEthernet0/1/{j}");
             let (fa, ea) = b.routed(
                 [10, s, 102],
@@ -603,6 +603,7 @@ fn data_centre(b: &mut Builder, dc: usize, cycle: usize) -> Dc {
             port: "GigabitEthernet0/0/0".into(),
             name: provider,
             remote_port: "TenGigE0/0/0/7".into(),
+            speaker_id: ip(192, 0, 2, 20 * s + two(k)),
             ip: isp,
             mac: 0x025e_ff00_0000 + u64::from(s) * 16 + u64::from(two(k)),
             routes: vec![DEFAULT, (other, 24)],
@@ -698,6 +699,7 @@ fn data_centre(b: &mut Builder, dc: usize, cycle: usize) -> Dc {
         port: bport,
         name: provider,
         remote_port: "Ethernet1".into(),
+        speaker_id: ip(192, 0, 2, 200 + s),
         ip: cloud,
         mac: 0x025e_fd00_0000 + u64::from(s),
         routes: vec![(ip(10, 200, 0, 0), 16)],
@@ -838,8 +840,7 @@ fn campus(b: &mut Builder, site: usize, dcs: &[Dc; 2]) {
             let up = format!("TenGigabitEthernet1/1/{}", k + 1);
             let down = format!("TenGigabitEthernet1/0/{}", 10 + a);
             let cn = name(b, c);
-            b.add(acc, Iface::new(&up, &cn, Mode::Trunk(access.to_vec())))
-                .blocked = k == 1;
+            b.add(acc, Iface::new(&up, &cn, Mode::Trunk(access.to_vec())));
             b.add(c, Iface::new(&down, &an, Mode::Trunk(access.to_vec())));
             b.link(acc, &up, c, &down);
         }
