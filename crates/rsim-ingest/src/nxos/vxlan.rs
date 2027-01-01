@@ -63,6 +63,7 @@ pub(super) struct Tunnel {
     pub l2: BTreeMap<u16, L2Vni>,
     /// The layer 3 VNI of each VRF.
     pub l3: BTreeMap<String, L3Vni>,
+    observations: std::sync::Arc<BTreeMap<u32, rsim_functions::VniObservation>>,
     /// Evidence for VNIs excluded from the receiving L3 table.
     inactive_l3: Vec<SourceSpan>,
     /// Rows grouped by tunnel address. A missing section affects all peers.
@@ -84,6 +85,7 @@ pub(super) struct Tunnel {
 /// a reported value. Two incompatible values need separate reconciliation.
 #[derive(Clone, Debug, Default)]
 struct Peer {
+    changed: bool,
     states: BTreeSet<bool>,
     macs: BTreeSet<Mac>,
     spans: Vec<SourceSpan>,
@@ -91,6 +93,9 @@ struct Peer {
 
 impl Peer {
     fn up(&self, address: IpAddr) -> Result<bool, String> {
+        if self.changed {
+            return Err(format!("NVE peer {address}: {TUNNEL_CHANGED}"));
+        }
         match (self.states.first(), self.states.last()) {
             (Some(first), Some(last)) if first == last => Ok(*first),
             (Some(_), _) => Err(format!(
@@ -118,6 +123,10 @@ impl Peer {
 type Copies = Vec<(IpAddr, Option<String>)>;
 
 impl Tunnel {
+    pub(super) fn unresolved(&self, vni: u32) -> Option<&str> {
+        self.observations.get(&vni)?.unresolved.as_deref()
+    }
+
     fn peer(&self, address: IpAddr, vni: Option<u32>) -> Result<bool, String> {
         let peers = self
             .peers
@@ -230,6 +239,7 @@ pub(super) enum Plan {
         nve: String,
         why: String,
         lines: Lines,
+        problem: Option<SourceSpan>,
         underlay: String,
     },
 }
@@ -249,10 +259,9 @@ impl Plan {
 /// The plan of the tunnel end from the config, the collected state and the
 /// active layer 3 interfaces. A device of an add-device layer has no
 /// collected state, and its config gives the state of each VNI. `ends` gives
-/// the router MACs of the tunnel ends of the twin. `changed` is true if a
-/// layer changes the tunnel end of a switch of the twin. The collected NVE
-/// peers and their router MACs are then not known, and each tunnel end of
-/// the twin gives its router MACs.
+/// the router MACs of the tunnel ends of the twin. A change to this
+/// switch's tunnel end can affect all its peers. A remote edit only
+/// invalidates rows that depend on the edited transport addresses.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn plan(
     cfg: &Config,
@@ -263,6 +272,7 @@ pub(super) fn plan(
     ends: &BTreeMap<IpAddr, crate::links::TunnelEnd>,
     added: bool,
     changed: bool,
+    changed_peers: &BTreeSet<IpAddr>,
     l: &mut L<'_>,
 ) -> Plan {
     let Some(n) = &cfg.nve else {
@@ -282,6 +292,7 @@ pub(super) fn plan(
         nve: n.name.clone(),
         why,
         lines: n.lines,
+        problem: st.nve_vni_problem.clone(),
         underlay: underlay.clone(),
     };
     let admin = n
@@ -344,6 +355,62 @@ pub(super) fn plan(
         .iter()
         .map(|(v, (vni, lines))| (*vni, (*v, *lines)))
         .collect();
+    // Each switch has one NVE in this profile. Preserve all rows of
+    // this observation and never choose between contradictory reports
+    // by their input order.
+    let mut rows = BTreeMap::<u32, Vec<&super::state::NveVni>>::new();
+    if let Some(table) = &st.nve_vnis {
+        match table {
+            Err(why) => {
+                l.note(why.clone());
+                return unknown(why.clone());
+            }
+            Ok(entries) => {
+                for row in entries {
+                    if row
+                        .interface
+                        .as_ref()
+                        .is_none_or(|i| i.eq_ignore_ascii_case(&n.name))
+                    {
+                        rows.entry(row.vni).or_default().push(row);
+                    }
+                }
+            }
+        }
+    }
+    let mut observations = BTreeMap::new();
+    let mut active_vni = |vni: u32, spans: &mut Vec<SourceSpan>, l: &mut L<'_>| {
+        let mut unresolved = None;
+        if st.nve_vnis.is_some() {
+            let Some(reports) = rows.get(&vni) else {
+                l.note(format!("VNI {vni}: not in the collected VNIs"));
+                return false;
+            };
+            spans.extend(reports.iter().map(|r| r.span.clone()));
+            let states: BTreeSet<bool> = reports.iter().filter_map(|r| r.up).collect();
+            match (states.first(), states.last()) {
+                (Some(false), Some(false)) => {
+                    l.note(format!("VNI {vni}: collected state not up"));
+                    return false;
+                }
+                (Some(true), Some(true)) => {}
+                (None, None) => unresolved = Some(format!("state of VNI {vni} not known")),
+                _ => unresolved = Some(format!("conflicting Up and Down reports for VNI {vni}")),
+            }
+            if let Some(why) = &unresolved {
+                l.note(why.clone());
+            }
+        }
+        observations.insert(
+            vni,
+            rsim_functions::VniObservation {
+                spans: spans.clone(),
+                unresolved,
+            },
+        );
+        true
+    };
+    let mut inactive_l3 = Vec::new();
     let mut l2 = BTreeMap::new();
     for m in n.members.iter().filter(|m| !m.l3) {
         let Some((vlan, seg_lines)) = by_vni.get(&m.vni) else {
@@ -351,25 +418,9 @@ pub(super) fn plan(
             continue;
         };
         let mut vspans = vec![l.span(m.lines), l.span(*seg_lines)];
-        if let Some(vnis) = &st.nve_vnis {
-            let vnis = match vnis {
-                Ok(v) => v,
-                Err(why) => return unknown(why.clone()),
-            };
-            match vnis.iter().find(|r| r.vni == m.vni) {
-                Some(r) if r.up == Some(true) => vspans.push(r.span.clone()),
-                Some(r) if r.up.is_none() => {
-                    return unknown(format!("state of VNI {} not known", m.vni));
-                }
-                Some(_) => {
-                    l.note(format!("VNI {}: collected state not up", m.vni));
-                    continue;
-                }
-                None => {
-                    l.note(format!("VNI {}: not in the collected VNIs", m.vni));
-                    continue;
-                }
-            }
+        if !active_vni(m.vni, &mut vspans, l) {
+            inactive_l3.extend(vspans);
+            continue;
         }
         let replication = match (&m.replication, &n.global) {
             (Replication::Unstated, Some(g)) => g.clone(),
@@ -390,7 +441,6 @@ pub(super) fn plan(
         );
     }
     let mut l3 = BTreeMap::new();
-    let mut inactive_l3 = Vec::new();
     for m in n.members.iter().filter(|m| m.l3) {
         let Some((vrf, (_, vrf_lines))) = cfg.vrf_vnis.iter().find(|(_, (v, _))| *v == m.vni)
         else {
@@ -398,25 +448,9 @@ pub(super) fn plan(
             continue;
         };
         let mut vspans = vec![l.span(m.lines), l.span(*vrf_lines)];
-        if let Some(vnis) = &st.nve_vnis {
-            let vnis = match vnis {
-                Ok(v) => v,
-                Err(why) => return unknown(why.clone()),
-            };
-            match vnis.iter().find(|r| r.vni == m.vni) {
-                Some(r) if r.up == Some(true) => vspans.push(r.span.clone()),
-                Some(r) if r.up.is_none() => {
-                    return unknown(format!("state of VNI {} not known", m.vni));
-                }
-                inactive => {
-                    inactive_l3.extend(vspans);
-                    if let Some(row) = inactive {
-                        inactive_l3.push(row.span.clone());
-                    }
-                    l.note(format!("VNI {}: collected state not up", m.vni));
-                    continue;
-                }
-            }
+        if !active_vni(m.vni, &mut vspans, l) {
+            inactive_l3.extend(vspans);
+            continue;
         }
         let svi = by_vni.get(&m.vni).and_then(|(v, seg_lines)| {
             let i = active.iter().find(|i| {
@@ -494,6 +528,12 @@ pub(super) fn plan(
             },
         );
     }
+    for x in l3.values_mut() {
+        if let Some(why) = observations.get(&x.vni).and_then(|o| o.unresolved.as_ref()) {
+            x.rmac = Err(why.clone());
+            x.accept = Err(why.clone());
+        }
+    }
     if st.nve_vnis.is_none() {
         if !added {
             return unknown("no NVE VNI section, state of the VNIs not known".into());
@@ -510,6 +550,7 @@ pub(super) fn plan(
             let mut rows = BTreeMap::<_, Peer>::new();
             for p in ps {
                 let peer = rows.entry(p.address).or_default();
+                peer.changed = changed_peers.contains(&p.address);
                 peer.states.extend(p.up);
                 peer.macs.extend(p.router_mac);
                 peer.spans.push(p.span.clone());
@@ -517,13 +558,12 @@ pub(super) fn plan(
             Ok(rows)
         }
     };
-    // A device of an add-device layer, and each device of a twin with a
-    // changed tunnel end, takes the router MACs of each tunnel end of the
-    // twin. Another device takes the router MACs of each tunnel end on a
-    // device of an add-device layer.
+    // Preserve the measured router MAC for an unchanged pair.
     let twin_ends: Vec<(&IpAddr, &crate::links::TunnelEnd)> = ends
         .iter()
-        .filter(|(a, e)| (added || changed || e.added) && **a != routed_source)
+        .filter(|(a, e)| {
+            (added || changed || e.added || changed_peers.contains(a)) && **a != routed_source
+        })
         .collect();
     let twin_spans = twin_ends
         .iter()
@@ -553,6 +593,7 @@ pub(super) fn plan(
         spans,
         l2,
         l3,
+        observations: std::sync::Arc::new(observations),
         inactive_l3,
         peers,
         ir: st.nve_ir.clone(),
@@ -622,14 +663,29 @@ pub(super) fn summary(
         .source
         .as_ref()
         .and_then(|(src, _)| source_address(active, src, vpc).ok());
-    let mut peers: BTreeSet<IpAddr> = st
-        .nve_peers
-        .iter()
-        .flatten()
-        .flatten()
+    let rows = st.nve_peers.iter().flatten().flatten();
+    let mut peers: BTreeSet<IpAddr> = rows
+        .clone()
         .filter(|p| p.up != Some(false))
         .map(|p| p.address)
         .collect();
+    let mut references: BTreeSet<IpAddr> = rows
+        .filter(|p| p.up == Some(false))
+        .map(|p| p.address)
+        .collect();
+    if let Plan::Exact(t) = tunnel {
+        for x in t.l2.values() {
+            match &x.replication {
+                Replication::Ingress => {
+                    if let Ok(rows) = ir_peers(t, x.vni) {
+                        references.extend(rows.iter().map(|(address, _)| *address));
+                    }
+                }
+                Replication::Static(ps) => references.extend(ps),
+                _ => {}
+            }
+        }
+    }
     peers.extend(
         col.read_macs()
             .iter()
@@ -667,6 +723,10 @@ pub(super) fn summary(
                 if let Some(x) = t.l2.get(&v) {
                     spans.extend_from_slice(&x.spans);
                     spans.extend_from_slice(&t.spans);
+                    if let Some(why) = t.unresolved(x.vni) {
+                        flood.insert(v, (Flood::Unknown(why.to_owned()), spans));
+                        continue;
+                    }
                     let copies = match &x.replication {
                         Replication::Ingress | Replication::Static(_) => {
                             if x.replication == Replication::Ingress
@@ -735,6 +795,7 @@ pub(super) fn summary(
         flood,
         address,
         peers,
+        references,
         segments,
         routed,
         router_macs,
@@ -799,10 +860,15 @@ impl L<'_> {
         match plan {
             Plan::None => {}
             Plan::Unknown {
-                nve, why, lines, ..
+                nve,
+                why,
+                lines,
+                problem,
+                ..
             } => {
                 let f = "vxlan/unknown";
-                let s = self.sink(f, format!("{nve}: {why}"), self.span(*lines));
+                let mut s = self.sink(f, format!("{nve}: {why}"), self.span(*lines));
+                s.meta.provenance.extend(problem.iter().cloned());
                 self.add(s);
                 let id = self.id(f);
                 for r in col.read_macs() {
@@ -874,6 +940,7 @@ impl L<'_> {
                     let meta = self.meta(&f, spans);
                     let next = self.id(VXLAN_ENTRY);
                     self.add(VxlanEncap {
+                        observations: t.observations.clone(),
                         meta,
                         source: t.source,
                         peer: TunnelPeer::Fixed(*peer),
@@ -889,6 +956,17 @@ impl L<'_> {
                 }
                 let mut groups: BTreeSet<IpAddr> = BTreeSet::new();
                 for (v, x) in &t.l2 {
+                    if let Some(why) = t.unresolved(x.vni) {
+                        let f = format!("vxlan/flood/vlan{v}");
+                        let mut sink = self.sink(&f, why.to_owned(), x.spans[0].clone());
+                        sink.meta.provenance.extend_from_slice(&x.spans[1..]);
+                        self.add(sink);
+                        out.flood
+                            .entry(bd(*v))
+                            .or_default()
+                            .push((PortId::new(&t.nve), self.id(&f)));
+                        continue;
+                    }
                     let group = match &x.replication {
                         Replication::Multicast(g) => group(g),
                         Replication::Ingress | Replication::Static(_) | Replication::Unstated => {
@@ -903,6 +981,7 @@ impl L<'_> {
                             let meta = self.meta(&f, spans);
                             let next = self.id("vxlan/mroute");
                             self.add(VxlanEncap {
+                                observations: t.observations.clone(),
                                 meta,
                                 source: t.source,
                                 peer: TunnelPeer::Fixed(g),
@@ -1071,11 +1150,14 @@ impl L<'_> {
                 nve,
                 why,
                 lines,
+                problem,
                 underlay,
             } => {
-                let meta = self.meta("vxlan-decap", vec![self.span(*lines), guide]);
+                let mut meta = self.meta("vxlan-decap", vec![self.span(*lines), guide]);
+                meta.provenance.extend(problem.iter().cloned());
                 let plain = Some(self.id(local));
                 self.add(VxlanDecap {
+                    observations: Default::default(),
                     meta,
                     underlay: VrfId::new(underlay),
                     local_ends: None,
@@ -1148,6 +1230,7 @@ impl L<'_> {
         }
         let meta = self.meta("vxlan-decap", spans.clone());
         self.add(VxlanDecap {
+            observations: t.observations.clone(),
             meta,
             underlay: VrfId::new(&t.underlay),
             local_ends: Some(ends),
@@ -1165,6 +1248,7 @@ impl L<'_> {
             spans.extend(l3_spans);
             let meta = self.meta("vxlan-decap-l3", spans);
             self.add(VxlanDecap {
+                observations: t.observations.clone(),
                 meta,
                 underlay: VrfId::new(&t.underlay),
                 local_ends: Some(routed_ends),
@@ -1203,6 +1287,7 @@ impl L<'_> {
         let meta = self.meta(f, spans);
         let next = self.id(VXLAN_ENTRY);
         self.add(VxlanEncap {
+            observations: t.observations.clone(),
             meta,
             source: t.routed_source,
             peer: TunnelPeer::NextHop,

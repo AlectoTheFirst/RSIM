@@ -43,6 +43,7 @@ impl HostDomains {
     pub(super) fn attachment(&self, network: usize) -> SharedHosts {
         SharedHosts {
             domain: self.domains.get(&network).cloned().unwrap_or_default(),
+            sources: BTreeMap::new(),
             evidence: BTreeMap::new(),
         }
     }

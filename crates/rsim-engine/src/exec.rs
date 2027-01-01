@@ -18,7 +18,7 @@ mod membership;
 
 use crate::answer::{
     Answer, End, ExecEdge, ExecNode, Ingress, IngressBasis, Mode, Part, Reply, ReplyResult,
-    ReturnTarget, Run, RunBody, Summary, aggregate, branch_ends,
+    ReturnCheck, ReturnTarget, Run, RunBody, Summary, aggregate, branch_ends,
 };
 use crate::twin::Twin;
 
@@ -759,6 +759,7 @@ impl<'t> Executor<'t> {
                 None => {
                     count.replies.preparations += 1;
                     let r = self.reply(
+                        &run.ingress,
                         packets,
                         end,
                         d,
@@ -787,6 +788,7 @@ impl<'t> Executor<'t> {
     #[allow(clippy::too_many_arguments)]
     fn reply(
         &self,
+        sender_ingress: &Ingress,
         packets: &PacketSet,
         end: &End,
         d: &Destination,
@@ -886,9 +888,10 @@ impl<'t> Executor<'t> {
                         let Verdict::Deliver(Destination::Endpoint(id)) = &end.verdict else {
                             continue;
                         };
-                        o.run
-                            .targets
-                            .insert(at, self.return_target(id, &edge.step.output)?);
+                        o.run.targets.insert(
+                            at,
+                            self.return_target(sender_ingress, id, &edge.step.output)?,
+                        );
                     }
                     fault_of(&rs)?;
                 }
@@ -913,72 +916,103 @@ impl<'t> Executor<'t> {
         }
     }
 
-    fn return_target(&self, id: &EndpointId, packets: &PacketSet) -> Result<ReturnTarget, Stop> {
+    fn return_target(
+        &self,
+        ingress: &Ingress,
+        id: &EndpointId,
+        packets: &PacketSet,
+    ) -> Result<ReturnCheck, Stop> {
         use rsim_core::Prefix;
-        const MIRROR_FIELDS: [HeaderField; 4] = [
+        const MIRROR_FIELDS: [HeaderField; 5] = [
+            HeaderField::Protocol,
             HeaderField::SrcIp,
             HeaderField::DstIp,
             HeaderField::SrcPort,
             HeaderField::DstPort,
         ];
-        let Some(endpoint) = self.twin.endpoint(id).filter(|e| !e.addresses.is_empty()) else {
-            return Ok(ReturnTarget::Unverified);
-        };
         let original = packets.single_original_address(AddrField::Dst);
-        let current = packets.single_address(AddrField::Dst);
         fault_of(packets)?;
+        let owner = |ip| self.twin.sender(ip, ingress);
+        if original.and_then(owner).is_some_and(|sender| sender != id) {
+            return Ok(ReturnCheck::uniform(ReturnTarget::Other));
+        }
         let scratch = packets.arena().scratch(self.opts.node_budget);
         let copy = packets.copy_to(&scratch);
-        // A reply reaches the sender for the same connection only when its
-        // current 4-tuple (src/dst IP and src/dst port) mirrors the original
-        // request (which `PacketSet::reply` already swapped into Bank::Original).
-        let expected_flow = copy
-            .project_original()
-            .project_with_original(&MIRROR_FIELDS);
-        let actual_flow = copy.project_with_original(&MIRROR_FIELDS);
-        let incomplete =
-            copy.has_unknown_flow_field() || copy.project_original().has_unknown_flow_field();
-        let flow_mirrored = !incomplete
-            && actual_flow.difference(&expected_flow).is_empty()
-            && expected_flow.difference(&actual_flow).is_empty();
-        if let Some(ip) = original {
-            return match scratch.fault() {
-                Some(DdError::NodeBudget { .. }) => Ok(ReturnTarget::Unverified),
-                Some(e) => Err(Stop::Fault(e)),
-                None => Ok(match self.twin.owners.get(&ip) {
-                    Some(Some(owner)) if owner != id => ReturnTarget::Other,
-                    Some(Some(_)) if current == original && flow_mirrored => ReturnTarget::Sender,
-                    Some(Some(_)) if current == original && !incomplete => ReturnTarget::Other,
-                    _ => ReturnTarget::Unverified,
-                }),
+        // The reply's original bank holds the mirrored request. A mismatch
+        // in any readable field is conclusive for that pair.
+        let expected = copy.project_original();
+        let (mut verified, mut wrong) =
+            if copy.has_unknown_flow_field() || expected.has_unknown_flow_field() {
+                let mut verified = copy.clone();
+                let mut wrong = copy.empty();
+                for field in MIRROR_FIELDS {
+                    let (_, actual) = copy.by_unknown_field(field);
+                    let (_, known) = expected.by_unknown_field(field);
+                    let matched = known.project_with_original(&[field]);
+                    wrong = wrong.union(&actual.filter_original(&known).difference(&matched));
+                    verified = verified.intersect(&matched);
+                }
+                (verified, wrong)
+            } else {
+                let matched = expected.project_with_original(&MIRROR_FIELDS);
+                (copy.intersect(&matched), copy.difference(&matched))
             };
-        }
-        let mut rest = copy;
-        for &ip in &endpoint.addresses {
-            if !matches!(self.twin.owners.get(&ip), Some(Some(_))) {
-                continue;
+        if let Some(ip) = original {
+            if owner(ip) != Some(id) {
+                verified = copy.empty();
             }
-            let prefix = Prefix::host(ip);
-            let same = rest.project_original().in_prefix(AddrField::Dst, &prefix);
-            rest = rest.difference(
-                &rest
-                    .in_prefix(AddrField::Dst, &prefix)
-                    .filter_original(&same),
-            );
+        } else {
+            let mut rest = expected;
+            if let Some(endpoint) = self.twin.endpoint(id) {
+                for &ip in &endpoint.addresses {
+                    if owner(ip) == Some(id) {
+                        rest = rest.difference(&rest.in_prefix(AddrField::Dst, &Prefix::host(ip)));
+                    }
+                }
+            }
+            verified = verified.difference(&verified.filter_original(&rest));
+            if !rest.is_empty() {
+                for &ip in self.twin.owners.keys() {
+                    let prefix = Prefix::host(ip);
+                    if rest.intersects_prefix(AddrField::Dst, &prefix)
+                        && owner(ip).is_some_and(|other| other != id)
+                    {
+                        let other = rest.in_prefix(AddrField::Dst, &prefix);
+                        wrong = wrong.union(&copy.filter_original(&other));
+                        rest = rest.difference(&other);
+                        if rest.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        let original = rest.project_original();
-        let other = !rest.is_empty()
-            && self.twin.owners.iter().any(|(&ip, owner)| {
-                owner.as_ref().is_some_and(|other| other != id)
-                    && original.intersects_prefix(AddrField::Dst, &Prefix::host(ip))
-            });
+        let unresolved = copy.difference(&wrong).difference(&verified);
         match scratch.fault() {
-            Some(DdError::NodeBudget { .. }) => Ok(ReturnTarget::Unverified),
-            Some(e) => Err(Stop::Fault(e)),
-            None if rest.is_empty() && flow_mirrored => Ok(ReturnTarget::Sender),
-            None if (rest.is_empty() && !incomplete) || other => Ok(ReturnTarget::Other),
-            None => Ok(ReturnTarget::Unverified),
+            Some(DdError::NodeBudget { budget }) => {
+                return Ok(ReturnCheck::uniform(ReturnTarget::Budget { nodes: budget }));
+            }
+            Some(e) => return Err(Stop::Fault(e)),
+            None => {}
         }
+        let mut parts = [
+            (ReturnTarget::Other, wrong),
+            (ReturnTarget::Unverified, unresolved),
+            (ReturnTarget::Sender, verified),
+        ]
+        .into_iter()
+        .filter(|(_, packets)| !packets.is_empty());
+        let Some(first) = parts.next() else {
+            return Ok(ReturnCheck::uniform(ReturnTarget::Unverified));
+        };
+        let Some(second) = parts.next() else {
+            return Ok(ReturnCheck::uniform(first.0));
+        };
+        scratch.release_tables();
+        Ok(ReturnCheck {
+            result: first.0,
+            parts: [first, second].into_iter().chain(parts).collect(),
+        })
     }
 
     /// The start of the reply to the endpoint `e`: the ingress function of
@@ -2873,6 +2907,78 @@ mod tests {
     }
 
     #[test]
+    fn return_verification_preserves_the_original_pair_and_exposes_a_local_limit() {
+        use rsim_core::PacketPair;
+        let mut builder = crate::TwinBuilder::new();
+        let id = EndpointId::new("source");
+        let sender = "192.0.2.10".parse().unwrap();
+        builder.endpoint(crate::Endpoint {
+            id: id.clone(),
+            addresses: vec![sender],
+        });
+        let twin = builder.build().unwrap();
+        let arena = twin.arena(None);
+        let ingress = Ingress::Found {
+            device: "r1".into(),
+            interface: "access".into(),
+            function: "r1/in/access".into(),
+            basis: IngressBasis::Explicit,
+        };
+        let response = |port| {
+            Header::request("198.51.100.10".parse().unwrap(), sender, PROTO_TCP)
+                .with_src_port(443)
+                .with_dst_port(port)
+                .with_tcp_flags(18)
+        };
+        let pair = |p, q| {
+            PacketSet::pair(
+                &arena,
+                &PacketPair {
+                    original: response(p),
+                    current: response(q),
+                },
+            )
+        };
+        let matched = pair(40000, 40000).union(&pair(40001, 40001));
+        let swapped = pair(40000, 40001).union(&pair(40001, 40000));
+        let mixed = matched.union(&swapped);
+        let check = Executor::new(&twin)
+            .return_target(&ingress, &id, &mixed)
+            .unwrap();
+        assert_eq!(check.result, ReturnTarget::Other);
+        assert_eq!(check.parts.len(), 2);
+        for (result, part) in &check.parts {
+            let expected = match result {
+                ReturnTarget::Other => &swapped,
+                ReturnTarget::Sender => &matched,
+                _ => panic!("unexpected part {result:?}"),
+            };
+            assert_eq!(part.copy_to(&arena), *expected);
+        }
+        for (packets, expected) in [
+            (matched, ReturnTarget::Sender),
+            (swapped, ReturnTarget::Other),
+        ] {
+            let check = |node_budget| {
+                Executor::with_options(
+                    &twin,
+                    ExecOptions {
+                        node_budget,
+                        ..Default::default()
+                    },
+                )
+                .return_target(&ingress, &id, &packets)
+                .unwrap()
+                .result
+            };
+            assert_eq!(check(None), expected);
+            assert_eq!(check(Some(1)), ReturnTarget::Budget { nodes: 1 });
+            assert_eq!(check(Some(1_000_000)), expected);
+            assert_eq!(arena.fault(), None);
+        }
+    }
+
+    #[test]
     fn reply_packet_copy_over_budget_is_skipped_before_branch_expansion() {
         let meta = |id: &str| rsim_functions::Meta {
             id: FunctionId::new(id),
@@ -2918,6 +3024,7 @@ mod tests {
         };
         let mut count = Count::default();
         let result = exec.reply(
+            &Ingress::NotFound(Reason::new(ReasonCode::UnknownAttribute, "no sender")),
             &packets,
             &end,
             &d,
@@ -2982,6 +3089,7 @@ mod tests {
         let mut count = Count::default();
         let mut arenas = Arenas::default();
         match exec.reply(
+            &Ingress::NotFound(Reason::new(ReasonCode::UnknownAttribute, "no sender")),
             &packets,
             &end,
             &d,

@@ -13,6 +13,7 @@ Last reload reason: Reload Command
 cisco ASR1001-X (1RU) processor with 1863083K/6147K bytes of memory.
 Processor board ID DEMO020029
 2 Virtual Ethernet interfaces
-48 Ten Gigabit Ethernet interfaces
+6 Gigabit Ethernet interfaces
+2 Ten Gigabit Ethernet interfaces
 
 Configuration register is 0x102

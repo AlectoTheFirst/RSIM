@@ -31,7 +31,8 @@ pub struct Wlan {
     pub network: String,
     pub(crate) network_error: Option<String>,
     pub enabled: bool,
-    /// Client isolation: the clients of the SSID cannot reach each other.
+    /// The legacy WLAN isolation flag. An effective per-AP policy needs
+    /// evidence of the mapping to the virtual AP and any overrides.
     pub isolation: bool,
     /// A guest policy is on.
     pub guest: bool,

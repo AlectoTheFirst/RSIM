@@ -66,6 +66,8 @@ After a failed read, `config show` can display a retained configuration. Check `
 
 ### Tables and topology
 
+The `guests` table lists local addresses and their sources separately from `routed_destinations`. A destination in that column uses the guest NIC as a BGP next hop. Check `addresses` for evidence that the NIC owns the destination.
+
 | Task | Command |
 |---|---|
 | List the table catalog | `rsim tables` |
@@ -132,7 +134,9 @@ To trace a frame on service VLAN 300 and customer VLAN 5, add `--network.vlan.id
 
 ### Simulated delay
 
-`known_ns` sums the known delays in nanoseconds. When `lower_bound` is true, check `missing` for unavailable inputs and `overflow` for a total above the representable range. A lower bound of zero leaves the actual delay unknown. Only reply branches that reach the sender include `round_trip`.
+`known_ns` sums the known delays in nanoseconds. When `lower_bound` is true, check `missing` for unavailable inputs and `overflow` for a total above the representable range. A lower bound of zero leaves the actual delay unknown. Only reply branches that reach the sender on the original connection include `round_trip`.
+
+A reply can reach an endpoint before the sender check runs out of decision nodes. That branch keeps its `deliver` verdict and destination. Its `verdict.reason.code` is `return_budget` and it has no `round_trip`. The detail gives the limit. Check the affected source range separately before relying on the return. A blast report marks each affected side incomplete.
 
 ## Exit codes and JSON format
 

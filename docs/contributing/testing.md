@@ -38,8 +38,13 @@ Run one benchmark at a time on an idle host. Keep the fixture, workload, compile
 
 Run timing and heap accounting in separate processes. For example, run the scale benchmark with `RSIM_SCALE_COUNT=0` for elapsed time and `RSIM_SCALE_COUNT=1` for allocations. Set `RSIM_BENCH_SAMPLE=1` only when sampling an uncounted process. Keep each output in a separate file. Use [bench_report.py](../../.github/ci/bench_report.py) to compare a named row across runs. Check output counts, limits, replies and evidence before interpreting a change in time or memory.
 
+The [combined workload](../../crates/rsim-cli/benches/combined.rs) builds independent eBGP sites, installs routes and checks ordered policy, return delivery and table pages. Run the two-site verification first. It compares retained and fresh builds through withdrawals, changes to several sites, hub outages and restoration. The [scale workload](../../crates/rsim-cli/benches/scale.rs) starts with generated forwarding tables. Check the actual prefix and next-hop counts. Multiple insertions can select the same prefix.
+
+Set `RSIM_COMBINED=heap` for a counted run. Start at `RSIM_SCALE_PERCENT=1` with an explicit `RSIM_SCALE_CAP_GIB` within the host allowance. Use 1, 8 or 32 for `RSIM_COMBINED_READERS` and set `RSIM_COMBINED_RELOAD=1` for a concurrent rebuild. Only use `RSIM_COMBINED=time` and `RSIM_SCALE_COUNT=0` under a separate process memory limit. Record the request samples, timeouts and errors. Require at least 1,000 completed samples of each request before reporting percentiles.
+
 | Workload | Command |
 |---|---|
+| Verify combined routing and policy | `RSIM_COMBINED=verify cargo bench --locked -p rsim-cli --bench combined` |
 | Table pages, exports and duplicate rows | `cargo bench --locked -p rsim-cli --bench scale --bench duplicate_keys` |
 | Ingress, rendering and region comparisons | `cargo bench --locked -p rsim-cli --features test-fixtures --bench ingress --bench regions` |
 | Floods, alternatives and reply state | `cargo bench --locked -p rsim-engine --bench admission --bench flow_state` |

@@ -1118,9 +1118,14 @@ export function filterPathChanges(paths: readonly PathChange[], changeFilter: Pa
   ]);
 }
 
-/** True when symmetry did not apply before the change and produced no regressions. */
+/** JSON v2 uses zero for both an empty result and an interrupted comparison. */
+export function causeCount(report: BlastRadiusOut): number | null {
+  return report.incomplete?.includes("forwarding causes") ? null : report.causes_total;
+}
+
 export function isSymmetryIrrelevant(sym: SymmetryDiff): boolean {
-  return !sym.incomplete?.length && sym.before === "not delivered" && sym.regressions_total === 0;
+  return !sym.incomplete?.length && sym.before === "not delivered" && sym.after === "not delivered"
+    && sym.regressions_total === 0 && sym.regressions.length === 0;
 }
 
 type ScenarioView = NonNullable<SweepOut["scenario_view"]>;

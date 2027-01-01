@@ -3,8 +3,8 @@ BGP router identifier 10.17.0.2, local AS number 65010
 BGP generic scan interval 60 secs
 Non-stop routing is enabled
 BGP table state: Active
-Table ID: 0xe0000000   RD version: 214
-BGP main routing table version 214
+Table ID: 0xe0000000   RD version: 134
+BGP main routing table version 134
 BGP NSR Initial initsync version 4 (Reached)
 BGP NSR/ISSU Sync-Group versions 0/0
 BGP scan interval 60 secs
@@ -13,9 +13,9 @@ BGP is operating in STANDALONE mode.
 
 
 Process       RcvTblVer   bRIB/RIB   LabelVer  ImportVer  SendTblVer  StandbyVer
-Speaker             214        214        214        214         214           0
+Speaker             134        134        134        134        134           0
 
 Neighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd
-10.17.0.1         0 65010   58211   58190      214    0    0 5w6d             64
-10.19.0.3         0 65110   58211   58190      214    0    0 5w6d             35
-10.250.0.3        0 65020   58211   58190      214    0    0 5w6d             34
+10.17.0.1         0 65010   59106   59106      134    0    0 5w6d             64
+10.19.0.3         0 65110   59077   59079      134    0    0 5w6d             35
+10.250.0.3        0 65020   59076   59096      134    0    0 5w6d             34

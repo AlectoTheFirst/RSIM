@@ -1,6 +1,6 @@
 //! VXLAN encapsulation and decapsulation, and the WireGuard encapsulation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
 
 use rsim_core::{
@@ -113,6 +113,14 @@ pub struct RouterMacs {
     pub twin: BTreeMap<IpAddr, BTreeMap<VrfId, Result<Mac, String>>>,
 }
 
+/// Operational evidence for one configured VNI. An unresolved status
+/// prevents both sending and receiving on that VNI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VniObservation {
+    pub spans: Vec<SourceSpan>,
+    pub unresolved: Option<String>,
+}
+
 /// Puts the packets of a segment into a VXLAN tunnel to a peer tunnel end.
 /// The encapsulated packets continue in the VRF of the underlay.
 #[derive(Clone, Debug, PartialEq)]
@@ -123,6 +131,7 @@ pub struct VxlanEncap {
     pub peer: TunnelPeer,
     /// The VNI of each segment.
     pub vnis: BTreeMap<Segment, u32>,
+    pub observations: std::sync::Arc<BTreeMap<u32, VniObservation>>,
     pub outer: OuterFields,
     /// The VRF of the underlay.
     pub underlay: VrfId,
@@ -167,6 +176,16 @@ impl VxlanEncap {
 }
 
 impl NetFunction for VxlanEncap {
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        for span in self
+            .meta
+            .provenance
+            .iter()
+            .chain(self.observations.values().flat_map(|o| &o.spans))
+        {
+            f(span);
+        }
+    }
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
@@ -249,6 +268,24 @@ impl NetFunction for VxlanEncap {
                 state,
             )];
         };
+        let observation = self.observations.get(&vni);
+        if let Some(VniObservation {
+            unresolved: Some(why),
+            spans,
+        }) = observation
+        {
+            return vec![
+                self.meta
+                    .unknown(
+                        input.clone(),
+                        ReasonCode::IncompleteTable,
+                        why.clone(),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans.clone()),
+            ];
+        }
         if vni > rsim_core::bits::VNI_MAX {
             return vec![self.meta.unknown(
                 input.clone(),
@@ -359,7 +396,7 @@ impl NetFunction for VxlanEncap {
         c.bridge_domain = Attr::Unset;
         c.ingress_port = Attr::Unset;
         let mut out = Vec::new();
-        let done = self.meta.forward(
+        let mut done = self.meta.forward(
             e.done,
             &self.next,
             ReasonCode::Encapsulated,
@@ -367,6 +404,9 @@ impl NetFunction for VxlanEncap {
             c,
             &state.overlay(&self.meta.id, &self.underlay, peer, vni),
         );
+        if let Some(obs) = observation {
+            done.spans.extend_from_slice(&obs.spans);
+        }
         push_nonempty(&mut out, {
             let done = done.with_mtu(MtuCondition::Encapsulation(
                 self.overhead.bytes(peer.is_ipv6()),
@@ -441,6 +481,7 @@ pub struct VxlanDecap {
     pub local_ends: Option<Vec<IpAddr>>,
     /// The segment and the next function of each VNI.
     pub vnis: BTreeMap<u32, (Segment, FunctionId)>,
+    pub observations: std::sync::Arc<BTreeMap<u32, VniObservation>>,
     /// The function that gets the packets with no encapsulation. `None`
     /// delivers them to the device.
     pub plain: Option<FunctionId>,
@@ -551,6 +592,16 @@ impl VxlanDecap {
 }
 
 impl NetFunction for VxlanDecap {
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        for span in self
+            .meta
+            .provenance
+            .iter()
+            .chain(self.observations.values().flat_map(|o| &o.spans))
+        {
+            f(span);
+        }
+    }
     fn same(&self, other: &dyn NetFunction) -> bool {
         rsim_core::same(self, other)
     }
@@ -725,16 +776,23 @@ impl NetFunction for VxlanDecap {
             .next_back()
             .filter(|&&v| v > rsim_core::bits::VNI_MAX);
         let mut targets: Vec<(&Segment, &FunctionId)> = Vec::new();
-        let mut ids: BTreeMap<(&Segment, &FunctionId), u32> = BTreeMap::new();
+        let mut ids = BTreeMap::new();
         let keys: Vec<u32> = self
             .vnis
             .range(..=rsim_core::bits::VNI_MAX)
             .map(|(&vni, (segment, next))| {
                 vnis.push(vni);
-                *ids.entry((segment, next)).or_insert_with(|| {
-                    targets.push((segment, next));
-                    u32::try_from(targets.len() - 1).expect("fewer VNIs than u32::MAX")
-                })
+                // An unresolved VNI needs its own outcome even when it
+                // would otherwise reach the same segment.
+                let pending = self
+                    .observations
+                    .get(&vni)
+                    .is_some_and(|o| o.unresolved.is_some());
+                *ids.entry((segment, next, pending.then_some(vni)))
+                    .or_insert_with(|| {
+                        targets.push((segment, next));
+                        u32::try_from(targets.len() - 1).expect("fewer VNIs than u32::MAX")
+                    })
             })
             .collect();
         let parts = vxlan.partition_by_vxlan_vni(&vnis, &|i| keys[i]);
@@ -742,6 +800,23 @@ impl NetFunction for VxlanDecap {
         for g in parts.groups {
             let (segment, next) = targets[g.key as usize];
             let part = g.packets;
+            let evidence = g
+                .values
+                .iter()
+                .filter_map(|&i| self.observations.get(&vnis[i]));
+            let spans = evidence
+                .clone()
+                .flat_map(|o| o.spans.iter().cloned())
+                .collect();
+            if let Some(why) = evidence.filter_map(|o| o.unresolved.as_ref()).next() {
+                push_nonempty(
+                    &mut out,
+                    self.meta
+                        .unknown(part, ReasonCode::IncompleteTable, why.clone(), ctx, state)
+                        .with_spans(spans),
+                );
+                continue;
+            }
             if self.passes_to(next) {
                 push_nonempty(
                     &mut out,
@@ -802,6 +877,7 @@ impl NetFunction for VxlanDecap {
                         c,
                         &state.inner(),
                     )
+                    .with_spans(spans)
                     .with_mtu(MtuCondition::Decapsulation),
             );
         }
@@ -920,6 +996,27 @@ pub struct WireguardPeer {
 pub struct ObservedTransport {
     pub original: [SocketAddr; 2],
     pub reply: [SocketAddr; 2],
+    /// Older captures cannot distinguish missing status from an accounting reset.
+    pub seen_reply: Option<bool>,
+    pub remaining_ms: Option<u64>,
+}
+
+impl ObservedTransport {
+    fn bind(
+        &self,
+        state: &FlowState,
+        device: &rsim_core::DeviceId,
+        session: rsim_core::Session,
+    ) -> FlowState {
+        let mut next = state.clone();
+        let phase = if self.seen_reply == Some(false) {
+            rsim_core::SessionPhase::UdpUnreplied
+        } else {
+            rsim_core::SessionPhase::Tuple
+        };
+        next.begin_session(device, phase);
+        next.with_session(device, session).0
+    }
 }
 
 /// Puts the packets that a device routes to a WireGuard interface into the
@@ -937,6 +1034,7 @@ pub struct WireguardEncap {
     pub interface: InterfaceId,
     peers: Vec<WireguardPeer>,
     observations: BTreeMap<String, Vec<ObservedTransport>>,
+    transport_gaps: BTreeSet<String>,
     /// The peers of each allowed IP, by their index in `peers`.
     allowed: TriePrefixTable<PeerOwners>,
     /// The UDP source port of the outer header: the listen port of the
@@ -982,6 +1080,7 @@ impl WireguardEncap {
             interface,
             peers,
             observations: BTreeMap::new(),
+            transport_gaps: BTreeSet::new(),
             allowed,
             listen_port: s.listen_port,
             unknown: s.unknown,
@@ -1060,6 +1159,7 @@ impl WireguardEncap {
             vrf,
             peers: self.peers.clone(),
             owners: self.allowed.clone(),
+            authenticated: BTreeMap::new(),
         }
     }
 
@@ -1068,6 +1168,11 @@ impl WireguardEncap {
         observations: BTreeMap<String, Vec<ObservedTransport>>,
     ) -> Self {
         self.observations = observations;
+        self
+    }
+
+    pub fn with_transport_gaps(mut self, gaps: BTreeSet<String>) -> Self {
+        self.transport_gaps = gaps;
         self
     }
 
@@ -1080,17 +1185,22 @@ impl WireguardEncap {
         state: &FlowState,
     ) -> Result<Option<FlowState>, &'static str> {
         let Some(port) = self.listen_port else {
-            return Ok(None);
+            return if self.transport_gaps.contains(&peer.name) {
+                Err("WireGuard listen port not known")
+            } else {
+                Ok(None)
+            };
         };
-        let Some(rows) = self.observations.get(&peer.name) else {
-            return Ok(None);
-        };
+        let rows = self.observations.get(&peer.name).into_iter().flatten();
         if !state.sessions(&self.meta.device).is_empty() {
             return Ok(None);
         }
         let local = SocketAddr::new(local, port);
         let mut matched = None;
         for row in rows {
+            if row.remaining_ms == Some(0) {
+                continue;
+            }
             let (wire, reverse) = if row.original == [local, remote] && row.reply[0] == remote {
                 (row.reply[1], false)
             } else if row.reply == [local, remote] && row.original[0] == remote {
@@ -1098,12 +1208,27 @@ impl WireguardEncap {
             } else {
                 continue;
             };
-            if matched.replace((wire, reverse)).is_some() {
+            if !reverse && row.seen_reply.is_none() {
+                return Err("UDP reply status not known");
+            }
+            let binding = (wire, reverse, row);
+            if matched
+                .replace(binding)
+                .is_some_and(|(old_wire, old_reverse, old)| {
+                    old_wire != wire
+                        || old_reverse != reverse
+                        || (!reverse && old.seen_reply != row.seen_reply)
+                })
+            {
                 return Err("conflicting observed UDP bindings");
             }
         }
-        let Some((wire, reverse)) = matched else {
-            return Ok(None);
+        let Some((wire, reverse, row)) = matched else {
+            return if self.transport_gaps.contains(&peer.name) {
+                Err("UDP session lookup incomplete")
+            } else {
+                Ok(None)
+            };
         };
         if wire.is_ipv4() != local.is_ipv4() || wire.port() == 0 {
             return Err("invalid observed UDP binding");
@@ -1126,7 +1251,7 @@ impl WireguardEncap {
             ingress_interface: None,
             created_by: self.meta.id.clone(),
         };
-        Ok(Some(state.with_session(&self.meta.device, session).0))
+        Ok(Some(row.bind(state, &self.meta.device, session)))
     }
 
     pub fn peers(&self) -> &[WireguardPeer] {
@@ -1503,6 +1628,9 @@ impl WireguardLookup {
                 };
                 let remote = SocketAddr::new(ip, remote_port);
                 for row in rows {
+                    if row.remaining_ms == Some(0) {
+                        continue;
+                    }
                     let tuple = if row.original[0] == remote
                         && row.reply[1] == remote
                         && row.reply[0].port() == port
@@ -1639,7 +1767,21 @@ impl NetFunction for WireguardLookup {
             };
             let sent = [row.reply[1], row.reply[0]];
             let (entry_flow, commit_flow) = tuple(row.original).session_binding(&tuple(sent));
-            let (bound, _) = state.with_session(
+            if row.original == [*source, *dest] && row.seen_reply.is_none() {
+                out.push(
+                    meta.unknown(
+                        split.matched,
+                        ReasonCode::MatchUnknown,
+                        "UDP reply status not known",
+                        ctx,
+                        state,
+                    )
+                    .with_spans(spans.clone()),
+                );
+                continue;
+            }
+            let bound = row.bind(
+                state,
                 &meta.device,
                 rsim_core::Session {
                     entry_flow,
@@ -1665,6 +1807,7 @@ impl NetFunction for WireguardLookup {
 /// A receiving interface uses the same prefix selection as encapsulation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct WireguardAdmission {
+    authenticated: BTreeMap<TransportId, String>,
     vrf: VrfId,
     peers: Vec<WireguardPeer>,
     owners: TriePrefixTable<PeerOwners>,
@@ -1673,52 +1816,40 @@ pub struct WireguardAdmission {
 impl WireguardAdmission {
     pub fn new(vrf: VrfId, peers: Vec<WireguardPeer>) -> Self {
         Self {
+            authenticated: BTreeMap::new(),
             vrf,
             owners: allowed_peers(&peers),
             peers,
         }
     }
-}
 
-impl WireguardAdmission {
-    /// Keep the outer address test available before removing the transport.
-    fn sender_groups(&self, outer: PacketSet) -> Vec<(PacketSet, Vec<usize>, bool)> {
-        // Without a definite endpoint match, the tuple may identify no peer.
-        // Keep this case separate until the inner source owner is known.
-        let mut groups = vec![(outer, Vec::new(), false)];
-        for (i, peer) in self.peers.iter().enumerate() {
-            let Some((addr, port)) = peer.endpoint else {
-                for (_, candidates, _) in &mut groups {
-                    candidates.push(i);
-                }
-                continue;
-            };
-            let predicate = RulePredicate::exact(MatchFields {
-                src_ip: AddrCond::In(vec![Prefix::host(addr)]),
-                src_port: PortCond::one(port),
-                ..MatchFields::any()
-            });
-            let mut next = Vec::new();
-            for (packets, mut candidates, definite) in groups {
-                let split = packets.split(&predicate);
-                if split.matched.is_empty() && split.uncertain.is_empty() {
-                    next.push((split.unmatched, candidates, definite));
-                    continue;
-                }
-                if !split.unmatched.is_empty() {
-                    next.push((split.unmatched, candidates.clone(), definite));
-                }
-                candidates.push(i);
-                if !split.uncertain.is_empty() {
-                    next.push((split.uncertain, candidates.clone(), definite));
-                }
-                if !split.matched.is_empty() {
-                    next.push((split.matched, candidates, true));
-                }
-            }
-            groups = next;
-        }
-        groups
+    /// An independent two-ended association maps the sender's transport
+    /// identity to a peer on this interface. NAT and roaming preserve it.
+    pub fn authenticate(&mut self, sender: TransportId, peer: impl Into<String>) {
+        self.authenticated.insert(sender, peer.into());
+    }
+
+    /// A socket can corroborate an otherwise unique sender. A mismatch
+    /// leaves transport unresolved and cannot exclude a roaming peer.
+    fn sender_groups(&self, outer: PacketSet) -> Vec<(PacketSet, bool)> {
+        let [peer] = self.peers.as_slice() else {
+            return vec![(outer, false)];
+        };
+        let Some((addr, port)) = peer.endpoint else {
+            return vec![(outer, false)];
+        };
+        let split = outer.split(&RulePredicate::exact(MatchFields {
+            src_ip: AddrCond::In(vec![Prefix::host(addr)]),
+            src_port: PortCond::one(port),
+            ..MatchFields::any()
+        }));
+        [
+            (split.matched, true),
+            (split.unmatched.union(&split.uncertain), false),
+        ]
+        .into_iter()
+        .filter(|(p, _)| !p.is_empty())
+        .collect()
     }
 
     fn check<A>(
@@ -1730,20 +1861,29 @@ impl WireguardAdmission {
         state: &FlowState,
         out: &mut Vec<Branch>,
     ) {
-        for (packets, candidates, definite) in self.sender_groups(outer) {
+        let sender = state.wireguard_sender();
+        let authenticated = sender.and_then(|id| self.authenticated.get(id));
+        let groups = if authenticated.is_some() {
+            vec![(outer, true)]
+        } else {
+            self.sender_groups(outer)
+        };
+        for (packets, corroborated) in groups {
             let inner = packets.decapsulate().done;
             let part = inner.partition_by_prefix(AddrField::Src, &self.owners);
             let name = format!("WireGuard {}", iface.interface);
             for (prefix, owners, set) in part.matched {
-                let branch = if !definite {
+                let branch = if authenticated.is_none() && (!corroborated || sender.is_none()) {
                     meta.unknown(
                         set,
                         ReasonCode::IncompleteTable,
-                        format!("{name}, sending endpoint not resolved"),
+                        format!("{name}, sending peer identity not known"),
                         ctx,
                         state,
                     )
-                } else if !owners.peers.iter().any(|i| candidates.contains(i)) {
+                } else if authenticated
+                    .is_some_and(|id| !owners.peers.iter().any(|&i| self.peers[i].name == *id))
+                {
                     meta.drop(
                         set,
                         ReasonCode::Denied,
@@ -1751,7 +1891,7 @@ impl WireguardAdmission {
                         ctx,
                         state,
                     )
-                } else if owners.unique().is_none() || candidates.len() != 1 {
+                } else if owners.unique().is_none() {
                     meta.unknown(
                         set,
                         ReasonCode::AmbiguousOwner,
@@ -1875,7 +2015,7 @@ impl WireguardDecap<WireguardAdmission> {
             });
             let outer = wg.split(&port).matched;
             if !outer.is_empty() {
-                for (group, _, _) in iface.allowed.sender_groups(outer) {
+                for (group, _) in iface.allowed.sender_groups(outer) {
                     out.push(group);
                 }
             }
@@ -2139,6 +2279,7 @@ mod tests {
 
     fn encap(peers: &[(&str, &str)]) -> VxlanEncap {
         VxlanEncap {
+            observations: Default::default(),
             meta: meta("leaf1/vxlan/encap-l3"),
             source: ip("192.0.2.1"),
             peer: TunnelPeer::Fixed(ip("192.0.2.2")),
@@ -2175,6 +2316,7 @@ mod tests {
 
     fn decap(rmac: Result<&str, &str>) -> VxlanDecap {
         VxlanDecap {
+            observations: Default::default(),
             meta: meta("leaf2/vxlan-decap"),
             underlay: VrfId::new("default"),
             local_ends: Some(vec![ip("192.0.2.2")]),
@@ -2448,13 +2590,22 @@ mod tests {
             Default::default(),
         );
         let next = FunctionId::new("leaf1/in/wg0");
+        let sender_id = TransportId {
+            device: "leaf2".into(),
+            vrf: "default".into(),
+            interface: "wg0".into(),
+            peer: "leaf1".into(),
+        };
+        let mut allowed = encap.admission("default".into());
+        allowed.authenticate(sender_id.clone(), "vpn");
+        let state = FlowState::new().transport(sender_id);
         let decap = WireguardDecap {
             meta: meta("leaf1/deliver"),
             plain: None,
             interfaces: vec![WireguardDecapInterface {
                 interface: wg,
                 listen_port: 51820,
-                allowed: encap.admission(VrfId::new("default")),
+                allowed,
                 next: next.clone(),
                 spans: vec![],
             }],
@@ -2473,7 +2624,7 @@ mod tests {
             };
             let inner = PacketSet::single(&arena, &Header::request(ip(src), ip(dst), PROTO_UDP));
             let input = inner.encapsulate(&encap.outer(sender, local, 51820)).done;
-            let parts = decap.apply(&input, &Context::default(), &FlowState::new());
+            let parts = decap.apply(&input, &Context::default(), &state);
             assert_eq!(parts.len(), 1);
             assert_eq!(parts[0].outcome, expected, "{src}");
         }
@@ -2511,16 +2662,19 @@ mod tests {
             &Header::request(ip("198.51.100.10"), ip("203.0.113.1"), PROTO_UDP),
         );
         let input = inner.encapsulate(&encap.outer(sender, local, 51820)).done;
-        for (endpoint, expected) in [
-            (Some((ip("192.0.2.3"), 51820)), Outcome::Drop),
-            (None, Outcome::Unknown),
-            (Some((sender, 51820)), Outcome::Unknown),
-        ] {
+        let id = TransportId {
+            device: "leaf2".into(),
+            vrf: "default".into(),
+            interface: "wg0".into(),
+            peer: "leaf1".into(),
+        };
+        let transport = FlowState::new().transport(id.clone());
+        for endpoint in [Some((ip("192.0.2.3"), 51820)), None, Some((sender, 51820))] {
             let peers = vec![
                 peer("default", Some((sender, 51820)), "0.0.0.0/0"),
                 peer("specific", endpoint, "198.51.100.0/24"),
             ];
-            let decap = WireguardDecap {
+            let mut decap = WireguardDecap {
                 meta: meta("leaf1/deliver"),
                 plain: None,
                 interfaces: vec![WireguardDecapInterface {
@@ -2531,10 +2685,22 @@ mod tests {
                     spans: vec![],
                 }],
             };
-            let parts = decap.apply(&input, &Context::default(), &FlowState::new());
-            assert_eq!(parts.len(), 1);
-            assert_eq!(parts[0].outcome, expected);
-            assert_eq!(parts[0].packets, inner);
+            for state in [&FlowState::new(), &transport] {
+                let parts = decap.apply(&input, &Context::default(), state);
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].outcome, Outcome::Unknown);
+                assert_eq!(parts[0].packets, inner);
+            }
+            for (bound, expected) in [
+                ("specific", Outcome::Forward("leaf1/in/wg0".into())),
+                ("default", Outcome::Drop),
+            ] {
+                decap.interfaces[0].allowed.authenticate(id.clone(), bound);
+                let parts = decap.apply(&input, &Context::default(), &transport);
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].outcome, expected);
+                assert_eq!(parts[0].packets, inner);
+            }
         }
     }
 
@@ -2622,7 +2788,12 @@ mod tests {
         };
         let matched = send(&inner, sender, Some(51820));
         check(&single, &matched, &state, ReasonCode::Decapsulated);
-        check(&specific, &matched, &state, ReasonCode::Denied);
+        check(&specific, &matched, &state, ReasonCode::IncompleteTable);
+        let mut authenticated = specific.clone();
+        authenticated.interfaces[0]
+            .allowed
+            .authenticate(state.wireguard_sender().unwrap().clone(), "fixed");
+        check(&authenticated, &matched, &state, ReasonCode::Denied);
         for port in [Some(51821), None] {
             let input = send(&inner, sender, port);
             check(&single, &input, &state, ReasonCode::IncompleteTable);
@@ -2673,6 +2844,12 @@ mod tests {
         let current = translated.packets.witness().unwrap().current;
         assert_eq!(current.src_ip, FieldValue::Known(sender));
         assert_eq!(current.src_port, FieldValue::Unknown);
+        check(
+            &authenticated,
+            &translated.packets,
+            &translated.state,
+            ReasonCode::Denied,
+        );
         for decap in [&single, &specific] {
             check(
                 decap,
@@ -2725,6 +2902,8 @@ mod tests {
             vec![ObservedTransport {
                 original: [remote, local],
                 reply: [local, remote],
+                seen_reply: Some(true),
+                remaining_ms: Some(30_000),
             }],
         )]));
         let lookup = crate::SessionLookup {

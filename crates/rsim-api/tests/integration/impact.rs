@@ -223,6 +223,55 @@ fn the_suite_routes_run_a_suite_of_the_suite_folder_on_a_twin() {
 }
 
 #[test]
+fn a_missing_member_blocks_expected_unknown_in_http_and_mcp_approvals() {
+    let root = root("absent-peer");
+    fixture_store::write_triangle(&root.join("data"));
+    suite(
+        &root,
+        "required",
+        json!([{
+            "name":"required-peer",
+            "claim":"bgp-peers-up",
+            "devices":["r4","r4"],
+            "expect":"unknown"
+        }]),
+    );
+    let s = state(&root, true);
+    let twin = snapshot(&s);
+    let base = format!("/v1/twins/{twin}");
+    let result = expect(get(&s, &format!("{base}/suites/required")), 200);
+    assert_eq!(result["result"], "unknown", "{result}");
+    let row = &result["assertions"][0];
+    assert_eq!(row["counts"]["unknown"], 1);
+    assert_eq!(row["evidence"][0]["subject"], "r4");
+    assert_eq!(row["evidence"][0]["reason"], "not_in_twin");
+    let mcp = mcp_call(
+        &s,
+        "run_suite",
+        json!({"topology":"store","suite":"required"}),
+    );
+    assert_eq!(mcp["structuredContent"], result);
+    let impact = expect(get(&s, &format!("{base}/impact?down=r1:Ethernet1/1")), 200);
+    assert_eq!(impact["against"]["id"], twin);
+    assert_eq!(impact["regression"], "unknown", "{impact}");
+    assert_eq!(impact["candidate"], "unknown");
+    let gap = impact["uncertain"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|group| group["assertions"].as_array().into_iter().flatten())
+        .find(|a| a["assertion"] == "required-peer")
+        .expect("missing device validation");
+    assert_eq!(gap["validation"][0]["subject"], "r4");
+    let mcp = mcp_call(
+        &s,
+        "impact_report",
+        json!({"topology":"store","down":["r1:Ethernet1/1"]}),
+    );
+    assert_eq!(mcp["structuredContent"], impact);
+}
+
+#[test]
 fn the_impact_route_compares_a_twin_with_layers_to_its_base() {
     let root = triangle("route");
     let s = state(&root, true);

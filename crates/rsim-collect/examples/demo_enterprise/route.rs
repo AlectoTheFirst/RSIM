@@ -27,7 +27,7 @@ pub struct Path {
     pub vxlan: Option<u32>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
     pub vrf: String,
     pub prefix: (Ipv4Addr, u8),
@@ -60,6 +60,10 @@ pub struct StpPort {
     pub root: bool,
     pub blocked: bool,
     pub edge: bool,
+    pub cost: u32,
+    pub number: usize,
+    pub distance: u32,
+    pub root_device: usize,
 }
 
 /// The learned state of each device, by device index.
@@ -70,6 +74,7 @@ pub struct Tables {
     pub stp: Vec<BTreeMap<u16, Vec<StpPort>>>,
     pub redistributed: super::ospf::Redistributed,
     pub bgp: super::bgpsim::Bgp,
+    pub history: super::bgp::History,
 }
 
 /// The connected and local routes of the up interfaces of a device, and
@@ -232,26 +237,152 @@ fn carries(i: &Iface, v: u16) -> bool {
     }
 }
 
-/// The forwarding links of the switches in a VLAN: for each switch, its
-/// layer 2 ports that lead to another switch with the far switch.
-fn l2_links(e: &Estate, v: u16) -> BTreeMap<usize, BTreeMap<String, usize>> {
-    let mut out: BTreeMap<usize, BTreeMap<String, usize>> = BTreeMap::new();
-    for l in &e.links {
-        let (da, db) = (&e.devs[l.a.0], &e.devs[l.b.0]);
-        let (ia, ib) = (da.iface(&l.a.1), db.iface(&l.b.1));
-        if !carries(ia, v) || !carries(ib, v) || ia.blocked || ib.blocked {
-            continue;
+/// Per-VLAN bridge vectors and links. The demo has no standby or
+/// minimum-link policy, and uses the long path cost method throughout.
+#[derive(Default)]
+struct Segment {
+    peer: BTreeMap<(usize, String), (usize, String)>,
+    rate: BTreeMap<(usize, String), u32>,
+}
+
+type Forest = Vec<BTreeMap<u16, Vec<StpPort>>>;
+type SwitchLinks = BTreeMap<usize, BTreeMap<String, usize>>;
+type Forwarding = BTreeMap<u16, SwitchLinks>;
+
+pub(super) fn port_number(dev: &Dev, name: &str) -> usize {
+    dev.ifaces
+        .iter()
+        .position(|i| i.name == name)
+        .expect("STP port")
+        + 1
+}
+
+pub(super) fn long_cost(rate: u32) -> u32 {
+    (20_000_000 / rate).max(1)
+}
+
+impl Segment {
+    fn new(e: &Estate, v: u16) -> Self {
+        let mut segment = Self::default();
+        for l in &e.links {
+            let ends = [&l.a, &l.b].map(|(d, p)| {
+                let dev = &e.devs[*d];
+                let i = dev.iface(p);
+                if !i.up || !carries(i, v) || matches!(i.mode, Mode::Access(_)) {
+                    return None;
+                }
+                let port = l2_port(dev, p)?;
+                (dev.iface(&port).up && carries(dev.iface(&port), v)).then_some((*d, port))
+            });
+            let [Some(a), Some(b)] = ends else {
+                continue;
+            };
+            let speed = e.devs[l.a.0].iface(&l.a.1).speed;
+            for (here, there) in [(&a, &b), (&b, &a)] {
+                let peer = segment
+                    .peer
+                    .entry(here.clone())
+                    .or_insert_with(|| there.clone());
+                assert_eq!(
+                    peer, there,
+                    "members must terminate on the same logical port"
+                );
+                *segment.rate.entry(here.clone()).or_default() += speed;
+            }
         }
-        if matches!(ia.mode, Mode::Access(_)) || matches!(ib.mode, Mode::Access(_)) {
-            continue;
-        }
-        let (Some(pa), Some(pb)) = (l2_port(da, &l.a.1), l2_port(db, &l.b.1)) else {
-            continue;
-        };
-        out.entry(l.a.0).or_default().insert(pa, l.b.0);
-        out.entry(l.b.0).or_default().insert(pb, l.a.0);
+        segment
     }
-    out
+}
+
+fn stp(e: &Estate) -> (Forest, Forwarding) {
+    let mut forest = vec![BTreeMap::new(); e.devs.len()];
+    let mut forwarding = BTreeMap::new();
+    let vlans: BTreeSet<_> = e
+        .devs
+        .iter()
+        .flat_map(|d| d.vlans.iter().map(|v| v.id))
+        .collect();
+    for v in vlans {
+        let wire = Segment::new(e, v);
+        let mut links = SwitchLinks::new();
+        // Compare root ID, total cost, transmitting bridge, transmitting
+        // port and finally the receiving port. No VLAN crosses a cable
+        // whose member or logical port is down.
+        let id = |d: usize| (e.devs[d].stp_priority, e.devs[d].base_mac, d);
+        let mut best: BTreeMap<_, _> = e
+            .devs
+            .iter()
+            .enumerate()
+            .filter(|(_, dev)| dev.has_vlan(v))
+            .map(|(d, _)| (d, (id(d), 0, id(d), 0, 0)))
+            .collect();
+        loop {
+            let mut changed = false;
+            for ((d, port), (peer, their_port)) in &wire.peer {
+                let from = best[peer];
+                let cost = e.devs[*d]
+                    .iface(port)
+                    .stp_cost
+                    .unwrap_or_else(|| long_cost(wire.rate[&(*d, port.clone())]));
+                let candidate = (
+                    from.0,
+                    from.1 + cost,
+                    id(*peer),
+                    port_number(&e.devs[*peer], their_port),
+                    port_number(&e.devs[*d], port),
+                );
+                if candidate < best[d] {
+                    best.insert(*d, candidate);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (&d, &(root, distance, _, _, parent)) in &best {
+            let dev = &e.devs[d];
+            let mut ports = Vec::new();
+            for i in &dev.ifaces {
+                if !i.up || !carries(i, v) || matches!(i.mode, Mode::Member(..)) {
+                    continue;
+                }
+                let edge = matches!(i.mode, Mode::Access(_));
+                let at = (d, i.name.clone());
+                let number = port_number(dev, &i.name);
+                let is_root = number == parent;
+                let (blocked, rate) = if let Some((peer, their_port)) = wire.peer.get(&at) {
+                    let their_number = port_number(&e.devs[*peer], their_port);
+                    let their = best[peer];
+                    let blocked =
+                        !is_root && (distance, id(d), number) > (their.1, id(*peer), their_number);
+                    if is_root || their.4 == their_number {
+                        links.entry(d).or_default().insert(i.name.clone(), *peer);
+                    }
+                    (blocked, wire.rate[&at])
+                } else if edge {
+                    (false, i.speed)
+                } else {
+                    continue;
+                };
+                ports.push(StpPort {
+                    port: i.name.clone(),
+                    root: is_root,
+                    blocked,
+                    edge,
+                    cost: i.stp_cost.unwrap_or_else(|| long_cost(rate)),
+                    number,
+                    distance,
+                    root_device: root.2,
+                });
+            }
+            if !ports.is_empty() {
+                forest[d].insert(v, ports);
+            }
+        }
+        forwarding.insert(v, links);
+    }
+    (forest, forwarding)
 }
 
 /// The port of switch `from` that leads to switch `to` in a VLAN, if any.
@@ -308,7 +439,7 @@ fn owners(e: &Estate, v: u16) -> Vec<(Mac, usize, Option<String>)> {
     out
 }
 
-fn macs(e: &Estate) -> Vec<Vec<MacEntry>> {
+fn macs(e: &Estate, forwarding: &Forwarding) -> Vec<Vec<MacEntry>> {
     let mut out: Vec<Vec<MacEntry>> = vec![Vec::new(); e.devs.len()];
     let vlans: BTreeSet<u16> = e
         .devs
@@ -316,7 +447,7 @@ fn macs(e: &Estate) -> Vec<Vec<MacEntry>> {
         .flat_map(|d| d.vlans.iter().map(|v| v.id))
         .collect();
     for v in vlans {
-        let links = l2_links(e, v);
+        let links = &forwarding[&v];
         let owners = owners(e, v);
         for (s, dev) in e.devs.iter().enumerate() {
             if !dev.has_vlan(v) || dev.l3vnis.iter().any(|x| x.2 == v) {
@@ -326,7 +457,7 @@ fn macs(e: &Estate) -> Vec<Vec<MacEntry>> {
                 let port = if *at == s {
                     port.clone()
                 } else {
-                    toward(&links, s, *at)
+                    toward(links, s, *at)
                 };
                 if let Some(port) = port {
                     out[s].push(MacEntry {
@@ -344,57 +475,11 @@ fn macs(e: &Estate) -> Vec<Vec<MacEntry>> {
     out
 }
 
-/// The spanning tree state of the ports of each IOS-XE switch, with the
-/// switch of the lowest priority as the root.
-fn stp(e: &Estate) -> Vec<BTreeMap<u16, Vec<StpPort>>> {
-    let mut out = vec![BTreeMap::new(); e.devs.len()];
-    for (s, dev) in e.devs.iter().enumerate() {
-        if dev.os != Os::Iosxe {
-            continue;
-        }
-        for v in dev.vlans.iter().map(|x| x.id) {
-            let links = l2_links(e, v);
-            // The root of the tree of the switch.
-            let mut tree = BTreeSet::from([s]);
-            let mut queue = VecDeque::from([s]);
-            while let Some(n) = queue.pop_front() {
-                for m in links.get(&n).into_iter().flat_map(|x| x.values()) {
-                    if tree.insert(*m) {
-                        queue.push_back(*m);
-                    }
-                }
-            }
-            let root = *tree
-                .iter()
-                .min_by_key(|d| (e.devs[**d].stp_priority, e.devs[**d].base_mac))
-                .expect("the switch itself");
-            let root_port = (root != s).then(|| toward(&links, s, root)).flatten();
-            let mut ports = Vec::new();
-            for i in &dev.ifaces {
-                if !carries(i, v) || matches!(i.mode, Mode::Member(..)) {
-                    continue;
-                }
-                let edge = matches!(i.mode, Mode::Access(_));
-                ports.push(StpPort {
-                    port: i.name.clone(),
-                    root: root_port.as_deref() == Some(i.name.as_str()),
-                    blocked: i.blocked,
-                    edge,
-                });
-            }
-            if !ports.is_empty() {
-                out[s].insert(v, ports);
-            }
-        }
-    }
-    out
-}
-
 /// The address and the MAC of each SVI, HSRP group and host in a VLAN of
 /// the layer 2 domain of a switch.
-fn segment(e: &Estate, s: usize, v: u16) -> Vec<(Ipv4Addr, Mac, usize)> {
-    let links = l2_links(e, v);
-    let reach = |d: usize| d == s || toward(&links, s, d).is_some();
+fn segment(e: &Estate, s: usize, v: u16, forwarding: &Forwarding) -> Vec<(Ipv4Addr, Mac, usize)> {
+    let links = &forwarding[&v];
+    let reach = |d: usize| d == s || toward(links, s, d).is_some();
     let mut out = Vec::new();
     for (d, dev) in e.devs.iter().enumerate() {
         if !reach(d) {
@@ -422,7 +507,7 @@ fn segment(e: &Estate, s: usize, v: u16) -> Vec<(Ipv4Addr, Mac, usize)> {
     out
 }
 
-fn arp(e: &Estate) -> Vec<Vec<Arp>> {
+fn arp(e: &Estate, forwarding: &Forwarding) -> Vec<Vec<Arp>> {
     let mut out = vec![Vec::new(); e.devs.len()];
     for (d, dev) in e.devs.iter().enumerate() {
         let mut rows = Vec::new();
@@ -497,7 +582,7 @@ fn arp(e: &Estate) -> Vec<Vec<Arp>> {
                             own: true,
                         });
                     }
-                    for (ip, mac, at) in segment(e, d, *v) {
+                    for (ip, mac, at) in segment(e, d, *v, forwarding) {
                         if at == d {
                             continue;
                         }
@@ -520,15 +605,23 @@ fn arp(e: &Estate) -> Vec<Vec<Arp>> {
 }
 
 pub fn tables(e: &Estate) -> Tables {
+    after(e, &super::bgp::History::default())
+}
+
+pub fn after(e: &Estate, previous: &super::bgp::History) -> Tables {
     let (ribs, redistributed, bgp) = ribs(e);
-    Tables {
+    let (stp, forwarding) = stp(e);
+    let mut t = Tables {
+        history: Default::default(),
         ribs,
         redistributed,
         bgp,
-        arp: arp(e),
-        macs: macs(e),
-        stp: stp(e),
-    }
+        arp: arp(e, &forwarding),
+        macs: macs(e, &forwarding),
+        stp,
+    };
+    t.history = previous.next(e, &t);
+    t
 }
 
 #[cfg(test)]
@@ -599,5 +692,268 @@ mod tests {
         let list = &t.redistributed[&w];
         assert!(list.contains(&(ip(10, 11, 10, 0), 24)), "{list:?}");
         assert!(list.iter().all(|p| p.1 > 0));
+    }
+}
+
+#[cfg(test)]
+mod independent_tests {
+    use super::super::{build, global};
+    use super::*;
+    use std::str::FromStr;
+
+    fn expected(prefix: &str, cost: u32, hops: &[(&str, &str)]) -> Route {
+        let (a, l) = prefix.split_once('/').unwrap();
+        Route {
+            vrf: "default".into(),
+            prefix: (Ipv4Addr::from_str(a).unwrap(), l.parse().unwrap()),
+            kind: Kind::Ospf,
+            external: false,
+            metric: cost,
+            paths: hops
+                .iter()
+                .map(|(port, hop)| Path {
+                    next_hop: Some(Ipv4Addr::from_str(hop).unwrap()),
+                    iface: Some((*port).to_string()),
+                    vxlan: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn selected(rows: &[Route]) -> Vec<Route> {
+        let mut rows: Vec<_> = rows
+            .iter()
+            .filter(|r| r.kind == Kind::Ospf && r.vrf == "default")
+            .cloned()
+            .collect();
+        for row in &mut rows {
+            row.paths.sort();
+        }
+        rows.sort_by_key(|r| r.prefix);
+        rows
+    }
+
+    #[test]
+    fn frankfurt_and_the_triangle_have_the_exact_routes_and_multiplicity() {
+        let e = build::estate(1);
+        let d = e.devs.iter().position(|d| d.name == "fra-core1").unwrap();
+        let routes = tables(&e);
+        let target = expected("10.18.255.2/32", 11, &[("Vlan900", "10.12.250.2")]);
+        let actual: Vec<_> = routes.ribs[d]
+            .iter()
+            .filter(|r| r.prefix == target.prefix)
+            .collect();
+        assert_eq!(actual, [&target]);
+
+        // A-B .1/.2, A-C .5/.6, B-C .9/.10. All links cost ten.
+        let mut b = build::Builder {
+            e: Estate::default(),
+            p2p: Default::default(),
+        };
+        for n in 1..=3 {
+            let router = b.dev(&format!("r{n}"), Os::Iosxe, Role::Core, 0, "C9500-48Y4C");
+            b.loopback(router, "Loopback0", ip(10, 0, 1, n), true);
+        }
+        for (x, y, px, py, a, z) in [
+            (0, 1, "AB", "BA", 1, 2),
+            (0, 2, "AC", "CA", 5, 6),
+            (1, 2, "BC", "CB", 9, 10),
+        ] {
+            for (here, port, last) in [(x, px, a), (y, py, z)] {
+                let i = b.add(here, Iface::new(port, "", Mode::Routed));
+                i.addr = Some((ip(10, 0, 0, last), 30));
+                i.ospf = true;
+                i.ospf_cost = 10;
+            }
+            b.link(x, px, y, py);
+        }
+        let lan = b.add(1, Iface::new("LAN", "", Mode::Routed));
+        lan.addr = Some((ip(192, 0, 2, 1), 24));
+        lan.ospf = true;
+        lan.ospf_passive = true;
+        lan.ospf_cost = 10;
+        let ab = ("AB", "10.0.0.2");
+        let ac = ("AC", "10.0.0.6");
+        for up in [true, false, true] {
+            for (d, port) in [(0, "AB"), (1, "BA")] {
+                b.e.devs[d]
+                    .ifaces
+                    .iter_mut()
+                    .find(|i| i.name == port)
+                    .unwrap()
+                    .up = up;
+            }
+            let actual = selected(&tables(&b.e).ribs[0]);
+            let (hop, distance) = if up { (ab, 10) } else { (ac, 20) };
+            let paths = if up { vec![ab, ac] } else { vec![ac] };
+            let wanted = selected(&[
+                expected("10.0.0.8/30", 20, &paths),
+                expected("10.0.1.2/32", distance + 1, &[hop]),
+                expected("10.0.1.3/32", 11, &[ac]),
+                expected("192.0.2.0/24", distance + 10, &[hop]),
+            ]);
+            assert_eq!(actual, wanted);
+            let mut changed = actual.clone();
+            changed.pop();
+            assert_ne!(changed, wanted);
+            let mut changed = actual.clone();
+            changed.push(actual[0].clone());
+            assert_ne!(changed, wanted);
+            let mut changed = actual.clone();
+            changed[0].metric += 1;
+            assert_ne!(changed, wanted);
+            let mut changed = actual.clone();
+            changed[0].paths[0].next_hop = Some(ip(10, 0, 0, 99));
+            assert_ne!(changed, wanted);
+        }
+    }
+
+    #[test]
+    fn the_cost_override_wins_after_one_channel_member_fails() {
+        let mut e = build::estate(1);
+        let [a, b] = ["fra-core1", "fra-core2"]
+            .map(|name| e.devs.iter().position(|d| d.name == name).unwrap());
+        let trunk = "TenGigabitEthernet1/0/46";
+        for d in [a, b] {
+            let mut port = Iface::new(trunk, "alternate", Mode::Trunk(vec![900]));
+            port.stp_cost = Some(1500);
+            e.devs[d].ifaces.push(port);
+        }
+        e.links.push(Link {
+            a: (a, trunk.to_string()),
+            b: (b, trunk.to_string()),
+        });
+        for (up, wanted, blocked, cost) in [
+            (true, "Port-channel1", trunk, 1000),
+            (false, trunk, "Port-channel1", 1500),
+            (true, "Port-channel1", trunk, 1000),
+        ] {
+            for d in [a, b] {
+                e.devs[d]
+                    .ifaces
+                    .iter_mut()
+                    .find(|i| i.name == "TenGigabitEthernet1/0/47")
+                    .unwrap()
+                    .up = up;
+            }
+            let (forest, forwarding) = stp(&e);
+            let ports = &forest[b][&900];
+            let root = ports.iter().find(|p| p.root).unwrap();
+            assert_eq!(root.root_device, a);
+            assert_eq!(
+                (root.port.as_str(), root.cost, root.distance),
+                (wanted, cost, cost)
+            );
+            assert_eq!(ports.iter().find(|p| p.blocked).unwrap().port, blocked);
+            assert_eq!(toward(&forwarding[&900], b, a).as_deref(), Some(wanted));
+        }
+    }
+
+    #[test]
+    fn explicit_costs_add_along_two_hops() {
+        let mut e = global::with_population(1, Some(global::population("100").unwrap()));
+        let [access, distribution] = ["lon-access1", "lon-dist1"]
+            .map(|name| e.devs.iter().position(|d| d.name == name).unwrap());
+        for (d, port) in [
+            (access, "TenGigabitEthernet1/1/1"),
+            (distribution, "TenGigabitEthernet1/0/47"),
+        ] {
+            e.devs[d]
+                .ifaces
+                .iter_mut()
+                .find(|i| i.name == port)
+                .unwrap()
+                .stp_cost = Some(2);
+        }
+        let (forest, _) = stp(&e);
+        for (d, distance) in [(distribution, 2), (access, 4)] {
+            let root = forest[d][&200].iter().find(|p| p.root).unwrap();
+            assert_eq!((root.cost, root.distance), (2, distance));
+        }
+    }
+
+    #[test]
+    fn long_cost_follows_active_members_and_the_entire_london_path() {
+        let mut e = build::estate(1);
+        let d = e.devs.iter().position(|d| d.name == "fra-core2").unwrap();
+        for (up, cost) in [(true, 1000), (false, 2000), (true, 1000)] {
+            e.devs[d]
+                .ifaces
+                .iter_mut()
+                .find(|i| i.name == "TenGigabitEthernet1/0/47")
+                .unwrap()
+                .up = up;
+            let (forest, _) = stp(&e);
+            let root = forest[d][&900].iter().find(|p| p.root).unwrap();
+            assert_eq!(root.port, "Port-channel1");
+            assert_eq!((root.cost, root.distance), (cost, cost));
+        }
+        for size in ["100", "1000", "10000", "50000"] {
+            let mut e = global::with_population(1, Some(global::population(size).unwrap()));
+            let [acc, dist, root] = ["lon-access1", "lon-dist1", "lon-core1"]
+                .map(|name| e.devs.iter().position(|d| d.name == name).unwrap());
+            for up in [true, false, true] {
+                e.devs[dist]
+                    .ifaces
+                    .iter_mut()
+                    .find(|i| i.name == "TenGigabitEthernet1/0/47")
+                    .unwrap()
+                    .up = up;
+                let (forest, forward) = stp(&e);
+                let top = |d: usize| forest[d][&200].iter().find(|p| p.root).unwrap();
+                assert_eq!(top(acc).root_device, root);
+                assert_eq!(top(acc).cost, 2000);
+                assert_eq!(top(acc).distance, if up { 4000 } else { 5000 });
+                assert_eq!(top(dist).distance, if up { 2000 } else { 3000 });
+                let port = if up {
+                    "TenGigabitEthernet1/0/47"
+                } else {
+                    "TenGigabitEthernet1/0/48"
+                };
+                assert_eq!(top(dist).port, port);
+                assert_eq!(
+                    toward(&forward[&200], acc, root).as_deref(),
+                    Some("TenGigabitEthernet1/1/1")
+                );
+                assert_eq!(toward(&forward[&200], dist, root).as_deref(), Some(port));
+                let alternate = forest[dist][&200]
+                    .iter()
+                    .find(|p| p.port == "TenGigabitEthernet1/0/48")
+                    .unwrap();
+                assert_eq!(alternate.blocked, up);
+                let gateway = e.devs[root].iface("Vlan200");
+                let group = gateway.hsrp.as_ref().unwrap();
+                assert!(gateway.up && group.active);
+                assert_eq!(group.vip, ip(10, 10, 32, 1));
+                assert!(
+                    own_routes(&e, root)
+                        .iter()
+                        .any(|r| r.kind == Kind::Connected
+                            && r.prefix == (ip(10, 10, 32, 0), 24)
+                            && r.paths[0].iface.as_deref() == Some("Vlan200"))
+                );
+                if size == "100" {
+                    // The synthetic observation follows an exchange from
+                    // the first access host and the active HSRP gateway.
+                    let learned = macs(&e, &forward);
+                    let learned_at = |d: usize, mac| {
+                        learned[d]
+                            .iter()
+                            .filter(|m| m.vlan == 200 && m.mac == mac)
+                            .map(|m| m.port.as_str())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(learned_at(dist, 0x0000_0c07_acc8), [port]);
+                    assert_eq!(
+                        learned_at(root, 0x025e_0a0a_200a),
+                        [if up {
+                            "TenGigabitEthernet1/0/20"
+                        } else {
+                            "Port-channel1"
+                        }]
+                    );
+                }
+            }
+        }
     }
 }

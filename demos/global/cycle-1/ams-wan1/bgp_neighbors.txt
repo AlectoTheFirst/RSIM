@@ -4,6 +4,6 @@ BGP neighbor is 10.250.255.12, vrf default,  remote AS 65150, internal link
   BGP state = Established, up for 5w6d
 
 BGP neighbor is 10.1.103.1, vrf default,  remote AS 65131, external link
-  BGP version 4, remote router ID 10.1.103.1
+  BGP version 4, remote router ID 10.1.0.31
   BGP state = Established, up for 5w6d
 

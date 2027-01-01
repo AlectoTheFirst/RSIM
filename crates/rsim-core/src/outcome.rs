@@ -127,11 +127,21 @@ pub struct AclDecision {
     pub fields: Vec<&'static str>,
 }
 
+/// Identity of a denial by an ordered policy, independent of source lines.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PolicyDenial {
+    pub policy: String,
+    pub rules: Vec<String>,
+    pub default: bool,
+    pub aggregate: bool,
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Reason {
     pub code: ReasonCode,
     pub detail: String,
     pub acl: Option<Box<AclDecision>>,
+    pub denied_by: Option<Box<PolicyDenial>>,
 }
 
 impl Reason {
@@ -140,6 +150,7 @@ impl Reason {
             code,
             detail: detail.into(),
             acl: None,
+            denied_by: None,
         }
     }
 }

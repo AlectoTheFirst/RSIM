@@ -1408,6 +1408,145 @@ fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
     after.controls(false);
 }
 
+// A second A-R trunk loses to the 20 Gbit/s channel at first. Its
+// configured cost beats the 10 Gbit/s channel after either member fails.
+fn alternate_trunk(
+    name: &str,
+    config: &mut Vec<u8>,
+    sections: &mut BTreeMap<String, (Vec<u8>, String)>,
+) {
+    let id = hardware(name);
+    config.extend_from_slice(b"interface TenGigabitEthernet1/0/9\n switchport trunk allowed vlan 10\n switchport mode trunk\n spanning-tree vlan 10 cost 1500\n!\n");
+    let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+    interfaces.extend_from_slice(format!(
+        "TenGigabitEthernet1/0/9 is up, line protocol is up (connected)\n  Hardware is Ten Gigabit Ethernet, address is 0000.5e00.54{id}9 (bia 0000.5e00.54{id}9)\n  MTU 1500 bytes, BW 10000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n  Full-duplex, 10Gb/s, media type is SFP\n"
+    ).as_bytes());
+    let lldp = &mut sections.get_mut("lldp").unwrap().0;
+    let text = std::str::from_utf8(lldp).unwrap();
+    let (body, _) = text.split_once("Total entries displayed:").unwrap();
+    let block = body
+        .split("------------------------------------------------\n")
+        .find(|row| row.starts_with("Local Intf: Te1/0/3\n"))
+        .unwrap();
+    *lldp = format!(
+        "{body}------------------------------------------------\n{}Total entries displayed: {}\n",
+        block.replace("Te1/0/3", "Te1/0/9"),
+        body.matches("Local Intf").count() + 1
+    )
+    .into_bytes();
+    let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+    let role = if name == "a" { "Altn BLK" } else { "Desg FWD" };
+    *tree = std::str::from_utf8(tree)
+        .unwrap()
+        .replace(
+            "\nPo1 ",
+            &format!("\nTe1/0/9             {role} 1500      128.9    P2p\nPo1 "),
+        )
+        .into_bytes();
+}
+
+fn channel_alternate(t: &Twin) {
+    for (name, forwarding, role) in [
+        ("TenGigabitEthernet1/0/9", true, "root port"),
+        ("Port-channel1", false, "alternate port"),
+    ] {
+        let id = FunctionId::new(format!("a/port/{name}/stp-out"));
+        let any: &dyn Any = t.function(&id).unwrap().as_ref();
+        let port = any
+            .downcast_ref::<rsim_functions::layer2::BridgePortState>()
+            .unwrap();
+        let d = port
+            .decisions
+            .values()
+            .find(|d| d.reason.contains("in VLAN 10 "))
+            .unwrap();
+        assert_eq!(d.forwarding, Some(forwarding), "{d:?}");
+        assert!(
+            d.reason
+                .contains(&format!("({role}, root 32778.00005e005310, cost 1500,")),
+            "{d:?}"
+        );
+    }
+}
+
+#[test]
+fn omitted_path_cost_method_uses_the_catalyst_9500_long_costs() {
+    for (explicit, alternate) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut inputs = automatic_channel(Some("10Gb/s"), explicit, 1000);
+        for input in &mut inputs {
+            if let Input::Iosxe {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+                && matches!(name.as_str(), "a" | "r")
+            {
+                for bytes in
+                    std::iter::once(&mut *config).chain(sections.values_mut().map(|(data, _)| data))
+                {
+                    *bytes = std::str::from_utf8(bytes)
+                        .unwrap()
+                        .replace("GigabitEthernet1/0/3", "TenGigabitEthernet1/0/3")
+                        .replace("GigabitEthernet1/0/8", "TenGigabitEthernet1/0/8")
+                        .replace("Gi1/0/3", "Te1/0/3")
+                        .replace("Gi1/0/8", "Te1/0/8")
+                        .replace("BW 2000000 Kbit", "BW 20000000 Kbit")
+                        .into_bytes();
+                }
+                let version = "Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4, RELEASE SOFTWARE (fc3)\nCisco C9500-40X (X86) processor with 4096K bytes of memory.\n";
+                sections.insert(
+                    "version".into(),
+                    (version.as_bytes().to_vec(), format!("{name}/version")),
+                );
+                if alternate {
+                    alternate_trunk(name, config, sections);
+                }
+            }
+        }
+        let build = build_on(inputs, true);
+        let before = build(&[], false).path(11, 13);
+        for end in ["a:TenGigabitEthernet1/0/3", "r:TenGigabitEthernet1/0/8"] {
+            let loss = Layer::parse(&format!("link-down {end}")).unwrap();
+            let after = build(std::slice::from_ref(&loss), false);
+            let request = after.path(11, 13);
+            if alternate {
+                for twin in [&after.full, &after.held] {
+                    channel_alternate(twin);
+                }
+                round_trip(
+                    &request,
+                    11,
+                    13,
+                    &["a/mac", "a/flood", "c/mac"],
+                    &["c/mac", "c/flood", "a/mac"],
+                );
+            } else {
+                learned_direct(&request);
+            }
+            let step = gate(&request, "a/port/GigabitEthernet1/0/5/stp-out");
+            assert!(
+                step.reason.detail.contains(if alternate {
+                    "cost 1500,"
+                } else {
+                    "cost 2000,"
+                }),
+                "{:?}",
+                step.reason
+            );
+            if !explicit {
+                assert!(
+                    step.provenance
+                        .iter()
+                        .any(|s| s.file.as_ref() == "a/version")
+                );
+            }
+            after.controls(false);
+        }
+        delta::same_path(&before, &build(&[], false).path(11, 13));
+    }
+}
+
 #[test]
 fn a_measured_survivor_reprices_the_root_port_and_keeps_each_reply() {
     for (long, speed, expected) in [(false, "1Gb/s", 4), (true, "1000Mb/s", 20_000)] {

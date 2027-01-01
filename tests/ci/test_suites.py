@@ -34,7 +34,7 @@ class Suites(unittest.TestCase):
     def test_expanded_properties_and_ignored_tests_are_accounted_for(self):
         suites.check_sources(self.groups, ROOT / "crates")
         self.assertEqual({name: len(tests) for name, tests in self.groups.items()}, {
-            "properties": 58, "sweep": 14, "frames": 2, "standard": 1, "slow": 12, "evpn": 1,
+            "properties": 58, "sweep": 14, "frames": 2, "standard": 1, "slow": 14, "evpn": 1,
         })
         counts = Counter(binary.split("::")[0] for binary, _ in self.groups["properties"])
         self.assertEqual(counts, {"rsim-dd": 17, "rsim-core": 27, "rsim-engine": 14})
@@ -100,7 +100,12 @@ class Suites(unittest.TestCase):
     def test_shared_build_runs_only_frames_and_slow_with_the_original_ignore_flags(self):
         suite = "frames-and-slow"
         tests = self.groups["frames"] | self.groups["slow"]
-        self.assertEqual(len(tests), 14)
+        self.assertEqual(len(tests), 16)
+        for replay in (
+            "generated_enterprise_preserves_guards_and_the_planned_queries",
+            "generated_global_preserves_endpoint_ownership_and_the_provider_history",
+        ):
+            self.assertIn(("rsim-collect::integration", "demo::" + replay), self.groups["slow"])
         self.assertIn(("rsim-api::integration", "github::partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried"), tests)
         data = report(tests, self.ignored)
         with patch.object(sys, "argv", ["suites.py", suite]), \

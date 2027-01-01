@@ -54,3 +54,4 @@ pub use table::{
 };
 
 pub mod transport;
+pub mod velocloud;

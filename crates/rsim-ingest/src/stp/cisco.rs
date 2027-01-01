@@ -86,7 +86,8 @@ pub(crate) struct Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub(crate) struct Evidence {
-    pub(super) long_cost: bool,
+    pub(super) long_cost: Option<bool>,
+    pub(super) cost_source: Option<SourceSpan>,
     pub(crate) vlans: BTreeMap<u16, Result<Observation, Issue>>,
     interfaces: BTreeMap<String, Vec<Setting>>,
     removed: BTreeMap<u16, BTreeMap<String, Issue>>,
@@ -330,6 +331,18 @@ impl Evidence {
         vendor: &str,
         sections: &BTreeMap<String, (Vec<u8>, String)>,
     ) {
+        if self.long_cost.is_none() {
+            if vendor == "nxos" {
+                self.long_cost = Some(false);
+            } else if vendor == "iosxe"
+                && let Some((bytes, file)) = sections.get("version")
+                && let Some((model, span)) = iosxe::profile::catalyst(bytes, file)
+                && let Some(long) = iosxe::profile::long_path_cost(model)
+            {
+                self.long_cost = Some(long);
+                self.cost_source = Some(span);
+            }
+        }
         if vendor == "nxos"
             && let Some((bytes, file)) = sections.get("vpc")
             && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes)
@@ -580,8 +593,11 @@ pub(crate) fn read(
     let mst_region = mapping.map(|m| m.region);
     for line in doc.root.children() {
         let lower = line.key.to_ascii_lowercase();
-        if lower == "spanning-tree pathcost method long" {
-            evidence.long_cost = true;
+        if let Some(method @ ("short" | "long")) =
+            lower.strip_prefix("spanning-tree pathcost method ")
+        {
+            evidence.long_cost = Some(method == "long");
+            evidence.cost_source = Some(SourceSpan::line(file, line.first_line));
         }
         if let Some(name) = line.key.strip_prefix("interface ") {
             let rows = evidence

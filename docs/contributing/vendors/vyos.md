@@ -50,6 +50,8 @@ The global state policy can decide an established session before an unsupported 
 
 Use the [Netfilter session tests](../../../crates/rsim-functions/src/session.rs) for first-packet flags, ICMP errors and fragments. An address match alone cannot establish the quoted flow of an ICMP error. A later UDP fragment has no original ports and the reassembled datagram has unknown ports. Invalid packets bypass NAT and create no session.
 
+For VyOS 1.4, apply the [Linux 6.6 TCP transition table](https://github.com/torvalds/linux/blob/v6.6/net/netfilter/nf_conntrack_proto_tcp.c) by direction and phase before applying the [state policy](https://docs.vyos.io/en/1.4/configuration/firewall/global-options.html). Test a first FIN-ACK in `SYN_SENT` separately from one after the handshake. Carry the phase with the branch's binding. For a later TCP fragment without a matching session, check failed reassembly and all feasible first-packet states against the forwarding rules.
+
 A matched session skips the NAT rules for new flows. On a transit reply, destination NAT restores the client before route lookup. Zone policy sees the backend source. Source NAT restores the public source after policy. Local delivery commits translated sessions and incoming tunnel transports at `session-commit-local`. Check the reverse binding on the router's reply.
 
 Test the [ICMP selectors and NAT port rules](../../src/content/docs/rsim/assumptions.md#documented-vendor-rules) with matching and unrelated packets. A named ICMP type selects its protocol even when the firewall rule omits the protocol. NAT has no ICMP type selector. A fixed translation port requires one number from 1 through 65535 and `tcp`, `udp` or `tcp_udp`. Without a translation port, destination NAT keeps the packet's destination port and source NAT leaves the source port unknown.
@@ -58,11 +60,13 @@ A translation prefix preserves the current host bits. An address range gives a p
 
 ## WireGuard
 
-Apply [fresh observations](../../../crates/rsim-ingest/src/vyos/wireguard.rs) by interface, VRF and peer public key. Preserve the rows of conflicting observations. Keep private keys out of functions and notes.
+Apply [fresh observations](../../../crates/rsim-ingest/src/vyos/wireguard.rs) by interface, VRF, capture and peer public key. Include peers present only in the operational rows. Only a complete current read can replace the configured membership. Preserve the rows of conflicting observations. Keep private keys out of functions and notes.
 
 The [encapsulator](../../../crates/rsim-functions/src/tunnel.rs) selects the longest allowed destination prefix. A tie across peers or an unresolved endpoint gives `Unknown`. Drop a miss only when the allowed IPs are complete. An unread entry that could change the choice gives `Unknown` with its span.
 
-Resolve the endpoint in the main table. The outer UDP source needs one outgoing interface with one address of the endpoint family. Track the outer flow separately by device, VRF, interface and peer. Reuse a matching bidirectional observation or start a new flow. Check the endpoint and the longest allowed inner source prefix on reception.
+Resolve the endpoint in the main table. The outer UDP source needs one outgoing interface with one address of the endpoint family. Track the outer flow separately by device, VRF, interface and peer. Check both tuple directions before output policy. [Linux conntrack](https://github.com/torvalds/linux/blob/v6.6/net/netfilter/nf_conntrack_core.c#L1734) treats the first reply as established. An original packet remains new until the reply status changes. Parse `[UNREPLIED]` from the default formatter independently of [resettable counters](https://netfilter.org/projects/conntrack-tools/conntrack-manpage.html) and assurance.
+
+On reception, compare the [authenticated peer](https://git.zx2c4.com/wireguard-linux/tree/drivers/net/wireguard/receive.c) with the longest allowed inner source prefix. The [last endpoint can change](https://www.wireguard.com/#built-in-roaming). A remembered socket cannot distinguish multiple possible senders.
 
 ## Routing protocols
 

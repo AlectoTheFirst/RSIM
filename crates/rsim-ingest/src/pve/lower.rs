@@ -69,8 +69,10 @@ pub struct GuestRow {
     pub firewall: bool,
     pub addresses: Vec<String>,
     /// The source of each address: `agent`, `lxc_interfaces`, `config`,
-    /// `sighting` or `bgp_route`.
+    /// or `sighting`.
     pub address_sources: Vec<String>,
+    /// Host destinations routed through the NIC. These do not identify its addresses.
+    pub routed_destinations: Vec<String>,
     pub endpoint: Option<String>,
     /// The device and the port at the far end of the uplink of the bridge
     /// domain, or the reason why it is not known.
@@ -322,7 +324,7 @@ pub fn lower_with(c: &Cluster, profile: &VendorProfile, joins: Joins<'_>) -> Low
 pub(crate) struct GuestFacts {
     collisions: BTreeSet<String>,
     pub(crate) seen: BTreeMap<String, NodeSeen>,
-    /// The BGP addresses of each node and guest port.
+    /// BGP destinations routed through each node and guest port.
     pub(crate) routes: GuestRoutes,
 }
 
@@ -804,9 +806,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         }
     }
 
-    // The addresses of each guest port: its own addresses, the addresses of
-    // the sightings and the ARP rows of its MAC, and the prefixes of the BGP
-    // host routes through them.
+    // A next hop identifies a forwarding port. Only independent address
+    // evidence can place the destination at the guest.
+    let mut transit = Vec::new();
     let mut sources: Vec<Vec<&'static str>> = Vec::new();
     let addresses: Vec<Vec<(IpAddr, u8, Vec<SourceSpan>)>> = lay
         .ports
@@ -856,12 +858,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 .filter_map(|hop| joins.host_routes.get(hop))
                 .flatten()
                 .map(|(a, span)| (a, std::slice::from_ref(span)));
+            let mut routed = BTreeMap::<IpAddr, Vec<SourceSpan>>::new();
             for (a, spans) in scoped.chain(by_hop) {
-                if !v.iter().any(|(x, _, _)| x == a) {
-                    v.push((*a, host_len(*a), spans.to_vec()));
-                    src.push("bgp_route");
-                }
+                routed.entry(*a).or_default().extend_from_slice(spans);
             }
+            transit.push(routed);
             sources.push(src);
             v
         })
@@ -909,6 +910,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             link: if p.nic.link_down { "down" } else { "up" },
             firewall: p.nic.firewall,
             addresses: addresses[i].iter().map(|(a, _, _)| a.to_string()).collect(),
+            routed_destinations: transit[i].keys().map(ToString::to_string).collect(),
             address_sources: sources[i].iter().map(|x| (*x).to_string()).collect(),
             endpoint: Some(p.endpoint.clone()),
             switch,
@@ -918,11 +920,12 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             },
             provenance: [p.guest.span.clone(), p.nic.span.clone()]
                 .into_iter()
+                .chain(transit[i].values().flatten().cloned())
                 .chain(
                     addresses[i]
                         .iter()
                         .zip(&sources[i])
-                        .filter(|(_, source)| matches!(**source, "bgp_route" | "sighting"))
+                        .filter(|(_, source)| **source == "sighting")
                         .flat_map(|((_, _, spans), _)| spans.iter().cloned()),
                 )
                 .collect(),
@@ -951,6 +954,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
                 firewall: nic.firewall,
                 addresses: Vec::new(),
                 address_sources: Vec::new(),
+                routed_destinations: Vec::new(),
                 endpoint: None,
                 switch: Err("template".to_string()),
                 unknown: None,
@@ -992,6 +996,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             firewall: false,
             addresses: Vec::new(),
             address_sources: Vec::new(),
+            routed_destinations: Vec::new(),
             endpoint: None,
             switch: Err(why.clone()),
             unknown: Some(why),
@@ -1210,7 +1215,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
     let host_tables = owner_tables(&ports);
 
     // The MAC rows, the endpoints and the functions of the guest ports.
-    for ((p, port), hosts) in lay.ports.iter().zip(ports).zip(host_tables) {
+    for (((p, port), hosts), routes) in lay.ports.iter().zip(ports).zip(host_tables).zip(transit) {
         let addrs = port.addrs;
         let mac = port.mac;
         let pid = PortId::new(&p.port);
@@ -1285,7 +1290,11 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             table: Default::default(),
             meta,
             port: pid.clone(),
-            state: p.state.clone(),
+            state: if up && !routes.is_empty() {
+                PortState::NextHop(routes)
+            } else {
+                p.state.clone()
+            },
             addresses: addrs.iter().map(|(a, _, _)| Prefix::host(*a)).collect(),
             next: up.then(|| l.id(&format!("{}/out", p.port))),
         });

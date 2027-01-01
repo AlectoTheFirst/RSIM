@@ -308,8 +308,9 @@ pub fn claims(topology: &str, t: &Loaded, s: &SuiteFile) -> Result<Vec<ClaimOut>
 pub(crate) fn validation_gate(e: &Evidence) -> Option<SuiteResult> {
     match e.reason.as_str() {
         "acl_conflict" => Some(SuiteResult::Fail),
-        "acl_unverified" | "routing_budget" | "routing_internal" | "set_budget" | "step_budget"
-        | "reply_not_run" | "evidence_budget" => Some(SuiteResult::Unknown),
+        "return_budget" | "not_collected" | "not_in_twin" | "ambiguous_device"
+        | "acl_unverified" | "routing_budget" | "routing_internal" | "set_budget"
+        | "step_budget" | "reply_not_run" | "evidence_budget" => Some(SuiteResult::Unknown),
         _ => None,
     }
 }

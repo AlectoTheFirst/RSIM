@@ -148,6 +148,9 @@ impl Network {
                             *span = source.span(span.first_line, span.last_line);
                         }
                     };
+                    if let Some(source) = &mut data.cost_source {
+                        remap(source);
+                    }
                     for value in data.vlans.values_mut() {
                         match value {
                             Ok(observation) => {
@@ -563,6 +566,8 @@ impl Network {
                         ));
                     };
                     row.spans.extend_from_slice(&rate.spans);
+                    row.spans
+                        .extend(self.observations[device].cost_source.iter().cloned());
                     if let Some(cost) = rate
                         .cost
                         .resolve(self.observations[device].long_cost, row.cost)
@@ -625,6 +630,11 @@ impl Network {
             for key in ends.keys() {
                 if let Some(rate) = self.reduced_rates.get(key) {
                     tree.channel_spans.extend_from_slice(&rate.spans);
+                    if let Some(evidence) = self.observations.get(&key.0)
+                        && let Some(source) = &evidence.cost_source
+                    {
+                        tree.channel_spans.push(source.clone());
+                    }
                 }
             }
             tree.channel_spans.sort();

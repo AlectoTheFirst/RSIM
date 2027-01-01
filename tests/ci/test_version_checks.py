@@ -57,7 +57,9 @@ class VersionChecks(unittest.TestCase):
         self.assertIn("--locked", cmd)
         self.assertTrue(run.call_args.kwargs["check"])
         run.reset_mock()
-        tests = report["rust-suites"]["rsim-mcp"]["testcases"]
+        tests = report["rust-suites"]["rsim-cli"]["testcases"]
+        self.assertEqual(len(tests), 11)
+        self.assertTrue(all(name.startswith("lifecycle::tests::") for name in tests))
         for name in ("lifecycle::tests::a_build_releases_the_previous_value_so_at_most_2_values_are_held",
                      "lifecycle::tests::waiting_releases_the_workers_reference_on_success_and_failure"):
             self.assertIn(f"test(={name})", cmd[-1])

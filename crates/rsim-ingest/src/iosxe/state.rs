@@ -205,6 +205,7 @@ impl Processing {
 /// the summary and the hand-off.
 #[derive(Clone, Debug, Default)]
 pub struct State {
+    pub(crate) catalyst: Option<(super::profile::Catalyst, SourceSpan)>,
     pub l3: crate::iosxr::state::State,
     pub acls: Section<BTreeMap<String, AclList>>,
     pub acl_bindings: Section<AclBindings>,
@@ -335,6 +336,9 @@ pub(crate) fn read_with_routes(
         }
     }
     State {
+        catalyst: sections
+            .get("version")
+            .and_then(|(bytes, file)| super::profile::catalyst(bytes, file)),
         ipv6_routes,
         processing,
         l3: crate::iosxr::state::State {

@@ -6,7 +6,7 @@
 //! NX-OS a routed port or a loopback. Its cost is `ospf_cost`. A routed
 //! port of NX-OS and IOS-XE and each port of IOS-XR other than a loopback
 //! is point-to-point. An IOS-XE SVI is a broadcast segment whose designated
-//! router has the highest address. A loopback is a stub link of its /32. A
+//! router is elected from eligible participants. A loopback is a stub link of its /32. A
 //! passive interface is a stub link of its network. The secondary address
 //! of a loopback is a stub link of its /32 with the cost 1. A router of the
 //! internet edge originates the default route as an external LSA of type 2
@@ -105,6 +105,42 @@ struct OIface {
     p2p: bool,
     loopback: bool,
     passive: bool,
+    ip_mtu: u16,
+    priority: u8,
+    joined: u8,
+}
+
+/// Startup order, priority and router ID determine which eligible
+/// routers fill the two vacancies. Late arrivals cannot displace them.
+struct Election {
+    dr: Option<usize>,
+    bdr: Option<usize>,
+    p2p: bool,
+}
+
+impl Election {
+    fn new(members: &[(usize, OIface)], rids: &BTreeMap<usize, Ipv4Addr>) -> Self {
+        let mut eligible: Vec<_> = members
+            .iter()
+            .filter(|(_, i)| !i.p2p && i.priority != 0)
+            .collect();
+        eligible.sort_by_key(|(x, i)| (i.joined, std::cmp::Reverse((i.priority, rids[x]))));
+        Self {
+            dr: eligible.first().map(|(x, _)| *x),
+            bdr: eligible.get(1).map(|(x, _)| *x),
+            p2p: members.len() == 2 && members.iter().all(|(_, i)| i.p2p),
+        }
+    }
+
+    /// Fresh exchange without an MTU-ignore override.
+    fn full(&self, x: usize, i: &OIface, y: usize, j: &OIface) -> bool {
+        x != y
+            && i.ip_mtu == j.ip_mtu
+            && (self.p2p
+                || [self.dr, self.bdr]
+                    .iter()
+                    .any(|d| *d == Some(x) || *d == Some(y)))
+    }
 }
 
 /// The OSPF state of one router.
@@ -113,7 +149,7 @@ pub struct Ospf {
     ifaces: Vec<OIface>,
     /// The router ID, the address, the interface and the state word of each
     /// neighbour.
-    neighbors: Vec<(Ipv4Addr, Ipv4Addr, String, &'static str)>,
+    neighbors: Vec<(Ipv4Addr, Ipv4Addr, String, &'static str, u8)>,
     routers: BTreeMap<Ipv4Addr, Vec<Link>>,
     networks: Vec<Network>,
     /// The AS-external LSAs in the order of the prefix and the advertising
@@ -136,7 +172,7 @@ fn router_id(dev: &Dev) -> Option<Ipv4Addr> {
 fn ospf_ifaces(dev: &Dev) -> Vec<OIface> {
     dev.ifaces
         .iter()
-        .filter(|i| i.ospf && i.vrf == "default")
+        .filter(|i| i.up && i.ospf && i.vrf == "default")
         .filter(|i| dev.os != Os::Nxos || matches!(i.mode, Mode::Routed | Mode::Loopback))
         .filter_map(|i| {
             let (addr, len) = i.addr?;
@@ -154,6 +190,9 @@ fn ospf_ifaces(dev: &Dev) -> Vec<OIface> {
                 p2p,
                 loopback,
                 passive: i.ospf_passive,
+                ip_mtu: i.ip_mtu,
+                priority: i.ospf_priority,
+                joined: i.joined,
             })
         })
         .collect()
@@ -184,10 +223,13 @@ pub fn of(e: &Estate, d: usize, redistributed: &Redistributed) -> Option<Ospf> {
     let mut networks = Vec::new();
     let mut adjacent: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
     for ((net, len), members) in &segments {
-        let dr = members.iter().map(|(_, i)| i.addr).max().expect("a member");
-        let p2p = members.len() == 2 && members.iter().all(|(_, i)| i.p2p);
+        let election = Election::new(members, &rids);
+        let dr = members.iter().find(|(x, _)| Some(*x) == election.dr);
         for (x, i) in members {
-            let others: Vec<&(usize, OIface)> = members.iter().filter(|(y, _)| y != x).collect();
+            let others: Vec<&(usize, OIface)> = members
+                .iter()
+                .filter(|(y, j)| election.full(*x, i, *y, j))
+                .collect();
             let links = routers.entry(*x).or_default();
             if others.is_empty() {
                 links.push(Link::Stub {
@@ -201,7 +243,7 @@ pub fn of(e: &Estate, d: usize, redistributed: &Redistributed) -> Option<Ospf> {
                 .entry(*x)
                 .or_default()
                 .extend(others.iter().map(|(y, _)| *y));
-            if p2p {
+            if election.p2p {
                 links.push(Link::P2p {
                     nbr: rids[&others[0].0],
                     own: i.addr,
@@ -214,20 +256,26 @@ pub fn of(e: &Estate, d: usize, redistributed: &Redistributed) -> Option<Ospf> {
                 });
             } else {
                 links.push(Link::Transit {
-                    dr,
+                    dr: dr.expect("broadcast segment has an eligible router").1.addr,
                     own: i.addr,
                     metric: i.cost,
                 });
             }
         }
-        if members.len() > 1 && !p2p {
-            let at = members.iter().find(|(_, i)| i.addr == dr).expect("the DR");
-            let mut attached: Vec<Ipv4Addr> = members.iter().map(|(x, _)| rids[x]).collect();
+        if let Some((at, i)) = dr {
+            let mut attached: Vec<Ipv4Addr> = members
+                .iter()
+                .filter(|(y, j)| *y == *at || election.full(*at, i, *y, j))
+                .map(|(x, _)| rids[x])
+                .collect();
+            if attached.len() < 2 {
+                continue;
+            }
             attached.sort();
             attached.dedup();
             networks.push(Network {
-                dr,
-                adv: rids[&at.0],
+                dr: i.addr,
+                adv: rids[at],
                 len: *len,
                 attached,
             });
@@ -299,16 +347,24 @@ pub fn of(e: &Estate, d: usize, redistributed: &Redistributed) -> Option<Ospf> {
     let mut neighbors = Vec::new();
     for i in own.iter().filter(|i| !i.loopback && !i.passive) {
         let seg = &segments[&(network(i.addr, i.len), i.len)];
-        let dr = seg.iter().map(|(_, j)| j.addr).max().expect("a member");
+        let election = Election::new(seg, &rids);
         for (y, j) in seg.iter().filter(|(y, _)| *y != d) {
-            let state = if seg.len() == 2 && seg.iter().all(|(_, k)| k.p2p) {
+            let state = if !election.full(d, i, *y, j) {
+                if i.ip_mtu != j.ip_mtu {
+                    "EXSTART/-"
+                } else {
+                    "2WAY/DROTHER"
+                }
+            } else if election.p2p {
                 "FULL/  -"
-            } else if j.addr == dr {
+            } else if Some(*y) == election.dr {
                 "FULL/DR"
+            } else if Some(*y) == election.bdr {
+                "FULL/BDR"
             } else {
                 "FULL/DROTHER"
             };
-            neighbors.push((rids[y], j.addr, i.name.clone(), state));
+            neighbors.push((rids[y], j.addr, i.name.clone(), state, j.priority));
         }
     }
     Some(Ospf {
@@ -391,8 +447,8 @@ pub fn nxos(
     let nbr: Vec<Value> = o
         .neighbors
         .iter()
-        .map(|(r, a, i, _)| {
-            json!({"rid": r.to_string(), "addr": a.to_string(), "intf": i, "state": "FULL"})
+        .map(|(r, a, i, state, _)| {
+            json!({"rid": r.to_string(), "addr": a.to_string(), "intf": i, "state": state.split('/').next()})
         })
         .collect();
     out.insert(
@@ -468,11 +524,86 @@ pub fn nxos(
 
 // IOS-XE and IOS-XR: the text of `show ip ospf ...` and `show ospf ...`.
 
-fn lsa_head(s: &mut String, kind: &str, lsid: Ipv4Addr, adv: Ipv4Addr, suffix: &str) {
+/// Encode the OSPFv2 bodies (RFC 2328, appendix A.4) before displaying
+/// their length and Fletcher checksum. Each router link has zero TOS metrics.
+enum LsaBody<'a> {
+    Router(&'a [Link], bool),
+    Network(&'a Network),
+    External(&'a AsExternal),
+}
+
+impl LsaBody<'_> {
+    fn encode(&self, lsid: Ipv4Addr, adv: Ipv4Addr) -> Vec<u8> {
+        // The age is excluded from the checksum. These demo routers
+        // support external routing and demand circuits (E and DC).
+        let mut bytes = vec![0, 0, 0x22, 0];
+        bytes.extend(lsid.octets());
+        bytes.extend(adv.octets());
+        bytes.extend(SEQ.to_be_bytes());
+        bytes.extend([0; 4]);
+        match self {
+            Self::Router(links, asbr) => {
+                bytes[3] = 1;
+                bytes.extend([if *asbr { 2 } else { 0 }, 0]);
+                bytes.extend(u16::try_from(links.len()).unwrap().to_be_bytes());
+                for link in *links {
+                    let (id, data, kind, metric) = match *link {
+                        Link::P2p { nbr, own, metric } => (nbr, own, 1, metric),
+                        Link::Transit { dr, own, metric } => (dr, own, 2, metric),
+                        Link::Stub { net, len, metric } => (net, mask(len), 3, metric),
+                    };
+                    bytes.extend(id.octets());
+                    bytes.extend(data.octets());
+                    bytes.extend([kind, 0]);
+                    bytes.extend(u16::try_from(metric).expect("OSPFv2 cost").to_be_bytes());
+                }
+            }
+            Self::Network(n) => {
+                bytes[3] = 2;
+                bytes.extend(mask(n.len).octets());
+                for r in &n.attached {
+                    bytes.extend(r.octets());
+                }
+            }
+            Self::External(x) => {
+                bytes[3] = 5;
+                bytes.extend(mask(x.len).octets());
+                bytes.extend((0x8000_0000 | x.metric).to_be_bytes());
+                bytes.extend([0; 4]);
+                bytes.extend(x.tag.to_be_bytes());
+            }
+        }
+        let length = u16::try_from(bytes.len()).expect("OSPFv2 LSA length");
+        bytes[18..20].copy_from_slice(&length.to_be_bytes());
+        bytes[..2].copy_from_slice(&u16::try_from(AGE).unwrap().to_be_bytes());
+        let (mut sum, mut weighted) = (0, 0);
+        for b in &bytes[2..] {
+            sum = (sum + i32::from(*b)) % 255;
+            weighted = (weighted + sum) % 255;
+        }
+        let x = ((i32::from(length) - 17) * sum - weighted - 1).rem_euclid(255) + 1;
+        let y = (-sum - x - 1).rem_euclid(255) + 1;
+        bytes[16] = u8::try_from(x).unwrap();
+        bytes[17] = u8::try_from(y).unwrap();
+        bytes
+    }
+}
+
+fn lsa_head(
+    s: &mut String,
+    kind: &str,
+    lsid: Ipv4Addr,
+    adv: Ipv4Addr,
+    suffix: &str,
+    body: LsaBody<'_>,
+) {
+    let bytes = body.encode(lsid, adv);
+    let checksum = u16::from_be_bytes([bytes[16], bytes[17]]);
+    let length = bytes.len();
     let _ = writeln!(
         s,
-        "  LS age: {AGE}\n  Options: (No TOS-capability, DC)\n  LS Type: {kind}\n  Link State ID: {lsid}{suffix}\n  \
-         Advertising Router: {adv}\n  LS Seq Number: {SEQ:X}\n  Checksum: 0x1A2B\n  Length: 48"
+        "  LS age: {AGE}\n  Options: (No TOS-capability, External, DC)\n  LS Type: {kind}\n  Link State ID: {lsid}{suffix}\n  \
+         Advertising Router: {adv}\n  LS Seq Number: {SEQ:X}\n  Checksum: 0x{checksum:04X}\n  Length: {length}"
     );
 }
 
@@ -534,13 +665,24 @@ pub fn cisco(
     out.insert("ospf_interfaces", s);
     let mut s = String::from(stamp);
     s.push_str("Neighbor ID     Pri   State           Dead Time   Address         Interface\n");
-    for (r, a, i, state) in &o.neighbors {
-        let _ = writeln!(s, "{r:<15}   1   {state:<15} 00:00:35    {a:<15} {i}");
+    for (r, a, i, state, priority) in &o.neighbors {
+        let _ = writeln!(
+            s,
+            "{r:<15} {priority:>3}   {state:<15} 00:00:35    {a:<15} {i}"
+        );
     }
     out.insert("ospf_neighbors", s);
     let mut s = header(stamp, &o, process, "Router Link States");
     for (rid, links) in &o.routers {
-        lsa_head(&mut s, "Router Links", *rid, *rid, "");
+        let asbr = o.externals.iter().any(|x| x.adv == *rid);
+        lsa_head(
+            &mut s,
+            "Router Links",
+            *rid,
+            *rid,
+            "",
+            LsaBody::Router(links, asbr),
+        );
         let _ = writeln!(s, "  Number of Links: {}", links.len());
         for l in links {
             s.push('\n');
@@ -580,6 +722,7 @@ pub fn cisco(
             n.dr,
             n.adv,
             " (address of Designated Router)",
+            LsaBody::Network(n),
         );
         let _ = writeln!(s, "  Network Mask: /{}", n.len);
         for r in &n.attached {
@@ -613,6 +756,7 @@ pub fn cisco(
             x.net,
             x.adv,
             " (External Network Number )",
+            LsaBody::External(x),
         );
         let _ = write!(
             s,
@@ -762,4 +906,185 @@ pub fn routes(
         });
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::build;
+    use super::*;
+
+    fn valid_lsa(frame: &[u8]) -> bool {
+        if frame.len() < 20
+            || usize::from(u16::from_be_bytes([frame[18], frame[19]])) != frame.len()
+        {
+            return false;
+        }
+        let mut sums = (0usize, 0usize);
+        for (index, b) in frame.iter().enumerate().skip(2) {
+            sums.0 += usize::from(*b);
+            sums.1 += (frame.len() - index) * usize::from(*b);
+        }
+        sums.0.is_multiple_of(255) && sums.1.is_multiple_of(255)
+    }
+
+    #[test]
+    fn lsas_have_a_complete_length_and_a_valid_checksum() {
+        let a = ip(10, 18, 255, 1);
+        let b = ip(10, 18, 255, 2);
+        let mut n = Network {
+            dr: ip(10, 12, 250, 2),
+            adv: b,
+            len: 24,
+            attached: vec![a, b],
+        };
+        let mut links = vec![
+            Link::Stub {
+                net: a,
+                len: 32,
+                metric: 1
+            };
+            6
+        ];
+        let x = AsExternal {
+            adv: a,
+            net: ip(0, 0, 0, 0),
+            len: 0,
+            metric: 1,
+            tag: 0,
+        };
+        for (mut bytes, expected, kind) in [
+            (LsaBody::Network(&n).encode(n.dr, b), 32, 2),
+            (LsaBody::Router(&links, false).encode(a, a), 96, 1),
+            (LsaBody::External(&x).encode(x.net, a), 36, 5),
+        ] {
+            assert_eq!(bytes.len(), expected);
+            assert_eq!(bytes[3], kind);
+            assert_eq!(&bytes[..2], &[0, 100]);
+            assert_eq!(&bytes[12..16], &[0x80, 0, 0, 1]);
+            assert!(valid_lsa(&bytes));
+            bytes[16] ^= 1;
+            assert!(!valid_lsa(&bytes));
+            bytes[16] ^= 1;
+            bytes[19] ^= 1;
+            assert!(!valid_lsa(&bytes));
+        }
+        n.attached.push(ip(10, 18, 255, 3));
+        assert_eq!(LsaBody::Network(&n).encode(n.dr, b).len(), 36);
+        links[0] = Link::Stub {
+            net: a,
+            len: 32,
+            metric: 200,
+        };
+        assert_eq!(LsaBody::Router(&links, false).encode(a, a).len(), 96);
+        links.push(Link::P2p {
+            nbr: b,
+            own: a,
+            metric: 10,
+        });
+        assert_eq!(LsaBody::Router(&links, false).encode(a, a).len(), 108);
+    }
+
+    fn iface<'a>(e: &'a mut Estate, d: usize, port: &str) -> &'a mut Iface {
+        e.devs[d]
+            .ifaces
+            .iter_mut()
+            .find(|i| i.name == port)
+            .unwrap()
+    }
+
+    fn rendered(e: &Estate, d: usize) -> BTreeMap<&'static str, String> {
+        let mut rows = BTreeMap::new();
+        cisco(e, d, "", "1", &Redistributed::new(), &mut rows);
+        rows
+    }
+
+    #[test]
+    fn both_cores_agree_on_the_dr_backup_and_network_lsa() {
+        let mut e = build::estate(1);
+        let [a, b] = ["fra-core1", "fra-core2"]
+            .map(|name| e.devs.iter().position(|d| d.name == name).unwrap());
+        for (pri, joined, a_role, b_role, dr) in [
+            (1, 0, "FULL/BDR", "FULL/DR", "10.12.250.2"),
+            (0, 0, "FULL/DROTHER", "FULL/DR", "10.12.250.2"),
+            (1, 1, "FULL/DR", "FULL/BDR", "10.12.250.1"),
+            (1, 0, "FULL/BDR", "FULL/DR", "10.12.250.2"),
+        ] {
+            iface(&mut e, a, "Vlan900").ospf_priority = pri;
+            iface(&mut e, b, "Vlan900").joined = joined;
+            for (here, role) in [(a, b_role), (b, a_role)] {
+                let rows = rendered(&e, here);
+                assert!(
+                    rows["ospf_neighbors"]
+                        .lines()
+                        .any(|line| line.ends_with("Vlan900") && line.contains(role))
+                );
+                let network = &rows["ospf_lsdb_network"];
+                assert!(network.contains(&format!("Link State ID: {dr} ")));
+                assert!(network.contains("Attached Router: 10.18.255.1"));
+                assert!(network.contains("Attached Router: 10.18.255.2"));
+                assert!(network.contains("Length: 32"));
+            }
+        }
+    }
+
+    #[test]
+    fn xr_ethernet_includes_the_mac_header_in_the_mtu() {
+        for (mut e, names, xe_port, xr_port) in [
+            (
+                build::estate(1),
+                ["fra-core1", "fra-wan1"],
+                "TenGigabitEthernet1/0/1",
+                "TenGigE0/0/0/2",
+            ),
+            (
+                super::super::global::estate(1),
+                ["lon-core1", "ams-wan1"],
+                "TenGigabitEthernet1/1/1",
+                "TenGigE0/0/0/3",
+            ),
+        ] {
+            let [xe, xr] = names.map(|name| e.devs.iter().position(|d| d.name == name).unwrap());
+            assert_eq!(e.far(xe, xe_port), Some((xr, xr_port.into())));
+            let baseline = super::super::route::tables(&e);
+            for (ip_mtu, media, full) in
+                [(1500, 1514, true), (9202, 9216, false), (1500, 1514, true)]
+            {
+                iface(&mut e, xr, xr_port).ip_mtu = ip_mtu;
+                assert_eq!(e.devs[xr].iface(xr_port).xr_mtu(), media);
+                let raw = super::super::iosxr::render(&e, &baseline, xr);
+                let cfg = raw["config"]
+                    .split_once(&format!("interface {xr_port}\n"))
+                    .unwrap()
+                    .1
+                    .split("!\n")
+                    .next()
+                    .unwrap();
+                assert!(cfg.contains(&format!(" mtu {media}\n")));
+                let show = raw["interfaces"]
+                    .split_once(&format!("{xr_port} is "))
+                    .unwrap()
+                    .1
+                    .split("\n\n")
+                    .next()
+                    .unwrap();
+                assert!(show.contains(&format!("MTU {media} bytes")));
+                for (d, port) in [(xe, xe_port), (xr, xr_port)] {
+                    let rows = rendered(&e, d);
+                    let line = rows["ospf_neighbors"]
+                        .lines()
+                        .find(|l| l.ends_with(port))
+                        .unwrap();
+                    assert_eq!(line.contains("FULL/"), full, "{line}");
+                    let paths = routes(&e, d, e.devs[d].os, &Redistributed::new()).unwrap();
+                    assert_eq!(
+                        paths
+                            .iter()
+                            .flat_map(|r| &r.paths)
+                            .any(|p| p.iface.as_deref() == Some(port)),
+                        full
+                    );
+                }
+            }
+        }
+    }
 }

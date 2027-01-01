@@ -237,6 +237,16 @@ pub struct BlastRadiusOut {
 
 impl BlastRadiusOut {
     pub const KIND: &'static str = "blast_radius";
+    pub const FORWARDING_CAUSES: &'static str = "forwarding causes";
+
+    /// JSON v2 retains a numeric field even if the comparison stopped.
+    pub fn cause_count(&self) -> Option<usize> {
+        (!self
+            .incomplete
+            .iter()
+            .any(|scope| scope == Self::FORWARDING_CAUSES))
+        .then_some(self.causes_total)
+    }
 }
 
 /// Link failure of a sweep

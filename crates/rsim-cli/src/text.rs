@@ -230,8 +230,12 @@ pub fn blast_radius(o: &rsim_contract::blast::BlastRadiusOut) -> String {
     for item in &o.incomplete {
         let _ = writeln!(s, "Incomplete comparison of {item}");
     }
-    let _ = writeln!(s, "causes {}", o.causes_total);
-    blast_causes(&mut s, &o.causes, o.causes_total);
+    if let Some(total) = o.cause_count() {
+        let _ = writeln!(s, "causes {total}");
+        blast_causes(&mut s, &o.causes, total);
+    } else {
+        let _ = writeln!(s, "Cause count unavailable");
+    }
     let _ = writeln!(s, "changed results {}", o.changed_total);
     result_changes(&mut s, &o.changed, o.changed_total);
     let c = &o.paths.counts;

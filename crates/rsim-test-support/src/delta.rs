@@ -363,6 +363,17 @@ pub fn same_answer(full: &Answer, held: &Answer) {
     assert_eq!(full.replies.len(), held.replies.len());
     for (a, b) in full.branches().zip(held.branches()) {
         assert_eq!((a.run, a.index), (b.run, b.index));
+        let expected = full.runs[a.run].return_regions(a.end);
+        let actual = held.runs[b.run].return_regions(b.end);
+        assert_eq!(expected.len(), actual.len(), "return regions");
+        for ((target, packets), (other, copied)) in expected.iter().zip(actual) {
+            assert_eq!(target, other, "return target of a region");
+            assert_eq!(
+                packets.copy_to(arena),
+                copied.copy_to(arena),
+                "originals and their matching replies"
+            );
+        }
         assert_eq!(
             full.runs[a.run].return_target(a.end),
             held.runs[b.run].return_target(b.end),

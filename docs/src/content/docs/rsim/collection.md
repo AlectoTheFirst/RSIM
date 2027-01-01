@@ -95,15 +95,19 @@ When a switch reports its parent switch and the parent port but omits its own up
 
 For a wireless client with conflicting network information, collect the client, WLAN, access point and network records along with the connected router's ARP and IPv6 neighbour tables. [Simulation assumptions and limitations](/RSIM/rsim/assumptions/) describes when a neighbour can confirm the client's VLAN.
 
+[Client Device Isolation](https://help.ui.com/hc/en-us/articles/32065480092951-UniFi-WiFi-SSID-and-AP-Settings-Overview) can prevent two clients on the same AP from communicating directly. The collected WLAN flag alone cannot establish which policy the AP enforces. A direct path between clients on the same SSID port returns `Unknown`. A path through a routed gateway has its own VLAN and firewall checks.
+
 On VyOS, the collector refreshes the neighbour table when a state change affects forwarding or WLAN confirmation. A transition from `REACHABLE` to `STALE` can reuse the previous observation until the next full read. A transition to `FAILED` or `INCOMPLETE` invalidates it immediately.
 
 ## VyOS WireGuard
 
 For routers with enabled WireGuard interfaces, the collector requests the listen port, peer endpoints, allowed IPs, keepalive, last handshake and traffic counters with six field-specific `wg show all` commands. It requests UDP conntrack rows in both directions for each distinct listen port and peer endpoint in the default routing context. These reads use the SSH account's permissions. The operational sections exclude private and preshared keys.
 
-The `wireguard` section records missing fields and the coverage of each tuple lookup. The separate `wireguard_stats` section holds handshake times and byte counts. A handshake alone cannot identify a NAT binding.
+The `wireguard` section records missing fields and the coverage of each tuple lookup. The separate `wireguard_stats` section holds handshake times, byte counts and, on new captures, the direction and remaining lifetime of UDP observations. A complete operational read selects peers by their current allowed IPs, including peers added since the configuration read.
 
-A trace starts a new application request. When an observed bidirectional UDP binding matches the local address, listen port and remote endpoint, the output policy sees an established transport. Without a matching binding, rsim simulates a new transport. Older snapshots can use configured endpoints. An unknown endpoint stops the affected path.
+A trace starts a new application request. For an unexpired matching UDP binding, the output policy sees the first packet in the reply direction as established. In the original direction, a packet stays new while the binding is marked `[UNREPLIED]`. Resetting packet counters leaves this status unchanged. A complete lookup with no matching binding starts a new transport. An incomplete lookup can leave the result `Unknown`. Older captures may lack reliable reply status or lifetime.
+
+An unknown endpoint stops the affected outbound path. On reception the last UDP address and port alone cannot identify which peer sent a packet. If the possible senders have different allowed source prefixes, admission can remain `Unknown`.
 
 A masquerade can leave the source port unknown. The trace continues until a decision depends on that port. An `Exit` identifies the device and physical egress and establishes outbound forwarding only. A reply requires delivery inside the twin.
 
@@ -137,7 +141,7 @@ Changing a UniFi site, VeloCloud enterprise or the address of the corresponding 
 
 When an API inventory read fails, retained records can identify VeloCloud edges, UniFi devices, Proxmox VE nodes and Equinix Network Edge devices. A retained address can rule out an external handoff. Traffic that enters an unavailable device stops with `Unknown`. A successful empty inventory removes the former children.
 
-For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing. An ordinary cycle publishes both loss and recovery of module authority. The affected edge reports partial coverage even when the enterprise read succeeded. A stale module is retried on the next cycle, including after a restart.
+For VeloCloud, check the last successful read of the affected edge’s settings. If a module refresh fails temporarily and the edge has not changed, the collector can retain the previous settings and their original timestamp. If the edge changed or has no saved settings, the module can be missing. An ordinary cycle publishes both loss and recovery of module authority. The affected edge reports partial coverage even when the enterprise read succeeded. The collector retries a stale module on the next cycle, including after a restart. It checks the stored edge and cluster membership before reusing settings. A change to the edge or collection scope can require a new observation even if the settings look identical. An older snapshot without a matching identity cannot verify the affected WAN paths.
 
 A failed operational section with a current configuration leaves the other current sections available. For example, an empty IPv4 route table withdraws the previous IPv4 routes even if the collector cannot extract the retained IPv6 rows. A deliberately absent section does not count as a failed read.
 
@@ -199,7 +203,9 @@ rsim-collect --data "$data" seed --demo demos/enterprise
 
 If a snapshot already exists, `seed` refuses to write. With `--if-empty` it skips the write and succeeds.
 
-The collector reads `devices.txt` and replays the command replies listed in each device's `commands.txt`. The first cycle supplies all the files. Each subsequent cycle replaces only the files that changed.
+The collector reads `devices.txt` and replays the command replies listed in each device's `commands.txt`. The 3 cycles run at 08:00, 09:00 and 10:00 UTC on 2 November 2026. Cycle 1 supplies all the files. Later cycles reuse earlier replies for any files they omit.
+
+Both demos use synthetic replies to exercise the collector and the network model. Some commands include only the fields used by the demo. In particular, the NX-OS 10.3(4a) ingress replication JSON format remains unverified on hardware. The event times and BGP message counts come from the generator. They cannot establish convergence times on a live network.
 
 The global demo estate in `demos/global/` has 43 devices. Each of its 2 data centres, Amsterdam and Ashburn, has an NX-OS VXLAN EVPN fabric with an eBGP underlay of IPv4 and IPv6, the tenant VRFs `PROD`, `DEV`, `PCI`, `SHARED-SVC` and `DMZ`, an IOS-XE firewall pair, an IOS-XE internet edge pair with 2 providers and NAT, and 2 IOS-XR WAN routers. The border leaves join the 2 fabrics and hold a cloud on-ramp. The WAN connects an IOS-XE campus in London, 2 regional offices and 4 branches. `demos/global/README.md` describes the topology and how to generate a separate copy. The `rsim-collect` image includes both `/usr/share/rsim/demo/` and `/usr/share/rsim/demo-global/`.
 

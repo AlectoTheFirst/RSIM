@@ -1757,7 +1757,7 @@ impl<'a> L<'a> {
     /// Compare the peer's stable and unstable paths with the original
     /// pairs. A scenario outage affects eligibility only. The table keeps
     /// the observed live path count. An omitted peer has no count.
-    fn states(&self, far: &str, links: &[TunnelLinks]) -> States {
+    fn states(&self, far: &str, links: &[TunnelLinks], complete: bool) -> States {
         let Peers::Read(rows) = &self.e.peers else {
             let st = links
                 .iter()
@@ -1772,7 +1772,7 @@ impl<'a> L<'a> {
         let up = links.iter().filter(|p| p.observed == Some(true)).count();
         let known = links.iter().all(|p| p.observed.is_some());
         let mut spans = Vec::new();
-        let mut confirmed = true;
+        let mut confirmed = complete;
         let counts: BTreeSet<_> = observations
             .map(|row| {
                 spans.push(row.span.clone());
@@ -1791,10 +1791,11 @@ impl<'a> L<'a> {
         let st = links
             .iter()
             .map(|p| match (live, p.effective()) {
-                (_, Some(false)) | (Some(0), _) => (
+                (_, Some(false)) => (
                     TunnelState::Down,
                     (!confirmed || live.is_none()).then_some(StateReason::PathsDiffer),
                 ),
+                (Some(0), _) if confirmed => (TunnelState::Down, None),
                 (_, None) => (
                     TunnelState::NotCollected,
                     Some(StateReason::LinkStateNotKnown),
@@ -1807,7 +1808,9 @@ impl<'a> L<'a> {
                     TunnelState::NotCollected,
                     Some(StateReason::LinkStateNotKnown),
                 ),
-                (Some(n), _) if usize::try_from(n).ok() == Some(up) => (TunnelState::Up, None),
+                (Some(n), _) if confirmed && usize::try_from(n).ok() == Some(up) => {
+                    (TunnelState::Up, None)
+                }
                 _ => (TunnelState::NotCollected, Some(StateReason::PathsDiffer)),
             })
             .collect();
@@ -1864,7 +1867,7 @@ impl<'a> L<'a> {
                 scenario_down: l.scenario_down || fl.scenario_down,
             })
             .collect();
-        let (states, paths, peer_spans) = self.states(far, &links);
+        let (states, paths, peer_spans) = self.states(far, &links, complete);
         for ((l, fl, peer, transport), (state, state_reason)) in pairs.into_iter().zip(states) {
             let (state, state_reason) =
                 if state != TunnelState::Down && (l.attachment_gap || fl.attachment_gap) {
@@ -1919,7 +1922,7 @@ impl<'a> L<'a> {
                 continue;
             };
             let links: Vec<_> = public.iter().map(|l| TunnelLinks::wan(l)).collect();
-            let (states, paths, peer_spans) = self.states(&g.id, &links);
+            let (states, paths, peer_spans) = self.states(&g.id, &links, complete);
             for (l, (state, state_reason)) in public.iter().zip(states) {
                 let (state, state_reason) = if state != TunnelState::Down && (l.attachment_gap) {
                     (TunnelState::NotCollected, Some(StateReason::Attachment))
@@ -2068,6 +2071,7 @@ impl<'a> L<'a> {
         );
         let meta = self.meta(&id, spans);
         self.add(OverlaySelect {
+            inventory_complete: complete,
             meta,
             stale_modules,
             far: far.name().to_string(),

@@ -1,0 +1,60 @@
+
+VLAN3001
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35769
+             Address     025e.000a.0000
+             This bridge is the root
+
+  Bridge ID  Priority    35769
+             Address     025e.000a.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+
+VLAN3002
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35770
+             Address     025e.000a.0000
+             This bridge is the root
+
+  Bridge ID  Priority    35770
+             Address     025e.000a.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+
+VLAN3003
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35771
+             Address     025e.000a.0000
+             This bridge is the root
+
+  Bridge ID  Priority    35771
+             Address     025e.000a.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+
+VLAN3004
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35772
+             Address     025e.000a.0000
+             This bridge is the root
+
+  Bridge ID  Priority    35772
+             Address     025e.000a.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------
+
+VLAN3005
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    35773
+             Address     025e.000a.0000
+             This bridge is the root
+
+  Bridge ID  Priority    35773
+             Address     025e.000a.0000
+
+Interface        Role Sts Cost      Prio.Nbr Type
+---------------- ---- --- --------- -------- --------------------------------

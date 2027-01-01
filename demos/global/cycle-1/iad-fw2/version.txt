@@ -13,6 +13,7 @@ Last reload reason: Reload Command
 cisco ASR1002-HX (1RU) processor with 1863083K/6147K bytes of memory.
 Processor board ID DEMO020028
 2 Virtual Ethernet interfaces
-48 Ten Gigabit Ethernet interfaces
+8 Gigabit Ethernet interfaces
+8 Ten Gigabit Ethernet interfaces
 
 Configuration register is 0x102

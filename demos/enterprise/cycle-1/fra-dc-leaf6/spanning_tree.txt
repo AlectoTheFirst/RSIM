@@ -2,18 +2,26 @@
 VLAN3001
   Spanning tree enabled protocol rstp
   Root ID    Priority    35769
-             Address     025e.000a.0000
+             Address     025e.f000.0067
+             This bridge is the root
+
+  Bridge ID  Priority    35769
+             Address     025e.f000.0067
 
 Interface        Role Sts Cost      Prio.Nbr Type
 ---------------- ---- --- --------- -------- --------------------------------
-Po1              Desg FWD 2         128.1    P2p
+Po1              Desg FWD 1000      128.4096 (vPC peer-link) Network P2p
 
 VLAN0050
   Spanning tree enabled protocol rstp
   Root ID    Priority    32818
-             Address     025e.000a.0000
+             Address     025e.f000.0067
+             This bridge is the root
+
+  Bridge ID  Priority    32818
+             Address     025e.f000.0067
 
 Interface        Role Sts Cost      Prio.Nbr Type
 ---------------- ---- --- --------- -------- --------------------------------
-Po1              Desg FWD 2         128.1    P2p
-Eth1/1           Desg FWD 4         128.2    P2p Edge
+Po1              Desg FWD 1000      128.4096 (vPC peer-link) Network P2p
+Eth1/1           Desg FWD 800       128.12   P2p Edge

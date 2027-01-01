@@ -4,13 +4,13 @@
                 Router Link States (Area 0)
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: Router Links
   Link State ID: 10.26.255.1
   Advertising Router: 10.26.255.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x15F6
+  Length: 96
   Number of Links: 6
 
     Link connected to: another Router (point-to-point)
@@ -50,13 +50,13 @@
        TOS 0 Metrics: 1
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: Router Links
   Link State ID: 10.27.0.1
   Advertising Router: 10.27.0.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x3D4C
+  Length: 132
   Number of Links: 9
 
     Link connected to: another Router (point-to-point)
@@ -114,13 +114,13 @@
        TOS 0 Metrics: 1
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: Router Links
   Link State ID: 10.27.0.2
   Advertising Router: 10.27.0.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xA0D8
+  Length: 132
   Number of Links: 9
 
     Link connected to: another Router (point-to-point)
@@ -178,13 +178,13 @@
        TOS 0 Metrics: 1
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: Router Links
   Link State ID: 10.28.255.1
   Advertising Router: 10.28.255.1
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x6681
+  Length: 108
   Number of Links: 7
 
     Link connected to: a Transit Network
@@ -230,13 +230,13 @@
        TOS 0 Metrics: 1
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: Router Links
   Link State ID: 10.28.255.2
   Advertising Router: 10.28.255.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0x21BD
+  Length: 108
   Number of Links: 7
 
     Link connected to: a Transit Network

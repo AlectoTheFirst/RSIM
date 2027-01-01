@@ -37,7 +37,7 @@ fn config(dev: &Dev) -> String {
             let _ = writeln!(s, " vrf {}", i.vrf);
         }
         if i.mode == Mode::Routed {
-            s.push_str(" mtu 9216\n");
+            let _ = writeln!(s, " mtu {}", i.xr_mtu());
         }
         if let Some((a, l)) = i.addr {
             let _ = writeln!(s, " ipv4 address {a} {}", mask(l));
@@ -168,7 +168,7 @@ fn interfaces(dev: &Dev) -> String {
         match i.mode {
             Mode::Loopback => s.push_str("  MTU 1500 bytes, BW 0 Kbit\n     reliability Unknown, txload Unknown, rxload Unknown\n  Encapsulation Loopback,  loopback not set,\n"),
             Mode::Mgmt => s.push_str("  MTU 1514 bytes, BW 1000000 Kbit (Max: 1000000 Kbit)\n     reliability 255/255, txload 0/255, rxload 0/255\n  Encapsulation ARPA,\n  Full-duplex, 1000Mb/s, 1000BASE-T, link type is autonegotiation\n"),
-            _ => s.push_str("  MTU 9216 bytes, BW 10000000 Kbit (Max: 10000000 Kbit)\n     reliability 255/255, txload 1/255, rxload 1/255\n  Encapsulation ARPA,\n  Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up\n  Last link flapped 5w6d\n  Last input 00:00:00, output 00:00:00\n  5 minute input rate 2412000 bits/sec, 512 packets/sec\n  5 minute output rate 2298000 bits/sec, 498 packets/sec\n"),
+            _ => { let _ = writeln!(s, "  MTU {} bytes, BW 10000000 Kbit (Max: 10000000 Kbit)\n     reliability 255/255, txload 1/255, rxload 1/255\n  Encapsulation ARPA,\n  Full-duplex, 10000Mb/s, 10GBASE-LR, link type is force-up\n  Last link flapped 5w6d\n  Last input 00:00:00, output 00:00:00\n  5 minute input rate 2412000 bits/sec, 512 packets/sec\n  5 minute output rate 2298000 bits/sec, 498 packets/sec", i.xr_mtu()); },
         }
         s.push('\n');
     }
@@ -359,17 +359,22 @@ fn bgp_summary(e: &Estate, t: &Tables, d: usize) -> String {
     let Some(bgp) = &dev.bgp else {
         return format!("{TIME}% BGP instance 'default' not active\n");
     };
+    let view = &t.history.devices[&dev.name];
+    let version = view.version;
     let mut s = format!(
-        "{TIME}BGP router identifier {}, local AS number {}\nBGP generic scan interval 60 secs\nNon-stop routing is enabled\nBGP table state: Active\nTable ID: 0xe0000000   RD version: 214\nBGP main routing table version 214\nBGP NSR Initial initsync version 4 (Reached)\nBGP NSR/ISSU Sync-Group versions 0/0\nBGP scan interval 60 secs\n\nBGP is operating in STANDALONE mode.\n\n\nProcess       RcvTblVer   bRIB/RIB   LabelVer  ImportVer  SendTblVer  StandbyVer\nSpeaker             214        214        214        214         214           0\n\nNeighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd\n",
+        "{TIME}BGP router identifier {}, local AS number {}\nBGP generic scan interval 60 secs\nNon-stop routing is enabled\nBGP table state: Active\nTable ID: 0xe0000000   RD version: {version}\nBGP main routing table version {version}\nBGP NSR Initial initsync version 4 (Reached)\nBGP NSR/ISSU Sync-Group versions 0/0\nBGP scan interval 60 secs\n\nBGP is operating in STANDALONE mode.\n\n\nProcess       RcvTblVer   bRIB/RIB   LabelVer  ImportVer  SendTblVer  StandbyVer\nSpeaker      {version:>10} {version:>10} {version:>10} {version:>10} {version:>10}           0\n\nNeighbor        Spk    AS MsgRcvd MsgSent   TblVer  InQ OutQ  Up/Down  St/PfxRcd\n",
         bgp.router_id, bgp.asn
     );
-    for n in &bgp.neighbors {
-        let count = super::bgp::tables(e, t, d, n).accepted.len();
+    for n in bgp.neighbors.iter().filter(|n| n.vrf == "default") {
+        let rows = &view.peers[&n.addr];
+        let count = rows.accepted.len();
         let _ = writeln!(
             s,
-            "{:<15}   0 {:>5}   58211   58190      214    0    0 5w6d {count:>14}",
+            "{:<15}   0 {:>5} {:>7} {:>7} {version:>8}    0    0 5w6d {count:>14}",
             n.addr.to_string(),
-            n.remote_as
+            n.remote_as,
+            rows.received,
+            rows.sent
         );
     }
     s
@@ -401,11 +406,11 @@ pub fn render(e: &Estate, t: &Tables, d: usize) -> BTreeMap<&'static str, String
     if dev.bgp.is_some() {
         out.insert(
             "bgp_neighbors",
-            super::bgp::neighbor_detail(dev, &|v| v == "default", TIME),
+            super::bgp::neighbor_detail(e, dev, &|v| v == "default", TIME),
         );
         out.insert(
             "bgp_vrf_neighbors",
-            super::bgp::neighbor_detail(dev, &|v| v != "default", TIME),
+            super::bgp::neighbor_detail(e, dev, &|v| v != "default", TIME),
         );
     }
     super::ospf::cisco(e, d, TIME, "CORE", &t.redistributed, &mut out);

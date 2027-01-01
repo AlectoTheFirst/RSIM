@@ -1841,16 +1841,31 @@ impl PacketSet {
     /// in both). The reply of an encapsulated packet is the reply of its outer
     /// header with no encapsulation and no MPLS traffic class.
     pub fn reply(&self) -> PacketSet {
-        self.reply_packets(None, false)
+        self.reply_packets(None, false, false)
     }
 
     /// Build a return trace. A reset elicits no reply. An explicit response
     /// describes a hypothetical packet from the receiving host.
     pub fn trace_reply(&self, tcp_flags: Option<u8>) -> PacketSet {
-        self.reply_packets(tcp_flags, true)
+        self.reply_packets(tcp_flags, true, false)
     }
 
-    fn reply_packets(&self, tcp_flags: Option<u8>, trace: bool) -> PacketSet {
+    /// Pair each original request with the responses of that request in
+    /// `terminals`. Keep both headers in request direction so differences
+    /// compare the same address and port fields, including across NAT.
+    /// The current header holds the response flags, ICMP fields and QoS.
+    pub fn reply_pairs(&self, tcp_flags: Option<u8>, terminals: &PacketSet) -> PacketSet {
+        let responses = terminals.project_original().forget_original();
+        let selected = responses.op(&[], |ops| {
+            let swap = ops.map(MapKind::ReplySwapBoth)?;
+            ops.dd.rename(responses.edge, swap)
+        });
+        self.project_original()
+            .reply_packets(tcp_flags, true, true)
+            .intersect(&selected)
+    }
+
+    fn reply_packets(&self, tcp_flags: Option<u8>, trace: bool, keep_request: bool) -> PacketSet {
         self.op(&[], |ops| {
             let mut e = self.edge;
             let none = ops
@@ -1868,8 +1883,10 @@ impl PacketSet {
                 let outer = ops.dd.and(outer, z)?;
                 e = ops.dd.or(plain, outer)?;
             }
-            let sw = ops.map(MapKind::ReplySwapBoth)?;
-            e = ops.dd.rename(e, sw)?;
+            if !keep_request {
+                let sw = ops.map(MapKind::ReplySwapBoth)?;
+                e = ops.dd.rename(e, sw)?;
+            }
             let c = Bank::Current;
             // TCP flags.
             let p_tcp = ops.builder().var(bits::P_TCP, c)?;
@@ -1946,6 +1963,9 @@ impl PacketSet {
             e = ops.dd.exists(e, qc)?;
             let z = ops.builder().zeros(&[bits::U_DSCP, bits::U_ECN], c)?;
             e = ops.dd.and(e, z)?;
+            if keep_request {
+                return Ok(e);
+            }
             // Original equals Current on reply-varied fields.
             e = ops.dd.exists(e, ops.base.orig_dscp_ecn_cube)?;
             e = ops.dd.and(e, ops.base.eq_dscp_ecn)?;
@@ -2039,15 +2059,21 @@ impl PacketSet {
     /// Reassembles later UDP fragments for tracked datagram processing.
     /// The original fragment has no ports. Both ports of the datagram are unknown.
     pub fn reassemble_later_udp(&self) -> PacketSet {
+        self.reassemble_later(crate::header::PROTO_UDP)
+    }
+
+    /// Keep the original fragment. The reassembled current header has unread
+    /// ports and every possible TCP flag value until classification.
+    pub fn reassemble_later_tcp(&self) -> PacketSet {
+        self.reassemble_later(crate::header::PROTO_TCP)
+    }
+
+    fn reassemble_later(&self, protocol: u8) -> PacketSet {
         self.op(&[], |ops| {
             let b = &mut ops.builder();
-            let udp = b.value(
-                bits::PROTOCOL,
-                Bank::Current,
-                u128::from(crate::header::PROTO_UDP),
-            )?;
+            let transport = b.value(bits::PROTOCOL, Bank::Current, u128::from(protocol))?;
             let later = b.value(bits::FRAGMENT, Bank::Current, bits::FRAGMENT_LATER)?;
-            let target = b.dd.and(udp, later)?;
+            let target = b.dd.and(transport, later)?;
             let parts = b.dd.and(self.edge, target)?;
             if parts == Edge::FALSE {
                 return Ok(self.edge);
@@ -2061,6 +2087,11 @@ impl PacketSet {
             )?;
             let packets = force_field(ops, packets, bits::SRC_PORT, FieldValue::Unknown)?;
             let packets = force_field(ops, packets, bits::DST_PORT, FieldValue::Unknown)?;
+            let packets = if protocol == crate::header::PROTO_TCP {
+                force_field(ops, packets, bits::TCP_FLAGS, FieldValue::Unstated)?
+            } else {
+                packets
+            };
             ops.dd.or(rest, packets)
         })
     }

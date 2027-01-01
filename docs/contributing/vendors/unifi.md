@@ -39,7 +39,7 @@ On a station move use the current station and AP rows. A failed WLAN read cannot
 
 Keep unresolved clients at `unplaced/<endpoint>` with a reason. Cached ports on a disconnected device cannot establish forwarding. A known disabled access port retains the wired attachment and drops its traffic.
 
-Return `Unknown` for traffic from an SSID port to a client on that port or on an isolated WLAN on the same AP. WLAN isolation (`l2_isolation`) also applies within that WLAN across APs. Wired isolation gives `Unknown` for both unicast and flood copies between potentially isolated ports on the same switch.
+Return `Unknown` for traffic from an SSID port to a client on that port or on an isolated WLAN on the same AP. [Client Device Isolation](https://help.ui.com/hc/en-us/articles/18965560820247-Implementing-Network-and-Client-Isolation-in-UniFi) blocks direct communication when it applies. The legacy `l2_isolation` field alone cannot establish the effective policy, its overrides or the mapping to a virtual AP. A true value also leaves clients on the same WLAN across APs unresolved. Check switch isolation separately. Wired isolation gives `Unknown` for unicast and flood copies between potentially isolated ports on the same switch.
 
 ## Host resolution and tests
 

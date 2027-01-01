@@ -236,6 +236,12 @@ pub(crate) fn channel_change(
         cost: ChannelCost::Recomputed {
             short: cost(false),
             long: cost(true),
+            original: mbps.filter(|_| exact && before > 0).and_then(|rate| {
+                Some((
+                    super::profile::channel_cost(rate, before, false)?,
+                    super::profile::channel_cost(rate, before, true)?,
+                ))
+            }),
             may_be_unchanged,
         },
         spans,
@@ -772,6 +778,7 @@ pub fn lower_state(
         l.note("IPv6 unicast forwarding disabled, local addresses still apply".into());
     }
     let mut tables = BTreeMap::new();
+    let mut broadcasts = Vec::new();
     let mut forwards = false;
     let mut vrf_forwards = false;
     let mut nat_forwards = false;
@@ -809,6 +816,8 @@ pub fn lower_state(
         };
         let mut t = fib(&mut l, v, &active, rib, &vips, &hops);
         dynamic_owners(&mut l, &mut t, v, &active, &st);
+        let prior = broadcasts.len();
+        directed_broadcasts(&l, cfg, &st, &t, &mut broadcasts);
         let has_hops = t
             .active_groups()
             .into_iter()
@@ -822,10 +831,23 @@ pub fn lower_state(
                 let span = vrf_span(&l, cfg, rib, v);
                 let mut meta = l.meta(&next, vec![span]);
                 meta.processing_delay_ns = Some(0);
+                let mut directed = BTreeMap::<_, Vec<_>>::new();
+                for rule in &broadcasts[prior..] {
+                    directed
+                        .entry(rule.interface.clone())
+                        .or_default()
+                        .push(rule.address);
+                    meta.provenance.extend_from_slice(&rule.spans);
+                }
+                for addresses in directed.values_mut() {
+                    addresses.sort_unstable();
+                    addresses.dedup();
+                }
                 l.add(rsim_functions::routing::MissingArp {
                     meta,
                     reason: why,
                     next: l.id(after_arp(cfg, v)),
+                    directed,
                 });
             }
         }
@@ -897,7 +919,15 @@ pub fn lower_state(
             .filter(|p| p.vrf() == DEFAULT_VRF || cfg.vrfs.contains_key(p.vrf()))
             .map(|p| (InterfaceId::new(&p.i.name), VrfId::new(p.vrf())))
             .collect();
-        next_hops(&mut l, &active, &st.l3, ext, &svi_links, Some(vrfs));
+        next_hops(
+            &mut l,
+            &active,
+            &st.l3,
+            ext,
+            &svi_links,
+            Some(vrfs),
+            broadcasts,
+        );
     }
     handoffs(
         &mut l,
@@ -1019,6 +1049,65 @@ fn ipv6_vrfs(cfg: &Config, st: &State) -> BTreeSet<String> {
         st.l3.ipv6_vrfs.clone()
     } else {
         BTreeSet::new()
+    }
+}
+
+/// Only a selected, directly connected IPv4 subnet has a directed
+/// broadcast. More-specific and local routes keep their normal action.
+fn directed_broadcasts(
+    l: &L,
+    cfg: &Config,
+    st: &State,
+    fib: &Fib,
+    out: &mut Vec<rsim_functions::routing::DirectedBroadcast>,
+) {
+    use super::profile::Catalyst;
+    let default = st.catalyst.as_ref().and_then(|(platform, span)| {
+        // Catalyst 9300, IOS XE 17.14, IP Routing Guide, table 3.
+        (*platform == Catalyst::C9300Xe1714).then_some((Some(false), span.clone()))
+    });
+    if default.is_none()
+        && !cfg
+            .interfaces
+            .iter()
+            .any(|i| i.directed_broadcast.is_some())
+    {
+        return;
+    }
+    for (prefix, (kind, group)) in fib.forwarding_entries() {
+        let IpAddr::V4(network) = prefix.addr() else {
+            continue;
+        };
+        if kind != RouteKind::Connected || prefix.len() > 30 || group.withdrawal.is_some() {
+            continue;
+        }
+        let address = IpAddr::V4(Ipv4Addr::from(
+            u32::from(network) | (u32::MAX >> prefix.len()),
+        ));
+        if fib.lookup(address).map(|(p, _)| p) != Some(prefix) {
+            continue;
+        }
+        for hop in group.next_hops.iter().filter(|h| h.gateway.is_none()) {
+            let explicit = cfg
+                .interfaces
+                .iter()
+                .find(|i| i.name == hop.interface.as_str())
+                .and_then(|i| i.directed_broadcast)
+                .map(|(value, lines)| (value, l.span(lines)));
+            let Some((enabled, source)) = explicit.or_else(|| default.clone()) else {
+                continue;
+            };
+            let mut spans = vec![source];
+            if let Some(route) = fib.get_ref(&prefix) {
+                spans.extend(route.spans());
+            }
+            out.push(rsim_functions::routing::DirectedBroadcast {
+                interface: hop.interface.clone(),
+                address,
+                enabled,
+                spans,
+            });
+        }
     }
 }
 

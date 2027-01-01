@@ -19,9 +19,9 @@ TenGigabitEthernet0/1/4 is up, line protocol is up
 GigabitEthernet0 is up, line protocol is up
   Outgoing access list is not set
   Inbound  access list is not set
-GigabitEthernet0/0/0 is up, line protocol is up
+TenGigabitEthernet0/1/5 is up, line protocol is up
   Outgoing access list is not set
   Inbound  access list is OUTSIDE-IN
-GigabitEthernet0/0/1 is up, line protocol is up
+TenGigabitEthernet0/1/6 is up, line protocol is up
   Outgoing access list is not set
   Inbound  access list is OUTSIDE-IN

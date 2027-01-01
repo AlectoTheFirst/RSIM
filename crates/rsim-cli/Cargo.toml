@@ -54,6 +54,10 @@ name = "scale"
 harness = false
 
 [[bench]]
+name = "combined"
+harness = false
+
+[[bench]]
 name = "frame"
 harness = false
 

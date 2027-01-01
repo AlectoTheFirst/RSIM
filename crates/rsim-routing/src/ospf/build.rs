@@ -2,16 +2,18 @@
 //! (RFC 2328 sections 9.4 and 12.4, RFC 5340 for OSPFv3, RFC 3101 for the
 //! NSSA).
 //!
-//! - 2 up, non-passive OSPF interfaces of 2 processes are neighbours when
+//! - 2 up, non-passive numbered OSPF interfaces of 2 processes are neighbours when
 //!   they are in one subnet, one VRF, one version, one area with one area
-//!   type, and have one network type. A broadcast segment elects its
-//!   designated router by the priority, then by the router ID. Priority 0 is
-//!   never elected.
+//!   type, and have one network type. A broadcast segment keeps eligible
+//!   incumbents and fills vacancies by priority, then by router ID.
+//!   Priority 0 is never elected.
 //! - An unnumbered OSPFv2 interface is a neighbour of the unnumbered
 //!   interface of the far port of its link (`RouterInput::far_ports`). Its
 //!   point-to-point link states its interface index as the link data, and
 //!   it has no stub link (RFC 2328 12.4.1.1). The neighbour address is the
-//!   source address of the far interface.
+//!   source address of the far interface. A reciprocal link binds the
+//!   ends independently of local VRF names. Both ends check the
+//!   advertised MTU on database exchange.
 //! - The flooding scope of an area is a connected component of the
 //!   adjacencies in that area. The AS of a process is the connected
 //!   component of the adjacencies in all areas.
@@ -188,6 +190,8 @@ pub struct RouterInput {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CollectedProcess {
     pub router_id: Option<RouterId>,
+    /// OSPFv2 elections by area and local interface address.
+    pub elections: BTreeMap<(AreaId, Ipv4Addr), Election>,
     /// By interface name.
     pub costs: BTreeMap<String, u32>,
     /// The metric and the metric type of the AS-external LSA of the default
@@ -200,6 +204,90 @@ pub struct CollectedProcess {
     pub default_originate_spans: Vec<SourceSpan>,
     /// Distinct admissible tags when every surviving report supplied one.
     pub default_tag_choices: Option<Arc<[u32]>>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Election {
+    pub designated: BTreeSet<RouterId>,
+    pub backup: BTreeSet<RouterId>,
+    pub members: BTreeSet<RouterId>,
+    pub spans: Vec<SourceSpan>,
+}
+
+impl CollectedProcess {
+    /// A live network LSA identifies the DR. Bind it through this router's
+    /// own transit link so an overlapping segment cannot lend its election.
+    pub fn retain_elections(&mut self, db: &Database) {
+        let Some(own) = db.router_id.filter(|_| db.version == Version::V2) else {
+            return;
+        };
+        let mut networks = BTreeMap::<_, Vec<_>>::new();
+        for lsa in db.iter_lsas().filter(|l| !l.expired()) {
+            if let (Some(area), Body::Network { attached, .. }) = (lsa.area, &lsa.body)
+                && attached.contains(&own)
+                && attached.contains(&lsa.adv_router)
+            {
+                networks
+                    .entry((area, lsa.lsid))
+                    .or_default()
+                    .push((lsa, attached));
+            }
+        }
+        let mut neighbors = BTreeMap::<_, Vec<_>>::new();
+        for neighbor in &db.neighbors {
+            if let Some(name) = &neighbor.interface {
+                neighbors.entry(name).or_default().push(neighbor);
+            }
+        }
+        let mut by_address = BTreeMap::<_, Vec<_>>::new();
+        for interface in &db.interfaces {
+            if let (Some(area), Some((IpAddr::V4(address), _))) =
+                (interface.area, interface.address)
+                && let Some(reports) = neighbors.get(&interface.name)
+            {
+                by_address
+                    .entry((area, address))
+                    .or_default()
+                    .extend(reports.iter().copied());
+            }
+        }
+        for own_lsa in db
+            .iter_lsas()
+            .filter(|l| !l.expired() && l.adv_router == own)
+        {
+            let (Some(area), Body::Router { links }) = (own_lsa.area, &own_lsa.body) else {
+                continue;
+            };
+            for link in links.iter().filter(|link| link.kind == LinkKind::Transit) {
+                let Some(address) = link.data else { continue };
+                let election = self.elections.entry((area, address)).or_default();
+                election.spans.push(own_lsa.span.clone());
+                for &(network, attached) in networks.get(&(area, link.id)).into_iter().flatten() {
+                    election.designated.insert(network.adv_router);
+                    election.members.extend(attached);
+                    election.spans.push(network.span.clone());
+                }
+                for neighbor in by_address.get(&(area, address)).into_iter().flatten() {
+                    let Some((state, role)) =
+                        neighbor.state.as_deref().and_then(|s| s.split_once('/'))
+                    else {
+                        continue;
+                    };
+                    if !state.trim().eq_ignore_ascii_case("full") {
+                        continue;
+                    }
+                    if role.trim().eq_ignore_ascii_case("BDR") {
+                        election.backup.insert(neighbor.router_id);
+                    } else if role.trim().eq_ignore_ascii_case("DR") {
+                        election.designated.insert(neighbor.router_id);
+                    } else {
+                        continue;
+                    }
+                    election.spans.push(neighbor.span.clone());
+                }
+            }
+        }
+    }
 }
 
 /// The metric type of an AS-external LSA, the E bit.
@@ -361,7 +449,11 @@ type Ref = (usize, usize);
 enum Link {
     Stub,
     PointToPoint(Ref),
-    Transit { dr: Ref, members: Vec<Ref> },
+    Transit {
+        dr: Ref,
+        backup: Option<Ref>,
+        members: Vec<Ref>,
+    },
 }
 
 struct If<'a> {
@@ -1462,17 +1554,13 @@ impl<'a> Builder<'a> {
                 continue;
             }
             let (ma, mb) = (self.mtu(pi, a), self.mtu(qi, b));
-            // `Some(true)` if the end `f` with the MTU `own` refuses the
-            // other end with the MTU `other`.
-            let refuses = |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
-                if f.mtu_ignore {
-                    return Some(false);
-                }
-                Some(other? > own?)
-            };
             let refusal = [
-                (refuses(a, ma, mb), device, name),
-                (refuses(b, mb, ma), far_device.as_str(), far_name.as_str()),
+                (Self::refuses_dbd(a, ma, mb), device, name),
+                (
+                    Self::refuses_dbd(b, mb, ma),
+                    far_device.as_str(),
+                    far_name.as_str(),
+                ),
             ];
             if let Some((_, d, n)) = refusal.iter().find(|r| r.0 == Some(true)) {
                 let detail = format!(
@@ -1539,6 +1627,41 @@ impl<'a> Builder<'a> {
             Some(cap) => (cap <= collected).then_some(cap),
             None => Some(collected),
         }
+    }
+
+    /// RFC 2328 section 10.6 checks the advertised MTU at the receiver.
+    fn refuses_dbd(
+        receiver: &OspfInterface,
+        own: Option<u32>,
+        advertised: Option<u32>,
+    ) -> Option<bool> {
+        if receiver.mtu_ignore {
+            return Some(false);
+        }
+        Some(advertised? > own?)
+    }
+
+    fn exchange_mismatch(&self, a: Ref, b: Ref) -> Option<String> {
+        let (fa, fb) = (self.iface(a).cfg, self.iface(b).cfg);
+        let (ma, mb) = (self.mtu(a.0, fa)?, self.mtu(b.0, fb)?);
+        if Self::refuses_dbd(fa, Some(ma), Some(mb))? || Self::refuses_dbd(fb, Some(mb), Some(ma))?
+        {
+            Some(format!(
+                "The MTU {ma} of {} {} and the MTU {mb} of {} {} differ. The smaller interface rejects the database description.",
+                self.procs[a.0].key.0, fa.name, self.procs[b.0].key.0, fb.name
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn timers(&self, r: Ref) -> (u16, u16) {
+        let p = &self.procs[r.0];
+        p.input
+            .timers
+            .get(&(p.version(), self.iface(r).cfg.name.clone()))
+            .copied()
+            .unwrap_or((10, 40))
     }
 
     /// The reasons that the adjacencies of the interface `r` are not known.
@@ -1610,6 +1733,68 @@ impl<'a> Builder<'a> {
             return None;
         }
         Some(groups.into_values().collect())
+    }
+
+    /// RFC 2328 section 9.4. A joining router cannot displace an eligible
+    /// incumbent. Promote the surviving BDR when the DR leaves.
+    fn election(&self, refs: &[Ref]) -> Result<Option<(Ref, Option<Ref>)>, &'static str> {
+        let mut drs = BTreeSet::new();
+        let mut backups = BTreeSet::new();
+        let mut members = BTreeSet::new();
+        let mut prior = false;
+        for &r in refs {
+            let p = &self.procs[r.0];
+            let f = self.iface(r);
+            if let Some(address) = f.addr.and_then(v4)
+                && let Some(c) =
+                    p.input
+                        .collected
+                        .get(&(p.cfg.vrf.clone(), p.version(), p.cfg.process.clone()))
+                && c.router_id == p.rid
+                && let Some(e) = c.elections.get(&(f.cfg.area, address))
+            {
+                prior = true;
+                drs.extend(e.designated.iter().copied());
+                backups.extend(e.backup.iter().copied());
+                members.extend(e.members.iter().copied());
+            }
+        }
+        let eligible = || {
+            refs.iter()
+                .copied()
+                .filter(|r| self.iface(*r).cfg.priority > 0)
+        };
+        let rank = |r: &Ref| (self.iface(*r).cfg.priority, self.rid(*r));
+        let claimed = |claims: &BTreeSet<RouterId>| {
+            eligible()
+                .filter(|r| claims.contains(&self.rid(*r)))
+                .max_by_key(rank)
+        };
+        // The only other eligible member of a two-router network was
+        // the backup unless a specific observation contradicts that.
+        if backups.is_empty() && drs.len() == 1 && members.len() == 2 {
+            backups.extend(members.difference(&drs).copied());
+        }
+        let dr = claimed(&drs);
+        let backup = claimed(&backups);
+        if prior
+            && (drs.len() != 1 || (dr.is_none() && backups.len() != 1))
+            && eligible().any(|a| {
+                refs.iter()
+                    .any(|&b| a != b && self.exchange_mismatch(a, b).is_some())
+            })
+        {
+            return Err(
+                "The previous OSPF election is unresolved and the MTU mismatch can change network membership.",
+            );
+        }
+        let Some(dr) = dr.or(backup).or_else(|| eligible().max_by_key(rank)) else {
+            return Ok(None);
+        };
+        let backup = backup
+            .filter(|r| *r != dr)
+            .or_else(|| eligible().filter(|r| *r != dr).max_by_key(rank));
+        Ok(Some((dr, backup)))
     }
 
     /// The neighbours of each interface and the designated routers.
@@ -1798,12 +1983,7 @@ impl<'a> Builder<'a> {
                     f.cfg.area,
                     f.cfg.network,
                     self.procs[r.0].area_type(f.cfg.area),
-                    self.procs[r.0]
-                        .input
-                        .timers
-                        .get(&(self.procs[r.0].version(), f.cfg.name.clone()))
-                        .copied()
-                        .unwrap_or((10, 40)),
+                    self.timers(r),
                 );
                 let part = parts.entry(key).or_default();
                 if part.iter().any(|m| m.0 == r.0) {
@@ -1871,21 +2051,7 @@ impl<'a> Builder<'a> {
                 match network {
                     NetworkType::PointToPoint if refs.len() == 2 => {
                         let (r0, r1) = (refs[0], refs[1]);
-                        let (a, b) = (self.iface(r0).cfg, self.iface(r1).cfg);
-                        let (ma, mb) = (self.mtu(r0.0, a), self.mtu(r1.0, b));
-                        let refuses = |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
-                            !f.mtu_ignore && matches!((own, other), (Some(o), Some(x)) if x > o)
-                        };
-                        if refuses(a, ma, mb) || refuses(b, mb, ma) {
-                            let detail = format!(
-                                "the MTU {} of {} {} and the MTU {} of {} {} differ without mtu-ignore, and the link has no adjacency",
-                                ma.unwrap_or_default(),
-                                self.procs[r0.0].key.0,
-                                a.name,
-                                mb.unwrap_or_default(),
-                                self.procs[r1.0].key.0,
-                                b.name
-                            );
+                        if let Some(detail) = self.exchange_mismatch(r0, r1) {
                             self.note(r0.0, "ospf-mtu-mismatch", detail.clone());
                             self.note(r1.0, "ospf-mtu-mismatch", detail);
                         } else {
@@ -1905,71 +2071,52 @@ impl<'a> Builder<'a> {
                             );
                         }
                     }
-                    NetworkType::Broadcast => {
-                        let dr = refs
-                            .iter()
-                            .copied()
-                            .filter(|r| self.iface(*r).cfg.priority > 0)
-                            .max_by_key(|r| (self.iface(*r).cfg.priority, self.rid(*r)));
-                        match dr {
-                            Some(dr) => {
-                                let dr_cfg = self.iface(dr).cfg;
-                                let m_dr = self.mtu(dr.0, dr_cfg);
-                                let refuses =
-                                    |f: &OspfInterface, own: Option<u32>, other: Option<u32>| {
-                                        !f.mtu_ignore
-                                            && matches!((own, other), (Some(o), Some(x)) if x > o)
-                                    };
-                                let mut eligible = vec![dr];
-                                let mut mismatches = Vec::new();
-                                for &r in &refs {
-                                    if r == dr {
-                                        continue;
-                                    }
-                                    let r_cfg = self.iface(r).cfg;
-                                    let m_r = self.mtu(r.0, r_cfg);
-                                    if refuses(dr_cfg, m_dr, m_r) || refuses(r_cfg, m_r, m_dr) {
-                                        let detail = format!(
-                                            "the MTU {} of {} {} and the MTU {} of {} {} differ without mtu-ignore, and the router has no adjacency with the DR",
-                                            m_dr.unwrap_or_default(),
-                                            self.procs[dr.0].key.0,
-                                            dr_cfg.name,
-                                            m_r.unwrap_or_default(),
-                                            self.procs[r.0].key.0,
-                                            r_cfg.name
-                                        );
-                                        mismatches.push((dr.0, r.0, detail));
-                                    } else {
-                                        eligible.push(r);
-                                    }
+                    NetworkType::Broadcast => match self.election(&refs) {
+                        Err(detail) => self.unsettled.push(Unsettled {
+                            ends: all,
+                            area,
+                            detail: detail.into(),
+                        }),
+                        Ok(Some((dr, backup))) => {
+                            let mut eligible = vec![dr];
+                            let mut mismatches = Vec::new();
+                            for &r in &refs {
+                                if r == dr {
+                                    continue;
                                 }
-                                for (p0, p1, detail) in mismatches {
-                                    self.note(p0, "ospf-mtu-mismatch", detail.clone());
-                                    self.note(p1, "ospf-mtu-mismatch", detail);
-                                }
-                                if eligible.len() >= 2 {
-                                    for &r in &eligible {
-                                        self.procs[r.0].ifs[r.1].link = Link::Transit {
-                                            dr,
-                                            members: eligible.clone(),
-                                        };
-                                    }
+                                if let Some(detail) = self.exchange_mismatch(dr, r) {
+                                    mismatches.push((dr.0, r.0, detail));
+                                } else {
+                                    eligible.push(r);
                                 }
                             }
-                            None => {
-                                for r in refs {
-                                    let name = self.iface(r).cfg.name.clone();
-                                    self.note(
+                            for (p0, p1, detail) in mismatches {
+                                self.note(p0, "ospf-mtu-mismatch", detail.clone());
+                                self.note(p1, "ospf-mtu-mismatch", detail);
+                            }
+                            if eligible.len() >= 2 {
+                                for &r in &eligible {
+                                    self.procs[r.0].ifs[r.1].link = Link::Transit {
+                                        dr,
+                                        backup,
+                                        members: eligible.clone(),
+                                    };
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            for r in refs {
+                                let name = self.iface(r).cfg.name.clone();
+                                self.note(
                                         r.0,
                                         "ospf-no-designated-router",
                                         format!(
                                             "each router in {prefix} has priority 0, and interface {name} has no neighbour"
                                         ),
                                     );
-                                }
                             }
                         }
-                    }
+                    },
                     NetworkType::Loopback => {}
                 }
             }
@@ -1977,37 +2124,43 @@ impl<'a> Builder<'a> {
         self.unnumbered_adjacencies();
     }
 
-    /// The adjacencies of the unnumbered interfaces. An unnumbered
-    /// interface that is not passive forms a point-to-point adjacency with
-    /// the unnumbered interface of the far port of its link
-    /// (`RouterInput::far_ports`) in a process of the same VRF and version,
-    /// when the far port links back to it. The 2 ends need the same area,
-    /// the same area type and the network type point-to-point.
+    /// The reciprocal cable identifies the remote process. Each router
+    /// resolves the borrowed address in its own local VRF.
     fn unnumbered_adjacencies(&mut self) {
-        let mut ends: BTreeMap<(&str, &str, Version, &str), Ref> = BTreeMap::new();
+        let mut ends: BTreeMap<(&str, Version, &str), Vec<Ref>> = BTreeMap::new();
         for (pi, p) in self.procs.iter().enumerate() {
             if p.rid.is_none() {
                 continue;
             }
             for (ii, f) in p.ifs.iter().enumerate() {
                 if f.cfg.unnumbered && f.addr.is_some() && !f.cfg.passive {
-                    ends.insert(
-                        (
-                            p.key.0.as_str(),
-                            p.cfg.vrf.as_str(),
-                            p.version(),
-                            f.cfg.name.as_str(),
-                        ),
-                        (pi, ii),
-                    );
+                    ends.entry((p.key.0.as_str(), p.version(), f.cfg.name.as_str()))
+                        .or_default()
+                        .push((pi, ii));
                 }
             }
         }
         let mut links = Vec::new();
         let mut notes = Vec::new();
-        for (&(device, vrf, version, name), &a) in &ends {
+        for (&(device, version, name), local) in &ends {
+            let &[a] = local.as_slice() else {
+                for &(pi, _) in local {
+                    notes.push((
+                        pi,
+                        "ospf-point-to-point-ambiguous",
+                        format!("Several OSPF processes use {name}."),
+                    ));
+                }
+                continue;
+            };
             let far = self.procs[a.0].input.far_ports.get(name);
-            let b = far.and_then(|(fd, fp)| ends.get(&(fd.as_str(), vrf, version, fp.as_str())));
+            let b = far
+                .filter(|(fd, _)| fd != device)
+                .and_then(|(fd, fp)| ends.get(&(fd.as_str(), version, fp.as_str())))
+                .and_then(|ports| match ports.as_slice() {
+                    [b] => Some(b),
+                    _ => None,
+                });
             let back = b.and_then(|b| {
                 let q = &self.procs[b.0];
                 q.input.far_ports.get(&q.ifs[b.1].cfg.name)
@@ -2037,6 +2190,7 @@ impl<'a> Builder<'a> {
             }
             let (fa, fb) = (self.iface(a).cfg, self.iface(b).cfg);
             let same = fa.area == fb.area
+                && self.timers(a) == self.timers(b)
                 && self.procs[a.0].area_type(fa.area) == self.procs[b.0].area_type(fb.area)
                 && fa.network == NetworkType::PointToPoint
                 && fb.network == NetworkType::PointToPoint;
@@ -2046,11 +2200,16 @@ impl<'a> Builder<'a> {
                         r.0,
                         "ospf-adjacency-mismatch",
                         format!(
-                            "the unnumbered interfaces of the link of {} differ in the area or the area type, or are not point-to-point, and {} has no neighbour",
-                            f.name, f.name
+                            "The area, area type, network type or timers prevent an adjacency on {}.",
+                            f.name
                         ),
                     ));
                 }
+                continue;
+            }
+            if let Some(detail) = self.exchange_mismatch(a, b) {
+                notes.push((a.0, "ospf-mtu-mismatch", detail.clone()));
+                notes.push((b.0, "ospf-mtu-mismatch", detail));
                 continue;
             }
             let (ua, ub) = (self.undecided(a).to_vec(), self.undecided(b).to_vec());
@@ -2256,7 +2415,7 @@ impl<'a> Builder<'a> {
                     }
                 }
             }
-            if let Link::Transit { dr, members } = &f.link
+            if let Link::Transit { dr, members, .. } = &f.link
                 && *dr == (pi, ii)
             {
                 let mut attached: Vec<RouterId> = members.iter().map(|m| self.rid(*m)).collect();
@@ -3505,18 +3664,15 @@ impl<'a> Builder<'a> {
             if p.rid.is_none() {
                 continue;
             }
-            let (others, dr): (Vec<Ref>, Option<Ref>) = match &f.link {
-                Link::Stub => (Vec::new(), None),
-                Link::PointToPoint(r) => (vec![*r], None),
-                Link::Transit { dr, members } => (members.clone(), Some(*dr)),
+            let (others, dr, bdr) = match &f.link {
+                Link::Stub => (Vec::new(), None, None),
+                Link::PointToPoint(r) => (vec![*r], None, None),
+                Link::Transit {
+                    dr,
+                    backup,
+                    members,
+                } => (members.clone(), Some(*dr), *backup),
             };
-            let bdr = dr.and_then(|dr| {
-                others
-                    .iter()
-                    .copied()
-                    .filter(|r| *r != dr && self.iface(*r).cfg.priority > 0)
-                    .max_by_key(|r| (self.iface(*r).cfg.priority, self.rid(*r)))
-            });
             let elected = |r: Ref| Some(r) == dr || Some(r) == bdr;
             for r in others.iter().copied().filter(|r| *r != (pi, ii)) {
                 let remote = &self.procs[r.0];
@@ -3534,7 +3690,9 @@ impl<'a> Builder<'a> {
                 {
                     continue;
                 }
-                let full = dr.is_none() || elected(r) || elected((pi, ii));
+                let full = dr.is_none()
+                    || ((elected(r) || elected((pi, ii)))
+                        && self.exchange_mismatch((pi, ii), r).is_none());
                 let address = match version {
                     Version::V2 => self.iface(r).addr,
                     Version::V3 => link_local(r).map(IpAddr::V6),

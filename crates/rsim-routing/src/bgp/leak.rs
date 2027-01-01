@@ -62,6 +62,7 @@ pub fn evpn_export(
     };
     let mut p = best.clone();
     p.redistributed_distance = None;
+    p.peer_id_choices = None;
     p.peer = Peer {
         address: None,
         router_id: default.router_id,

@@ -169,6 +169,12 @@ fn join<T>(v: &Option<Vec<T>>, f: impl Fn(&T) -> String) -> Option<String> {
 }
 
 impl SetInput {
+    pub(crate) fn reply_mask(&self) -> Option<u8> {
+        self.reply_tcp_flags
+            .as_ref()
+            .map(|flags| flags.iter().fold(0, |mask, f| mask | f.bit()))
+    }
+
     pub fn echo(&self) -> SetEcho {
         SetEcho {
             topology: self.topology.clone(),
@@ -358,10 +364,7 @@ impl SetInput {
         let mut q = Query::set(packets);
         q.ingress = ingress;
         q.reply = self.reply.unwrap_or(true);
-        q.reply_tcp_flags = self
-            .reply_tcp_flags
-            .as_ref()
-            .map(|fs| fs.iter().fold(0, |b, f| b | f.bit()));
+        q.reply_tcp_flags = self.reply_mask();
         Ok(q)
     }
 }

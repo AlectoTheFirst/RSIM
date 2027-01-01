@@ -1660,6 +1660,50 @@ fn the_peer_inventory_distinguishes_an_outage_from_missing_paths() {
 }
 
 #[test]
+fn the_last_forced_wan_outage_decides_automatic_steering_without_peer_counts() {
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(&mut m, json!([]));
+    let peers = m.remove("sdwan_peers").unwrap();
+    let layers =
+        ["GE1", "GE2"].map(|port| Layer::parse(&format!("link-down {BR}:{port}")).unwrap());
+    for (n, expected) in [
+        (0, VerdictKind::Unknown),
+        (1, VerdictKind::Unknown),
+        (2, VerdictKind::Drop),
+        (0, VerdictKind::Unknown),
+    ] {
+        let t = assemble_scenario(
+            vec![input(STORE, &m)],
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers[..n],
+        )
+        .unwrap()
+        .builder
+        .build()
+        .unwrap();
+        let a = run(&t, "10.20.20.1");
+        assert_eq!(
+            a.single_summary().unwrap().kind(),
+            Some(expected),
+            "{n} {:?}",
+            a.verdict()
+        );
+        assert_eq!(functions(&a, 0).last().unwrap(), SELECT);
+    }
+    m.insert("sdwan_peers".into(), peers);
+    assert_eq!(
+        run(&twin(&m), "10.20.20.1")
+            .single_summary()
+            .unwrap()
+            .kind(),
+        Some(VerdictKind::Deliver)
+    );
+}
+
+#[test]
 fn losing_both_wan_links_drops_unpinned_overlay_traffic() {
     let mut m = base();
     open_firewall(&mut m);
@@ -2840,6 +2884,77 @@ fn a_cluster_requires_current_modules_only_for_the_selected_hubs() {
             for i in 0..2 {
                 has(&functions(&a, i), &format!("{HUB}/vcmp/decap"));
             }
+        }
+    }
+}
+
+#[test]
+fn stored_settings_need_their_own_snapshot_listing() {
+    use rsim_store::velocloud::Membership;
+
+    let mut m = base();
+    open_firewall(&mut m);
+    no_lan_bgp(&mut m);
+    edge_rules(&mut m, json!([]));
+    let listing = Membership::new(m["edges"].as_array().unwrap());
+    for id in ["e-br", "e-hub"] {
+        let module = &mut m.get_mut("edge_modules").unwrap()[id];
+        let signature = listing.signature(
+            id,
+            listing.edge_signature(id).unwrap(),
+            module.as_object().unwrap(),
+        );
+        module["_freshness"] =
+            json!({"signature":signature,"key":"scope","observed_at_ms":10,"stale":false});
+    }
+    let stored = |m: &BTreeMap<String, Value>, complete| {
+        let Input::Velocloud { name, sections } = input(STORE, m) else {
+            unreachable!()
+        };
+        assemble(vec![Input::StoredVelocloud {
+            name,
+            sections,
+            complete,
+        }])
+        .builder
+        .build()
+        .unwrap()
+    };
+    for damage in ["none", "different edge", "unsigned", "partial", "none"] {
+        let mut changed = m.clone();
+        match damage {
+            "different edge" => {
+                changed.get_mut("edges").unwrap()[0]["serialNumber"] = json!("replacement");
+                sync_state(&mut changed);
+            }
+            "unsigned" => {
+                changed.get_mut("edge_modules").unwrap()["e-br"]["_freshness"] =
+                    json!({"stale":false,"observed_at_ms":10})
+            }
+            _ => {}
+        }
+        let t = stored(&changed, damage != "partial");
+        let a = run(&t, "10.20.20.1");
+        if damage == "none" {
+            assert_eq!(a.branch_count(), 2);
+            assert!(
+                a.branches()
+                    .all(|b| b.verdict.kind() == VerdictKind::Deliver)
+            );
+        } else {
+            assert_eq!(
+                a.single_summary().unwrap().kind(),
+                Some(VerdictKind::Unknown),
+                "{damage}"
+            );
+            assert!(a.replies.is_empty());
+            assert!(
+                a.branches().all(|b| b
+                    .steps
+                    .iter()
+                    .any(|s| s.provenance.iter().any(|p| p.file.contains("edge_modules")))),
+                "{damage}"
+            );
         }
     }
 }
