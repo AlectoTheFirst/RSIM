@@ -12,7 +12,7 @@ import suites
 
 # Keep the snapshot lifetime regressions from the v0.1.27 release in this selection.
 TESTS = {
-    "rsim-mcp": (
+    "rsim-cli": (
         "lifecycle::tests::a_late_head_read_cannot_replace_the_newer_snapshot_or_revive_its_scenarios",
         "lifecycle::tests::waiting_releases_the_workers_reference_on_success_and_failure",
         "lifecycle::tests::a_newer_version_builds_on_a_thread_while_the_current_value_answers",
