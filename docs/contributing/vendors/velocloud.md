@@ -30,11 +30,11 @@ Use the edge-to-edge action for overlay steering and the edge-to-cloud action fo
 
 Group listing rows by link logical ID. Prefer the row whose `internalId` matches the WAN module. Without a match, multiple rows are ambiguous. If the WAN module lists links, exclude groups that match neither an internal ID nor a logical ID. Use the module's `mode` for the link kind. A supplied carrier name can identify a private link only when there are no WAN module rows.
 
-On an edge or cluster identity change, refresh that edge and any control plane that references the changed member or cluster. Keep unrelated edges on their normal schedule.
+On an edge or cluster identity change, refresh that edge and any control plane that references the changed member or cluster. Keep unrelated edges on their normal schedule. Check the signature against the listing saved in the same snapshot before reusing a module. An older listing with the same link addresses cannot establish the authority of a later module.
 
 If either `_freshness.stale` or `_freshness.modules.stale` is true, discard that edge's retained WAN and control plane settings from the calculation. Keep current listing data and unrelated LAN forwarding. Record a controller disconnect as an edge note. Use WAN states and peer paths to determine availability.
 
-Pair public links with public links and private links within the same known network. Check peer counts against the original link pairs before applying scenario outages. To confirm a live tunnel, the number of stable and unstable paths must match the number of pairs with both links up. All pair states must be known. An unresolved interface, VLAN or link setting can still make an affected tunnel uncertain.
+Pair public links with public links and private links within the same known network. Check peer counts against the original link pairs before applying scenario outages. To confirm a live tunnel, the number of stable and unstable paths must match the number of pairs with both links up. All pair states must be known. Require consistent totals, dead paths and other reported counters across every applicable observation, including a reported zero. A missing count cannot keep an isolated edge reachable when the scenario forces all links in a complete nonempty inventory down. An unresolved interface, VLAN or link setting can still make an affected tunnel uncertain.
 
 For a cluster, consider all hubs with live paths. If a readable peer table shows none, check every hub for evidence of an outage. Apply the enterprise [HA setting](../../src/content/docs/rsim/assumptions.md#velocloud-hub-selection) only when the peer read is missing or failed.
 

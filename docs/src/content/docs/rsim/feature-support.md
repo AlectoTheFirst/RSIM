@@ -27,6 +27,8 @@ An [inventory route](/RSIM/rsim/remote-collection/#configure-a-route-in-inventor
 
 The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE and IOS-XR it also requests IPv6 unicast routes from IPv6 peers.
 
+Full BGP capture requests neighbour detail on all four SSH platforms. For external paths, rsim uses the reported router ID of the peer in its local VRF. A comparison that needs a missing or conflicting ID can give `Unknown`. An earlier preference, such as a shorter AS path, can still decide the exit. Session-only capture omits neighbour detail.
+
 IOS-XE, IOS-XR and NX-OS check IPv4 and IPv6 processing on the receiving interface. An interface with only a link-local IPv6 address can receive IPv6 traffic. On IOS-XE, IPv6 transit requires `ipv6 unicast-routing`. A configured global IPv6 address on an active interface can still receive local traffic with forwarding disabled.
 
 IOS-XR Management Plane Protection filters new requests to the router by receiving interface, VRF, protocol and peer address. The model covers SSH, Telnet, HTTP, HTTPS, SNMP, TFTP and configured NETCONF over SSH. It reads SSH and NETCONF port changes. A management Ethernet port keeps its default permit unless parity with data interfaces is enabled. Local delivery means that IP traffic reached the router. It does not confirm that a service is listening.
@@ -38,6 +40,10 @@ For SSH devices the snapshot records the inventory site used for cable matching.
 On VyOS, IPv4 and IPv6 route observations refresh independently. The [neighbour state](/RSIM/rsim/collection/#unifi-wireless-clients) affects next-hop resolution and confirmation of a UniFi client's WLAN.
 
 ## Routing
+
+On IOS-XE, explicit directed broadcast settings apply to directly connected IPv4 networks. The disabled default requires a Catalyst 9300 running 17.14 identified by `show version`. A broadcast access list leaves forwarding unresolved.
+
+On an OSPFv2 broadcast segment, a current network LSA and the advertising routers’ transit links can identify an incumbent designated router. With no election history rsim models simultaneous startup. An unresolved incumbent can leave membership uncertain when the candidate routers have incompatible MTUs. A new database exchange and an uninterrupted adjacency can give different results after an MTU change.
 
 | Operation | NX-OS | IOS-XE | IOS-XR | VyOS | VeloCloud |
 |---|:---:|:---:|:---:|:---:|:---:|
@@ -108,9 +114,15 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 
 The IOS-XR ACL reader accepts [signed TCP flags](/RSIM/rsim/assumptions/#documented-vendor-rules) with or without spaces after the signs.
 
+VyOS TCP session lookup checks the [handshake phase and direction](/RSIM/rsim/assumptions/#documented-vendor-rules). Sequence numbers, window validation and idle timeouts are outside the model.
+
 On IOS-XE, rsim checks an empty IPv4 access list report against the complete interface inventory. Each interface must report IPv4 processing disabled or no filters in either direction. A configured list missing from the report still appears in ACL validation.
 
 ## Overlays and tunnels
+
+On NX-OS, a VNI with an unread status or conflicting Up and Down rows gives `Unknown` when a packet needs that VNI. Other VNIs keep their own status. A damaged row container or an unread VNI identifier can affect the entire tunnel interface. A readable empty list rules out active membership. A missing list leaves membership unresolved on a collected device.
+
+VXLAN ingress replication uses observed peers for each VNI. A working unicast path does not establish a flood list. The [replication evidence](/RSIM/rsim/assumptions/#routing-between-vrfs) and router MACs used by a changed tunnel require separate checks.
 
 | Operation | NX-OS | VyOS | VeloCloud |
 |---|:---:|:---:|:---:|
@@ -122,6 +134,8 @@ On IOS-XE, rsim checks an empty IPv4 access list report against the complete int
 | [VXLAN multicast replication](/RSIM/rsim/assumptions/#routing-between-vrfs) | Collected multicast routes | No | No |
 | [WireGuard peer selection and UDP session lookup](/RSIM/rsim/collection/#vyos-wireguard) | No | Yes | No |
 | [Trace a configured GRE tunnel](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No |
+
+VyOS WireGuard transport lookup uses the default routing context and conntrack zone. Two peers can use the same UDP endpoint. A trace can return `Unknown` when admission depends on an unverified peer identity.
 
 On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path to the tunnel endpoint `Unknown`. For VeloCloud, rsim can follow a VCMP packet through a routed WAN gateway. A gateway on a switched virtual interface (SVI) gives `Unknown`.
 
@@ -141,7 +155,7 @@ On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path 
 
 | Operation | Equinix Fabric and Network Edge | Proxmox VE |
 |---|---|---|
-| [Identify the attachment](/RSIM/rsim/collection/#https-sources) | Bind a Fabric port or Network Edge device to a device in the twin. | Connect a guest NIC to a bridge and its physical uplink. |
+| [Identify the attachment](/RSIM/rsim/collection/#https-sources) | Bind a Fabric port or Network Edge device to a device in the twin. | Connect a guest NIC to a bridge and its physical uplink. [BGP next hops](/RSIM/rsim/assumptions/#documented-vendor-rules) need separate evidence of local delivery. |
 | [Trace Layer 2 traffic](/RSIM/rsim/architecture/#function-graph) | Follow virtual circuits and device link groups. | Follow traffic between guests or between a guest and a physical switch. |
 | [VLAN handling](/RSIM/rsim/assumptions/#documented-vendor-rules) | Apply the tags at each end of the circuit. | Apply bridge VLAN membership and guest NIC tags. |
 | [Simulate a failure](/RSIM/rsim/what-if/#state) | Disable a Fabric link or device. | Disable a node or its uplink. A bond counts as one logical port. |
