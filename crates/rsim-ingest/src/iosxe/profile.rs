@@ -13,6 +13,27 @@ use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 
+/// Catalyst 9300, IOS XE 17.9, Layer 2/3 Commands, "spanning-tree
+/// pathcost method" (short by default). Cisco document 24330,
+/// "Spanning Tree Port Cost Calculation", gives the IOS short table
+/// and the recalculation rule for a channel member failure. The long
+/// method uses the aggregate bit rate. Do not interpolate short costs.
+pub(crate) fn channel_cost(member_mbps: u64, active: usize, long: bool) -> Option<u32> {
+    let mbps = member_mbps.checked_mul(active.try_into().ok()?)?;
+    if long {
+        return Some((20_000_000_u64.checked_div(mbps)?).clamp(1, 200_000_000) as u32);
+    }
+    match (member_mbps, active) {
+        (10, 1) => Some(100),
+        (100, 1) => Some(19),
+        (1000, 1) => Some(4),
+        (1000, 2) => Some(3),
+        (1000, 3..=7) | (10_000, 1) => Some(2),
+        (1000, 8) | (10_000, 2) => Some(1),
+        _ => None,
+    }
+}
+
 /// The VRF of an interface with no `vrf forwarding` line, and of the global
 /// table of `show ip route vrf *`: "Forwarding table | The default for an
 /// interface is the global routing table", table "Default VRF

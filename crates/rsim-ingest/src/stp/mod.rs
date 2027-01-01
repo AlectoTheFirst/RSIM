@@ -89,7 +89,7 @@ struct Node {
 
 #[derive(Default)]
 pub(crate) struct Network {
-    pub(crate) reduced_rates: BTreeMap<SwitchPort, crate::nxos::state::ChannelRate>,
+    pub(crate) reduced_rates: BTreeMap<SwitchPort, crate::bundles::ChannelChange>,
     observations: BTreeMap<String, Arc<Evidence>>,
     nodes: BTreeMap<Key, Node>,
     islands: BTreeMap<Key, String>,
@@ -485,6 +485,7 @@ impl Network {
     ) -> Result<Tree, Issue> {
         let mut bridges = BTreeMap::new();
         let mut ends = BTreeMap::new();
+        let mut unknown_costs = BTreeSet::new();
         let mut mode = None;
         for key @ (vlan, device) in keys {
             let obs = self.observation(key)?;
@@ -538,22 +539,25 @@ impl Network {
                     && change.stp.reduced(name)
                     && !row.configured_cost
                 {
-                    let measured = self.reduced_rates.get(&(device.clone(), name.clone()));
-                    let Some((rate, cost)) = measured.and_then(|rate| {
-                        if rate.unchanged {
-                            return Some((rate, row.cost));
-                        }
-                        let cost = rate.path_cost(self.observations[device].long_cost)?;
-                        (obs.mode == Mode::RapidPvst).then_some((rate, cost))
-                    }) else {
+                    let key = (device.clone(), name.clone());
+                    let Some(rate) = self.reduced_rates.get(&key) else {
                         return Err(gap(
                             Kind::Missing,
                             "port channel eligibility or cost is unknown",
                             &row.spans,
                         ));
                     };
-                    row.cost = cost;
                     row.spans.extend_from_slice(&rate.spans);
+                    if let Some(cost) = rate
+                        .cost
+                        .resolve(self.observations[device].long_cost, row.cost)
+                    {
+                        row.cost = cost;
+                    } else {
+                        // Only the receiving cost is missing. Eligibility
+                        // has already been established independently.
+                        unknown_costs.insert(key);
+                    }
                 }
                 let mut spans = obs.spans.clone();
                 spans.extend(row.spans);
@@ -600,6 +604,17 @@ impl Network {
             ),
             Failure::Limit => gap(Kind::Limit, "spanning tree work limit reached", &[]),
         })?;
+        if !unknown_costs.is_empty() && !tree.retain_independent_costs(&links, &unknown_costs) {
+            let spans = unknown_costs
+                .iter()
+                .flat_map(|key| tree.ports[key].spans.iter().cloned())
+                .collect::<Vec<_>>();
+            return Err(gap(
+                Kind::Missing,
+                "a competing spanning tree path depends on an unmeasured channel cost",
+                &spans,
+            ));
+        }
         for key @ (vlan, device) in keys {
             for (port, proxy) in &self.nodes[key].proxies {
                 let mut shared = if proxy.redirected {
@@ -862,7 +877,9 @@ impl Tree {
             "spanning tree {action} on {port} in VLAN {vlan} ({role} port, root {}.{:012x}, cost {}, designated by {})",
             self.root.priority,
             self.root.mac,
-            self.costs[device],
+            self.costs
+                .get(device)
+                .map_or_else(|| "undetermined".into(), u32::to_string),
             field(result.designated_by)
         );
         if let Some(lost) = result.lost_by {

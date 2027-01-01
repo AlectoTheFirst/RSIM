@@ -119,6 +119,129 @@ pub fn state_of(cfg: &Config, sections: &BTreeMap<String, (Vec<u8>, String)>) ->
     )
 }
 
+/// Use the same negotiation, carrier and limit evidence for SVI
+/// autostate, the forwarding pass and post-failure costs.
+pub(crate) fn channels(
+    cfg: &Config,
+    st: &State,
+    down: &BTreeSet<String>,
+) -> crate::bundles::Selection {
+    let states = st.l3.interfaces.as_ref().and_then(|r| r.as_ref().ok());
+    nxos::layer2::channels(
+        &shared_config(cfg, st),
+        st.l3.bundles.as_ref(),
+        &st.l3.bundle_coverage,
+        |name| {
+            let mut port = crate::bundles::Port::router(states.and_then(|m| m.get(name)));
+            port.shut |= crate::scenario::is_down(down, name);
+            port
+        },
+    )
+}
+
+/// IOS XE 17.9, Configuring EtherChannels, "LACP". Negotiated members
+/// run at a common speed. Count only occupied slots after replacement.
+/// The BW field can be configured independently of the physical rate.
+pub(crate) fn channel_change(
+    cfg: &Config,
+    st: &State,
+    channel: &str,
+    down: &BTreeSet<String>,
+    observed_bw: Option<u64>,
+) -> Option<crate::bundles::ChannelChange> {
+    use crate::bundles::{ChannelChange, ChannelCost};
+    use rsim_store::transport::Observation;
+    let number = channel
+        .to_ascii_lowercase()
+        .strip_prefix("port-channel")?
+        .parse::<u32>()
+        .ok()?;
+    let selected = channels(cfg, st, down);
+    let &(least, most) = selected.live.get(channel)?;
+    let members = st.l3.bundles.as_ref()?.as_ref().ok()?;
+    let rows = st.l3.interfaces.as_ref()?.as_ref().ok()?;
+    let configured: BTreeSet<_> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.channel_group.is_some_and(|(n, _)| n == number))
+        .map(|i| &i.name)
+        .collect();
+    if members
+        .iter()
+        .any(|(port, item)| item.aggregate == channel && !configured.contains(port))
+    {
+        return None;
+    }
+    let mut before = 0;
+    let mut exact = true;
+    let mut local_loss = false;
+    let mut speed = Observation::Missing;
+    for port in configured {
+        local_loss |= down.contains(port);
+        let Some(member) = members.get(port).filter(|m| m.aggregate == channel) else {
+            exact = false;
+            continue;
+        };
+        if member.bundled == Some(true) {
+            before += 1;
+        } else if !member.standby() {
+            exact &= member.bundled == Some(false);
+            continue;
+        }
+        if let Some(row) = rows.get(port) {
+            if row.full_duplex == Some(false) || row.oper_up == Some(false) || row.admin_down {
+                return None;
+            }
+            if row.speed_mbps.is_none() && !row.evidence.other_rows.is_empty() {
+                speed = Observation::Conflict;
+            }
+            speed.record_if_present(row.speed_mbps.filter(|&s| s > 0));
+        }
+    }
+    let spans = selected.spans(channel).to_vec();
+    let mbps = speed.value();
+    let kbps = |n: usize| mbps?.checked_mul(1000)?.checked_mul(n.try_into().ok()?);
+    if local_loss && exact && least == before && most == before && speed != Observation::Conflict {
+        return Some(ChannelChange {
+            bandwidth: observed_bw.or_else(|| kbps(before)),
+            cost: ChannelCost::Preserved,
+            spans,
+        });
+    }
+    // A logical peer does not identify a failed physical member. Bound
+    // the cost over all live counts, including the observed uncut one.
+    let low = if local_loss { least.max(1) } else { 1 };
+    let may_be_unchanged = !exact || (low..=most).contains(&before);
+    let cost = |long| {
+        let mut common = Observation::Missing;
+        for n in low..=most {
+            if exact && n == before {
+                continue;
+            }
+            common.record(super::profile::channel_cost(mbps?, n, long)?);
+        }
+        common.value()
+    };
+    let bandwidth = if local_loss
+        && least == most
+        && exact
+        && observed_bw.is_none_or(|bw| kbps(before) == Some(bw))
+    {
+        kbps(least)
+    } else {
+        None
+    };
+    Some(ChannelChange {
+        bandwidth,
+        cost: ChannelCost::Recomputed {
+            short: cost(false),
+            long: cost(true),
+            may_be_unchanged,
+        },
+        spans,
+    })
+}
+
 /// The config that the functions of the lowering share with NX-OS.
 pub(crate) fn shared_config(cfg: &Config, st: &State) -> nxos::Config {
     let mut acls = cfg.acls.clone();

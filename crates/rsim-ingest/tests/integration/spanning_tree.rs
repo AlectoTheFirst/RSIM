@@ -1325,21 +1325,123 @@ fn channel_inputs(observed: bool) -> Vec<Input> {
     inputs
 }
 
-#[test]
-fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
+fn automatic_channel(speed: Option<&str>, long: bool) -> Vec<Input> {
     let mut inputs = channel_inputs(true);
+    let initial = if long { 10_000 } else { 3 };
     for input in &mut inputs {
-        if let Input::Iosxe { config, .. } = input {
-            *config = std::str::from_utf8(config)
-                .unwrap()
-                .replace(" spanning-tree vlan 10 cost 4\n", "")
-                .into_bytes();
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if !matches!(name.as_str(), "a" | "b" | "c" | "r") {
+            continue;
+        }
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        let text = std::str::from_utf8(tree).unwrap();
+        let (first, rest) = text.split_at(text.find("\nVLAN0020").unwrap_or(text.len()));
+        let mut vlan = first
+            .replace("Cost        4\n", &format!("Cost        {initial}\n"))
+            .replace("Cost        8\n", &format!("Cost        {}\n", initial + 4))
+            .replace(
+                "Po1                 Root FWD 4",
+                &format!("Po1                 Root FWD {initial}"),
+            )
+            .replace(
+                "Po1                 Desg FWD 4",
+                &format!("Po1                 Desg FWD {initial}"),
+            )
+            .into_bytes();
+        vlan.extend_from_slice(rest.as_bytes());
+        *tree = vlan;
+        if !matches!(name.as_str(), "a" | "r") {
+            continue;
+        }
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replace(" spanning-tree vlan 10 cost 4\n", "")
+            .into_bytes();
+        if long {
+            config.extend_from_slice(b"spanning-tree pathcost method long\n");
+        }
+        if let Some(speed) = speed {
+            let bytes = &mut sections.get_mut("interfaces").unwrap().0;
+            let mut observed = String::new();
+            let mut member = false;
+            for line in std::str::from_utf8(bytes).unwrap().lines() {
+                if !line.starts_with(' ') {
+                    member = line.starts_with("GigabitEthernet1/0/3 ")
+                        || line.starts_with("GigabitEthernet1/0/8 ");
+                }
+                writeln!(observed, "{line}").unwrap();
+                if member && line.contains("Encapsulation") {
+                    writeln!(observed, "  Full-duplex, {speed}, media type is SFP").unwrap();
+                }
+            }
+            *bytes = observed.into_bytes();
         }
     }
+    inputs
+}
+
+#[test]
+fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
+    // All paths to R use A's channel. With no speed line the new
+    // cost is unknown, but it cancels in every comparison in A-B-C.
     let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
-    let after = build_on(inputs, false)(&[loss], false);
-    no_delivery(&after.path(11, 13), VerdictKind::Unknown);
+    let after = build_on(automatic_channel(None, false), true)(&[loss], false);
+    let request = after.path(11, 13);
+    round_trip(
+        &request,
+        11,
+        13,
+        &["a/mac", "a/flood", "c/mac"],
+        &["c/mac", "c/flood", "a/mac"],
+    );
+    let step = gate(&request, "a/port/Port-channel1/stp-out");
+    assert!(step.reason.detail.contains("cost undetermined"));
     after.controls(false);
+}
+
+#[test]
+fn a_measured_survivor_reprices_the_root_port_and_keeps_each_reply() {
+    for (long, speed, expected) in [(false, "1Gb/s", 4), (true, "1000Mb/s", 20_000)] {
+        let build = build_on(automatic_channel(Some(speed), long), true);
+        let before = build(&[], false).path(11, 13);
+        for end in ["a:GigabitEthernet1/0/3", "r:GigabitEthernet1/0/8"] {
+            let loss = Layer::parse(&format!("link-down {end}")).unwrap();
+            let after = build(std::slice::from_ref(&loss), false);
+            let request = after.path(11, 13);
+            round_trip(
+                &request,
+                11,
+                13,
+                &["a/mac", "a/flood", "c/mac"],
+                &["c/mac", "c/flood", "a/mac"],
+            );
+            let step = gate(&request, "a/port/Port-channel1/stp-out");
+            assert!(
+                step.reason.detail.contains(&format!("cost {expected},")),
+                "{:?}",
+                step.reason
+            );
+            assert!(step.provenance.contains(&loss.span(1)));
+            for section in ["a/bundle_members", "a/interfaces", "r/interfaces"] {
+                assert!(
+                    step.provenance
+                        .iter()
+                        .any(|span| span.file.as_ref() == section),
+                    "{section}"
+                );
+            }
+            after.controls(false);
+        }
+        delta::same_path(&before, &build(&[], false).path(11, 13));
+    }
 }
 
 #[test]

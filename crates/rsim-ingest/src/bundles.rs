@@ -627,6 +627,8 @@ pub(crate) struct Selection {
     /// Survivor bounds admit both an operational group and a withdrawal.
     /// Conflicts and unsupported administrative states are separate.
     conditional: BTreeSet<String>,
+    /// Bounds on occupied slots, only for aggregates proved to be up.
+    pub live: BTreeMap<String, (usize, usize)>,
     unread_roles: BTreeMap<String, Vec<(String, Option<bool>)>>,
     pub down: BTreeSet<String>,
     spans: BTreeMap<String, Vec<SourceSpan>>,
@@ -692,6 +694,40 @@ fn survivors(
         definite: new_cap.unwrap_or(required_active).min(at_least),
         possible: new_cap.unwrap_or(most_active).min(at_most),
     })
+}
+
+/// The bandwidth available to automatic routing metrics and the evidence
+/// for bridge costs can differ. An unpaired cut can leave the exact
+/// bandwidth unknown even when every surviving count has the same cost.
+pub(crate) struct ChannelChange {
+    pub bandwidth: Option<u64>,
+    pub cost: ChannelCost,
+    pub spans: Vec<SourceSpan>,
+}
+
+pub(crate) enum ChannelCost {
+    Preserved,
+    Recomputed {
+        short: Option<u32>,
+        long: Option<u32>,
+        may_be_unchanged: bool,
+    },
+}
+
+impl ChannelCost {
+    pub fn resolve(&self, long_method: bool, observed: u32) -> Option<u32> {
+        match *self {
+            Self::Preserved => Some(observed),
+            Self::Recomputed {
+                short,
+                long,
+                may_be_unchanged,
+            } => {
+                let cost = if long_method { long? } else { short? };
+                (!may_be_unchanged || cost == observed).then_some(cost)
+            }
+        }
+    }
 }
 
 /// Measured rates use the same replacement rule as the link count.
@@ -914,6 +950,10 @@ pub(crate) fn select(
         } else if (up == Some(true) && remaining.definite >= required)
             || (!changed && up == Some(true))
         {
+            result.live.insert(
+                name.into(),
+                (remaining.definite.max(required), remaining.possible),
+            );
             None
         } else {
             let cause = why.unwrap_or_else(|| format!("{name}: aggregate status not known"));

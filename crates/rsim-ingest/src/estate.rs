@@ -4313,22 +4313,31 @@ fn assemble_attempt(
         }
         if let Plan::Scenario(sc) = &mut plan {
             for ((device, channel), layer) in &sc.partial {
+                let observed = ospf_in.get(device).map(|i| &i.bandwidths);
+                let rate = sc
+                    .devices
+                    .get(device)
+                    .filter(|change| !change.uncertain.contains(channel))
+                    .and_then(|change| {
+                        local.channel_rate(
+                            device,
+                            channel,
+                            observed.unwrap_or(&BTreeMap::new()),
+                            &change.down,
+                        )
+                    });
+                let bandwidth = rate.as_ref().and_then(|r| r.bandwidth);
+                if let (Some(network), Some(rate)) = (&mut tree, rate) {
+                    network
+                        .reduced_rates
+                        .insert((device.clone(), channel.clone()), rate);
+                }
                 let Some(input) = ospf_in.get_mut(device) else {
                     continue;
                 };
-                if let Some(change) = sc.devices.get(device)
-                    && !change.uncertain.contains(channel)
-                    && let Some(rate) =
-                        local.channel_rate(device, channel, &input.bandwidths, &change.down)
-                {
-                    // OSPF gives a configured bandwidth or cost priority
-                    // over this reconstructed operational bandwidth.
-                    input.bandwidths.insert(channel.clone(), Some(rate.kbps));
-                    if let Some(network) = &mut tree {
-                        network
-                            .reduced_rates
-                            .insert((device.clone(), channel.clone()), rate);
-                    }
+                if let Some(kbps) = bandwidth {
+                    // A configured bandwidth or cost still takes priority.
+                    input.bandwidths.insert(channel.clone(), Some(kbps));
                     continue;
                 }
                 for process in &input.config.processes {

@@ -20,20 +20,7 @@ impl ParsedConfig {
                     port
                 })
             }
-            Self::Iosxe(cfg, st) => {
-                let states = st.l3.interfaces.as_ref().and_then(|r| r.as_ref().ok());
-                nxos::layer2::channels(
-                    &iosxe::lower::shared_config(cfg, st),
-                    st.l3.bundles.as_ref(),
-                    &st.l3.bundle_coverage,
-                    |name| {
-                        let mut port =
-                            crate::bundles::Port::router(states.and_then(|m| m.get(name)));
-                        port.shut |= is_down(down, name);
-                        port
-                    },
-                )
-            }
+            Self::Iosxe(cfg, st) => iosxe::lower::channels(cfg, st, down),
             _ => unreachable!("only NX-OS and IOS-XE use SVI autostate"),
         }
     }
@@ -109,50 +96,57 @@ pub(super) struct Local {
 }
 
 impl Local {
-    /// Preserve the observed automatic cost when a cable loss leaves
-    /// exactly the same active bandwidth. A one-ended cut with no local
-    /// member identity cannot justify that inference.
+    /// Reconcile the original observation with this layer's surviving
+    /// active slots before either STP or OSPF consumes the result.
     pub(super) fn channel_rate(
         &self,
         device: &str,
         channel: &str,
         bandwidths: &BTreeMap<String, Option<u64>>,
         down: &BTreeSet<String>,
-    ) -> Option<nxos::state::ChannelRate> {
+    ) -> Option<crate::bundles::ChannelChange> {
+        use crate::bundles::{ChannelChange, ChannelCost};
         if let Some((cfg, ..)) = self.switches.get(device) {
-            return nxos::state::surviving_rate(
+            let rate = nxos::state::surviving_rate(
                 cfg,
                 &self.vendor_states.nxos[device],
                 bandwidths,
                 channel,
                 down,
+            )?;
+            return Some(ChannelChange {
+                bandwidth: Some(rate.kbps),
+                cost: if rate.unchanged {
+                    ChannelCost::Preserved
+                } else {
+                    ChannelCost::Recomputed {
+                        short: rate.path_cost(false),
+                        long: rate.path_cost(true),
+                        may_be_unchanged: false,
+                    }
+                },
+                spans: rate.spans,
+            });
+        }
+        let bandwidth = bandwidths.get(channel).copied().flatten();
+        if let Some((cfg, _)) = self.xe.get(device) {
+            return iosxe::lower::channel_change(
+                cfg,
+                &self.vendor_states.iosxe[device],
+                channel,
+                down,
+                bandwidth,
             );
         }
-        let kbps = bandwidths.get(channel).copied().flatten()?;
-        let (state, ports, xe): (_, BTreeSet<_>, _) = if let Some((cfg, _)) = self.xe.get(device) {
-            let number = channel
-                .to_ascii_lowercase()
-                .strip_prefix("port-channel")?
-                .parse::<u32>()
-                .ok()?;
-            let ports = cfg
-                .interfaces
-                .iter()
-                .filter(|i| i.channel_group.is_some_and(|(n, _)| n == number))
-                .map(|i| &i.name)
-                .collect();
-            (&self.vendor_states.iosxe[device].l3, ports, true)
-        } else {
-            let (cfg, ..) = self.xr.get(device)?;
-            let number = channel.strip_prefix("Bundle-Ether")?.parse::<u32>().ok()?;
-            let ports = cfg
-                .interfaces
-                .iter()
-                .filter(|i| i.bundle.is_some_and(|(n, _)| n == number))
-                .map(|i| &i.name)
-                .collect();
-            (&self.vendor_states.iosxr[device], ports, false)
-        };
+        let (cfg, ..) = self.xr.get(device)?;
+        let number = channel.strip_prefix("Bundle-Ether")?.parse::<u32>().ok()?;
+        let ports: BTreeSet<_> = cfg
+            .interfaces
+            .iter()
+            .filter(|i| i.bundle.is_some_and(|(n, _)| n == number))
+            .map(|i| &i.name)
+            .collect();
+        let state = &self.vendor_states.iosxr[device];
         let group = state.bundle_coverage.groups.get(channel)?;
         let rows = state.bundles.as_ref()?.as_ref().ok()?;
         if group.conflict
@@ -185,35 +179,17 @@ impl Local {
                 return None;
             }
         }
-        if xe {
-            // NCS 520 IOS XE 17, EtherChannel Guidelines. Every LAN
-            // port in a channel runs at the same speed. Compare occupied
-            // slots without treating configured bandwidth as wire speed.
-            let lost = measured.active.keys().filter(|p| down.contains(*p)).count();
-            let ready = measured
-                .standby
-                .keys()
-                .filter(|p| !down.contains(*p))
-                .count();
-            if measured.active.is_empty()
-                || lost > ready
-                || (lost == 0 && ready == measured.standby.len())
-            {
-                return None;
-            }
-        } else {
-            let before = measured
-                .active
-                .values()
-                .try_fold(0_u64, |sum, rate| sum.checked_add((*rate)?))?;
-            let (lower, upper) = measured.remaining(down)?;
-            if before == 0 || lower != before || upper != Some(before) {
-                return None;
-            }
+        let before = measured
+            .active
+            .values()
+            .try_fold(0_u64, |sum, rate| sum.checked_add((*rate)?))?;
+        let (lower, upper) = measured.remaining(down)?;
+        if before == 0 || lower != before || upper != Some(before) {
+            return None;
         }
-        Some(nxos::state::ChannelRate {
-            kbps,
-            unchanged: true,
+        Some(ChannelChange {
+            bandwidth,
+            cost: ChannelCost::Preserved,
             spans,
         })
     }
