@@ -70,7 +70,7 @@ fn fabric() -> (BgpInput, Tables, Components) {
         ),
         (("edge".into(), "tenant".into()), view(vec![], &[], &[])),
     ]);
-    let comps = Components::new(tables.keys().cloned(), &[], &[]);
+    let comps = Components::new(tables.keys().cloned(), &[], &[], BTreeSet::new());
     (input, tables, comps)
 }
 

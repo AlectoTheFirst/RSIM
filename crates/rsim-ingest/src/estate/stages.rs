@@ -266,12 +266,18 @@ impl ProtocolState {
                 calls.build(&bgp_devices, peers, &resolving, None)
             }
         };
-        // The first round with an unknown route runs again with the routes of
-        // the calculation before that resolve a next hop, until these routes do
-        // not change.
+        // The first round with an unknown route or unresolved session runs
+        // again with the routes of the calculation before that resolve a next
+        // hop, until these routes do not change.
         for _ in calls.call..crate::bgp_build::FIRST_ROUND_CALCULATIONS {
             let next = crate::bgp_build::resolving(&first.installed);
-            if next == resolving || first.installed.values().all(|i| i.unknown.is_empty()) {
+            let unresolved_sessions = first
+                .changed
+                .iter()
+                .any(|c| c.state == crate::control::SessionState::Unknown);
+            if next == resolving
+                || (!unresolved_sessions && first.installed.values().all(|i| i.unknown.is_empty()))
+            {
                 break;
             }
             drop(first);
