@@ -16,6 +16,13 @@ regexes = ['''//! secrets: ChaCha20-Poly1305 with a random nonce''']
 id = "generic-api-key"
 
 [[rules.allowlists]]
+description = "The synthetic London access switch uses a named Ethernet uplink in the two-hop cost test."
+condition = "AND"
+paths = ['''^crates/rsim-collect/examples/demo_enterprise/route\.rs$''']
+regexTarget = "line"
+regexes = ['''^\n?\Q            (access, "TenGigabitEthernet1/1/1"),\E$''']
+
+[[rules.allowlists]]
 description = "The engineering guide lists the public TLS and SSH key exchange names."
 condition = "AND"
 paths = ['''^docs/contributing/engineering\.md$''']

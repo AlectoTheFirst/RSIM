@@ -1,5 +1,5 @@
 //! Compare both networks under `demos/` with the generator output.
-//! Seed each store and check paths between sites on the newest snapshot.
+//! Seed each store and check paths and guard evidence across all snapshots.
 
 #[path = "../../examples/demo_enterprise/mod.rs"]
 mod demo_enterprise;
@@ -11,8 +11,11 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-use rsim_core::{Header, PROTO_TCP, PROTO_UDP, VerdictKind};
-use rsim_engine::{Answer, Executor, Query, Twin};
+use rsim_core::{
+    Destination, EndpointId, FieldValue, Header, HeaderField, PROTO_TCP, PROTO_UDP, PacketSet,
+    Verdict, VerdictKind,
+};
+use rsim_engine::{Answer, Executor, Query, ReplyResult, ReturnTarget, Twin};
 use rsim_ingest::estate;
 use rsim_store::{Keys, SectionStatus, Snapshot, Store};
 
@@ -39,12 +42,34 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     out
 }
 
+/// Keep the entire fixture tree. Only Finder's metadata for the checkout
+/// directory is local to the workstation.
+fn fixture_files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut entries = files(dir);
+    entries.remove(Path::new(".DS_Store"));
+    entries
+}
+
+#[test]
+fn the_fixture_inventory_keeps_extra_files_and_nested_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir(dir.join("cycle-1")).unwrap();
+    for file in [".DS_Store", "extra.txt", "cycle-1/.DS_Store"] {
+        std::fs::write(dir.join(file), b"extra").unwrap();
+    }
+    assert_eq!(
+        fixture_files(dir).into_keys().collect::<Vec<_>>(),
+        [Path::new("cycle-1/.DS_Store"), Path::new("extra.txt")]
+    );
+}
+
 #[test]
 fn the_committed_demo_folder_is_the_output_of_the_generator() {
     let tmp = tempfile::tempdir().unwrap();
     demo_enterprise::generate(tmp.path()).unwrap();
     let fresh = files(tmp.path());
-    let old = files(&committed());
+    let old = fixture_files(&committed());
     let missing: Vec<&PathBuf> = fresh.keys().filter(|k| !old.contains_key(*k)).collect();
     let extra: Vec<&PathBuf> = old.keys().filter(|k| !fresh.contains_key(*k)).collect();
     let changed: Vec<&PathBuf> = fresh
@@ -137,6 +162,11 @@ fn run(t: &Twin, src: &str, dst: &str, proto: u8, port: u16) -> Answer {
     let h = Header::request(ip(src), ip(dst), proto)
         .with_src_port(40000)
         .with_dst_port(port);
+    let h = if proto == PROTO_TCP {
+        h.with_tcp_flags(2)
+    } else {
+        h
+    };
     Executor::new(t)
         .run(&Query::path(t, &h))
         .expect("the query runs")
@@ -149,51 +179,235 @@ fn verdicts(a: &Answer) -> Vec<(VerdictKind, String)> {
         .collect()
 }
 
-/// Checks that each branch of a query ends in `kind` with `text` in its
-/// verdict, and that each reply of a delivered branch is delivered.
+/// The unique endpoint with this address in a synthetic estate.
+fn owner(t: &Twin, addr: &str) -> EndpointId {
+    let endpoints: Vec<_> = t
+        .endpoints()
+        .filter(|e| e.addresses.contains(&ip(addr)))
+        .collect();
+    assert_eq!(endpoints.len(), 1, "{addr}: {endpoints:?}");
+    endpoints[0].id.clone()
+}
+
+fn tuple(set: &PacketSet, expected: &Header) -> bool {
+    use HeaderField::{DstIp, DstPort, Protocol, SrcIp, SrcPort, TcpFlags};
+    let fields = [SrcIp, DstIp, Protocol, SrcPort, DstPort, TcpFlags];
+    set.project(&fields) == PacketSet::single(set.arena(), expected).project(&fields)
+        && set.arena().fault().is_none()
+}
+
+fn return_to(reply: &Answer, sender: &EndpointId, expected: &Header) -> bool {
+    reply.branch_count() > 0
+        && tuple(&reply.input, expected)
+        && reply.branches().all(|b| {
+            b.verdict == &Verdict::Deliver(Destination::Endpoint(sender.clone()))
+                && reply.runs[b.run].return_target(b.end) == ReturnTarget::Sender
+                && tuple(b.packets, expected)
+        })
+}
+
+/// Check each delivered request separately, including the association
+/// between a forward terminal and the answer to its own reply.
 fn expect(t: &Twin, (src, dst, proto, port): (&str, &str, u8, u16), kind: VerdictKind, text: &str) {
     let a = run(t, src, dst, proto, port);
-    let v = verdicts(&a);
-    assert!(!v.is_empty(), "{src} -> {dst}: no branch");
-    for (k, s) in &v {
-        assert_eq!(*k, kind, "{src} -> {dst}:{port}: {v:#?}");
-        assert!(s.contains(text), "{src} -> {dst}:{port}: {text} not in {s}");
+    assert!(a.branch_count() > 0, "{src} -> {dst}: no branch");
+    let mut terminals = std::collections::BTreeSet::new();
+    for b in a.branches() {
+        assert_eq!(
+            b.verdict.kind(),
+            kind,
+            "{src} -> {dst}:{port}: {:?}",
+            b.verdict
+        );
+        match b.verdict {
+            Verdict::Deliver(Destination::Endpoint(at)) => {
+                let recipient = owner(t, dst);
+                assert!(recipient.as_str().starts_with(text), "{recipient:?}");
+                assert_eq!(at, &recipient);
+                let sender = owner(t, src);
+                let mut request = Header::request(ip(src), ip(dst), proto)
+                    .with_src_port(40000)
+                    .with_dst_port(port);
+                let mut response = Header::request(ip(dst), ip(src), proto)
+                    .with_src_port(port)
+                    .with_dst_port(40000);
+                if proto == PROTO_TCP {
+                    request = request.with_tcp_flags(2);
+                    response = response.with_tcp_flags(18);
+                }
+                assert!(
+                    tuple(b.packets, &request),
+                    "{src} -> {dst}: {:?}",
+                    b.packets.witness()
+                );
+                terminals.insert((b.run, b.end));
+                let Some(ReplyResult::Ran(reply)) = a.reply_for(&b) else {
+                    panic!("no reply for {src} -> {dst}");
+                };
+                assert!(
+                    return_to(reply, &sender, &response),
+                    "{src} -> {dst}: {:?}",
+                    verdicts(reply)
+                );
+                if (src, dst, port) == ("10.16.10.11", "10.16.20.12", 8443) {
+                    assert_eq!(sender.as_str(), "ams-leaf1/vlan110/02:5e:0a:10:0a:0b");
+                    assert_eq!(at.as_str(), "ams-leaf2/vlan120/02:5e:0a:10:14:0c");
+                    assert_eq!(a.branch_count(), 1);
+                    assert_eq!(reply.branch_count(), 1);
+                    let other = owner(t, "10.16.10.12");
+                    assert_ne!(other, sender);
+                    assert!(!return_to(reply, &other, &response));
+                    // The original query left the TCP flags unspecified.
+                    // Check all of its terminals as a separate control.
+                    let any = Header::request(ip(src), ip(dst), proto)
+                        .with_src_port(40000)
+                        .with_dst_port(port);
+                    let broad = Executor::new(t).run(&Query::path(t, &any)).unwrap();
+                    assert!(broad.branch_count() > 0);
+                    for terminal in broad.branches() {
+                        assert_eq!(terminal.verdict, b.verdict);
+                        let Some(ReplyResult::Ran(answer)) = broad.reply_for(&terminal) else {
+                            panic!("missing reply on the unspecified-flags control")
+                        };
+                        assert!(answer.branch_count() > 0);
+                        for returned in answer.branches() {
+                            assert_eq!(
+                                returned.verdict,
+                                &Verdict::Deliver(Destination::Endpoint(sender.clone()))
+                            );
+                            assert_eq!(
+                                answer.runs[returned.run].return_target(returned.end),
+                                ReturnTarget::Sender
+                            );
+                        }
+                    }
+                    let mut empty = reply.as_ref().clone();
+                    empty.runs.clear();
+                    assert!(
+                        verdicts(&empty)
+                            .iter()
+                            .all(|(k, _)| *k == VerdictKind::Deliver)
+                    );
+                    assert!(!return_to(&empty, &sender, &response));
+                }
+            }
+            Verdict::Exit(exit) => assert_eq!(exit.interface.as_str(), text),
+            Verdict::Unknown(reason) | Verdict::Drop(reason) => {
+                assert!(reason.detail.contains(text), "{reason:?}")
+            }
+            other => panic!("expected a host, got {other:?}"),
+        }
     }
     if kind == VerdictKind::Deliver {
-        for b in 0..v.len() {
-            let r = a.reply_of(b).expect("the reply ran");
-            for (k, s) in verdicts(r) {
-                assert_eq!(k, VerdictKind::Deliver, "the reply of {src} -> {dst}: {s}");
+        assert_eq!(terminals.len(), a.replies.len());
+    }
+}
+
+// Compare both readings of every row, including duplicate rows and the
+// reasons for mismatches. Line numbers may move when a command changes.
+type GuardRows = BTreeMap<String, usize>;
+
+fn guard_rows(e: &estate::Estate, cycle: usize) -> GuardRows {
+    let mut rows = GuardRows::new();
+    let mut counts = BTreeMap::new();
+    let mut insert = |kind: &str, category: &str, row: String| {
+        *rows.entry(format!("{kind} {category} {row}")).or_default() += 1;
+        *counts.entry(format!("{kind} {category}")).or_insert(0usize) += 1;
+    };
+    for (device, table) in &e.guard {
+        for r in table {
+            let mut row = format!(
+                "{device} {} {} {} {:?} {:?} {:?} {:?}",
+                r.vrf, r.prefix, r.protocol, r.computed, r.collected, r.fields, r.reason
+            );
+            // The four ASR1002-HX firewalls moved their two internet-edge
+            // cables to bay 1. Provider ports on the edges did not move.
+            if matches!(
+                device.as_str(),
+                "ams-fw1" | "ams-fw2" | "iad-fw1" | "iad-fw2"
+            ) {
+                row = row
+                    .replace("GigabitEthernet0/0/0", "TenGigabitEthernet0/1/5")
+                    .replace("GigabitEthernet0/0/1", "TenGigabitEthernet0/1/6");
             }
+            insert("RIB", r.category.name(), row);
         }
+    }
+    for (device, table) in &e.ospf_guard {
+        for r in table {
+            insert(
+                "OSPF",
+                r.category.name(),
+                format!(
+                    "{device} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?}",
+                    r.version,
+                    r.vrf,
+                    r.area,
+                    r.lsa_type,
+                    r.key,
+                    r.built,
+                    r.collected,
+                    r.fields,
+                    r.reason
+                ),
+            );
+        }
+    }
+    for r in &e.cable_guard {
+        insert(
+            "cable",
+            &format!("{:?}", r.status),
+            format!(
+                "{} {} {:?} {:?} {:?}",
+                r.device, r.port, r.cabled, r.observed, r.cables
+            ),
+        );
+    }
+    for (device, tables) in &e.unguarded {
+        for (vrf, reason) in tables {
+            insert("RIB", "unguarded", format!("{device} {vrf} {reason}"));
+        }
+    }
+    eprintln!("cycle {cycle} guards {counts:?}");
+    rows
+}
+
+fn compare_guards(previous: &[GuardRows], generated: &[GuardRows]) {
+    assert_eq!(previous.len(), 3);
+    assert_eq!(generated.len(), 3);
+    for (i, (old, new)) in previous.iter().zip(generated).enumerate() {
+        let changes = |a: &GuardRows, b: &GuardRows| {
+            a.iter()
+                .filter(|(k, v)| b.get(*k) != Some(*v))
+                .map(|(k, v)| (k.clone(), *v))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            changes(old, new),
+            changes(new, old),
+            "guard deltas in cycle {}",
+            i + 1
+        );
     }
 }
 
 #[tokio::test]
 async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
-    let tmp = tempfile::tempdir().unwrap();
-    let reports = rsim_collect::demo::seed(new_store(tmp.path()), &committed())
-        .await
-        .unwrap();
-    assert_eq!(reports.len(), demo_enterprise::CYCLES);
-    assert_eq!(
-        reports.iter().map(|r| r.changed.len()).collect::<Vec<_>>(),
-        [40, 2, 7]
-    );
-    for r in &reports {
-        assert!(r.snapshot.is_some(), "{r:?}");
-        assert!(!r.changed.is_empty(), "{r:?}");
-    }
-    let err = rsim_collect::demo::seed(new_store(tmp.path()), &committed())
-        .await
-        .unwrap_err();
-    assert!(err.contains("the store has a snapshot"), "{err}");
+    replay_enterprise(&committed()).await;
+}
 
-    let store = new_store(tmp.path());
-    let snap = store.latest().unwrap().expect("a snapshot");
-    assert_eq!(snap.devices.len(), 40);
-    let e = estate::build(&store, &snap).unwrap();
-    check_collection(&store, &snap, &e, 6);
+#[tokio::test]
+#[ignore = "slow-e2e"]
+async fn generated_enterprise_preserves_guards_and_the_planned_queries() {
+    let source = tempfile::tempdir().unwrap();
+    demo_enterprise::generate(source.path()).unwrap();
+    let new = replay_enterprise(source.path()).await;
+    let old = replay_enterprise(&committed()).await;
+    compare_guards(&old, &new);
+}
+
+fn check_enterprise_guards(store: &Store, snap: &Snapshot, e: &estate::Estate) {
+    check_collection(store, snap, e, 6);
     for (device, cov) in &e.coverage {
         assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
         let unread = e.unread.get(device).cloned().unwrap_or_default();
@@ -244,6 +458,61 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     let summary = format!("external LSAs {external:?}, bgp routes {bgp:?}");
     assert_eq!(external.keys().collect::<Vec<_>>(), ["match"], "{summary}");
     assert!(bgp.keys().all(|(c, _)| c == "match"), "{summary}");
+}
+
+async fn replay_enterprise(source: &Path) -> Vec<GuardRows> {
+    let tmp = tempfile::tempdir().unwrap();
+    let reports = rsim_collect::demo::seed(new_store(tmp.path()), source)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), demo_enterprise::CYCLES);
+    assert_eq!(
+        reports.iter().map(|r| r.changed.len()).collect::<Vec<_>>(),
+        [40, 2, 7]
+    );
+    for r in &reports {
+        assert!(r.snapshot.is_some(), "{r:?}");
+        assert!(!r.changed.is_empty(), "{r:?}");
+    }
+    let err = rsim_collect::demo::seed(new_store(tmp.path()), source)
+        .await
+        .unwrap_err();
+    assert!(err.contains("the store has a snapshot"), "{err}");
+
+    let store = new_store(tmp.path());
+
+    let mut history = Vec::new();
+    for (i, report) in reports[..2].iter().enumerate() {
+        let snap = store.snapshot(report.snapshot.unwrap()).unwrap();
+        assert_eq!(snap.devices.len(), 40);
+        let e = estate::build(&store, &snap).unwrap();
+        check_enterprise_guards(&store, &snap, &e);
+        history.push(guard_rows(&e, i + 1));
+        let twin = e.builder.build().unwrap();
+        let ssh = ("10.12.110.20", "10.11.10.11", PROTO_TCP, 22);
+        if i == 0 {
+            expect(&twin, ssh, VerdictKind::Deliver, "fra-dc-leaf1/vlan10/");
+        } else {
+            expect(&twin, ssh, VerdictKind::Drop, "DC-IN/30");
+        }
+        expect(
+            &twin,
+            (ssh.0, ssh.1, PROTO_TCP, 443),
+            VerdictKind::Deliver,
+            "fra-dc-leaf1/vlan10/",
+        );
+        expect(
+            &twin,
+            (ssh.0, "10.11.30.11", PROTO_TCP, 1433),
+            VerdictKind::Drop,
+            "DC-IN/10",
+        );
+    }
+    let snap = store.latest().unwrap().expect("a snapshot");
+    assert_eq!(snap.devices.len(), 40);
+    let e = estate::build(&store, &snap).unwrap();
+    check_enterprise_guards(&store, &snap, &e);
+    history.push(guard_rows(&e, 3));
 
     let parts = |est: &estate::Estate| {
         let b = est.bgp_routing.as_ref().expect("a BGP calculation");
@@ -412,6 +681,7 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     for id in &new {
         assert!(id.starts_with("par-acc"), "{id} of {new:?}");
     }
+    history
 }
 
 #[tokio::test]
@@ -628,7 +898,7 @@ fn the_committed_global_folder_is_the_output_of_the_generator() {
     let tmp = tempfile::tempdir().unwrap();
     demo_enterprise::generate_global(tmp.path()).unwrap();
     let fresh = files(tmp.path());
-    let mut old = files(&committed_global());
+    let mut old = fixture_files(&committed_global());
     old.remove(Path::new("README.md"));
     let missing: Vec<&PathBuf> = fresh.keys().filter(|k| !old.contains_key(*k)).collect();
     let extra: Vec<&PathBuf> = old.keys().filter(|k| !fresh.contains_key(*k)).collect();
@@ -654,18 +924,121 @@ fn expect_reply(
     text: &str,
 ) {
     let a = run(t, src, dst, proto, port);
-    let v = verdicts(&a);
-    assert!(!v.is_empty(), "{src} -> {dst}: no branch");
-    for (b, (k, s)) in v.iter().enumerate() {
-        assert_eq!(*k, VerdictKind::Deliver, "{src} -> {dst}:{port}: {v:#?}");
-        assert!(s.contains(at), "{src} -> {dst}:{port}: {at} not in {s}");
-        for (k, s) in verdicts(a.reply_of(b).expect("the reply ran")) {
-            assert_eq!(k, reply, "the reply of {src} -> {dst}: {s}");
-            assert!(
-                s.contains(text),
-                "the reply of {src} -> {dst}: {text} not in {s}"
-            );
+    let recipient = owner(t, dst);
+    assert!(recipient.as_str().starts_with(at));
+    assert!(a.branch_count() > 0);
+    for b in a.branches() {
+        assert_eq!(
+            b.verdict,
+            &Verdict::Deliver(Destination::Endpoint(recipient.clone()))
+        );
+        let Some(ReplyResult::Ran(answer)) = a.reply_for(&b) else {
+            panic!("missing reply for {src} -> {dst}")
+        };
+        assert!(answer.branch_count() > 0);
+        for ret in answer.branches() {
+            assert_eq!(ret.verdict.kind(), reply);
+            let Verdict::Drop(reason) = ret.verdict else {
+                panic!("expected a denied return")
+            };
+            assert!(reason.detail.contains(text), "{reason:?}");
         }
+    }
+}
+
+/// Assert the last known exit, without assigning a recipient beyond it.
+fn provider_exit(t: &Twin, primary: bool) {
+    let (device, gateway, address, provider) = if primary {
+        ("ams-edge1", "10.1.102.1", "203.0.113.0", "203.0.113.1")
+    } else {
+        ("ams-edge2", "10.1.102.5", "198.51.100.0", "198.51.100.1")
+    };
+    let request = Header::request(ip("10.16.10.11"), ip("198.51.100.80"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .with_tcp_flags(2);
+    let answer = Executor::new(t)
+        .run(&Query::path(t, &request).without_reply())
+        .unwrap();
+    assert!(answer.branch_count() > 0);
+    assert!(answer.replies.is_empty());
+    assert!(tuple(&answer.input, &request));
+    for b in answer.branches() {
+        let Verdict::Exit(exit) = b.verdict else {
+            panic!("expected {device}, got {:?}", b.verdict);
+        };
+        let serves = |at: &rsim_core::ExitPoint| {
+            at.device.as_str() == device && at.interface.as_str() == "GigabitEthernet0/0/0"
+        };
+        assert!(serves(exit), "{exit}");
+        let mut wrong = exit.clone();
+        wrong.device = rsim_core::DeviceId::new(if primary { "ams-edge2" } else { "ams-edge1" });
+        assert_eq!(wrong.interface, exit.interface);
+        assert!(!serves(&wrong));
+        let routed = |by: &str, via: &str| {
+            b.steps.iter().any(|s| {
+                s.device.as_ref().is_some_and(|d| d.as_str() == by)
+                    && s.reason.code == rsim_core::ReasonCode::Routed
+                    && s.reason.detail.contains(&format!(" via {via} on "))
+            })
+        };
+        assert!(
+            routed("ams-fw1", gateway),
+            "{:?}",
+            b.steps.iter().map(|s| &s.reason).collect::<Vec<_>>()
+        );
+        assert!(routed(device, provider));
+        let pair = b.packets.witness().unwrap();
+        assert_eq!(pair.original.src_ip, request.src_ip);
+        assert_eq!(pair.original.src_port, request.src_port);
+        assert_eq!(pair.original.dst_ip, request.dst_ip);
+        assert_eq!(pair.original.dst_port, request.dst_port);
+        assert_eq!(pair.current.src_ip.known(), Some(ip(address)));
+        assert_eq!(pair.current.dst_ip, request.dst_ip);
+        assert_eq!(pair.current.dst_port, request.dst_port);
+        // The profile records overload as an allocated port without
+        // specifying which value was available. Check the entire mapping
+        // on this edge, including the distinction from an absent port.
+        let mut translated = request.clone();
+        translated.src_ip = FieldValue::Known(ip(address));
+        translated.src_port = FieldValue::Unknown;
+        assert!(
+            b.state.has_port_writer(true),
+            "unbound source port on {device}"
+        );
+        assert!(tuple(b.packets, &translated), "{pair:?}");
+        let mut other_edge = translated.clone();
+        other_edge.src_ip = FieldValue::Known(ip(if primary {
+            "198.51.100.0"
+        } else {
+            "203.0.113.0"
+        }));
+        assert!(!tuple(b.packets, &other_edge));
+        use HeaderField::{DstIp, DstPort, Protocol, SrcIp, SrcPort};
+        let fields = [SrcIp, DstIp, Protocol, SrcPort, DstPort];
+        // The summary and the walk use different arenas. Build the literal
+        // comparison in the arena of each binding. Flags are outside a key.
+        let agrees = |key: &PacketSet, h: &Header| {
+            key.project(&fields) == PacketSet::single(key.arena(), h).project(&fields)
+                && key.arena().fault().is_none()
+        };
+        let bindings: Vec<_> = b
+            .state
+            .sessions(&exit.device)
+            .iter()
+            .filter(|s| s.translated && agrees(&s.entry_flow, &request))
+            .collect();
+        assert_eq!(
+            bindings.len(),
+            1,
+            "PAT entry for {src:?} on {device}",
+            src = request.src_ip
+        );
+        assert!(
+            agrees(&bindings[0].commit_flow, &translated),
+            "PAT commit on {device}, got {:?}",
+            bindings[0].commit_flow.witness()
+        );
     }
 }
 
@@ -695,8 +1068,22 @@ fn underlay(
 #[tokio::test]
 #[ignore = "slow-e2e"]
 async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
+    replay_global(&committed_global()).await;
+}
+
+#[tokio::test]
+#[ignore = "slow-e2e"]
+async fn generated_global_preserves_endpoint_ownership_and_the_provider_history() {
+    let source = tempfile::tempdir().unwrap();
+    demo_enterprise::generate_global(source.path()).unwrap();
+    let new = replay_global(source.path()).await;
+    let old = replay_global(&committed_global()).await;
+    compare_guards(&old, &new);
+}
+
+async fn replay_global(source: &Path) -> Vec<GuardRows> {
     let tmp = tempfile::tempdir().unwrap();
-    let reports = rsim_collect::demo::seed(new_store(tmp.path()), &committed_global())
+    let reports = rsim_collect::demo::seed(new_store(tmp.path()), source)
         .await
         .unwrap();
     assert_eq!(reports.len(), demo_enterprise::CYCLES);
@@ -705,10 +1092,29 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
         assert!(!r.changed.is_empty(), "{r:?}");
     }
     let store = new_store(tmp.path());
+    let mut history = Vec::new();
+    for (i, report) in reports[..2].iter().enumerate() {
+        let snap = store.snapshot(report.snapshot.unwrap()).unwrap();
+        history.push(check_global_cycle(&store, &snap, i + 1));
+    }
     let snap = store.latest().unwrap().expect("a snapshot");
+    history.push(check_global_cycle(&store, &snap, 3));
+    // Reopen the last healthy observation separately from the outage.
+    let healthy = store.snapshot(reports[1].snapshot.unwrap()).unwrap();
+    let restored = estate::build(&store, &healthy)
+        .unwrap()
+        .builder
+        .build()
+        .unwrap();
+    provider_exit(&restored, true);
+    history
+}
+
+fn check_global_cycle(store: &Store, snap: &Snapshot, cycle: usize) -> GuardRows {
     assert_eq!(snap.devices.len(), 43);
-    let e = estate::build(&store, &snap).unwrap();
-    check_collection(&store, &snap, &e, 16);
+    let e = estate::build(store, snap).unwrap();
+    check_collection(store, snap, &e, 16);
+    let rows = guard_rows(&e, cycle);
 
     for (device, cov) in &e.coverage {
         assert!(cov.unhandled.is_empty(), "{device}: {:?}", cov.unhandled);
@@ -750,7 +1156,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
             r.vrf == "default" && r.prefix.to_string() == "0.0.0.0/0" && r.protocol == "S*"
         })
     };
-    assert!(!static_default("ams-edge1"));
+    assert_eq!(static_default("ams-edge1"), cycle < 3);
     assert!(static_default("ams-edge2"));
 
     let t = e.builder.build().expect("the twin builds");
@@ -784,18 +1190,34 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     );
     // The change of cycle 2 lets DEV reach the PROD database, and the
     // firewall drops the reply.
-    expect_reply(
+    if cycle == 1 {
+        expect(
+            &t,
+            ("10.32.10.11", "10.16.30.11", tcp, 5432),
+            VerdictKind::Drop,
+            "DEV-IN/60",
+        );
+    } else {
+        expect_reply(
+            &t,
+            ("10.32.10.11", "10.16.30.11", tcp, 5432),
+            "ams-leaf3/vlan130/",
+            VerdictKind::Drop,
+            "PROD-IN/50",
+        );
+    }
+    let internal_deny = if cycle == 1 { "DEV-IN/60" } else { "DEV-IN/70" };
+    expect(
         &t,
-        ("10.32.10.11", "10.16.30.11", tcp, 5432),
-        "ams-leaf3/vlan130/",
+        ("10.32.10.11", "10.16.30.11", tcp, 5433),
         VerdictKind::Drop,
-        "PROD-IN/50",
+        internal_deny,
     );
     expect(
         &t,
         ("10.32.10.11", "10.48.10.11", tcp, 8443),
         VerdictKind::Drop,
-        "DEV-IN/70",
+        internal_deny,
     );
     // From the London campus over the WAN.
     expect(
@@ -859,12 +1281,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     // The internet and the cloud are outside the twin. The path ends at the
     // provider port of the internet edge and at the cloud port of the
     // border leaf, which have no link.
-    expect(
-        &t,
-        ("10.16.10.11", "198.51.100.80", tcp, 443),
-        VerdictKind::Exit,
-        "GigabitEthernet0/0/0",
-    );
+    provider_exit(&t, cycle < 3);
     expect(
         &t,
         ("10.10.110.20", "10.200.1.10", tcp, 443),
@@ -913,6 +1330,7 @@ async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
     assert_eq!(a.len(), 1, "{a:#?}");
     assert_eq!(a[0].0, VerdictKind::Drop, "{a:#?}");
     assert!(a[0].1.contains("no route in VRF default"), "{a:#?}");
+    rows
 }
 
 #[tokio::test]

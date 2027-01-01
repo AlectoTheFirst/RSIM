@@ -138,3 +138,18 @@ pub struct UdpSession {
     pub reply: [SocketAddr; 2],
     pub seen_reply: bool,
 }
+
+/// Extra evidence in wireguard_stats. The original, strict wireguard
+/// record remains independently readable by earlier snapshots' readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UdpObservation {
+    pub session: UdpSession,
+    pub remaining_seconds: u32,
+    pub assured: bool,
+    /// Optional packet and byte totals for each direction.
+    pub accounting: [Option<[u64; 2]>; 2],
+    /// The one-based line in the indicated directional query.
+    pub row: u32,
+    pub inbound: bool,
+}

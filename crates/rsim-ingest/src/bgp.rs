@@ -202,8 +202,8 @@ pub fn sections(vendor: &str) -> &'static [&'static str] {
     use crate::bgp_neighbors::{NEIGHBORS, VRF_NEIGHBORS};
     use crate::bgp_routes::ROUTES;
     match vendor {
-        "vyos" => &[SESSIONS, ROUTES],
-        "nxos" => &[SESSIONS, NXOS_SESSIONS_DEFAULT, ROUTES],
+        "vyos" => &[SESSIONS, ROUTES, NEIGHBORS],
+        "nxos" => &[SESSIONS, NXOS_SESSIONS_DEFAULT, ROUTES, NEIGHBORS],
         "iosxr" => &[
             SESSIONS,
             VRF_SESSIONS,
@@ -243,6 +243,13 @@ pub enum Collected {
     Failed(String),
     /// The bytes of the read and the file name of the spans.
     Fresh(Vec<u8>, String),
+    /// A time-limited observation at the selected device capture.
+    Timed {
+        bytes: Vec<u8>,
+        file: String,
+        observed_ms: u64,
+        selected_ms: u64,
+    },
 }
 
 impl Collected {
@@ -265,6 +272,7 @@ impl Collected {
             Collected::Absent(r) => Answer::Absent(r),
             Collected::Failed(e) => Answer::Failed(e),
             Collected::Fresh(b, f) => Answer::Fresh(b, f),
+            Collected::Timed { bytes, file, .. } => Answer::Fresh(bytes, file),
         }
     }
 }

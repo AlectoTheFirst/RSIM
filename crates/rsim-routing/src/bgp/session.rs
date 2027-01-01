@@ -633,6 +633,7 @@ pub(super) fn export_checked(
             q.replace_local_pref(Some(0));
         }
     }
+    q.peer_id_choices = None;
     q.peer = Peer {
         address: Some(local_address),
         router_id: sender.router_id,
@@ -948,6 +949,9 @@ pub(crate) fn receive_with_local(
         if let Some(l) = neighbor.local_as.filter(|l| !l.no_prepend) {
             p.as_path = p.as_path.prepend(&[l.asn]);
         }
+    }
+    if sent.peer.address != Some(neighbor.address) || sender_router_id.is_some() {
+        p.peer_id_choices = None;
     }
     p.peer = Peer {
         address: Some(neighbor.address),

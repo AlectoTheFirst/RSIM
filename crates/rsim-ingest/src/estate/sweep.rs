@@ -372,6 +372,14 @@ fn prepare(
             .leaves
             .iter()
             .any(|path| preview::domains(stack.impact, path).contains(&ImpactDomain::Filter));
+        if let Some(tunnel) = stack.tunnel
+            && effective
+                .leaves
+                .iter()
+                .any(|p| tunnel(roots[0], final_root, p))
+        {
+            tunnel_changed.insert(device.clone());
+        }
         for (i, (n, _)) in stack.layers.iter().enumerate() {
             let d = preview::diff(roots[i], roots[i + 1]);
             let masked = |paths: &[Vec<String>]| -> Vec<Vec<String>> {
@@ -389,11 +397,6 @@ fn prepare(
                 }) {
                     opaque_topology.insert(*n);
                 }
-            }
-            if let Some(tunnel) = stack.tunnel
-                && d.leaves.iter().any(|p| tunnel(roots[i], roots[i + 1], p))
-            {
-                tunnel_changed.insert(device.clone());
             }
             if stack.rules.is_some() {
                 for p in &d.leaves {

@@ -56,7 +56,9 @@ For a [device](../../../crates/rsim-engine/tests/integration/device_reply.rs), s
 
 Start the device reply at the lookup with the device, VRF and `SessionMatch::Local`. Keep the receiving interface in the ingress record and leave it unset in the context. Skip the ingress ACL and NAT functions before the lookup. Test a valid lookup with no return route separately. The reply runs and drops with `NoRoute`.
 
-`Answer::reply_session` returns a slot only if every path in every run first matches the same device and slot. Check return delivery separately. `ReturnTarget::Sender` requires unique endpoint ownership and a reply whose addresses and ports mirror the original request. An unknown port alone leaves the return unverified.
+`Answer::reply_session` returns a slot only if every path in every run first matches the same device and slot. Check return delivery separately. `ReturnTarget::Sender` requires unique endpoint ownership and a reply whose addresses and ports mirror the original request. For a shared address, keep the ingress that started the request. Require exactly one sender at that attachment and evidence that each other owner is elsewhere. Compare each original with its own reply after inverse translation. A known mismatch proves a wrong return even when a port is unreadable. An unknown port alone leaves the return unverified. Report exhaustion of the verification arena separately as `ReturnTarget::Budget` and block approval for the affected reply.
+
+Use `Run::return_regions` when a delivered branch covers several return targets. Each region retains the connection between the original and the current header. The aggregate target reports a proven mismatch first, then an unresolved return. A uniform branch has no separate regions. Copy regions to a common arena before comparing or combining them.
 
 ## Resource limits and sweeps
 

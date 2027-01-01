@@ -175,9 +175,61 @@ fn run(t: &Twin, src: &str, dst: &str, port: u16) -> Answer {
         .expect("the query runs")
 }
 
+/// Independent observations at the two ends of the AP uplink. The original
+/// device file remains the control for disagreement.
+fn access_link(
+    switch_mbps: u32,
+    ap_mbps: u32,
+    guest_tag: bool,
+    change: impl Fn(&str, &mut serde_json::Value),
+) -> Twin {
+    use serde_json::json;
+    estate_with(
+        |name, bytes| {
+            let mut section: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let rows = &mut section["data"];
+            if name == "devices" {
+                assert_eq!(rows[0]["name"], "sw1");
+                assert_eq!(rows[0]["port_table"][2]["port_idx"], 3);
+                assert_eq!(rows[1]["name"], "ap1");
+                assert_eq!(rows[1]["port_table"][0]["port_idx"], 1);
+                assert_eq!(rows[1]["uplink"]["uplink_remote_port"], 3);
+                rows[0]["port_table"][2]["speed"] = json!(switch_mbps);
+                rows[1]["port_table"][0]["speed"] = json!(ap_mbps);
+                rows[1]["uplink"]["speed"] = json!(ap_mbps);
+                if !guest_tag {
+                    rows[0]["port_table"][2]["excluded_networkconf_ids"] =
+                        json!(["n-lan", "n-guest"]);
+                }
+            }
+            change(name, rows);
+            serde_json::to_vec(&section).unwrap()
+        },
+        Vec::new(),
+    )
+    .builder
+    .build()
+    .unwrap()
+}
+
+fn ordered_steps(a: &Answer, expected: &[&str]) {
+    let b = a.branches().next().unwrap();
+    let mut path = b.steps.iter().map(|s| s.function.as_str());
+    for &name in expected {
+        assert!(
+            path.any(|step| step == name),
+            "{name} missing or out of order in {:?}",
+            b.steps
+                .iter()
+                .map(|s| s.function.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
 #[test]
 fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router() {
-    let t = twin();
+    let t = access_link(1000, 1000, true, |_, _| {});
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
     assert_eq!(
         a.verdict(),
@@ -186,22 +238,22 @@ fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router
         ))))
     );
     let b = &a.branches().next().unwrap();
-    let f: Vec<&str> = b.steps.iter().map(|s| s.function.as_str()).collect();
-    for want in [
-        "ap1/host/wlan/guest",
-        "ap1/wlan/guest/in",
-        "ap1/port/1/out",
-        "sw1/port/3/in",
-        "sw1/port/1/out",
-        "r1/handoff/eth0",
-        "r1/in/eth0.110",
-        "r1/policy",
-        "r1/out/eth0.10",
-        "sw1/port/1/in",
-        "sw1/port/2/out",
-    ] {
-        assert!(f.contains(&want), "{want} not in {f:?}");
-    }
+    ordered_steps(
+        &a,
+        &[
+            "ap1/host/wlan/guest",
+            "ap1/wlan/guest/in",
+            "ap1/port/1/out",
+            "sw1/port/3/in",
+            "sw1/port/1/out",
+            "r1/handoff/eth0",
+            "r1/in/eth0.110",
+            "r1/policy",
+            "r1/out/eth0.10",
+            "sw1/port/1/in",
+            "sw1/port/2/out",
+        ],
+    );
     let tag = |name: &str| {
         let s = b
             .steps
@@ -213,6 +265,167 @@ fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router
     assert_eq!(tag("ap1/port/1/out"), FieldValue::Known(110));
     assert_eq!(tag("r1/out/eth0.10"), FieldValue::Known(10));
     assert_eq!(tag("sw1/port/2/out"), FieldValue::Absent);
+}
+
+#[test]
+fn the_ap_uplink_preserves_the_guest_and_its_reply_at_both_negotiated_speeds() {
+    for mbps in [100, 1000] {
+        for trunk in [true, false, true] {
+            let t = access_link(mbps, mbps, trunk, |_, _| {});
+            let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+            if !trunk {
+                assert!(
+                    matches!(a.verdict(), Some(Verdict::Drop(_))),
+                    "{:?}",
+                    a.verdict()
+                );
+                assert!(a.replies.is_empty());
+                let reverse = run(&t, "192.0.2.50", "192.0.2.70", 443);
+                assert!(
+                    matches!(reverse.verdict(), Some(Verdict::Drop(_))),
+                    "{:?}",
+                    reverse.verdict()
+                );
+                continue;
+            }
+            assert_eq!(
+                a.verdict(),
+                Some(&Verdict::Deliver(Destination::Endpoint("h1-005351".into())))
+            );
+            assert_eq!(a.branches().count(), 1);
+            let reply = a.reply_of(0).expect("reply from h1");
+            assert_eq!(
+                reply.verdict(),
+                Some(&Verdict::Deliver(Destination::Endpoint("g1-005352".into())))
+            );
+            assert_eq!(reply.branches().count(), 1);
+            let end = reply.branches().next().unwrap();
+            assert_eq!(
+                reply.runs[end.run].return_target(end.end),
+                rsim_engine::ReturnTarget::Sender
+            );
+            ordered_steps(
+                &a,
+                &[
+                    "ap1/port/1/out",
+                    "sw1/port/3/in",
+                    "sw1/port/1/out",
+                    "r1/in/eth0.110",
+                    "r1/policy",
+                    "r1/out/eth0.10",
+                    "sw1/port/1/in",
+                    "sw1/port/2/out",
+                ],
+            );
+            ordered_steps(
+                reply,
+                &[
+                    "sw1/port/2/in",
+                    "sw1/port/1/out",
+                    "r1/in/eth0.10",
+                    "r1/session-lookup",
+                    "r1/policy",
+                    "r1/out/eth0.110",
+                    "sw1/port/1/in",
+                    "sw1/port/3/out",
+                    "ap1/port/1/in",
+                ],
+            );
+            for (answer, link, upstream, downstream, return_tag) in [
+                (&a, "ap1/port/1/out", 110, "r1/out/eth0.10", 10),
+                (reply, "sw1/port/3/out", 10, "r1/out/eth0.110", 110),
+            ] {
+                let b = answer.branches().next().unwrap();
+                let at = |id: &str| b.steps.iter().find(|s| s.function.as_str() == id).unwrap();
+                let detail = &at(link).reason.detail;
+                let rate = format!("{mbps} Mbit/s full duplex GE");
+                assert!(
+                    detail.contains(&format!("link {rate} to {rate}")),
+                    "{detail}"
+                );
+                assert!(!detail.contains("mismatch"), "{detail}");
+                let tag = |id: &str| at(id).output.witness().unwrap().current.vlan;
+                assert_eq!(tag(link), FieldValue::Known(110));
+                assert_eq!(tag("sw1/port/1/out"), FieldValue::Known(upstream));
+                assert_eq!(tag(downstream), FieldValue::Known(return_tag));
+                let policy = &at("r1/policy").reason;
+                if upstream == 110 {
+                    assert_eq!(tag("sw1/port/2/out"), FieldValue::Absent);
+                    assert_eq!(policy.code, ReasonCode::Permitted);
+                    assert!(policy.detail.contains("GUEST-LAN/10,"));
+                } else {
+                    assert_eq!(
+                        at("r1/session-lookup").reason.code,
+                        ReasonCode::SessionMatched
+                    );
+                    assert_eq!(policy.code, ReasonCode::SessionMatched);
+                }
+            }
+            let denied = run(&t, "192.0.2.70", "192.0.2.50", 22);
+            assert!(
+                matches!(denied.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::Denied)
+            );
+        }
+    }
+    let t = access_link(100, 1000, true, |_, _| {});
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let detail = &a
+        .branches()
+        .next()
+        .unwrap()
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "ap1/port/1/out")
+        .unwrap()
+        .reason
+        .detail;
+    assert!(
+        detail.contains("link 1000 Mbit/s full duplex GE to 100 Mbit/s full duplex GE"),
+        "{detail}"
+    );
+    assert!(detail.contains("speed mismatch"));
+}
+
+#[test]
+fn a_legacy_wlan_flag_cannot_prove_direct_isolation_on_the_synthetic_ap() {
+    for second_radio in ["na", "ng"] {
+        for legacy in [Some(false), Some(true), None, Some(false)] {
+            let t = access_link(1000, 1000, true, |name, rows| match name {
+                "devices" if second_radio == "na" => {
+                    rows[1]["vap_table"]
+                        .as_array_mut()
+                        .unwrap()
+                        .retain(|v| v["radio"] == "na");
+                }
+                "clients" => {
+                    rows[1]["radio"] = "na".into();
+                    rows[2]["radio"] = second_radio.into();
+                }
+                "wlans" => match legacy {
+                    Some(value) => rows[0]["l2_isolation"] = value.into(),
+                    None => {
+                        rows[0].as_object_mut().unwrap().remove("l2_isolation");
+                    }
+                },
+                _ => {}
+            });
+            for (from, to) in [("192.0.2.70", "192.0.2.71"), ("192.0.2.71", "192.0.2.70")] {
+                let local = run(&t, from, to, 443);
+                assert!(matches!(local.verdict(), Some(Verdict::Unknown(r))
+                    if r.code == ReasonCode::UnhandledStanza && r.detail.contains("reach from port wlan/guest")));
+                assert!(local.replies.is_empty());
+            }
+            let routed = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+            assert_eq!(
+                routed.verdict(),
+                Some(&Verdict::Deliver(Destination::Endpoint("h1-005351".into())))
+            );
+            assert_eq!(
+                routed.reply_of(0).unwrap().verdict(),
+                Some(&Verdict::Deliver(Destination::Endpoint("g1-005352".into())))
+            );
+        }
+    }
 }
 
 #[test]

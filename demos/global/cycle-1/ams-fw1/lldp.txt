@@ -99,7 +99,7 @@ Media Attachment Unit type - not advertised
 Vlan ID: - not advertised
 
 ------------------------------------------------
-Local Intf: Gi0/0/0
+Local Intf: Te0/1/5
 Chassis id: 025e.000d.0000
 Port id: Te0/1/0
 Port Description: ams-fw1
@@ -119,7 +119,7 @@ Media Attachment Unit type - not advertised
 Vlan ID: - not advertised
 
 ------------------------------------------------
-Local Intf: Gi0/0/1
+Local Intf: Te0/1/6
 Chassis id: 025e.000e.0000
 Port id: Te0/1/0
 Port Description: ams-fw1

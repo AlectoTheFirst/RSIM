@@ -1643,6 +1643,7 @@ impl L<'_> {
         local_zone: Option<&str>,
     ) -> WireguardEncap {
         let mut observations = BTreeMap::new();
+        let mut gaps = BTreeSet::new();
         let mut alternatives = BTreeMap::new();
         let mut unread = BTreeSet::new();
         let mut peers = Vec::new();
@@ -1705,18 +1706,12 @@ impl L<'_> {
             spans.extend(p.observation.iter().cloned());
             spans.extend(p.endpoint_conflicts.iter().cloned());
             spans.extend(p.allowed_rows.iter().map(|(span, _)| span.clone()));
+            spans.extend(p.transport_spans.iter().cloned());
+            if p.transport_gap {
+                gaps.insert(p.name.clone());
+            }
             if !p.sessions.is_empty() {
-                observations.insert(
-                    p.name.clone(),
-                    p.sessions
-                        .iter()
-                        .filter(|row| row.seen_reply)
-                        .map(|row| rsim_functions::ObservedTransport {
-                            original: row.original,
-                            reply: row.reply,
-                        })
-                        .collect(),
-                );
+                observations.insert(p.name.clone(), p.sessions.clone());
             }
             peers.push(WireguardPeer {
                 name: p.name.clone(),
@@ -1755,6 +1750,7 @@ impl L<'_> {
         )
         .with_allowed_evidence(alternatives, unread)
         .with_observations(observations)
+        .with_transport_gaps(gaps)
     }
 
     fn hop(&self, interface: &str, gateway: Option<IpAddr>) -> RouteNextHop {

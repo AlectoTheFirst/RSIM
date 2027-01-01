@@ -913,7 +913,15 @@ pub fn lower_state(
     );
 
     if forwards {
-        next_hops(&mut l, &active, &st, ext, &BTreeMap::new(), None);
+        next_hops(
+            &mut l,
+            &active,
+            &st,
+            ext,
+            &BTreeMap::new(),
+            None,
+            Vec::new(),
+        );
     }
     handoffs(
         &mut l,
@@ -1974,6 +1982,7 @@ pub(crate) fn next_hops(
     ext: &External,
     svis: &BTreeMap<String, (FunctionId, Mac)>,
     vrfs: Option<BTreeMap<InterfaceId, VrfId>>,
+    broadcasts: Vec<rsim_functions::routing::DirectedBroadcast>,
 ) {
     let mut rows: Vec<(std::net::IpAddr, Neighbour)> = Vec::new();
     for a in st
@@ -1996,6 +2005,9 @@ pub(crate) fn next_hops(
         ));
     }
     let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    for rule in broadcasts {
+        neighbours.set_broadcast(rule);
+    }
     if let Some(vrfs) = vrfs {
         neighbours.scope_by_interface(vrfs);
     }

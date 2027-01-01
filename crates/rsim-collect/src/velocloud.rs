@@ -15,6 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::future::join_all;
+use rsim_store::velocloud::{Membership, items, text_of};
+pub use rsim_store::velocloud::{numeric_id, signature};
 use rsim_store::{
     Cell, Class, Format, Row, Store, TableSchema, VELOCLOUD_BGP_SESSION, VELOCLOUD_EDGE_STATE,
     VELOCLOUD_LINK_STATE, VELOCLOUD_ROUTE,
@@ -132,85 +134,9 @@ pub fn token_id(token: &str) -> String {
 
 pub use rsim_inventory::env::{check_release, enterprise_device as device_id, enterprise_ids};
 
-/// A positive numeric id: a positive integer or a whole float. A boolean,
-/// 0, a negative number and a string are not ids.
-pub fn numeric_id(v: &Value) -> Option<u64> {
-    let Value::Number(n) = v else {
-        return None;
-    };
-    if let Some(i) = n.as_u64() {
-        return (i > 0).then_some(i);
-    }
-    let f = n.as_f64()?;
-    // The cast is exact for a whole float below 2^64.
-    (f > 0.0 && f.fract() == 0.0 && f < 18_446_744_073_709_551_616.0).then_some(f as u64)
-}
-
-/// The rows of an answer: a bare array, or the `data` array of an object.
-fn items(v: &Value) -> &[Value] {
-    match v {
-        Value::Array(a) => a.as_slice(),
-        Value::Object(m) => match m.get("data") {
-            Some(Value::Array(a)) => a.as_slice(),
-            _ => &[],
-        },
-        _ => &[],
-    }
-}
-
-/// A string or a number as text.
-fn text_of(v: Option<&Value>) -> Option<String> {
-    match v? {
-        Value::String(s) if !s.is_empty() => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
 /// The last word of a path of the Portal API, the name of its operation.
 fn operation(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
-}
-
-/// The signature of an edge row: the BLAKE3 hash in hex of the compact
-/// JSON with sorted keys for the edge and cluster identities, link
-/// identities in sorted order and the configuration block.
-pub fn signature(edge: &Value) -> String {
-    const LINK_IDENTITY: [&str; 6] = [
-        "logicalId",
-        "internalId",
-        "interface",
-        "ipAddress",
-        "ipV6Address",
-        "netmask",
-    ];
-    let mut links: Vec<String> = items(edge.get("links").unwrap_or(&Value::Null))
-        .iter()
-        .map(|l| {
-            let m: Map<String, Value> = LINK_IDENTITY
-                .iter()
-                .map(|k| (k.to_string(), l.get(*k).cloned().unwrap_or(Value::Null)))
-                .collect();
-            Value::Object(m).to_string()
-        })
-        .collect();
-    links.sort();
-    let links: Vec<Value> = links
-        .iter()
-        .map(|l| serde_json::from_str(l).expect("the text is JSON"))
-        .collect();
-    let v = json!({
-        "id": numeric_id(&edge["id"]),
-        "hub": edge.get("isHub"),
-        "ha": edge["ha"].get("type"),
-        "cluster": edge["ha"]["data"].get("clusterId"),
-        "cluster_name": edge["ha"]["data"].get("clusterName"),
-        "cluster_logical": edge["ha"]["data"].get("clusterLogicalId"),
-        "serial": edge.get("serialNumber").cloned().unwrap_or(Value::Null),
-        "links": links,
-        "configuration": edge.get("configuration").cloned().unwrap_or(Value::Null),
-    });
-    blake3::hash(v.to_string().as_bytes()).to_hex().to_string()
 }
 
 fn stale(freshness: &Value) -> bool {
@@ -225,10 +151,15 @@ pub fn module_hash(keys: &rsim_store::Keys, bytes: &[u8]) -> Result<rsim_store::
         let row = edge
             .as_object_mut()
             .ok_or("expected an edge module object")?;
-        let revoked = row.remove("_freshness").as_ref().is_some_and(stale);
-        row.insert("_freshness".into(), Value::Bool(revoked));
+        let fresh = row.remove("_freshness").unwrap_or(Value::Null);
+        // Keep the scope opaque. A later observation time alone can only
+        // make the next refresh after a restart happen earlier.
+        row.insert(
+            "_freshness".into(),
+            json!([stale(&fresh), fresh.get("key"), fresh.get("signature")]),
+        );
     }
-    let identity = serde_json::to_vec(&("edge_modules/v2", edges)).map_err(|e| e.to_string())?;
+    let identity = serde_json::to_vec(&("edge_modules/v3", edges)).map_err(|e| e.to_string())?;
     Ok(keys.hash(&identity))
 }
 
@@ -283,12 +214,24 @@ impl VelocloudMemory {
     /// `edge_modules` section. A gap and an entry with no signature or no
     /// memory key are not modules. Gives the number of edges with modules.
     pub fn warm(&self, device: &str, bytes: &[u8]) -> Result<usize, String> {
+        self.warm_verified(device, bytes, None)
+    }
+
+    fn warm_verified(
+        &self,
+        device: &str,
+        bytes: &[u8],
+        listing: Option<&Membership>,
+    ) -> Result<usize, String> {
         let v: Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let Value::Object(edges) = v else {
             return Err("the section is not an object".into());
         };
         let mut modules = BTreeMap::new();
         for (edge, value) in edges {
+            if listing.is_some_and(|rows| !rows.matches(&edge, &value)) {
+                continue;
+            }
             let Value::Object(mut value) = value else {
                 continue;
             };
@@ -336,11 +279,23 @@ impl VelocloudMemory {
             if m.vendor != Vendor::Velocloud.name() {
                 continue;
             }
-            let Some(blob) = m.section("edge_modules").and_then(|s| s.blob) else {
+            let current = |name| {
+                m.section(name)
+                    .filter(|s| s.status == rsim_store::SectionStatus::Fresh && !s.partial())
+                    .and_then(|s| s.blob)
+            };
+            let (Some(blob), Some(edges)) = (current("edge_modules"), current("edges")) else {
+                self.devices
+                    .lock()
+                    .expect("the lock is not poisoned")
+                    .remove(device);
                 continue;
             };
             let bytes = store.read_blob(&blob).map_err(|e| e.to_string())?;
-            self.warm(device, &bytes)
+            let listing: Value =
+                serde_json::from_slice(&store.read_blob(&edges).map_err(|e| e.to_string())?)
+                    .map_err(|e| format!("{device}: edges: {e}"))?;
+            self.warm_verified(device, &bytes, Some(&Membership::new(items(&listing))))
                 .map_err(|e| format!("{device}: {e}"))?;
             n += 1;
         }
@@ -933,92 +888,6 @@ struct Edge {
     signature: String,
 }
 
-/// A held control plane may name another edge as a member of its
-/// cluster or as a data centre hub. A change to that membership needs
-/// a fresh read of those references as well as of the changed edge.
-#[derive(Default)]
-struct Membership {
-    edges: BTreeMap<String, Value>,
-    clusters: BTreeMap<String, BTreeSet<String>>,
-}
-
-impl Membership {
-    fn new(rows: &[Value]) -> Self {
-        let mut current = Self::default();
-        for row in rows {
-            let Some(id) = text_of(row.get("logicalId")) else {
-                continue;
-            };
-            let ha = &row["ha"];
-            let data = &ha["data"];
-            current.edges.insert(
-                id.clone(),
-                json!([
-                    numeric_id(&row["id"]),
-                    row.get("isHub"),
-                    ha.get("type"),
-                    data.get("clusterId"),
-                    data.get("clusterName"),
-                    data.get("clusterLogicalId"),
-                ]),
-            );
-            for name in ["clusterName", "clusterLogicalId"]
-                .into_iter()
-                .filter_map(|k| data[k].as_str())
-            {
-                current
-                    .clusters
-                    .entry(name.trim().into())
-                    .or_default()
-                    .insert(id.clone());
-            }
-        }
-        current
-    }
-
-    fn signature(&self, edge: &Edge, module: &Map<String, Value>) -> String {
-        let Some(control) = module.get("controlPlane") else {
-            return edge.signature.clone();
-        };
-        let data = control.get("data").unwrap_or(control);
-        let mut ids = BTreeSet::new();
-        for group in std::iter::once(&data["memberCluster"]).chain(
-            items(&data["segments"]).iter().flat_map(|s| {
-                items(&s["vpn"]["dataCenterEdges"])
-                    .iter()
-                    .chain(items(&s["dataCenterEdgeList"]))
-            }),
-        ) {
-            for id in items(&group["members"])
-                .iter()
-                .filter_map(|m| text_of(m.get("edgeLogicalId")))
-            {
-                ids.insert(id);
-            }
-            if let Some(id) = text_of(group.get("logicalId")) {
-                ids.insert(id);
-            }
-            for name in ["clusterName", "clusterLogicalId"]
-                .into_iter()
-                .filter_map(|k| group[k].as_str())
-            {
-                if let Some(members) = self.clusters.get(name.trim()) {
-                    ids.extend(members.iter().cloned());
-                }
-            }
-        }
-        ids.remove(&edge.logical);
-        if ids.is_empty() {
-            return edge.signature.clone();
-        }
-        let dependencies: Vec<_> = ids.iter().map(|id| (id, self.edges.get(id))).collect();
-        let data = json!([edge.signature, dependencies]);
-        blake3::hash(data.to_string().as_bytes())
-            .to_hex()
-            .to_string()
-    }
-}
-
 /// The read of a module of one edge.
 enum ModuleRead {
     Module(Map<String, Value>),
@@ -1126,7 +995,7 @@ impl Run<'_> {
         let key = self.key();
         let held = self
             .held(&e.logical, &key)
-            .filter(|m| m.signature == membership.signature(e, &m.value));
+            .filter(|m| m.signature == membership.signature(&e.logical, &e.signature, &m.value));
         let refresh = u64::try_from(self.orch.refresh.as_millis()).unwrap_or(u64::MAX);
         if let Some(m) = &held
             && !m.stale
@@ -1146,7 +1015,7 @@ impl Run<'_> {
         let body = json!({"enterpriseId": eid, "edgeId": id, "modules": EDGE_MODULES});
         Ok(match self.read_module(body).await? {
             ModuleRead::Module(value) => {
-                let signature = membership.signature(e, &value);
+                let signature = membership.signature(&e.logical, &e.signature, &value);
                 self.hold(
                     &e.logical,
                     Module {
@@ -1427,16 +1296,21 @@ impl Run<'_> {
         } else {
             out[S_EDGES_V2] = absent("not needed");
         }
+        let membership = Membership::new(&edge_rows);
         let mut edges: Vec<Edge> = edge_rows
             .iter()
-            .map(|r| Edge {
-                logical: text_of(r.get("logicalId")).expect("the rows have a logicalId"),
-                id: if needs_v2 {
-                    None
-                } else {
-                    numeric_id(r.get("id").unwrap_or(&Value::Null))
-                },
-                signature: signature(r),
+            .map(|r| {
+                let logical = text_of(r.get("logicalId")).expect("the rows have a logicalId");
+                let identity = membership.edge_signature(&logical);
+                Edge {
+                    logical,
+                    id: if needs_v2 || identity.is_none() {
+                        None
+                    } else {
+                        numeric_id(r.get("id").unwrap_or(&Value::Null))
+                    },
+                    signature: identity.unwrap_or_default().to_owned(),
+                }
             })
             .collect();
         edges.sort_by(|a, b| a.logical.cmp(&b.logical));
@@ -1444,7 +1318,6 @@ impl Run<'_> {
         let reads = 2 * edges.iter().filter(|e| e.id.is_some()).count();
         self.extend(pace_time(reads, self.workers_count));
         // The modules and the SD-WAN peers of each edge, on the workers.
-        let membership = Membership::new(&edge_rows);
         let modules = join_all(
             edges
                 .iter()

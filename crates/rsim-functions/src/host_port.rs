@@ -1,9 +1,12 @@
 //! The port of a host on a bridge: the state of the port and the addresses
 //! of the host behind it.
 
+use std::collections::BTreeMap;
+use std::net::IpAddr;
+
 use rsim_core::{
     AddrField, Branch, Context, ContextAttr, Dependency, FlowState, FunctionId, FunctionKind,
-    NetFunction, PacketSet, PortId, Prefix, ReasonCode, TriePrefixTable,
+    NetFunction, PacketSet, PortId, Prefix, ReasonCode, SourceSpan, TriePrefixTable,
 };
 
 use crate::common::{Derived, Meta, push_nonempty};
@@ -15,6 +18,9 @@ use crate::routing::single_destination;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortState {
     Up,
+    /// An up port with routes through it. A route alone cannot establish
+    /// whether the host will accept or forward the packet.
+    NextHop(BTreeMap<IpAddr, Vec<SourceSpan>>),
     /// The port is down. The text is the reason, for example
     /// `guest 110 stopped`.
     Down(String),
@@ -41,7 +47,7 @@ pub struct HostPort {
 
 impl HostPort {
     fn up(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
-        let (matched_sets, unmatched, uncertain) = match self.addresses.as_slice() {
+        let (matched_sets, mut unmatched, uncertain) = match self.addresses.as_slice() {
             [] => (Vec::new(), input.clone(), input.empty()),
             [only] => {
                 let s = input.split_prefix(AddrField::Dst, *only);
@@ -86,6 +92,24 @@ impl HostPort {
                 ),
             };
             push_nonempty(&mut out, b);
+        }
+        if let PortState::NextHop(routes) = &self.state {
+            for (&address, spans) in routes {
+                if unmatched.is_empty() {
+                    break;
+                }
+                let part = unmatched.split_prefix(AddrField::Dst, Prefix::host(address));
+                unmatched = part.unmatched.union(&part.uncertain);
+                if !part.matched.is_empty() {
+                    out.push(self.meta.unknown(
+                        part.matched,
+                        ReasonCode::UnknownAttribute,
+                        format!("The route to {address} uses port {} as a next hop. The guest may accept or forward the packet.", self.port),
+                        ctx,
+                        state,
+                    ).with_spans(spans.clone()));
+                }
+            }
         }
         let other = match single_destination(&unmatched) {
             Some(a) => format!(
@@ -162,7 +186,7 @@ impl NetFunction for HostPort {
                     state,
                 ),
             ),
-            PortState::Up => {
+            PortState::Up | PortState::NextHop(_) => {
                 out = with_inner_tag(&self.meta, input, ctx, state, |input| {
                     self.up(input, ctx, state)
                 });

@@ -53,6 +53,8 @@ pub struct Interface {
     /// The line of an address that the config does not state:
     /// `ip address dhcp` or `ip address negotiated`.
     pub dynamic_address: Option<Lines>,
+    /// An ACL qualifier can restrict the broadcast to part of the traffic.
+    pub directed_broadcast: Option<(Option<bool>, Lines)>,
     /// The IPv6 addresses with their prefix lengths, as written.
     pub ipv6: Vec<(String, Lines)>,
     /// The line `ipv6 enable`.
@@ -733,6 +735,9 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
             i.vrf = Some(((*v).to_string(), lines));
         }
         ["no", "ip", "address"] => i.no_address = Some(lines),
+        ["no", "ip", "directed-broadcast"] => i.directed_broadcast = Some((Some(false), lines)),
+        ["ip", "directed-broadcast"] => i.directed_broadcast = Some((Some(true), lines)),
+        ["ip", "directed-broadcast", _] => i.directed_broadcast = Some((None, lines)),
         ["ip", "address", "dhcp", ..] | ["ip", "address", "negotiated", ..] => {
             i.dynamic_address = Some(lines);
         }

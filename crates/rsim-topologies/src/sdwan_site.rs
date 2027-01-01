@@ -261,6 +261,7 @@ fn edge(b: &mut TwinBuilder, e: &Edge, far: &Edge, private_tunnel: TunnelState, 
         Vec::new()
     };
     b.add(OverlaySelect {
+        inventory_complete: true,
         stale_modules: Default::default(),
         meta: d.meta(&select, 20, 22),
         far: far.name.to_string(),

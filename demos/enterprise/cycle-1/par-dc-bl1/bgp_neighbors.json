@@ -17,14 +17,14 @@
       },
       {
         "neighbor": "10.29.0.0",
-        "remote-id": "10.29.0.0",
+        "remote-id": "10.27.0.1",
         "remoteas": "65020",
         "state": "Established",
         "vrf": "PROD"
       },
       {
         "neighbor": "10.99.0.0",
-        "remote-id": "10.99.0.0",
+        "remote-id": "10.10.0.21",
         "remoteas": "65110",
         "state": "Established",
         "vrf": "PROD"

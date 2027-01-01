@@ -25,6 +25,18 @@ mod pve;
 mod replay;
 #[cfg(any(feature = "https", feature = "ssh"))]
 mod route;
+#[cfg(all(
+    feature = "vyos",
+    feature = "nxos",
+    feature = "iosxe",
+    feature = "iosxr",
+    feature = "unifi",
+    feature = "infrahub",
+    feature = "pve",
+    feature = "velocloud",
+    feature = "equinix",
+))]
+mod section_inventory;
 #[cfg(feature = "ssh")]
 mod ssh;
 #[cfg(feature = "velocloud")]

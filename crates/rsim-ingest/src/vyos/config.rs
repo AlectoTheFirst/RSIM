@@ -131,7 +131,9 @@ pub fn set_unhandled(c: &mut Config, at: &[(u32, u32, String)]) {
 pub struct WireguardPeer {
     pub public_key: Option<String>,
     pub observation: Option<rsim_core::SourceSpan>,
-    pub sessions: Vec<rsim_store::transport::UdpSession>,
+    pub sessions: Vec<rsim_functions::ObservedTransport>,
+    pub transport_gap: bool,
+    pub transport_spans: Vec<rsim_core::SourceSpan>,
     pub name: String,
     pub allowed_ips: Vec<String>,
     pub unread_allowed: Vec<Lines>,
@@ -819,6 +821,8 @@ fn read_interface(r: &mut Reader, s: &Stanza, name: String, kind: Kind) -> Inter
                 public_key: r.text(p, "public-key"),
                 observation: None,
                 sessions: Vec::new(),
+                transport_gap: false,
+                transport_spans: Vec::new(),
                 name: p.key.clone(),
                 allowed_ips: r.texts(p, "allowed-ips"),
                 unread_allowed: p

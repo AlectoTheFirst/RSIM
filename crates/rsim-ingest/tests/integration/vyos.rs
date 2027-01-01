@@ -1062,6 +1062,112 @@ mod twin {
     }
 
     #[test]
+    fn a_first_fin_ack_after_a_syn_is_invalid_before_established_accept() {
+        let config = edited(|v| {
+            v.as_object_mut().unwrap().remove("nat");
+            let fw = &mut v["firewall"];
+            fw["global-options"]["state-policy"] = serde_json::json!({
+                "established":{"action":"accept"}, "invalid":{"action":"drop"}
+            });
+            fw["ipv4"]["name"]["GUEST-LAN"] = serde_json::json!({
+                "default-action":"drop","rule":{"10":{
+                    "action":"accept", "protocol":"tcp", "state":"new"
+                }}
+            });
+            fw["ipv4"]["name"]["LAN-GUEST"] = serde_json::json!({"default-action":"drop"});
+        });
+        let t = nat_hosts(&config);
+        let request = tcp("192.0.2.70", "198.51.100.8", 443);
+        for flags in [0x12, 0x11, 0x31, 0x12] {
+            let mut query = Query::path(&t, &request).with_ingress("r1", "eth0.110");
+            query.reply_tcp_flags = Some(flags);
+            let a = Executor::new(&t).run(&query).unwrap();
+            assert_eq!(
+                first(&a).1,
+                Verdict::Deliver(Destination::Endpoint("backend".into()))
+            );
+            let reply = reply_of(&a);
+            let (path, verdict) = first(reply);
+            if flags == 0x12 {
+                assert_eq!(
+                    verdict,
+                    Verdict::Deliver(Destination::Endpoint("client".into()))
+                );
+                assert_eq!(
+                    reason_at(reply, "r1/session-lookup").0,
+                    ReasonCode::SessionMatched
+                );
+            } else {
+                assert_eq!(
+                    code(&verdict),
+                    Some(ReasonCode::Denied),
+                    "{flags:#x} {verdict:?}"
+                );
+                assert_eq!(path.last().unwrap(), "r1/session-lookup");
+            }
+        }
+    }
+
+    #[test]
+    fn a_later_tcp_fragment_reaches_the_forward_filter_under_each_possible_state() {
+        use rsim_core::VerdictKind;
+        let request = tcp("192.0.2.70", "198.51.100.8", 443);
+        for allow_new in [false, true, false] {
+            let config = edited(|v| {
+                v.as_object_mut().unwrap().remove("nat");
+                v["firewall"] = serde_json::json!({
+                    "ipv4":{"forward":{"filter":{"default-action":"drop"}}}
+                });
+                if allow_new {
+                    v["firewall"]["ipv4"]["forward"]["filter"]["rule"] = serde_json::json!({
+                        "10":{"action":"accept","protocol":"tcp","state":"new"}
+                    });
+                }
+            });
+            let t = nat_hosts(&config);
+            let evaluate = |h| {
+                Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &h)
+                            .with_ingress("r1", "eth0.110")
+                            .without_reply(),
+                    )
+                    .unwrap()
+            };
+            let a = evaluate(request.clone().as_later_fragment());
+            assert_eq!(
+                a.single_summary().unwrap().kind(),
+                Some(if allow_new {
+                    VerdictKind::Unknown
+                } else {
+                    VerdictKind::Drop
+                }),
+                "{:?}",
+                a.single_summary()
+            );
+            let outcomes = a
+                .branches()
+                .map(|b| b.verdict.kind())
+                .collect::<BTreeSet<_>>();
+            assert!(outcomes.contains(&VerdictKind::Drop));
+            assert_eq!(outcomes.contains(&VerdictKind::Deliver), allow_new);
+            for flags in 0..=u8::MAX {
+                let full = evaluate(request.clone().with_tcp_flags(flags));
+                let expected = if allow_new && matches!(flags & 0x37, 2 | 34 | 16 | 48) {
+                    VerdictKind::Deliver
+                } else {
+                    VerdictKind::Drop
+                };
+                assert_eq!(
+                    full.single_summary().unwrap().kind(),
+                    Some(expected),
+                    "{flags:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_transit_reply_uses_the_backend_at_the_zone_and_the_public_source_after_snat() {
         use serde_json::json;
         for (global, deny_first, hairpin) in [
@@ -1304,6 +1410,86 @@ mod twin {
             } else {
                 assert!(!matches!(trace(&delta).1, Verdict::Exit(_)));
             }
+        }
+    }
+
+    #[test]
+    fn two_imported_wireguard_routers_cannot_bind_a_roaming_peer_by_socket() {
+        use rsim_ingest::{collected::LinkRow, estate};
+        use serde_json::json;
+        // The sender's underlay is .2. The receiver remembers the default
+        // peer at .2 and the more specific peer at .3. Either can roam.
+        let router = |name: &str, host: u8, peers| {
+            let remote = 3 - host;
+            let mut cfg = json!({"interfaces":{
+                "ethernet":{"eth0":{"address":format!("192.0.2.{host}/29")}},
+                "wireguard":{"wg0":{
+                    "address":format!("203.0.113.{host}/24"), "port":"51820", "peer":peers
+                }}
+            }});
+            if name == "left" {
+                cfg["interfaces"]["ethernet"]["eth1"] = json!({"address":"198.51.100.1/24"});
+            }
+            estate::Input::Vyos {
+                name: name.into(),
+                config: serde_json::to_vec(&cfg).unwrap(),
+                file: format!("{name}/config"),
+                collected: Collected {
+                    links: vec![LinkRow {
+                        interface: "eth0".into(),
+                        mac: Some(format!("00:00:5e:00:53:0{host}").into()),
+                        admin_up: Some(true),
+                        oper_state: Some("UP".into()),
+                        parent: None,
+                        vlan: None,
+                        span: row_span(name, "links", "1", 0),
+                    }],
+                    neighbours: vec![NeighbourRow {
+                        interface: "eth0".into(),
+                        ip: format!("192.0.2.{remote}").into(),
+                        mac: Some(format!("00:00:5e:00:53:0{remote}").into()),
+                        state: Some("REACHABLE".into()),
+                        span: row_span(name, "neighbours", "2", 0),
+                    }],
+                    ..Default::default()
+                },
+            }
+        };
+        let far = json!({"far":{
+            "address":"192.0.2.1","port":"51820","allowed-ips":"203.0.113.1/32",
+            "public-key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        }});
+        for endpoint in [3, 2, 4, 3] {
+            let receiver = json!({
+                "default":{"address":"192.0.2.2","port":"51820","allowed-ips":"0.0.0.0/0",
+                    "public-key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB="},
+                "specific":{"address":format!("192.0.2.{endpoint}"),"port":"51820","allowed-ips":"198.51.100.0/24",
+                    "public-key":"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC="}
+            });
+            let e = estate::assemble(vec![
+                router("left", 2, far.clone()),
+                router("right", 1, receiver),
+            ]);
+            let t = e.builder.build().unwrap();
+            let h = tcp("198.51.100.10", "203.0.113.1", 443);
+            let a = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress("left", "eth1")
+                        .without_reply(),
+                )
+                .unwrap();
+            let (path, v) = first(&a);
+            assert!(
+                path.iter().any(|f| f == "left/wireguard/wg0"),
+                "{path:?} {v:?}"
+            );
+            assert_eq!(path.last().unwrap(), "right/deliver", "{path:?} {v:?}");
+            assert!(
+                matches!(v, Verdict::Unknown(ref r) if r.code == ReasonCode::IncompleteTable
+                && r.detail.contains("peer identity")),
+                "{v:?}"
+            );
         }
     }
 

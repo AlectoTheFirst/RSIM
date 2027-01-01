@@ -485,6 +485,12 @@ pub const TABLES: &[TableDef] = &[
                 "source_span",
                 "Source spans",
             ),
+            col(
+                "routed_destinations",
+                ColumnType::List,
+                "address",
+                "Routed destinations",
+            ),
         ],
         verbs: BASE_VERBS,
         needs: "a twin of a store snapshot with a Proxmox VE cluster",

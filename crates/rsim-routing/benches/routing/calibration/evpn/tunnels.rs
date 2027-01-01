@@ -79,6 +79,7 @@ fn send(result: &BgpResult, src: u32, dst: u32, via: &Branch) -> Branch {
     let remote = Mac(mac(100_000 + dst));
     let peer = IpAddr::V4(tunnel(dst));
     let encap = VxlanEncap {
+        observations: Default::default(),
         meta: meta(src, "encap"),
         source: tunnel(src).into(),
         peer: TunnelPeer::NextHop,
@@ -100,6 +101,7 @@ fn send(result: &BgpResult, src: u32, dst: u32, via: &Branch) -> Branch {
     };
     let next = meta(dst, "tenant").id;
     let decap = VxlanDecap {
+        observations: Default::default(),
         meta: meta(dst, "decap"),
         underlay,
         local_ends: Some(vec![peer]),

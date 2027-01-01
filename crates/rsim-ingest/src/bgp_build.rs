@@ -712,7 +712,7 @@ pub struct DeviceInput {
     pub tables: Vec<crate::bgp_routes::Table>,
     /// The router ID of each neighbour by VRF and address, from the section
     /// `bgp_neighbors`.
-    pub router_ids: BTreeMap<(String, IpAddr), Ipv4Addr>,
+    pub router_ids: crate::bgp_neighbors::RouterIdEvidence,
 }
 
 /// A possible import range that could not be enumerated as route keys.
@@ -3053,7 +3053,7 @@ pub(crate) fn build_round(
                 }
             }
             let kind = p.session_kind(n);
-            let router_id = seed_router_id(kind, x.router_ids.get(&(vrf.clone(), nh)).copied());
+            let ids = x.router_ids.get(&(vrf.clone(), nh));
             let tables = if received
                 && kind == SessionKind::Ibgp
                 && p.platform == Some(Platform::Nxos)
@@ -3088,7 +3088,7 @@ pub(crate) fn build_round(
                 }
                 let peer = Peer {
                     address: Some(nh),
-                    router_id,
+                    router_id: None,
                     asn: n.remote_as,
                     kind,
                 };
@@ -3151,6 +3151,7 @@ pub(crate) fn build_round(
                     path.record_ibgp_receipt(p, RouteKey::unicast(r.prefix));
                     path.spans.push(span.clone());
                 }
+                apply_peer_ids(&mut path, ids);
                 seeds.push(Seed {
                     device: d.clone(),
                     vrf: vrf.clone(),
@@ -3201,8 +3202,7 @@ pub(crate) fn build_round(
                     continue;
                 }
                 let kind = p.session_kind(n);
-                let router_id =
-                    seed_router_id(kind, x.router_ids.get(&(c.vrf.clone(), *nh)).copied());
+                let ids = x.router_ids.get(&(c.vrf.clone(), *nh));
                 let mut spans = c.spans.clone();
                 let mut export_witness = None;
                 let mut dependencies = None;
@@ -3274,7 +3274,7 @@ pub(crate) fn build_round(
                 };
                 let peer = Peer {
                     address: Some(*nh),
-                    router_id,
+                    router_id: None,
                     asn: n.remote_as,
                     kind,
                 };
@@ -3288,6 +3288,7 @@ pub(crate) fn build_round(
                 }
                 path.export_witness = export_witness;
                 path.spans = spans;
+                apply_peer_ids(&mut path, ids);
                 seeds.push(Seed {
                     device: d.clone(),
                     vrf: c.vrf.clone(),
@@ -3396,13 +3397,9 @@ pub(crate) fn build_round(
                 )),
                 RouteChange::Inject(a) => {
                     let kind = p.session_kind(n);
-                    let router_id = seed_router_id(
-                        kind,
-                        devices
-                            .get(&r.device)
-                            .and_then(|x| x.router_ids.get(&(r.vrf.clone(), r.neighbor)))
-                            .copied(),
-                    );
+                    let ids = devices
+                        .get(&r.device)
+                        .and_then(|x| x.router_ids.get(&(r.vrf.clone(), r.neighbor)));
                     let proof = if a.as_path.is_some() {
                         None
                     } else {
@@ -3420,7 +3417,7 @@ pub(crate) fn build_round(
                     };
                     let peer = Peer {
                         address: Some(r.neighbor),
-                        router_id,
+                        router_id: None,
                         asn: n.remote_as,
                         kind,
                     };
@@ -3439,6 +3436,7 @@ pub(crate) fn build_round(
                     path.as_path_known = known;
                     set_attributes(&mut path, a);
                     path.spans = spans;
+                    apply_peer_ids(&mut path, ids);
                     paths.push(seeds.len());
                     seeds.push(Seed {
                         device: r.device.clone(),
@@ -5660,6 +5658,23 @@ fn without_first(path: &AsPath, asn: Asn) -> Option<AsPath> {
         out.segments.remove(0);
     }
     Some(out)
+}
+
+fn apply_peer_ids(path: &mut BgpPath, ids: Option<&BTreeMap<Ipv4Addr, Vec<SourceSpan>>>) {
+    let Some(ids) = ids.filter(|ids| !ids.is_empty() && path.peer.kind != SessionKind::Ibgp) else {
+        return;
+    };
+    if ids.len() == 1 {
+        path.peer.router_id = seed_router_id(path.peer.kind, ids.keys().next().copied());
+    } else {
+        path.set_peer_id_choices(ids.keys().copied().collect());
+    }
+    // A held path can already carry this observation.
+    for span in ids.values().flatten() {
+        if !path.spans.contains(span) {
+            path.spans.push(span.clone());
+        }
+    }
 }
 
 /// The router ID of a seed from a neighbour of the session kind `kind`

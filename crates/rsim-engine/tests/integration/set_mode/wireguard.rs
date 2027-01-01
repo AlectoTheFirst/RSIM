@@ -1,5 +1,5 @@
-//! A source pool behind r and a DNS server behind s. WireGuard chooses
-//! the sender from the outer UDP tuple but checks the inner source.
+//! A source pool behind r and a DNS server behind s. WireGuard
+//! authenticates the sending peer before checking the inner source.
 
 use super::*;
 use rsim_core::{AddrCond, AddrField, Attr, TraceStep};
@@ -78,13 +78,30 @@ fn pair(start: &str, end: &str, binding: Binding, reverse: bool) -> Twin {
                 next: remote.id("admit"),
             },
         );
+        let mut admission = encap.admission("default".into());
+        if binding != Binding::Missing {
+            let (sender, receiver) = if dev.id("wg") == r.id("wg") {
+                ("s", "r")
+            } else {
+                ("r", "s")
+            };
+            admission.authenticate(
+                rsim_core::TransportId {
+                    device: sender.into(),
+                    vrf: "default".into(),
+                    interface: "wg0".into(),
+                    peer: receiver.into(),
+                },
+                sender,
+            );
+        }
         b.add(WireguardDecap {
             meta: dev.meta("admit", 19, 19),
             plain: None,
             interfaces: vec![WireguardDecapInterface {
                 interface: "wg0".into(),
                 listen_port: PORT,
-                allowed: encap.admission("default".into()),
+                allowed: admission,
                 next: dev.id("in/wg0"),
                 spans,
             }],

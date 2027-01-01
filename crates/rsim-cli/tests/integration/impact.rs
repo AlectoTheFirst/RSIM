@@ -605,3 +605,246 @@ fn the_last_iosxe_trunk_withdraws_both_svi_routes_in_impact_and_breaks_delivery(
         );
     }
 }
+
+/// Each router has one independent external peer. A missing router has no manifest.
+fn peer_snapshot(dir: &Path, time: u64, r2: Option<&str>) -> String {
+    use rsim_store::{Class, DeviceUpdate, Format, HaSetting, SectionEntry, SectionStatus, Store};
+    let store = Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap();
+    let mut cycle = store.begin(time).unwrap();
+    for (n, state) in [(1, Some("Established")), (2, r2)] {
+        let Some(state) = state else { continue };
+        let peer = format!("192.0.2.{}", 2 * n);
+        let mut neighbor = json!({"remote-as":"64501","address-family":{"ipv4-unicast":{}}});
+        if state == "Idle (Admin)" {
+            neighbor["shutdown"] = json!({});
+        }
+        let mut config = json!({
+            "interfaces":{"ethernet":{"eth0":{"address":[format!("192.0.2.{}/31", 2*n+1)]},"eth1":{"address":[format!("198.51.100.{}/31", 2*n+1)]}}},
+            "protocols":{"bgp":{"system-as":"64496","neighbor":{&peer:neighbor}}}
+        });
+        let mut sessions = json!({"default":{"ipv4Unicast":{
+            "as":64496,"vrfName":"default","peers":{&peer:{
+                "state":state,"localAs":64496,"remoteAs":64501,"idType":"ipv4"
+            }}
+        }}});
+        let section = |name: &str, value: Value, class| {
+            let hash = store.put_blob(value.to_string().as_bytes()).unwrap();
+            SectionEntry {
+                name: name.into(),
+                command: name.into(),
+                class,
+                format: Format::Json,
+                change_hash: Some(hash),
+                blob: Some(hash),
+                status: SectionStatus::Fresh,
+                collected_at: Some(time),
+            }
+        };
+        if state == "no peers" {
+            config["protocols"]["bgp"]["neighbor"] = json!({});
+            sessions["default"]["ipv4Unicast"]["peers"] = json!({});
+        }
+        let mut sections = vec![section("config", config, Class::Configuration)];
+        if state != "unread" {
+            sections.push(section("bgp_sessions", sessions, Class::Observation));
+        }
+        cycle
+            .add(DeviceUpdate {
+                device: format!("r{n}"),
+                vendor: "vyos".into(),
+                collected_at: time,
+                sections,
+                tables: Default::default(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: vec!["shared".into()],
+                ha: HaSetting::None,
+            })
+            .unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+    format!("store:{}", dir.display())
+}
+
+#[test]
+fn missing_named_peer_evidence_blocks_a_suite_and_its_impact_gate() {
+    use rsim_cli::{impact, model, suites};
+    let (root, _) = fixture_store::temporary();
+    let snap = |step: u64, state| {
+        peer_snapshot(
+            &root.path().join(format!("data{step}")),
+            fixture_store::TIME + 1000 * step,
+            state,
+        )
+    };
+    let idle = snap(0, Some("Idle"));
+    let absent = snap(1, None);
+    let restored = snap(2, Some("Idle"));
+    let up = snap(3, Some("Established"));
+    let shut = snap(4, Some("Idle (Admin)"));
+    let unread = snap(5, Some("unread"));
+    let empty = snap(6, Some("no peers"));
+    let direct = |topology: &str, names: &str, code| {
+        let o = rsim(&[
+            topology,
+            "claim",
+            "run",
+            "bgp-peers-up",
+            "--device",
+            names,
+            "--format",
+            "json",
+        ]);
+        let v = json_of(&o);
+        assert_eq!(o.status.code(), Some(code), "{v}");
+        v
+    };
+    for t in [&idle, &restored] {
+        let v = direct(t, "r1,r2", 1);
+        assert_eq!(v["counts"], json!({"confirmed":1,"refuted":1,"unknown":0}));
+        assert_eq!(v["evidence"][1]["observed"], json!(["Idle"]));
+    }
+    assert_eq!(direct(&up, "r1,r2", 0)["counts"]["confirmed"], 2);
+    assert_eq!(direct(&shut, "r1,r2", 0)["counts"]["confirmed"], 1);
+    assert_eq!(direct(&shut, "r2", 3)["evidence"], json!([]));
+    assert_eq!(
+        direct(&unread, "r2", 3)["evidence"][0]["reason"],
+        "not_collected"
+    );
+    assert_eq!(direct(&absent, "r1", 0)["counts"]["confirmed"], 1);
+    let required = suite(
+        root.path(),
+        "required",
+        json!([{"name":"peers","claim":"bgp-peers-up","devices":["r1","r2"],"expect":"unknown"}]),
+    );
+    for args in [
+        vec![
+            absent.as_str(),
+            "claim",
+            "run",
+            "bgp-peers-up",
+            "--device",
+            "r1,r2",
+        ],
+        vec!["suite", &absent, "--suite", &required],
+        vec!["impact", &absent, "--suite", &required, "--down", "r1:eth1"],
+    ] {
+        let out = rsim(&args);
+        assert_eq!(out.status.code(), Some(3));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.lines().any(|line| line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|words| words == ["r2", "not_in_twin"])
+                && line.contains("snapshot inventory")),
+            "{text}"
+        );
+    }
+    assert_eq!(direct(&empty, "r2", 3)["evidence"], json!([]));
+    let repeated = rsim(&[
+        &absent,
+        "claim",
+        "run",
+        "bgp-peers-up",
+        "--device",
+        "r2",
+        "--device",
+        "r1",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(repeated.status.code(), Some(3));
+    assert_eq!(json_of(&repeated)["evidence"][1]["subject"], "r2");
+    let file = suite(
+        root.path(),
+        "unread",
+        json!([{"name":"unread","claim":"bgp-peers-up","devices":["r2"],"expect":"unknown"}]),
+    );
+    let o = rsim(&["suite", &unread, "--suite", &file, "--format", "json"]);
+    assert_eq!(o.status.code(), Some(3), "{:?}", json_of(&o));
+    for (names, confirmed) in [("r1,r2", 1), ("r2", 0), ("r2,r1,r2", 1)] {
+        let v = direct(&absent, names, 3);
+        assert_eq!(
+            v["counts"],
+            json!({"confirmed":confirmed,"refuted":0,"unknown":1})
+        );
+        let gap = &v["evidence"][confirmed];
+        assert_eq!(gap["subject"], "r2");
+        assert_eq!(gap["reason"], "not_in_twin");
+        assert_eq!(gap["observed"], Value::Null);
+    }
+    assert_eq!(
+        direct(&idle, "shared", 3)["evidence"][0]["reason"],
+        "ambiguous_device"
+    );
+    assert_eq!(
+        direct(&idle, "r2,r3", 1)["counts"],
+        json!({"confirmed":0,"refuted":1,"unknown":1})
+    );
+    for names in [json!(["r1", "r2"]), json!(["r2"])] {
+        for expect in ["confirmed", "unknown"] {
+            let file = suite(
+                root.path(),
+                "peers",
+                json!([{"name":"up","claim":"bgp-peers-up","devices":names,"expect":expect}]),
+            );
+            for cmd in ["suite", "impact"] {
+                let mut args = vec![cmd, &absent, "--suite", &file, "--format", "json"];
+                if cmd == "impact" {
+                    args.extend(["--down", "r1:eth1"]);
+                }
+                let o = rsim(&args);
+                let v = json_of(&o);
+                assert_eq!(o.status.code(), Some(3), "{v}");
+                if cmd == "suite" {
+                    assert_eq!(v["assertions"][0]["evidence"][0]["subject"], "r2");
+                } else {
+                    assert_eq!(v["candidate"], "unknown");
+                    assert_eq!(v["regression"], "unknown");
+                }
+            }
+            let compare = |base, candidate| {
+                let report = impact::report(
+                    candidate,
+                    &model::load(candidate).unwrap(),
+                    &model::load(base).unwrap(),
+                    &[suites::read_file(&file).unwrap()],
+                    None,
+                )
+                .unwrap();
+                serde_json::to_value(report).unwrap()
+            };
+            let v = compare(&idle, &absent);
+            assert_ne!(v["twin"]["id"], v["against"]["id"]);
+            assert_eq!(v["regression"], "unknown", "{v}");
+            let a = v["uncertain"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find_map(|g| g["assertions"].get(0))
+                .unwrap();
+            assert_eq!(a["before"], "fail");
+            assert_eq!(a["after"], "unknown");
+            assert_eq!(a["validation"][0]["subject"], "r2");
+            assert_eq!(compare(&absent, &restored)["candidate"], "fail");
+            assert_eq!(
+                compare(&up, &restored)["regression"],
+                if expect == "confirmed" {
+                    "fail"
+                } else {
+                    "pass"
+                }
+            );
+            assert_eq!(
+                compare(&restored, &up)["candidate"],
+                if expect == "confirmed" {
+                    "pass"
+                } else {
+                    "fail"
+                }
+            );
+        }
+    }
+}

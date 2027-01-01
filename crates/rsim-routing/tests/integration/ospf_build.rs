@@ -305,6 +305,89 @@ fn a_broadcast_segment_elects_the_highest_priority_then_the_highest_router_id() 
 }
 
 #[test]
+fn a_late_router_cannot_displace_a_running_ospf_designated_router() {
+    let calc = |built: &Built, name, rid| {
+        compute(
+            db(built, name, Version::V2),
+            ip(rid),
+            &OspfProfile::of(Platform::Nxos),
+        )
+    };
+    let segment = |passive, mtu| {
+        let mut routers = Vec::new();
+        for (i, priority) in [1, 2, 255].into_iter().enumerate() {
+            let id = i + 1;
+            let mut f = lan("eth0", BACKBONE, &format!("198.51.100.{id}/29"));
+            f.priority = priority;
+            f.mtu = Some(if id == 3 { mtu } else { 1500 });
+            f.passive = id == 3 && passive;
+            let r = router(
+                Platform::Nxos,
+                vec![process(
+                    Version::V2,
+                    Some(&format!("192.0.2.{id}")),
+                    vec![f, lo(BACKBONE, &format!("192.0.2.{id}/32"))],
+                )],
+            );
+            routers.push((["a", "b", "c"][i], r));
+        }
+        routers
+    };
+    let base = twin(segment(true, 9000));
+    let fresh = twin(segment(false, 9000));
+    assert!(
+        calc(&fresh, "a", "192.0.2.1")
+            .route(pfx("192.0.2.2/32"))
+            .is_none()
+    );
+    let joined = |mtu| {
+        let mut routers = segment(false, mtu);
+        for (name, router) in &mut routers[..2] {
+            let d = db(&base, name, Version::V2);
+            let c = router.collected.values_mut().next().unwrap();
+            c.router_id = d.router_id;
+            c.retain_elections(d);
+        }
+        routers
+    };
+    for mtu in [9000, 1500, 9000] {
+        let built = twin(joined(mtu));
+        let d = db(&built, "a", Version::V2);
+        let mut attached = vec![ip("192.0.2.1"), ip("192.0.2.2")];
+        if mtu == 1500 {
+            attached.push(ip("192.0.2.3"));
+        }
+        assert_eq!(
+            find(d, LsaType::Network, "192.0.2.2")[0].body,
+            Body::Network {
+                mask: Some(ip("255.255.255.248")),
+                attached
+            }
+        );
+        assert_eq!(
+            route(&calc(&built, "a", "192.0.2.1"), "192.0.2.2/32"),
+            (PathType::IntraArea, 11, vec!["198.51.100.2 on eth0".into()])
+        );
+        assert_eq!(d.neighbors.len(), if mtu == 1500 { 2 } else { 1 });
+        assert!(
+            d.neighbors
+                .iter()
+                .all(|n| n.state.as_deref() == Some("FULL"))
+        );
+        assert_eq!(
+            db(&built, "c", Version::V2).neighbors.is_empty(),
+            mtu != 1500
+        );
+    }
+    let mut election = joined(1500);
+    election[1].1.config.processes[0].interfaces[0].priority = 0;
+    let built = twin(election);
+    let d = db(&built, "a", Version::V2);
+    assert_eq!(find(d, LsaType::Network, "192.0.2.1").len(), 1);
+    assert!(find(d, LsaType::Network, "192.0.2.3").is_empty());
+}
+
+#[test]
 fn a_passive_interface_and_a_segment_with_no_neighbour_give_stub_links_and_a_down_interface_gives_nothing()
  {
     let mut passive = lan("eth1", BACKBONE, "198.51.100.9/29");
@@ -4059,6 +4142,74 @@ fn unnumbered_router(rid: &str, lo: &str, links: &[(&str, &str, &str)]) -> Route
         );
     }
     r
+}
+
+#[test]
+fn unnumbered_neighbours_use_local_vrfs_and_check_each_receivers_mtu() {
+    let end = |id, far: &str, vrf: &str, mtu, ignore, area| {
+        let addr = format!("192.0.2.{id}");
+        let mut f = unnumbered("Ethernet1/1", &addr);
+        f.mtu = Some(mtu);
+        f.mtu_ignore = ignore;
+        f.area = area;
+        let mut p = process(
+            Version::V2,
+            Some(&addr),
+            vec![f, lo(BACKBONE, &format!("{addr}/32"))],
+        );
+        p.vrf = vrf.into();
+        let mut r = router(Platform::Nxos, vec![p]);
+        r.far_ports
+            .insert("Ethernet1/1".into(), (far.into(), "Ethernet1/1".into()));
+        r
+    };
+    for (vrf, a, b, ignore_a, ignore_b, area, adjacent) in [
+        ("BLUE", 1500, 1500, false, false, BACKBONE, true),
+        ("BLUE", 1500, 9000, false, false, BACKBONE, false),
+        ("GREEN", 1500, 1500, false, false, BACKBONE, true),
+        ("GREEN", 1500, 1500, false, false, AREA1, false),
+        ("GREEN", 1500, 9000, false, true, BACKBONE, false),
+        ("GREEN", 1500, 9000, true, false, BACKBONE, true),
+        ("GREEN", 9000, 1500, true, false, BACKBONE, false),
+        ("GREEN", 9000, 1500, false, true, BACKBONE, true),
+        ("GREEN", 1500, 1500, false, false, BACKBONE, true),
+    ] {
+        let built = twin(vec![
+            ("a", end(1, "b", "BLUE", a, ignore_a, BACKBONE)),
+            ("b", end(2, "a", vrf, b, ignore_b, area)),
+        ]);
+        for (device, local, rid, peer) in [
+            ("a", "BLUE", "192.0.2.1", "192.0.2.2"),
+            ("b", vrf, "192.0.2.2", "192.0.2.1"),
+        ] {
+            let db = &built.databases[&(device.into(), local.into(), Version::V2, "1".into())];
+            assert_eq!(
+                db.neighbors.len(),
+                usize::from(adjacent),
+                "{device} {vrf} {a}/{b}"
+            );
+            let c = compute(db, ip(rid), &OspfProfile::of(Platform::Nxos));
+            let prefix = format!("{peer}/32");
+            if adjacent {
+                assert_eq!(
+                    route(&c, &prefix),
+                    (
+                        PathType::IntraArea,
+                        11,
+                        vec![format!("{peer} on Ethernet1/1")]
+                    )
+                );
+            } else {
+                assert!(c.route(pfx(&prefix)).is_none());
+                let expected = if area == BACKBONE {
+                    "ospf-mtu-mismatch"
+                } else {
+                    "ospf-adjacency-mismatch"
+                };
+                assert!(kinds(&built, device).iter().any(|k| k == expected));
+            }
+        }
+    }
 }
 
 /// r1 - r2 - r3 over 2 unnumbered links, with the loopbacks 192.0.2.1 to

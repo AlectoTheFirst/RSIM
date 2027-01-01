@@ -1445,6 +1445,62 @@ fn a_changed_tunnel_end_gives_each_tunnel_end_the_tunnel_ends_of_the_twin() {
     }
 }
 
+#[test]
+fn peer_edits_reach_old_and_new_sources_but_leave_the_other_fabric_intact() {
+    let mut devices = BTreeMap::new();
+    for (n, peer) in [(1, 2), (2, 1), (3, 4), (4, 3), (5, 6), (6, 5)] {
+        let name = format!("leaf{n}");
+        let mac = format!("00:00:5e:00:53:0{n}");
+        let s = vtep(
+            &name,
+            &format!("198.51.100.{n}"),
+            &format!("198.51.100.{peer}"),
+            if n > 4 { 10030 } else { 10010 },
+            (10, &format!("192.0.2.{n}"), &mac),
+        );
+        devices.insert(name, s);
+    }
+    // leaf1 knows the old .2, leaf3 has a reference to the new .7 and
+    // a separate working .4. leaf5 and leaf6 are disjoint.
+    let old: std::net::IpAddr = "198.51.100.2".parse().unwrap();
+    let new: std::net::IpAddr = "198.51.100.7".parse().unwrap();
+    devices
+        .get_mut("leaf3")
+        .unwrap()
+        .tunnel
+        .as_mut()
+        .unwrap()
+        .references
+        .insert(new);
+    let base = devices.clone();
+    let moved = devices.get_mut("leaf2").unwrap();
+    moved.tunnel_changed = true;
+    moved.changed_tunnel_addresses.insert(old);
+    moved.tunnel.as_mut().unwrap().address = Some(new);
+    for switches in [&devices, &base, &devices] {
+        let j = join(switches, &BTreeSet::new(), &BTreeSet::new());
+        let edited = switches["leaf2"].tunnel_changed;
+        for (leaf, address) in [("leaf1", old), ("leaf3", new)] {
+            let x = &j.devices[leaf];
+            assert_eq!(x.tunnel_changed, edited);
+            assert_eq!(
+                x.changed_tunnel_peers,
+                if edited {
+                    BTreeSet::from([address])
+                } else {
+                    BTreeSet::new()
+                }
+            );
+        }
+        assert_eq!(j.devices["leaf2"].tunnel_changed, edited);
+        assert!(j.devices["leaf2"].changed_tunnel_peers.is_empty());
+        for leaf in ["leaf4", "leaf5", "leaf6"] {
+            assert!(!j.devices[leaf].tunnel_changed, "{leaf}");
+            assert!(j.devices[leaf].changed_tunnel_peers.is_empty(), "{leaf}");
+        }
+    }
+}
+
 /// A node with the uplink `nic0` and the MAC `declared` and the address
 /// `address` behind it.
 fn node(declared: &str, address: Option<&str>) -> Summary {

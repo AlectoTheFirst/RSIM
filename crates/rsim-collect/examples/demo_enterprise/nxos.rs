@@ -127,6 +127,18 @@ fn config(e: &Estate, d: usize, v6: &super::v6::Map) -> String {
             st.prefix.0, st.prefix.1, st.next_hop
         );
     }
+    if !dev.vlans.is_empty() {
+        s.push_str("spanning-tree mode rapid-pvst\nspanning-tree pathcost method long\n");
+    }
+    if dev.stp_priority != 32768 {
+        for v in &dev.vlans {
+            let _ = writeln!(
+                s,
+                "spanning-tree vlan {} priority {}",
+                v.id, dev.stp_priority
+            );
+        }
+    }
     if let (Some(domain), Some(peer)) = (dev.vpc_domain, dev.vpc_peer) {
         let _ = writeln!(
             s,
@@ -514,7 +526,7 @@ fn interfaces(dev: &Dev) -> String {
                     }
                     if !matches!(i.mode, Mode::Loopback | Mode::Nve) {
                         let mbps = if matches!(i.mode, Mode::PortChannel(_)) {
-                            2 * i.speed
+                            dev.rate(i)
                         } else if i.mode == Mode::Mgmt {
                             1000
                         } else {
@@ -814,6 +826,39 @@ fn trunks(dev: &Dev) -> String {
     }))
 }
 
+/// The demo allocates a locally administered bridge MAC per vPC domain.
+/// Both peer switches advertise it, including on orphan VLANs. Losing
+/// the peer link alone does not reassign the bridge identity.
+fn bridge(e: &Estate, d: usize) -> Mac {
+    let dev = &e.devs[d];
+    let (Some(domain), Some(peer)) = (dev.vpc_domain, dev.vpc_peer) else {
+        return dev.base_mac;
+    };
+    let other = &e.devs[peer];
+    assert_eq!(other.vpc_peer, Some(d));
+    assert_eq!(other.vpc_domain, Some(domain));
+    assert_eq!(other.stp_priority, dev.stp_priority, "peer-switch priority");
+    0x025e_f000_0000 + u64::from(domain)
+}
+
+/// The peer link carries traffic even though it takes no part in
+/// choosing the common STP root. Report its forwarding state separately.
+fn peer_link_up(e: &Estate, d: usize) -> bool {
+    let dev = &e.devs[d];
+    let Some(peer) = dev.vpc_peer else {
+        return false;
+    };
+    let other = &e.devs[peer];
+    dev.ifaces.iter().any(|i| i.peer_link && i.up)
+        && other.ifaces.iter().any(|i| i.peer_link && i.up)
+        && dev.ifaces.iter().any(|i| {
+            matches!(i.mode, Mode::Member(..))
+                && i.up
+                && e.far(d, &i.name)
+                    .is_some_and(|(far, port)| far == peer && other.iface(&port).up)
+        })
+}
+
 fn vpc(e: &Estate, d: usize) -> Option<String> {
     let dev = &e.devs[d];
     let domain = dev.vpc_domain?;
@@ -826,10 +871,11 @@ fn vpc(e: &Estate, d: usize) -> Option<String> {
     let Mode::PortChannel(v) = &po.mode else {
         unreachable!("the peer link is a port channel")
     };
+    let active = peer_link_up(e, d);
     Some(pretty(&json!({
         "vpc-domain-id": domain.to_string(),
-        "vpc-peer-status": "peer-ok",
-        "vpc-peer-status-reason": "SUCCESS",
+        "vpc-peer-status": if active {"peer-ok"} else {"peer-down"},
+        "vpc-peer-status-reason": if active {"SUCCESS"} else {"Peer link down"},
         "vpc-peer-keepalive-status": "peer-alive",
         "vpc-peer-consistency": "consistent",
         "vpc-role": if peer > d { "primary" } else { "secondary" },
@@ -837,13 +883,15 @@ fn vpc(e: &Estate, d: usize) -> Option<String> {
         "TABLE_peerlink": {"ROW_peerlink": [{
             "peer-link-id": "1",
             "peerlink-ifindex": short(&po.name),
-            "peer-link-port-state": "1",
-            "peer-up-vlan-bitset": vlan_list(v),
+            "peer-link-port-state": if active {"1"} else {"0"},
+            "peer-up-vlan-bitset": if active {vlan_list(v)} else {String::new()},
         }]},
     })))
 }
 
-fn stp(dev: &Dev) -> String {
+fn stp(e: &Estate, d: usize) -> String {
+    let dev = &e.devs[d];
+    let peer = peer_link_up(e, d);
     let trees: Vec<Value> = dev
         .vlans
         .iter()
@@ -851,7 +899,7 @@ fn stp(dev: &Dev) -> String {
             let ports: Vec<Value> = dev
                 .ifaces
                 .iter()
-                .filter(|i| match &i.mode {
+                .filter(|i| i.up && (!i.peer_link || peer) && match &i.mode {
                     Mode::Access(a) => *a == v.id,
                     Mode::PortChannel(l) => l.contains(&v.id),
                     _ => false,
@@ -898,18 +946,38 @@ fn nve_peers(e: &Estate, dev: &Dev) -> String {
     pretty(&json!({"TABLE_nve_peers": {"ROW_nve_peers": rows}}))
 }
 
-/// The ingress replication peers of each layer 2 VNI: the peer tunnel ends
-/// with a leaf that has the VLAN.
+/// The global fabric explicitly imports and exports 65000:VNI. The
+/// enterprise fabric uses automatic targets in its local AS. Only an
+/// active L2 member originates an IMET advertisement for this instance.
+fn imet(dev: &Dev, vni: u32) -> Option<(u32, u32)> {
+    if dev.is_l3vni(vni)
+        || !dev.vlans.iter().any(|v| v.vni == Some(vni))
+        || !dev.ifaces.iter().any(|i| i.mode == Mode::Nve && i.up)
+    {
+        return None;
+    }
+    let bgp = dev.bgp.as_ref()?;
+    if !bgp.neighbors.iter().any(|n| n.evpn && n.up) {
+        return None;
+    }
+    Some((if dev.bgp_underlay { RT_AS } else { bgp.asn }, vni))
+}
+
+/// One copy per reachable remote VTEP, including shared vPC addresses.
 fn nve_ir(e: &Estate, dev: &Dev) -> String {
     let rows: Vec<Value> = dev
         .vlans
         .iter()
         .filter_map(|v| {
             let vni = v.vni.filter(|n| !dev.is_l3vni(*n))?;
+            let target = imet(dev, vni)?;
             let peers: Vec<Value> = dev
                 .nve_peers
                 .iter()
-                .filter(|p| leaves_of(e, **p).any(|d| d.has_vlan(v.id)))
+                .copied()
+                .filter(|p| Some(*p) != dev.vtep && leaves_of(e, *p).any(|d| imet(d, vni) == Some(target)))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .map(|p| json!({"repl-ip": p.to_string(), "source": "BGP-IMET", "up-time": "5w6d"}))
                 .collect();
             Some(json!({"if-name": "nve1", "vni": vni.to_string(), "TABLE_peer": {"ROW_peer": peers}}))
@@ -919,44 +987,49 @@ fn nve_ir(e: &Estate, dev: &Dev) -> String {
 }
 
 /// The text of `show spanning-tree`: each port of each VLAN forwards.
-fn spanning_tree(dev: &Dev) -> String {
+fn spanning_tree(e: &Estate, d: usize) -> String {
+    let dev = &e.devs[d];
+    let mac = dotted(bridge(e, d));
+    let peer = peer_link_up(e, d);
     let mut out = String::new();
     for v in &dev.vlans {
         let ports: Vec<&Iface> = dev
             .ifaces
             .iter()
-            .filter(|i| match &i.mode {
-                Mode::Access(a) => *a == v.id,
-                Mode::Trunk(l) | Mode::PortChannel(l) => l.contains(&v.id),
-                _ => false,
+            .filter(|i| {
+                i.up && (!i.peer_link || peer)
+                    && match &i.mode {
+                        Mode::Access(a) => *a == v.id,
+                        Mode::Trunk(l) | Mode::PortChannel(l) => l.contains(&v.id),
+                        _ => false,
+                    }
             })
             .collect();
-        if ports.is_empty() {
-            continue;
-        }
+        let priority = dev.stp_priority + u32::from(v.id);
         let _ = write!(
             out,
-            "\nVLAN{:04}\n  Spanning tree enabled protocol rstp\n  Root ID    Priority    {}\n             Address     {}\n\nInterface        Role Sts Cost      Prio.Nbr Type\n---------------- ---- --- --------- -------- --------------------------------\n",
+            "\nVLAN{:04}\n  Spanning tree enabled protocol rstp\n  Root ID    Priority    {priority}\n             Address     {mac}\n             This bridge is the root\n\n  Bridge ID  Priority    {priority}\n             Address     {mac}\n\nInterface        Role Sts Cost      Prio.Nbr Type\n---------------- ---- --- --------- -------- --------------------------------\n",
             v.id,
-            dev.stp_priority + u32::from(v.id),
-            dotted(dev.base_mac),
         );
-        for (n, i) in ports.iter().enumerate() {
-            let kind = if matches!(i.mode, Mode::Access(_)) {
+        for i in ports {
+            let kind = if i.peer_link {
+                "(vPC peer-link) Network P2p"
+            } else if matches!(i.mode, Mode::Access(_)) {
                 "P2p Edge"
             } else {
                 "P2p"
+            };
+            let number = if let Some(group) = i.name.strip_prefix("port-channel") {
+                4095 + group.parse::<usize>().unwrap()
+            } else {
+                super::route::port_number(dev, &i.name)
             };
             let _ = writeln!(
                 out,
                 "{:<16} Desg FWD {:<9} 128.{:<4} {kind}",
                 short(&i.name),
-                if matches!(i.mode, Mode::Access(_)) {
-                    4
-                } else {
-                    2
-                },
-                n + 1,
+                super::route::long_cost(dev.rate(i)),
+                number,
             );
         }
     }
@@ -1106,8 +1179,8 @@ Policy-map attached to the control-plane: copp-system-p-policy-strict
     out.insert("hsrp", NO_FEATURE.to_string());
     out.insert("vrrp", NO_FEATURE.to_string());
     out.insert("vpc", vpc(e, d).unwrap_or_else(|| NO_FEATURE.to_string()));
-    out.insert("stp", stp(dev));
-    out.insert("spanning_tree", spanning_tree(dev));
+    out.insert("stp", stp(e, d));
+    out.insert("spanning_tree", spanning_tree(e, d));
     out.insert("nve_peers", feature(leaf, &|| nve_peers(e, dev)));
     out.insert("nve_vnis", feature(leaf, &|| nve_vnis(dev)));
     out.insert("nve_ir", feature(leaf, &|| nve_ir(e, dev)));
@@ -1120,8 +1193,154 @@ Policy-map attached to the control-plane: copp-system-p-policy-strict
         bgp_sessions(dev, &v6).unwrap_or_else(|| NO_FEATURE.to_string()),
     );
     if dev.bgp.is_some() {
-        out.insert("bgp_neighbors", super::bgp::nxos_neighbors(dev, &v6));
+        out.insert("bgp_neighbors", super::bgp::nxos_neighbors(e, dev, &v6));
     }
     super::ospf::nxos(e, d, &t.redistributed, &mut out);
     out
+}
+
+#[cfg(test)]
+mod membership_tests {
+    use super::super::{build, global};
+    use super::*;
+
+    fn entries(e: &Estate, name: &str) -> BTreeMap<String, Vec<String>> {
+        let dev = e.devs.iter().find(|d| d.name == name).unwrap();
+        let data: Value = serde_json::from_str(&nve_ir(e, dev)).unwrap();
+        data["TABLE_nve_vni_ingr_repl"]["ROW_nve_vni_ingr_repl"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let peers = row["TABLE_peer"]["ROW_peer"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| {
+                        assert_eq!(p["source"], "BGP-IMET");
+                        p["repl-ip"].as_str().unwrap().to_string()
+                    })
+                    .collect();
+                (row["vni"].as_str().unwrap().to_string(), peers)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn only_a_shared_l2_evi_adds_a_remote_replication_endpoint() {
+        let mut e = global::estate(1);
+        let mut rows = 0;
+        for site in ["ams", "iad"] {
+            for n in 1..=4 {
+                let peers = entries(&e, &format!("{site}-leaf{n}"));
+                assert_eq!(peers.len(), if n <= 2 { 3 } else { 4 });
+                assert!(peers.values().all(Vec::is_empty));
+                rows += peers.len();
+            }
+        }
+        assert_eq!(rows, 28);
+        for vni in [10110, 20110, 10110] {
+            for dev in e
+                .devs
+                .iter_mut()
+                .filter(|d| matches!(d.name.as_str(), "iad-leaf1" | "iad-leaf2"))
+            {
+                let v = dev
+                    .vlans
+                    .iter_mut()
+                    .find(|v| matches!(v.id, 110 | 911))
+                    .unwrap();
+                v.id = 911;
+                v.vni = Some(vni);
+            }
+            let peers = entries(&e, "ams-leaf1");
+            assert!(peers["10120"].is_empty());
+            if vni == 10110 {
+                assert_eq!(peers["10110"], ["10.2.2.1"]);
+            } else {
+                assert!(peers["10110"].is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn both_peer_switches_share_the_root_and_local_bridge_id() {
+        for (mut e, first, vlan) in [
+            (global::estate(1), "ams-leaf1", 110),
+            (build::estate(1), "fra-dc-leaf1", 10),
+        ] {
+            let a = e.devs.iter().position(|d| d.name == first).unwrap();
+            let b = e.devs[a].vpc_peer.unwrap();
+            let domain = e.devs[a].vpc_domain;
+            for (paired, up, priority) in [
+                (true, true, 32768),
+                (true, false, 32768),
+                (false, false, 32768),
+                (true, true, 4096),
+            ] {
+                let mut ids = Vec::new();
+                for (d, peer) in [(a, b), (b, a)] {
+                    let dev = &mut e.devs[d];
+                    dev.stp_priority = priority;
+                    dev.vpc_domain = domain.filter(|_| paired);
+                    dev.vpc_peer = paired.then_some(peer);
+                    for i in dev
+                        .ifaces
+                        .iter_mut()
+                        .filter(|i| i.peer_link || matches!(i.mode, Mode::Member(..)))
+                    {
+                        i.up = up;
+                    }
+                }
+                for d in [a, b] {
+                    let raw = spanning_tree(&e, d);
+                    let block = raw
+                        .split_once(&format!("VLAN{vlan:04}\n"))
+                        .unwrap()
+                        .1
+                        .split("\nVLAN")
+                        .next()
+                        .unwrap();
+                    let addresses: Vec<_> = block
+                        .lines()
+                        .filter_map(|l| l.trim().strip_prefix("Address     "))
+                        .collect();
+                    assert_eq!(addresses.len(), 2);
+                    assert_eq!(addresses[0], addresses[1]);
+                    assert!(block.contains(&format!("Root ID    Priority    {}", priority + vlan)));
+                    assert_eq!(
+                        block.lines().any(|line| line.starts_with("Po1 ")
+                            && line.contains("Desg FWD")
+                            && line.contains("128.4096 (vPC peer-link) Network P2p")),
+                        up
+                    );
+                    let state: Value = serde_json::from_str(&stp(&e, d)).unwrap();
+                    let tree_id = vlan.to_string();
+                    let tree = state["TABLE_tree"]["ROW_tree"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["tree_id"] == tree_id)
+                        .unwrap();
+                    assert_eq!(
+                        tree["TABLE_port"]["ROW_port"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|p| p["if_index"] == "Po1" && p["port_state"] == "forwarding"),
+                        up
+                    );
+                    ids.push(addresses[0].to_string());
+                    if paired {
+                        let raw: Value = serde_json::from_str(&vpc(&e, d).unwrap()).unwrap();
+                        assert_eq!(
+                            raw["vpc-peer-status"],
+                            if up { "peer-ok" } else { "peer-down" }
+                        );
+                    }
+                }
+                assert_eq!(ids[0] == ids[1], paired);
+            }
+        }
+    }
 }

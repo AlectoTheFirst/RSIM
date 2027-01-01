@@ -79,6 +79,7 @@ fn each_nic_of_each_guest_is_a_row() {
     assert_eq!(web[col("state")], "running");
     assert_eq!(web[col("addresses")], json!(["198.51.100.141"]));
     assert_eq!(web[col("address_sources")], json!(["agent"]));
+    assert_eq!(web[col("routed_destinations")], json!([]));
     assert_eq!(web[col("endpoint")], "web-101-net0");
     assert_eq!(web[col("switch_device")], Value::Null);
     assert_eq!(web[col("switch_reason")], "no link of the uplink nic0");

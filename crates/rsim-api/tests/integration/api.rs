@@ -2431,6 +2431,76 @@ fn sweep_previews_and_refuses_before_execution_over_http_and_http_mcp() {
 }
 
 #[test]
+fn seven_physical_links_give_exactly_21_pairs_or_a_whole_request_refusal() {
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("separate-ports");
+    fixture_store::write_sweep_links(&dir);
+    let s = state(Some(dir.display().to_string()));
+    let start = get(&s, "/v1/twins/store");
+    let path = format!("{}/sweep", start.header("location").unwrap());
+    // Omit both members of the port channel. The other seven cables
+    // have reciprocal discovery, with matching numbers at the two ends.
+    let links: Vec<_> = (6..=12).map(|p| format!("r1:Ethernet1/{p}")).collect();
+    let mut body = json!({
+        "unit":"physical", "links":links, "depth":2, "preview":true,
+        "ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10",
+        "destination.ip":"203.0.113.74", "network.transport":"tcp",
+        "source.port":"40000", "destination.port":"22", "tcp_flags":"syn", "reply":true
+    });
+    let preview = post(&s, &path, &body);
+    assert_eq!(preview.status, 200, "{}", json(&preview));
+    assert_eq!(json(&preview)["combinations"], 21);
+    assert_eq!(json(&preview)["members"], json!([]));
+    body["preview"] = json!(false);
+    for (limit, expected) in [(None, 16), (Some(20), 20)] {
+        if let Some(n) = limit {
+            body["members"] = json!(n);
+        }
+        let response = post(&s, &path, &body);
+        let issue = json(&response);
+        assert_eq!(response.status, 422, "{issue}");
+        assert_eq!(issue["code"], "invalid_query");
+        assert!(
+            issue["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("21 combinations, and the limit is {expected}"))
+        );
+        assert!(issue.get("members").is_none());
+    }
+
+    body["members"] = json!(21);
+    let response = post(&s, &path, &body);
+    let output = json(&response);
+    assert_eq!(response.status, 200, "{output}");
+    let rows = output["members"].as_array().unwrap();
+    assert_eq!(rows.len(), 21);
+    let mut expected = BTreeSet::new();
+    for (i, a) in links.iter().enumerate() {
+        for b in &links[i + 1..] {
+            expected.insert(BTreeSet::from([
+                format!("link-down {a}"),
+                format!("link-down {b}"),
+            ]));
+        }
+    }
+    for row in rows {
+        assert_ne!(row["result"], "refused", "{row}");
+        let layers = row["layers"].as_array().unwrap();
+        assert_eq!(layers.len(), 2);
+        let pair: BTreeSet<_> = layers
+            .iter()
+            .map(|l| l.as_str().unwrap().to_owned())
+            .collect();
+        assert!(
+            expected.remove(&pair),
+            "unexpected or repeated pair {pair:?}"
+        );
+    }
+    assert!(expected.is_empty());
+}
+
+#[test]
 fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
     let (_root, dir) = fixture_store::temporary();
     for failed in [None, Some("neighbours"), None] {
@@ -2469,4 +2539,17 @@ fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
             }
         );
     }
+}
+
+#[test]
+fn a_missing_named_peer_is_an_explicit_gap_in_the_claim_response() {
+    let service = state(None);
+    let response = json(&get(
+        &service,
+        "/v1/twins/builtin.leaf-spine/claims/bgp-peers-up?device=leaf1,missing,missing",
+    ));
+    assert_eq!(response["result"], "unknown", "{response}");
+    assert_eq!(response["counts"]["unknown"], 1);
+    assert_eq!(response["evidence"][0]["subject"], "missing");
+    assert_eq!(response["evidence"][0]["reason"], "not_in_twin");
 }

@@ -13,8 +13,50 @@ use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 
-/// Catalyst 9300, IOS XE 17.9, Layer 2/3 Commands, "spanning-tree
-/// pathcost method" (short by default). Cisco document 24330,
+/// Release-specific defaults from an unambiguous show version record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Catalyst {
+    C9500Xe179,
+    C9300Xe179,
+    C9300Xe1714,
+}
+
+pub(crate) fn catalyst(bytes: &[u8], file: &str) -> Option<(Catalyst, SourceSpan)> {
+    let rows = super::state::parse_command("show version", bytes, file).ok()?;
+    let mut records = rows.records();
+    let (row, span) = records.next()?;
+    if records.next().is_some() {
+        return None;
+    }
+    let mut release = rows.text(row, "VERSION").split('.');
+    if release.next()? != "17" {
+        return None;
+    }
+    let minor = release.next()?.parse::<u8>().ok()?;
+    let mut models = rows.list(row, "HARDWARE").into_iter();
+    let classify = |model: &str| match (model.split('-').next()?, minor) {
+        ("C9500" | "C9500X", 9) => Some(Catalyst::C9500Xe179),
+        ("C9300", 9) => Some(Catalyst::C9300Xe179),
+        ("C9300", 14) => Some(Catalyst::C9300Xe1714),
+        _ => None,
+    };
+    let first = classify(&models.next()?)?;
+    models
+        .all(|m| classify(&m) == Some(first))
+        .then_some((first, span))
+}
+
+/// Catalyst 9500, IOS XE 17.9, Layer 2 Configuration Guide, page 20.
+/// Catalyst 9300, IOS XE 17.9, Layer 2/3 Commands, pathcost method.
+pub(crate) fn long_path_cost(model: Catalyst) -> Option<bool> {
+    match model {
+        Catalyst::C9500Xe179 => Some(true),
+        Catalyst::C9300Xe179 => Some(false),
+        Catalyst::C9300Xe1714 => None,
+    }
+}
+
+/// Cisco document 24330,
 /// "Spanning Tree Port Cost Calculation", gives the IOS short table
 /// and the recalculation rule for a channel member failure. The long
 /// method uses the aggregate bit rate. Do not interpolate short costs.
@@ -408,6 +450,7 @@ pub const MERGE: MergeRules = MergeRules {
         ("hostname ..", LineRule::Replace(1)),
         ("interface */ip address * * secondary", LineRule::Add),
         ("interface */ip address ..", LineRule::Replace(2)),
+        ("interface */ip directed-broadcast ..", LineRule::Replace(2)),
         ("interface */ipv6 address ..", LineRule::Add),
         ("interface */ipv6 enable", LineRule::Same),
         ("interface */vrf forwarding ..", LineRule::Replace(2)),
@@ -555,6 +598,8 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */bandwidth ..", &[LinkAttributes]),
     ("interface */ip address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */no ip address", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ip directed-broadcast ..", &[ForwardingOnly]),
+    ("interface */no ip directed-broadcast", &[ForwardingOnly]),
     ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */ipv6 enable", &[ForwardingOnly, Igp, Bgp]),
     ("interface */vrf forwarding ..", &[ForwardingOnly, Igp, Bgp]),

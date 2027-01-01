@@ -1495,6 +1495,50 @@ fn the_same_address_in_two_vrfs_gives_two_endpoints() {
     assert!(has(&steps, "leaf1/local/policer"), "{steps:#?}");
     assert!(has(&steps, "00:00:5e:00:53:60"), "{steps:#?}");
     assert!(has(&steps, "in/Vlan60"));
+
+    let exchange = |t: &Twin| {
+        use rsim_core::{Destination, Verdict};
+        use rsim_engine::ReturnTarget;
+        let h = Header::request(ip("192.0.2.10"), ip("192.0.2.11"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let a = Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress("leaf1", "Ethernet1/6"))
+            .unwrap();
+        assert_eq!(a.branch_count(), 1, "{:?}", show(&a));
+        assert_eq!(
+            a.branch_at(0).unwrap().verdict,
+            &Verdict::Deliver(Destination::Endpoint(
+                "leaf1/vlan10/00:00:5e:00:53:b1".into()
+            )),
+            "{:?}",
+            show(&a)
+        );
+        let reply = a.reply_of(0).expect("a reply on VLAN 10");
+        let paths: Vec<_> = reply.branches().collect();
+        assert_eq!(paths.len(), 1);
+        let b = &paths[0];
+        assert_eq!(
+            b.verdict,
+            &Verdict::Deliver(Destination::Endpoint(ids[0].as_str().into()))
+        );
+        assert_eq!(reply.runs[b.run].return_target(b.end), ReturnTarget::Sender);
+    };
+    // The original .11 is behind an unresolved trunk. Move it onto a
+    // known access port for the independent same-LAN exchange.
+    let access = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace("  vpc 10\n", "");
+    assert!(!access.contains("  vpc 10\n"));
+    for red in [false, true, false, true] {
+        let mut lan = collected();
+        lan.macs[5] = mac_row(10, "00:00:5e:00:53:b1", "Eth1/9", 5);
+        if !red {
+            lan.neighbours.retain(|n| n.interface.as_ref() != "Vlan60");
+        }
+        exchange(&estate_of(access.as_bytes(), lan).builder.build().unwrap());
+    }
 }
 
 #[test]

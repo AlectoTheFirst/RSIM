@@ -1,6 +1,6 @@
 Building configuration...
 
-Current configuration : 3827 bytes
+Current configuration : 3862 bytes
 !
 ! Last configuration change at 07:30:00 UTC Mon Nov 2 2026 by admin
 !
@@ -35,6 +35,7 @@ vtp domain DEMO
 vtp mode transparent
 !
 spanning-tree mode rapid-pvst
+spanning-tree pathcost method long
 spanning-tree extend system-id
 spanning-tree vlan 99,110,120,900 priority 4096
 !

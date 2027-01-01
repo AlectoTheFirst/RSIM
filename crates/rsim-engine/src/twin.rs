@@ -387,15 +387,15 @@ impl TwinBuilder {
                 });
             }
         }
-        let mut owners: BTreeMap<IpAddr, Option<EndpointId>> = BTreeMap::new();
+        let mut owners = BTreeMap::<IpAddr, Owners>::new();
         let mut endpoints = BTreeMap::new();
         for e in self.endpoints {
             let id = e.id.clone();
             for &address in &e.addresses {
-                let owner = owners.entry(address).or_insert_with(|| Some(id.clone()));
-                if owner.as_ref() != Some(&id) {
-                    *owner = None;
-                }
+                owners
+                    .entry(address)
+                    .and_modify(|ids| ids.insert(&id))
+                    .or_insert_with(|| Owners::One(id.clone()));
             }
             if endpoints.insert(id.clone(), e).is_some() {
                 errors.push(BuildError::DuplicateEndpoint(id));
@@ -603,6 +603,25 @@ fn validate_composition(
     errors
 }
 
+pub(crate) enum Owners {
+    One(EndpointId),
+    Shared(BTreeSet<EndpointId>),
+}
+
+impl Owners {
+    fn insert(&mut self, id: &EndpointId) {
+        match self {
+            Self::One(old) if old != id => {
+                *self = Self::Shared(BTreeSet::from([old.clone(), id.clone()]));
+            }
+            Self::Shared(ids) => {
+                ids.insert(id.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The compiled twin of one version. It is immutable, so queries can run in
 /// parallel on many threads.
 pub struct Twin {
@@ -611,8 +630,7 @@ pub struct Twin {
     origin: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(crate) successors: BTreeMap<FunctionId, Vec<FunctionId>>,
     functions: Arc<Functions>,
-    /// An address shared by multiple endpoints cannot identify a sender.
-    pub(crate) owners: BTreeMap<IpAddr, Option<EndpointId>>,
+    pub(crate) owners: BTreeMap<IpAddr, Owners>,
     endpoints: BTreeMap<EndpointId, Endpoint>,
     ingress: BTreeMap<(DeviceId, InterfaceId), FunctionId>,
     attachments: Vec<AttachmentRecord>,
@@ -808,6 +826,40 @@ impl Twin {
 
     pub fn function(&self, id: &FunctionId) -> Option<&Arc<dyn NetFunction>> {
         self.functions.get(id)
+    }
+
+    /// Resolve a shared address only when the original attachment selects
+    /// one host and every competing owner has a known attachment elsewhere.
+    pub(crate) fn sender(&self, address: IpAddr, ingress: &Ingress) -> Option<&EndpointId> {
+        let ids = match self.owners.get(&address)? {
+            Owners::One(id) => return Some(id),
+            Owners::Shared(ids) => ids,
+        };
+        let Ingress::Found {
+            device, interface, ..
+        } = ingress
+        else {
+            return None;
+        };
+        let start = self.attachments.partition_point(|a| a.address < address);
+        let mut located = BTreeSet::new();
+        let mut selected = None;
+        for a in self.attachments[start..]
+            .iter()
+            .take_while(|a| a.address == address)
+        {
+            let Some(id) = ids.iter().find(|id| id.as_str() == a.host) else {
+                continue;
+            };
+            located.insert(id);
+            if &a.device == device && &a.interface == interface {
+                if selected.is_some_and(|s| s != id) {
+                    return None;
+                }
+                selected = Some(id);
+            }
+        }
+        selected.filter(|_| located.len() == ids.len())
     }
 
     pub fn endpoint(&self, id: &EndpointId) -> Option<&Endpoint> {

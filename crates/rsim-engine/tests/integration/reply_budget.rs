@@ -1,5 +1,5 @@
-//! Keep the topology fixed across the reply work limit. Every address
-//! is an observed host, including the first and last address in the /23.
+//! Keep the topology fixed across the reply work limit. The abstract /23
+//! assigns every identity. The unicast case uses the interior of a /22.
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, Ipv4Addr};
@@ -16,6 +16,10 @@ fn destination(i: usize) -> IpAddr {
 }
 
 fn hosts() -> Twin {
+    host_range("198.18.0.0/23", 0)
+}
+
+fn host_range(prefix: &str, first: usize) -> Twin {
     let edge = Dev::new("border", generic_router());
     let mut t = TwinBuilder::new();
     let ports = ["clients", "servers"];
@@ -33,7 +37,7 @@ fn hosts() -> Twin {
                 &[("clients", None, "nexthop")],
             ),
             (
-                "198.18.0.0/23",
+                prefix,
                 RouteKind::Connected,
                 &[("servers", None, "nexthop")],
             ),
@@ -49,12 +53,13 @@ fn hosts() -> Twin {
                 "192.0.2.10".parse().unwrap(),
             )
         } else {
-            ("servers", format!("service-{i}"), destination(i))
+            ("servers", format!("service-{i}"), destination(first + i))
         };
-        add_host(
-            &mut t,
-            endpoint(&name, &addr.to_string(), edge.id(&format!("in/{port}"))),
-        );
+        let mut host = endpoint(&name, &addr.to_string(), edge.id(&format!("in/{port}")));
+        if first != 0 && port == "servers" {
+            host.edge.networks = vec![prefix.parse().unwrap()];
+        }
+        add_host(&mut t, host);
         let line = 10 + i as u32;
         resolve.neighbours.push(
             addr,
@@ -73,9 +78,13 @@ fn hosts() -> Twin {
 }
 
 fn request(t: &Twin, bits: u8) -> Query {
+    request_for(t, &[&format!("198.18.0.0/{bits}")])
+}
+
+fn request_for(t: &Twin, destinations: &[&str]) -> Query {
     let spec = SetSpec {
         src_ip: Some(vec!["192.0.2.10/32".parse().unwrap()]),
-        dst_ip: Some(vec![format!("198.18.0.0/{bits}").parse().unwrap()]),
+        dst_ip: Some(destinations.iter().map(|s| s.parse().unwrap()).collect()),
         protocol: Some(vec![(6, 6)]),
         src_port: Some(vec![(40000, 40000)]),
         dst_port: Some(vec![(443, 443)]),
@@ -89,6 +98,10 @@ fn request(t: &Twin, bits: u8) -> Query {
 }
 
 fn belongs_to_sender(answer: &Answer, n: usize, limit: usize) -> bool {
+    returns_from_range(answer, 0xc612_0000, n, limit)
+}
+
+fn returns_from_range(answer: &Answer, first: u32, n: usize, limit: usize) -> bool {
     let mut seen = BTreeSet::new();
     let replies = answer.reply_index();
     let mut complete = 0;
@@ -96,7 +109,7 @@ fn belongs_to_sender(answer: &Answer, n: usize, limit: usize) -> bool {
         let Some(IpAddr::V4(ip)) = b.packets.single_original_address(AddrField::Dst) else {
             return false;
         };
-        let Some(i) = u32::from(ip).checked_sub(0xc612_0000) else {
+        let Some(i) = u32::from(ip).checked_sub(first) else {
             return false;
         };
         if i as usize >= n
@@ -128,6 +141,110 @@ fn belongs_to_sender(answer: &Answer, n: usize, limit: usize) -> bool {
         }
     }
     seen.len() == n && complete == n.min(limit)
+}
+
+#[test]
+fn return_verification_at_the_minimum_completed_reply_budget() {
+    let twin = hosts();
+    for ports in [
+        vec![(40000, 40000)],
+        (0..64).map(|p| (40000 + 3 * p, 40000 + 3 * p)).collect(),
+    ] {
+        let query = || {
+            Query::set(PacketSet::from_query_spec(
+                &twin.arena(None),
+                &SetSpec {
+                    src_ip: Some(vec!["192.0.2.10/32".parse().unwrap()]),
+                    dst_ip: Some(vec!["198.18.0.1/32".parse().unwrap()]),
+                    protocol: Some(vec![(6, 6)]),
+                    src_port: Some(ports.clone()),
+                    dst_port: Some(vec![(443, 443)]),
+                    tcp_flags: Some(vec![(2, 2)]),
+                    ..Default::default()
+                },
+                Unstated::Defaults,
+            ))
+        };
+        let run = |node_budget| {
+            Executor::with_options(
+                &twin,
+                ExecOptions {
+                    node_budget,
+                    sweep: rsim_engine::Sweep::Off,
+                    ..Default::default()
+                },
+            )
+            .run(&query())
+            .unwrap()
+        };
+        let target = |a: &Answer| {
+            let reply = a.reply_of(0)?;
+            let r = reply.branches().next()?;
+            if !matches!(r.verdict, Verdict::Deliver(Destination::Endpoint(e)) if e.as_str() == "sender")
+            {
+                return None;
+            }
+            Some(reply.runs[r.run].return_target(r.end))
+        };
+        let reference = run(None);
+        assert_eq!(target(&reference), Some(ReturnTarget::Sender));
+        // The reply and the forward walk each get the same configured node
+        // limit. Find the first limit that permits both to reach the sender.
+        let mut hi = reference.runs[0].input.arena().local_nodes().max(
+            reference.reply_of(0).unwrap().runs[0]
+                .input
+                .arena()
+                .local_nodes(),
+        );
+        assert!(target(&run(Some(hi))).is_some());
+        let mut lo = 0;
+        while hi > lo + 1 {
+            let middle = lo + (hi - lo) / 2;
+            if target(&run(Some(middle))).is_some() {
+                hi = middle;
+            } else {
+                lo = middle;
+            }
+        }
+        assert_eq!(target(&run(Some(lo))), None);
+        let result = target(&run(Some(hi))).expect("delivered return");
+        assert_eq!(
+            result,
+            ReturnTarget::Sender,
+            "{} source ports at {hi} nodes",
+            ports.len()
+        );
+        assert_eq!(target(&run(Some(1_000_000))), Some(ReturnTarget::Sender));
+    }
+}
+
+#[test]
+fn all_512_interior_unicast_addresses_keep_their_own_replies() {
+    // Both .1.255 and .2.0 are hosts on the same /22. Neither endpoint
+    // of the physical subnet is part of the query.
+    let twin = host_range("198.18.0.0/22", 256);
+    for max_runs in [256, 512] {
+        let query = request_for(&twin, &["198.18.1.0/24", "198.18.2.0/24"]);
+        let (answer, stats) = Executor::with_options(
+            &twin,
+            ExecOptions {
+                max_runs,
+                ..Default::default()
+            },
+        )
+        .run_with_stats(&query)
+        .unwrap();
+        assert_eq!(answer.replies.len(), 512);
+        assert_eq!(stats.completed, max_runs);
+        assert_eq!(stats.refused, 512 - max_runs);
+        assert_eq!(stats.failed, 0);
+        assert!(returns_from_range(
+            &answer,
+            u32::from(Ipv4Addr::new(198, 18, 1, 0)),
+            512,
+            max_runs
+        ));
+    }
 }
 
 #[test]

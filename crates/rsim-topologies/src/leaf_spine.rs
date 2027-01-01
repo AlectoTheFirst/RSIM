@@ -156,6 +156,7 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
     }
 
     b.add(VxlanEncap {
+        observations: Default::default(),
         meta: d.meta("vxlan-encap", 60, 62),
         source: ip(&vtep(n)),
         peer: TunnelPeer::NextHop,
@@ -173,6 +174,7 @@ fn leaf(b: &mut TwinBuilder, n: u8) {
             .into_iter()
             .collect();
     b.add(VxlanDecap {
+        observations: Default::default(),
         meta: d.meta("vxlan-decap", 60, 62),
         underlay: VrfId::new(UNDERLAY),
         local_ends: Some(vec![ip(&vtep(n))]),

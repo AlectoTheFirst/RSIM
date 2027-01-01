@@ -1050,6 +1050,8 @@ pub struct MissingArp {
     pub meta: Meta,
     pub reason: String,
     pub next: FunctionId,
+    /// Directed broadcasts have a forwarding rule independent of ARP.
+    pub directed: BTreeMap<InterfaceId, Vec<IpAddr>>,
 }
 
 impl NetFunction for MissingArp {
@@ -1059,13 +1061,26 @@ impl NetFunction for MissingArp {
     meta_methods!(FunctionKind::NextHopResolution);
 
     fn requires(&self) -> Vec<ContextAttr> {
-        vec![ContextAttr::NextHop]
+        let mut required = vec![ContextAttr::NextHop];
+        if !self.directed.is_empty() {
+            required.push(ContextAttr::EgressInterface);
+        }
+        required
     }
     fn provides(&self) -> Vec<ContextAttr> {
         Vec::new()
     }
     fn reads(&self) -> Vec<Dependency> {
-        vec![Dependency::NeighbourTable(self.meta.device.clone())]
+        let mut dependencies = vec![Dependency::NeighbourTable(self.meta.device.clone())];
+        if !self.directed.is_empty() {
+            dependencies.push(Dependency::VendorProfile(self.meta.profile.clone()));
+            dependencies.extend(
+                self.directed
+                    .keys()
+                    .map(|port| Dependency::Interface(self.meta.device.clone(), port.clone())),
+            );
+        }
+        dependencies
     }
     fn successors(&self) -> Vec<FunctionId> {
         vec![self.next.clone()]
@@ -1091,7 +1106,29 @@ impl NetFunction for MissingArp {
                         state,
                     ),
                 );
-                (split.matched, split.unmatched)
+                let mut ipv4 = split.matched;
+                if let Some(addresses) = ctx
+                    .egress_interface
+                    .known()
+                    .and_then(|i| self.directed.get(i))
+                {
+                    let parts = ipv4.partition_by_address(AddrField::Dst, addresses, &|_| 0);
+                    for part in parts.groups {
+                        push_nonempty(
+                            &mut out,
+                            self.meta.forward(
+                                part.packets,
+                                &self.next,
+                                ReasonCode::Classified,
+                                "IPv4 directed broadcast",
+                                ctx.clone(),
+                                state,
+                            ),
+                        );
+                    }
+                    ipv4 = parts.unmatched.union(&parts.uncertain);
+                }
+                (ipv4, split.unmatched)
             }
             None => {
                 return vec![self.meta.unknown(
@@ -1128,12 +1165,23 @@ impl NetFunction for MissingArp {
     }
 }
 
+/// An IPv4 directed broadcast on the selected connected network.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DirectedBroadcast {
+    pub interface: InterfaceId,
+    pub address: IpAddr,
+    /// An unread broadcast ACL leaves the translation unresolved.
+    pub enabled: Option<bool>,
+    pub spans: Vec<SourceSpan>,
+}
+
 /// The neighbour entries of host addresses, in address order. The entries
 /// of one address keep their order of insertion.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NeighbourTable {
     /// A scoped table accepts only lookups from the VRF of the egress interface.
     vrfs: Option<BTreeMap<InterfaceId, VrfId>>,
+    broadcasts: BTreeMap<IpAddr, BTreeMap<InterfaceId, DirectedBroadcast>>,
     rows: Vec<(IpAddr, Neighbour)>,
     /// The distinct addresses of `rows`, in address order.
     addrs: Derived<Vec<IpAddr>>,
@@ -1145,6 +1193,7 @@ impl FromIterator<(IpAddr, Neighbour)> for NeighbourTable {
         rows.sort_by_key(|(a, _)| *a);
         NeighbourTable {
             vrfs: None,
+            broadcasts: BTreeMap::new(),
             rows,
             addrs: Derived::default(),
         }
@@ -1158,6 +1207,14 @@ impl NeighbourTable {
 
     pub fn scope_by_interface(&mut self, vrfs: BTreeMap<InterfaceId, VrfId>) {
         self.vrfs = Some(vrfs);
+    }
+
+    pub fn set_broadcast(&mut self, rule: DirectedBroadcast) {
+        self.broadcasts
+            .entry(rule.address)
+            .or_default()
+            .insert(rule.interface.clone(), rule);
+        self.addrs = Derived::default();
     }
 
     /// The range of the rows of `a`.
@@ -1203,6 +1260,10 @@ impl NeighbourTable {
     pub fn addresses(&self) -> &[IpAddr] {
         self.addrs.get_or_init(|| {
             let mut v: Vec<IpAddr> = self.rows.iter().map(|(a, _)| *a).collect();
+            if !self.broadcasts.is_empty() {
+                v.extend(self.broadcasts.keys().copied());
+                v.sort_unstable();
+            }
             v.dedup();
             v
         })
@@ -1411,6 +1472,16 @@ impl NetFunction for NextHopResolution {
                 f(s);
             }
         }
+        for rule in self
+            .neighbours
+            .broadcasts
+            .values()
+            .flat_map(|by_port| by_port.values())
+        {
+            for span in &rule.spans {
+                f(span);
+            }
+        }
     }
 
     fn shrink_to_fit(&mut self) {
@@ -1428,7 +1499,31 @@ impl NetFunction for NextHopResolution {
         vec![ContextAttr::NeighbourTarget]
     }
     fn reads(&self) -> Vec<Dependency> {
-        vec![Dependency::NeighbourTable(self.meta.device.clone())]
+        let mut deps = vec![Dependency::NeighbourTable(self.meta.device.clone())];
+        if !self.neighbours.broadcasts.is_empty() {
+            deps.push(Dependency::VendorProfile(self.meta.profile.clone()));
+            let ports: BTreeSet<_> = self
+                .neighbours
+                .broadcasts
+                .values()
+                .flat_map(|m| m.keys())
+                .collect();
+            let mut vrfs = BTreeSet::new();
+            for port in ports {
+                deps.push(Dependency::Interface(
+                    self.meta.device.clone(),
+                    port.clone(),
+                ));
+                if let Some(vrf) = self.neighbours.vrfs.as_ref().and_then(|v| v.get(port)) {
+                    vrfs.insert(vrf.clone());
+                }
+            }
+            deps.extend(
+                vrfs.into_iter()
+                    .map(|v| Dependency::RouteTable(self.meta.device.clone(), v)),
+            );
+        }
+        deps
     }
     fn successors(&self) -> Vec<FunctionId> {
         self.egress.values().cloned().collect()
@@ -1500,6 +1595,33 @@ impl NetFunction for NextHopResolution {
                 let part = input.partition_by_address(AddrField::Dst, addrs, &key);
                 for g in part.groups {
                     let a = addrs[g.key as usize];
+                    if let Some(rule) = self
+                        .neighbours
+                        .broadcasts
+                        .get(&a)
+                        .and_then(|ports| ports.get(iface))
+                    {
+                        match rule.enabled {
+                            Some(false) => out.push(self.meta.drop(
+                                g.packets, ReasonCode::Denied, format!("IPv4 directed broadcast to {a} is disabled on {iface}"), ctx, state
+                            ).with_spans(rule.spans.clone())),
+                            None => out.push(self.meta.unknown(
+                                g.packets, ReasonCode::UnhandledStanza, format!("IPv4 directed broadcast filter on {iface} is unresolved"), ctx, state
+                            ).with_spans(rule.spans.clone())),
+                            Some(true) => {
+                                let broadcast = Neighbour {
+                                    interface: iface.clone(),
+                                    target: NeighbourTarget::Link,
+                                    owner: "physical broadcast".into(),
+                                    mac: Some(Mac([255; 6])),
+                                    spans: rule.spans.clone(),
+                                    assumption: None,
+                                };
+                                self.resolve(&mut out, a.to_string(), vec![&broadcast], iface, g.packets, ctx, state);
+                            }
+                        }
+                        continue;
+                    }
                     self.resolve(
                         &mut out,
                         a.to_string(),

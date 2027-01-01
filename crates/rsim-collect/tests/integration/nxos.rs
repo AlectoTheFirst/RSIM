@@ -392,6 +392,110 @@ async fn the_first_cycle_fills_the_tables() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_malformed_vni_row_survives_collection_and_cannot_prove_absence() {
+    use rsim_core::{
+        Attr, Context, Encap, FieldValue, FlowState, Fragment, FunctionId, Header, Outcome,
+        PROTO_UDP, PacketSet, ReasonCode, VrfId,
+    };
+    use rsim_engine::check_partition;
+
+    let mut e = env();
+    assert_eq!(command("nve_vnis"), "show nve vni | json");
+    set(
+        &e.t,
+        "version",
+        r#"{"host_name":"n1","nxos_ver_str":"10.3(4a)","chassis_id":"Nexus9000 C93180YC-EX chassis"}"#,
+    );
+    set(
+        &e.t,
+        "config",
+        "hostname n1
+feature nv overlay
+feature vn-segment-vlan-based
+vlan 1,10
+vlan 10
+  vn-segment 10010
+interface Ethernet1/1
+  switchport
+  switchport access vlan 10
+  no shutdown
+interface nve1
+  no shutdown
+  source-interface loopback1
+  member vni 10010
+    ingress-replication protocol static
+      peer-ip 192.0.2.2
+interface loopback1
+  ip address 192.0.2.1/32
+",
+    );
+    set(
+        &e.t,
+        "interfaces",
+        r#"{"TABLE_interface":{"ROW_interface":[{"interface":"nve1","state":"up","admin_state":"up"},{"interface":"loopback1","state":"up","admin_state":"up"},{"interface":"Ethernet1/1","state":"up","admin_state":"up"}]}}"#,
+    );
+    let up = r#"{"vni":"10010","if-name":"nve1","vni-state":"Up","type":"L2 [10]"}"#;
+    for row in [up, "7", "[]", up] {
+        let body = format!(r#"{{"TABLE_nve_vni":{{"ROW_nve_vni":{row}}}}}"#);
+        set(&e.t, "nve_vnis", &body);
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert_eq!(status(&e, "nve_vnis"), SectionStatus::Fresh);
+        if row == "7" {
+            assert_eq!(blob(&e, "nve_vnis"), body);
+        }
+        let snap = latest(&e);
+        let estate = rsim_ingest::estate::build(e.c.store(), &snap).unwrap();
+        let t = estate.builder.build().unwrap();
+        let (src, dst) = ("192.0.2.2".parse().unwrap(), "192.0.2.1".parse().unwrap());
+        let mut outer = Header::request(src, dst, PROTO_UDP)
+            .with_src_port(49152)
+            .with_dst_port(4789)
+            .untagged();
+        outer.src_mac = FieldValue::Unknown;
+        outer.dst_mac = FieldValue::Unknown;
+        outer.dscp = FieldValue::Known(0);
+        outer.ecn = FieldValue::Known(0);
+        outer.fragment = FieldValue::Known(Fragment::Unfragmented);
+        outer.encap.push(Encap::Vxlan {
+            src,
+            dst,
+            vni: 10010,
+        });
+        let inner = Header::request(
+            "198.51.100.11".parse().unwrap(),
+            "198.51.100.12".parse().unwrap(),
+            PROTO_UDP,
+        )
+        .untagged();
+        let packets = PacketSet::single(&t.arena(None), &inner)
+            .encapsulate(&outer)
+            .done;
+        let ctx = Context {
+            vrf: Attr::Known(VrfId::new("default")),
+            ..Context::default()
+        };
+        let f = t.function(&FunctionId::new("n1/vxlan-decap")).unwrap();
+        let branches = f.apply(&packets, &ctx, &FlowState::default());
+        check_partition(&packets, &branches).unwrap();
+        let [b] = branches.as_slice() else {
+            panic!("expected one decision")
+        };
+        match row {
+            "7" => {
+                assert_eq!(b.outcome, Outcome::Unknown);
+                assert!(b.reason.detail.contains("ROW_nve_vni"), "{:?}", b.reason);
+            }
+            "[]" => {
+                assert_eq!(b.outcome, Outcome::Drop);
+                assert_eq!(b.reason.code, ReasonCode::NoSegment);
+            }
+            _ => assert!(matches!(b.outcome, Outcome::Forward(_)), "{:?}", b.reason),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn the_tunnel_and_multicast_state_changes_make_a_snapshot_and_their_times_do_not() {
     let mut e = env();
     let first = e.c.run_cycle().await.unwrap().snapshot.unwrap();

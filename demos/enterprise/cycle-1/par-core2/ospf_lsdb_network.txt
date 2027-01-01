@@ -4,13 +4,13 @@
                 Net Link States (Area 0)
 
   LS age: 100
-  Options: (No TOS-capability, DC)
+  Options: (No TOS-capability, External, DC)
   LS Type: Network Links
   Link State ID: 10.22.250.2 (address of Designated Router)
   Advertising Router: 10.28.255.2
   LS Seq Number: 80000001
-  Checksum: 0x1A2B
-  Length: 48
+  Checksum: 0xD2D9
+  Length: 32
   Network Mask: /29
         Attached Router: 10.28.255.1
         Attached Router: 10.28.255.2

@@ -1,6 +1,6 @@
 !Command: show running-config
-!Running configuration last done at: Mon Nov  2 07:30:00 2026
-!Time: Mon Nov  2 08:00:00 2026
+!Running configuration last done at: Mon Nov  2 08:45:00 2026
+!Time: Mon Nov  2 09:00:00 2026
 
 version 10.3(4a) Bios:version 05.47
 hostname fra-dc-bl1
@@ -48,6 +48,8 @@ vrf context PROD
     route-target both auto evpn
 vrf context management
   ip route 0.0.0.0/0 10.255.1.1
+spanning-tree mode rapid-pvst
+spanning-tree pathcost method long
 vpc domain 109
   peer-switch
   role priority 100

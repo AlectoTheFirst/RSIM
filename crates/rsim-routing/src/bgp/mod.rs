@@ -722,6 +722,8 @@ pub struct BgpPath {
     pub next_hop: Option<IpAddr>,
     pub attr: Arc<BgpAttr>,
     pub peer: Peer,
+    /// Conflicting IDs of this specific external session in a single read.
+    peer_id_choices: Option<Arc<[Ipv4Addr]>>,
     /// The IGP cost to the next hop. 0 for a local origination and for a
     /// next hop on a connected subnet.
     pub igp_cost: u32,
@@ -773,6 +775,11 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    pub fn set_peer_id_choices(&mut self, choices: BTreeSet<Ipv4Addr>) {
+        self.peer.router_id = None;
+        self.peer_id_choices = Some(choices.into_iter().collect());
+    }
+
     /// Exhaustive possibilities for a disputed local redistribution tag.
     /// A tag write, a VRF leak or a wire transfer clears this state.
     pub fn tag_choices(&self) -> Option<&[u32]> {
@@ -939,6 +946,7 @@ impl BgpPath {
                 ..BgpAttr::default()
             }),
             peer,
+            peer_id_choices: None,
             igp_cost: 0,
             tag: None,
             redistributed_distance: None,

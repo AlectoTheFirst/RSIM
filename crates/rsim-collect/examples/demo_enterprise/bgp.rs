@@ -10,7 +10,7 @@
 //! 192.0.2.0/24, and the import policy of the edge permits only the default
 //! route. The edge advertises nothing to its provider.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::Ipv4Addr;
 
@@ -20,7 +20,7 @@ use super::model::*;
 use super::route::{Kind, Tables};
 
 /// One path of a table.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Path {
     pub prefix: (Ipv4Addr, u8),
     pub next_hop: Ipv4Addr,
@@ -39,6 +39,147 @@ pub struct Path {
     /// The communities of the path, as `<AS>:<value>` words. `None` for a
     /// path whose table row holds no communities.
     pub community: Option<String>,
+}
+
+/// Synthetic observations on Nov 2 at 08:00, 09:00 and 10:00 UTC.
+/// The first poll follows 41 days of uptime. Each minute of continued
+/// service carries a keepalive. Send one UPDATE per changed NLRI. The
+/// provider outage at 09:47:20 stops its keepalives after minute 47.
+#[derive(Default)]
+pub struct History {
+    pub hour: usize,
+    pub devices: BTreeMap<String, Observation>,
+}
+
+#[derive(Default)]
+pub struct Observation {
+    pub version: usize,
+    pub networks: usize,
+    pub paths: usize,
+    pub peak: usize,
+    pub peak_hour: usize,
+    pub peers: BTreeMap<Ipv4Addr, Messages>,
+    pub changed_routes: BTreeSet<(Ipv4Addr, u8)>,
+    installed: BTreeSet<super::route::Route>,
+    local: Vec<(Ipv4Addr, u8)>,
+}
+
+struct Direction {
+    count: usize,
+    paths: BTreeSet<Path>,
+}
+
+pub struct Messages {
+    pub received: usize,
+    pub sent: usize,
+    pub accepted: Vec<Path>,
+    incoming: Direction,
+    outgoing: Direction,
+    up: bool,
+}
+
+impl Direction {
+    fn next(old: Option<&Self>, paths: Vec<Path>, up: bool, was_up: bool) -> Self {
+        let paths: BTreeSet<_> = paths.into_iter().collect();
+        // The session has an OPEN, a KEEPALIVE and the first table
+        // advertisement at startup. A loss does not send withdrawals
+        // over the failed connection.
+        let count = match old {
+            None => 41 * 1440 + 2 + paths.len(),
+            Some(old) if !up => old.count + if was_up { 47 } else { 0 },
+            Some(_) if !was_up => 2 + paths.len(),
+            Some(old) => {
+                let updates: BTreeSet<_> = old
+                    .paths
+                    .symmetric_difference(&paths)
+                    .map(|p| p.prefix)
+                    .collect();
+                old.count + 60 + updates.len()
+            }
+        };
+        Self { count, paths }
+    }
+}
+
+impl History {
+    pub fn next(&self, e: &Estate, t: &Tables) -> Self {
+        let hour = if self.hour == 0 { 8 } else { self.hour + 1 };
+        let mut devices = BTreeMap::new();
+        for (d, dev) in e.devs.iter().enumerate() {
+            let Some(bgp) = &dev.bgp else {
+                continue;
+            };
+            if dev.os == Os::Nxos {
+                continue;
+            }
+            let old = self.devices.get(&dev.name);
+            let mut view = Observation {
+                installed: t.ribs[d]
+                    .iter()
+                    .filter(|r| r.vrf == "default")
+                    .cloned()
+                    .collect(),
+                ..Default::default()
+            };
+            for (vrf, prefix) in &bgp.networks {
+                if vrf == "default" && view.installed.iter().any(|r| r.prefix == *prefix) {
+                    view.local.push(*prefix);
+                }
+            }
+            if let Some(old) = old {
+                view.changed_routes = view
+                    .installed
+                    .difference(&old.installed)
+                    .map(|r| r.prefix)
+                    .collect();
+            }
+            let mut networks: BTreeSet<_> = view.local.iter().copied().collect();
+            view.paths = networks.len();
+            for n in bgp.neighbors.iter().filter(|n| n.vrf == "default") {
+                let rows = tables(e, t, d, n);
+                networks.extend(rows.accepted.iter().map(|p| p.prefix));
+                view.paths += rows.accepted.len();
+                let last = old.and_then(|o| o.peers.get(&n.addr));
+                let was_up = last.is_some_and(|p| p.up);
+                let incoming =
+                    Direction::next(last.map(|p| &p.incoming), rows.received, n.up, was_up);
+                let outgoing =
+                    Direction::next(last.map(|p| &p.outgoing), rows.advertised, n.up, was_up);
+                view.peers.insert(
+                    n.addr,
+                    Messages {
+                        received: incoming.count,
+                        sent: outgoing.count,
+                        accepted: rows.accepted,
+                        incoming,
+                        outgoing,
+                        up: n.up,
+                    },
+                );
+            }
+            view.networks = networks.len();
+            (view.peak, view.peak_hour) = match old {
+                Some(last) if last.peak >= view.networks => (last.peak, last.peak_hour),
+                _ => (view.networks, hour),
+            };
+            view.version = match old {
+                None => 1 + view.paths,
+                Some(last) => {
+                    let changed = view.local != last.local
+                        || view.peers.len() != last.peers.len()
+                        || view.peers.iter().any(|(addr, peer)| {
+                            !last
+                                .peers
+                                .get(addr)
+                                .is_some_and(|p| p.accepted == peer.accepted)
+                        });
+                    last.version + usize::from(changed)
+                }
+            };
+            devices.insert(dev.name.clone(), view);
+        }
+        Self { hour, devices }
+    }
 }
 
 /// The 3 tables of a neighbour.
@@ -256,7 +397,7 @@ fn status(p: &Path) -> &'static str {
 }
 
 /// The IOS-XE answer of one table.
-pub fn iosxe(dev: &Dev, paths: &[Path]) -> String {
+pub fn iosxe(dev: &Dev, paths: &[Path], version: usize) -> String {
     let n = prefixes(paths);
     if paths.is_empty() {
         return format!("\nTotal number of prefixes {n} \n");
@@ -266,7 +407,7 @@ pub fn iosxe(dev: &Dev, paths: &[Path]) -> String {
         .as_ref()
         .map_or(Ipv4Addr::UNSPECIFIED, |b| b.router_id);
     let mut s = format!(
-        "BGP table version is 14, local router ID is {rid}\nStatus codes: s suppressed, d damped, h history, * valid, > best, i - internal, \n              r RIB-failure, S Stale, m multipath, b backup-path, f RT-Filter, \n              x best-external, a additional-path, c RIB-compressed, \n              t secondary path, L long-lived-stale,\nOrigin codes: i - IGP, e - EGP, ? - incomplete\nRPKI validation codes: V valid, I invalid, N Not found\n\n     Network          Next Hop            Metric LocPrf Weight Path\n"
+        "BGP table version is {version}, local router ID is {rid}\nStatus codes: s suppressed, d damped, h history, * valid, > best, i - internal, \n              r RIB-failure, S Stale, m multipath, b backup-path, f RT-Filter, \n              x best-external, a additional-path, c RIB-compressed, \n              t secondary path, L long-lived-stale,\nOrigin codes: i - IGP, e - EGP, ? - incomplete\nRPKI validation codes: V valid, I invalid, N Not found\n\n     Network          Next Hop            Metric LocPrf Weight Path\n"
     );
     for p in paths {
         let st = format!(" {}", status(p));
@@ -277,14 +418,14 @@ pub fn iosxe(dev: &Dev, paths: &[Path]) -> String {
 }
 
 /// The IOS-XR answer of one table, after the time line `time`.
-pub fn iosxr(dev: &Dev, direction: usize, paths: &[Path], time: &str) -> String {
+pub fn iosxr(dev: &Dev, direction: usize, paths: &[Path], time: &str, version: usize) -> String {
     let n = prefixes(paths);
     let (rid, asn) = dev
         .bgp
         .as_ref()
         .map_or((Ipv4Addr::UNSPECIFIED, 0), |b| (b.router_id, b.asn));
     let mut s = format!(
-        "{time}BGP router identifier {rid}, local AS number {asn}\nBGP generic scan interval 60 secs\nNon-stop routing is enabled\nBGP table state: Active\nTable ID: 0xe0000000   RD version: 214\nBGP main routing table version 214\nBGP NSR Initial initsync version 4 (Reached)\nBGP NSR/ISSU Sync-Group versions 0/0\nBGP scan interval 60 secs\n\n"
+        "{time}BGP router identifier {rid}, local AS number {asn}\nBGP generic scan interval 60 secs\nNon-stop routing is enabled\nBGP table state: Active\nTable ID: 0xe0000000   RD version: {version}\nBGP main routing table version {version}\nBGP NSR Initial initsync version 4 (Reached)\nBGP NSR/ISSU Sync-Group versions 0/0\nBGP scan interval 60 secs\n\n"
     );
     if direction == 2 {
         s.push_str("Network            Next Hop        From            AS Path\n");
@@ -365,9 +506,30 @@ pub fn nxos(vrf: &str, paths: &[Path]) -> String {
     }))
 }
 
+/// Resolve the speaker once by its IPv4 transport. Its IPv6 transport
+/// and its loopback session identify the same BGP process.
+fn remote_id(e: &Estate, n: &Neighbor) -> Ipv4Addr {
+    if !n.up {
+        return Ipv4Addr::UNSPECIFIED;
+    }
+    if let Some(ext) = e.externals.iter().find(|x| x.ip == n.addr) {
+        return ext.speaker_id;
+    }
+    let speaker = e
+        .devs
+        .iter()
+        .find(|dev| {
+            dev.ifaces
+                .iter()
+                .any(|i| !i.anycast && i.addr.is_some_and(|(a, _)| a == n.addr))
+        })
+        .expect("BGP transport owner");
+    speaker.bgp.as_ref().expect("BGP process").router_id
+}
+
 /// The neighbour detail of IOS-XE and IOS-XR: the AS, the router ID and the
 /// state of each neighbour of `vrfs`.
-pub fn neighbor_detail(dev: &Dev, vrfs: &dyn Fn(&str) -> bool, time: &str) -> String {
+pub fn neighbor_detail(e: &Estate, dev: &Dev, vrfs: &dyn Fn(&str) -> bool, time: &str) -> String {
     let mut s = time.to_string();
     let Some(bgp) = &dev.bgp else {
         return s;
@@ -386,14 +548,17 @@ pub fn neighbor_detail(dev: &Dev, vrfs: &dyn Fn(&str) -> bool, time: &str) -> St
         let _ = writeln!(
             s,
             "BGP neighbor is {}, vrf {},  remote AS {}, {link} link\n  BGP version 4, remote router ID {}\n  BGP state = {state}\n",
-            n.addr, n.vrf, n.remote_as, n.addr
+            n.addr,
+            n.vrf,
+            n.remote_as,
+            remote_id(e, n)
         );
     }
     s
 }
 
 /// The NX-OS neighbour detail.
-pub fn nxos_neighbors(dev: &Dev, v6: &super::v6::Map) -> String {
+pub fn nxos_neighbors(e: &Estate, dev: &Dev, v6: &super::v6::Map) -> String {
     let Some(bgp) = &dev.bgp else {
         return "{}\n".to_string();
     };
@@ -411,7 +576,7 @@ pub fn nxos_neighbors(dev: &Dev, v6: &super::v6::Map) -> String {
                 "neighbor": id,
                 "vrf": n.vrf,
                 "remoteas": n.remote_as.to_string(),
-                "remote-id": n.addr.to_string(),
+                "remote-id": remote_id(e, n).to_string(),
                 "state": if n.up { "Established" } else { "Idle" },
             })
         })
@@ -471,5 +636,198 @@ mod tests {
         assert_eq!(r.find("65020"), header.find("Path"));
         assert_eq!(&r[54..55], "0");
         assert_eq!(&r[52..55], "100");
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::super::{global, iosxe, route, v6};
+    use super::*;
+
+    #[test]
+    fn both_transport_families_and_the_loopback_name_ams_spine1() {
+        let mut e = global::estate(1);
+        let spine = e.devs.iter().position(|d| d.name == "ams-spine1").unwrap();
+        for id in ["10.1.0.1", "10.1.0.99", "10.1.0.1"] {
+            e.devs[spine].bgp.as_mut().unwrap().router_id = id.parse().unwrap();
+            let leaf = e.devs.iter().find(|d| d.name == "ams-leaf1").unwrap();
+            let raw = nxos_neighbors(&e, leaf, &v6::Map::new(&e));
+            let parsed: Value = serde_json::from_str(&raw).unwrap();
+            let rows = parsed["TABLE_neighbor"]["ROW_neighbor"].as_array().unwrap();
+            for addr in ["10.1.100.0", "10.1.0.1", "2001:db8:a01:6400::1"] {
+                let found: Vec<_> = rows.iter().filter(|n| n["neighbor"] == addr).collect();
+                assert_eq!(found.len(), 1);
+                assert_eq!(found[0]["remote-id"], id);
+            }
+        }
+        // Move only the transport /31 and keep the original loopbacks.
+        for dev in &mut e.devs {
+            for i in &mut dev.ifaces {
+                if let Some((a, 31)) = &mut i.addr
+                    && [ip(10, 1, 100, 0), ip(10, 1, 100, 1)].contains(a)
+                {
+                    *a = ip(10, 1, 100, 200 + a.octets()[3]);
+                }
+            }
+            if let Some(b) = &mut dev.bgp {
+                for n in &mut b.neighbors {
+                    if [ip(10, 1, 100, 0), ip(10, 1, 100, 1)].contains(&n.addr) {
+                        n.addr = ip(10, 1, 100, 200 + n.addr.octets()[3]);
+                    }
+                }
+            }
+        }
+        let leaf = e.devs.iter().find(|d| d.name == "ams-leaf1").unwrap();
+        let raw: Value =
+            serde_json::from_str(&nxos_neighbors(&e, leaf, &v6::Map::new(&e))).unwrap();
+        assert!(
+            raw["TABLE_neighbor"]["ROW_neighbor"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["neighbor"] == "10.1.100.200" && r["remote-id"] == "10.1.0.1")
+        );
+        let enterprise = super::super::build::estate(1);
+        let bl = enterprise
+            .devs
+            .iter()
+            .find(|d| d.name == "fra-dc-bl1")
+            .unwrap();
+        let raw: Value =
+            serde_json::from_str(&nxos_neighbors(&enterprise, bl, &v6::Map::new(&enterprise)))
+                .unwrap();
+        assert!(
+            raw["TABLE_neighbor"]["ROW_neighbor"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["neighbor"] == "10.19.0.0" && r["remote-id"] == "10.17.0.1")
+        );
+    }
+
+    fn session(raw: &str, addr: &str) -> (usize, usize, usize, usize) {
+        let row: Vec<_> = raw
+            .lines()
+            .find(|line| line.starts_with(addr))
+            .unwrap()
+            .split_whitespace()
+            .collect();
+        assert_eq!(row[8], "5w6d");
+        let value = |i: usize| row[i].parse::<usize>().unwrap();
+        (value(3), value(4), value(5), value(9))
+    }
+
+    #[test]
+    fn a_continuing_session_transports_the_withdrawal_and_readvertisement() {
+        let mut history = History::default();
+        let mut previous = None;
+        // The last observation is a separate recovery experiment.
+        for (cycle, up, increment) in [(1, true, 0), (2, true, 60), (3, false, 61), (2, true, 61)] {
+            let e = global::estate(cycle);
+            let t = route::after(&e, &history);
+            let raw = |name: &str| {
+                let d = e.devs.iter().position(|dev| dev.name == name).unwrap();
+                iosxe::render(&e, &t, d).0
+            };
+            let edge = raw("ams-edge1");
+            let fw = raw("ams-fw1");
+            let (rx, tx, version, count) = session(&fw["bgp_sessions"], "10.1.102.1 ");
+            let (received, sent, _, _) = session(&edge["bgp_sessions"], "10.1.102.0 ");
+            assert_eq!(sent, rx);
+            assert_eq!(received, tx);
+            assert_eq!(count, usize::from(up));
+            if let Some((last, prior_version)) = previous {
+                assert_eq!(rx, last + increment);
+                assert_eq!(version, prior_version + usize::from(increment > 60));
+            }
+            previous = Some((rx, version));
+            let summary = &fw["bgp_sessions"];
+            let total = |kind: &str| {
+                summary
+                    .lines()
+                    .find(|l| l.contains(kind))
+                    .unwrap()
+                    .split_whitespace()
+                    .next()
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+            };
+            assert_eq!(session(summary, "10.1.101.0 ").3, 73);
+            assert_eq!(total(" path entries"), 115 + usize::from(up));
+            // 73 PROD, 4 x 10 other tenant routes, the local 10/8
+            // and one default. Only the default has duplicate paths.
+            assert_eq!(total(" network entries"), 115);
+            assert_eq!(total(" networks peaked at"), 115);
+            let edge_summary = &edge["bgp_sessions"];
+            let expected = if up { 3 } else { 2 };
+            assert!(
+                edge_summary
+                    .lines()
+                    .any(|l| l == format!("{expected} network entries"))
+            );
+            assert!(edge_summary.contains("3 networks peaked at 08:00:00 Nov 2 2026"));
+            if !up {
+                assert!(edge["bgp_sessions"].contains("00:12:40 Idle"));
+                assert!(
+                    fw["rib_global"]
+                        .lines()
+                        .any(|r| r.contains("via 10.1.102.5, 00:12:40"))
+                );
+            }
+            history = t.history;
+        }
+    }
+
+    #[test]
+    fn the_asr_firewall_uses_two_10g_ports_on_bay_one() {
+        let mut e = global::estate(1);
+        let d = e.devs.iter().position(|d| d.name == "ams-fw1").unwrap();
+        let t = route::tables(&e);
+        for bandwidth in [None, Some(300_000), None] {
+            e.devs[d]
+                .ifaces
+                .iter_mut()
+                .find(|i| i.name == "TenGigabitEthernet0/1/5")
+                .unwrap()
+                .bandwidth_kbps = bandwidth;
+            let (raw, _) = iosxe::render(&e, &t, d);
+            for (p, peer) in [
+                ("TenGigabitEthernet0/1/5", "ams-edge1"),
+                ("TenGigabitEthernet0/1/6", "ams-edge2"),
+            ] {
+                let (far, port) = e.far(d, p).unwrap();
+                assert_eq!(e.devs[far].name, peer);
+                assert_eq!(port, "TenGigabitEthernet0/1/0");
+                assert_eq!(e.devs[far].iface(&port).speed, 10000);
+                let (remote, _) = iosxe::render(&e, &t, far);
+                let local_bw = if p.ends_with("/5") { bandwidth } else { None };
+                for (capture, interface, override_bw) in
+                    [(&raw, p, local_bw), (&remote, port.as_str(), None)]
+                {
+                    let block: Vec<_> = capture["interfaces"]
+                        .split_once(&format!("{interface} is up, line protocol is up\n"))
+                        .unwrap()
+                        .1
+                        .lines()
+                        .take_while(|line| line.starts_with(' '))
+                        .collect();
+                    assert!(
+                        block
+                            .iter()
+                            .any(|line| line.contains("Full-duplex, 10Gb/s"))
+                    );
+                    let bw = override_bw.unwrap_or(10_000_000);
+                    assert!(
+                        block
+                            .iter()
+                            .any(|line| line.contains(&format!("BW {bw} Kbit/sec")))
+                    );
+                    assert!(capture["config"].contains(&format!("interface {interface}\n")));
+                }
+                assert!(raw["lldp"].contains(&format!("System Name: {peer}\n")));
+                assert!(remote["lldp"].contains("System Name: ams-fw1\n"));
+            }
+        }
     }
 }

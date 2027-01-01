@@ -355,13 +355,22 @@ impl Controllers<'_> {
         }
     }
 
-    fn enterprises(&mut self, enterprises: Vec<(String, Sections)>) {
+    fn enterprises(
+        &mut self,
+        enterprises: Vec<(String, Sections, velocloud::reader::ModuleSource)>,
+    ) {
         // The VeloCloud enterprises: the coverage of the shared stanzas and of
         // each edge, and the summary of each edge, whose ports the join links by
         // address.
-        for (device, sections) in &enterprises {
+        for (device, sections, source) in &enterprises {
             let p = velocloud::Parsed::new(sections);
-            let ent = velocloud::read(device, &velocloud::enterprise_of(device, &p), &p, &[]);
+            let ent = velocloud::reader::read_from(
+                device,
+                &velocloud::enterprise_of(device, &p),
+                &p,
+                &[],
+                *source,
+            );
             self.e.coverage.insert(
                 device.clone(),
                 velocloud::coverage::classify_part(&p, velocloud::coverage::Part::Shared),

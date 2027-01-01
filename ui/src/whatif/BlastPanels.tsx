@@ -3,6 +3,7 @@ import { NO_FILL } from "../page/nofill";
 import { Fragment } from "preact";
 import { useEffect, useMemo, useState } from "preact/hooks";
 import { Card, Empty } from "../page/Card";
+import { HatchText } from "../page/Hatch";
 import { Pill, type PillTone } from "../page/Pill";
 import { Segmented } from "../page/Segmented";
 import {
@@ -15,6 +16,7 @@ import {
   type ResultChange,
   type SweepMember,
   type SweepOut,
+  causeCount,
   causeSummaryStats,
   filterByQuery,
   filterPathChanges,
@@ -272,6 +274,12 @@ export function BlastQueryCard(props: {
   );
 }
 
+function emptyRows(total: number, listed: number, none: string, partial = false) {
+  if (listed > 0) return <Empty>No matching rows</Empty>;
+  if (total > 0) return <Empty>Row limit reached. The report lists 0 of {total} rows.</Empty>;
+  return <Empty>{partial ? "Comparison incomplete" : none}</Empty>;
+}
+
 export function BlastReportView(props: {
   blast: BlastRadiusOut | null;
   busy: boolean;
@@ -293,9 +301,13 @@ export function BlastReportView(props: {
   useEffect(() => {
     setExpandedGroups({});
     setPathFilter("all");
+    setQuery("");
   }, [blast]);
 
   const pathTotal = blast ? blast.paths.counts.added + blast.paths.counts.removed + blast.paths.counts.changed : 0;
+  const causes = blast ? causeCount(blast) : null;
+  const pathsPartial = Boolean(blast?.paths.incomplete?.length);
+  const symmetryPartial = Boolean(blast?.symmetry.incomplete?.length);
   const causeStats = useMemo(() => causeSummaryStats(blast?.causes ?? []), [blast]);
   const symIrrelevant = blast ? isSymmetryIrrelevant(blast.symmetry) : false;
 
@@ -360,8 +372,14 @@ export function BlastReportView(props: {
             {blast.incomplete?.length ? <span class="t-label">Incomplete comparison of {blast.incomplete.join(", ")}</span> : null}
             <div class="whatif-counts">
               <button type="button" class="whatif-count-btn" aria-pressed={subTab === "summary"} onClick={() => setSubTab("summary")}>
-                <span class={`t-title${causeStats.broken > 0 ? " c-drop" : ""}`}>{blast.causes_total}</span>
-                <span class="t-label">{blast.causes_total === 1 ? "cause" : "causes"}</span>
+                {causes === null ? (
+                  <HatchText>Cause count unavailable</HatchText>
+                ) : (
+                  <>
+                    <span class={`t-title${causeStats.broken > 0 ? " c-drop" : ""}`}>{causes}</span>
+                    <span class="t-label">{causes === 1 ? "cause" : "causes"}</span>
+                  </>
+                )}
               </button>
               <button type="button" class="whatif-count-btn" aria-pressed={subTab === "changed"} onClick={() => setSubTab("changed")}>
                 <span class="t-title">{blast.changed_total}</span>
@@ -369,7 +387,7 @@ export function BlastReportView(props: {
               </button>
               <button type="button" class="whatif-count-btn" aria-pressed={subTab === "paths"} onClick={() => setSubTab("paths")}>
                 <span class="t-title">{pathTotal}</span>
-                <span class="t-label">raw paths</span>
+                <span class="t-label">{pathsPartial ? "raw paths (partial)" : "raw paths"}</span>
               </button>
               <button
                 type="button"
@@ -381,7 +399,7 @@ export function BlastReportView(props: {
                 <span class="t-label">
                   {symIrrelevant
                     ? "symmetry (not applicable)"
-                    : `symmetry (${blast.symmetry.before} to ${blast.symmetry.after})`}
+                    : `symmetry (${blast.symmetry.before} to ${blast.symmetry.after})${symmetryPartial ? " (partial)" : ""}`}
                 </span>
               </button>
             </div>
@@ -404,12 +422,12 @@ export function BlastReportView(props: {
               options={["summary", "changed", "paths", "symmetry"]}
               text={(t) =>
                 t === "summary"
-                  ? `summary (${blast?.causes_total ?? 0})`
+                  ? blast ? `summary (${causes ?? "unavailable"})` : "summary"
                   : t === "changed"
                     ? `results (${blast?.changed_total ?? 0})`
                     : t === "paths"
-                      ? `raw paths (${pathTotal})`
-                      : `symmetry (${blast?.symmetry.regressions_total ?? 0})`
+                      ? `raw paths (${pathTotal}${pathsPartial ? ", partial" : ""})`
+                      : `symmetry (${blast?.symmetry.regressions_total ?? 0}${symmetryPartial ? ", partial" : ""})`
               }
               onChange={setSubTab}
             />
@@ -438,6 +456,9 @@ export function BlastReportView(props: {
               aria-label="Filter blast radius results"
               onInput={(e) => setQuery(e.currentTarget.value)}
             />
+            {query || (subTab === "paths" && pathFilter !== "all") ? (
+              <button type="button" onClick={() => { setQuery(""); setPathFilter("all"); }}>Clear filter</button>
+            ) : null}
           </div>
         }
       >
@@ -452,15 +473,17 @@ export function BlastReportView(props: {
             <div class="whatif-summary-sections">
               <div class="whatif-section">
                 <div class="whatif-section-head">
-                  <span class="t-section">Forwarding causes ({blast.causes_total})</span>
+                  <span class="t-section">Forwarding causes ({causes ?? "unavailable"})</span>
                   {pathTotal > 0 ? (
                     <button type="button" onClick={() => setSubTab("paths")}>
                       Show raw paths ({pathTotal})
                     </button>
                   ) : null}
                 </div>
-                {causeRows.length === 0 ? (
-                  <Empty>no forwarding causes changed</Empty>
+                {causes === null ? (
+                  <Empty>Cause count unavailable</Empty>
+                ) : causeRows.length === 0 ? (
+                  emptyRows(causes, blast.causes.length, "no forwarding causes changed")
                 ) : (
                   <div class="whatif-layers">
                     {causeRows.map((c, i) => {
@@ -527,7 +550,7 @@ export function BlastReportView(props: {
                   ) : null}
                 </div>
                 {groupedResults.length === 0 ? (
-                  <Empty>no changed results</Empty>
+                  emptyRows(blast.changed_total, blast.changed.length, "no changed results")
                 ) : (
                   <table class="whatif-table">
                     <thead>
@@ -633,7 +656,7 @@ export function BlastReportView(props: {
           </div>
         ) : subTab === "changed" ? (
           changedRows.length === 0 ? (
-            <Empty>no changed results</Empty>
+            emptyRows(blast.changed_total, blast.changed.length, "no changed results")
           ) : (
             <div class="whatif-table-wrap">
               <table class="whatif-table">
@@ -677,7 +700,7 @@ export function BlastReportView(props: {
           )
         ) : subTab === "paths" ? (
           pathRows.length === 0 ? (
-            <Empty>no changed paths</Empty>
+            emptyRows(pathTotal, blast.paths.paths.length, "no changed paths", pathsPartial)
           ) : (
             <div class="whatif-table-wrap">
               <table class="whatif-table">
@@ -741,9 +764,8 @@ export function BlastReportView(props: {
             </div>
           )
         ) : symRows.length === 0 ? (
-          <Empty>
-            symmetry {blast.symmetry.before} to {blast.symmetry.after}, no regressions
-          </Empty>
+          emptyRows(blast.symmetry.regressions_total, blast.symmetry.regressions.length,
+            `symmetry ${blast.symmetry.before} to ${blast.symmetry.after}, no regressions`, symmetryPartial)
         ) : (
           <div class="whatif-table-wrap">
             <table class="whatif-table">

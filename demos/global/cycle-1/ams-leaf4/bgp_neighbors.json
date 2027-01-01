@@ -3,7 +3,7 @@
     "ROW_neighbor": [
       {
         "neighbor": "10.1.100.12",
-        "remote-id": "10.1.100.12",
+        "remote-id": "10.1.0.1",
         "remoteas": "65100",
         "state": "Established",
         "vrf": "default"
@@ -17,7 +17,7 @@
       },
       {
         "neighbor": "10.1.100.14",
-        "remote-id": "10.1.100.14",
+        "remote-id": "10.1.0.2",
         "remoteas": "65100",
         "state": "Established",
         "vrf": "default"
@@ -31,14 +31,14 @@
       },
       {
         "neighbor": "2001:db8:a01:640c::1",
-        "remote-id": "10.1.100.12",
+        "remote-id": "10.1.0.1",
         "remoteas": "65100",
         "state": "Established",
         "vrf": "default"
       },
       {
         "neighbor": "2001:db8:a01:640e::1",
-        "remote-id": "10.1.100.14",
+        "remote-id": "10.1.0.2",
         "remoteas": "65100",
         "state": "Established",
         "vrf": "default"

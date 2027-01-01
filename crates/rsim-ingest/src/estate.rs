@@ -131,6 +131,8 @@ pub struct Estate {
     pub(crate) pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
     /// The addresses observed for declared MACs in the base pass, by device.
     pub(crate) pve_seen: SeenAddresses,
+    /// Bridged and routed source addresses, retained across source edits.
+    tunnel_addresses: BTreeMap<String, BTreeSet<IpAddr>>,
     /// The vendor of each device of the twin.
     pub vendors: BTreeMap<String, String>,
     /// The preview of each source layer of a scenario, in the order of the
@@ -684,6 +686,7 @@ struct ScenarioPlan {
     base_pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
     /// The addresses observed for declared MACs in the base snapshot, by device.
     base_pve_seen: SeenAddresses,
+    base_tunnel_addresses: BTreeMap<String, BTreeSet<IpAddr>>,
     /// The links that the layers add.
     added: Vec<AddedLink>,
     /// The devices added by `add-device` layers.
@@ -1265,6 +1268,13 @@ pub enum Input {
         name: String,
         sections: BTreeMap<String, (Vec<u8>, String)>,
     },
+    /// A stored enterprise. Only the matching listing of this snapshot
+    /// can establish authority for previously collected edge settings.
+    StoredVelocloud {
+        name: String,
+        sections: BTreeMap<String, (Vec<u8>, String)>,
+        complete: bool,
+    },
     /// An Equinix Fabric account: each section with its file name.
     Equinix {
         name: String,
@@ -1540,7 +1550,11 @@ fn inputs_with_facts(
                         sections.insert(name.to_string(), x);
                     }
                 }
-                out.push(Input::Velocloud {
+                out.push(Input::StoredVelocloud {
+                    complete: ["edges", "edge_modules"].iter().all(|name| {
+                        m.section(name)
+                            .is_some_and(|s| s.status == SectionStatus::Fresh && !s.partial())
+                    }),
                     name: device.clone(),
                     sections,
                 });
@@ -1608,21 +1622,34 @@ pub fn session_inputs(
         if m.vendor == "vyos"
             && let Some(entry) = m.section(rsim_store::transport::WIREGUARD)
         {
-            let key = rsim_store::transport::WIREGUARD;
-            let evidence = if let Some(blob) = entry.blob
-                && entry
-                    .collected_at
-                    .is_some_and(|at| at >= snap.manifest.time && at <= m.collected_at)
-            {
-                bgp::Collected::of(
-                    entry,
-                    Some(store.read_blob(&blob)?),
-                    format!("{device}/{key}@{}", short(&blob)),
-                )
-            } else {
-                bgp::Collected::Failed("no current WireGuard observation in this cycle".into())
-            };
-            sections.insert(key.into(), evidence);
+            use rsim_store::transport::{WIREGUARD, WIREGUARD_STATS};
+            for key in [WIREGUARD, WIREGUARD_STATS] {
+                let Some(part) = m.section(key) else {
+                    continue;
+                };
+                let evidence = if let (Some(blob), Some(at)) = (part.blob, part.collected_at)
+                    && at >= snap.manifest.time
+                    && at <= m.collected_at
+                    && part.collected_at == entry.collected_at
+                {
+                    match bgp::Collected::of(
+                        part,
+                        Some(store.read_blob(&blob)?),
+                        format!("{device}/{key}@{}", short(&blob)),
+                    ) {
+                        bgp::Collected::Fresh(bytes, file) => bgp::Collected::Timed {
+                            bytes,
+                            file,
+                            observed_ms: at,
+                            selected_ms: m.collected_at,
+                        },
+                        other => other,
+                    }
+                } else {
+                    bgp::Collected::Failed("no current WireGuard observation in this cycle".into())
+                };
+                sections.insert(key.into(), evidence);
+            }
         }
         for name in bgp::sections(&m.vendor) {
             rsim_core::work::tick();
@@ -1693,6 +1720,7 @@ fn empty_estate(builder: TwinBuilder) -> Estate {
         unifi_behind: BTreeMap::new(),
         pve_segments: BTreeMap::new(),
         pve_seen: BTreeMap::new(),
+        tunnel_addresses: BTreeMap::new(),
         vendors: BTreeMap::new(),
         base: BTreeMap::new(),
         covered: BTreeMap::new(),
@@ -2020,6 +2048,7 @@ struct BaseParts {
     unifi_behind: BTreeMap<String, unifi::BehindFacts>,
     pve_segments: BTreeMap<(String, rsim_core::BridgeDomainId), crate::links::VlanInfo>,
     pve_seen: SeenAddresses,
+    tunnel_addresses: BTreeMap<String, BTreeSet<IpAddr>>,
     vendors: BTreeMap<String, String>,
     guard: BTreeMap<String, Vec<rsim_guard::Row>>,
     unguarded: BTreeMap<String, BTreeMap<String, String>>,
@@ -2095,6 +2124,7 @@ impl BaseParts {
             unifi_behind: e.unifi_behind,
             pve_segments: e.pve_segments,
             pve_seen: e.pve_seen,
+            tunnel_addresses: e.tunnel_addresses,
             vendors: e.vendors,
             guard: e.guard,
             unguarded: e.unguarded,
@@ -2649,6 +2679,7 @@ fn assemble_layers(
         base_unifi_behind: parts.unifi_behind.clone(),
         base_pve_segments: parts.pve_segments.clone(),
         base_pve_seen: parts.pve_seen.clone(),
+        base_tunnel_addresses: parts.tunnel_addresses.clone(),
         base_contradicted: parts.ospf_contradicted.clone(),
         sourced: routing_sources,
         tunnel_changed,
@@ -4507,6 +4538,7 @@ fn assemble_attempt(
                 .entry((d.vrf.clone(), d.version, d.process.clone()))
                 .or_default();
             c.router_id = d.router_id;
+            c.retain_elections(d);
             c.costs.extend(
                 d.interfaces
                     .iter()
@@ -4901,6 +4933,16 @@ fn assemble_attempt(
             });
         }
     }
+    // Keep the old address even if the new source is shut or replaced.
+    // Changed peers can depend on either end of a renumbering.
+    for (device, sum) in &summaries {
+        if let Some(tunnel) = &sum.tunnel {
+            e.tunnel_addresses.insert(
+                device.clone(),
+                tunnel.address.into_iter().chain(tunnel.routed).collect(),
+            );
+        }
+    }
     // A port or device that a layer takes down ends no link. Such a port of
     // a cable link is down for the cable guard.
     if let Plan::Scenario(sc) = &plan {
@@ -4925,6 +4967,14 @@ fn assemble_attempt(
         for (d, sum) in &mut summaries {
             let dev_off = off.contains(d);
             sum.tunnel_changed = sc.tunnel_changed.contains(d) && !sc.added_devices.contains(d);
+            if sum.tunnel_changed {
+                for addresses in [sc.base_tunnel_addresses.get(d), e.tunnel_addresses.get(d)]
+                    .into_iter()
+                    .flatten()
+                {
+                    sum.changed_tunnel_addresses.extend(addresses);
+                }
+            }
             sum.entries.retain(|p, _| !port_gone(d, p));
             sum.port_macs.retain(|p, _| !port_gone(d, p));
             sum.l3.retain(|p, _| !port_gone(d, p));

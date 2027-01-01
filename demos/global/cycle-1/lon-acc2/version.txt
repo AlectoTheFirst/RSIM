@@ -13,6 +13,6 @@ Last reload reason: Reload Command
 cisco C9300-48P (X86) processor with 1863083K/6147K bytes of memory.
 Processor board ID DEMO030036
 2 Virtual Ethernet interfaces
-48 Ten Gigabit Ethernet interfaces
+48 Gigabit Ethernet interfaces
 
 Configuration register is 0x102

@@ -1,7 +1,7 @@
 ------------------------------------------------
 Local Intf: Te0/1/0
 Chassis id: 025e.001b.0000
-Port id: Gi0/0/1
+Port id: Te0/1/6
 Port Description: iad-edge2
 System Name: iad-fw1
 
@@ -21,7 +21,7 @@ Vlan ID: - not advertised
 ------------------------------------------------
 Local Intf: Te0/1/1
 Chassis id: 025e.001c.0000
-Port id: Gi0/0/1
+Port id: Te0/1/6
 Port Description: iad-edge2
 System Name: iad-fw2
 

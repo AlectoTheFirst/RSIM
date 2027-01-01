@@ -47,6 +47,8 @@ For [NAT rules](../../../crates/rsim-ingest/src/nxos/lower.rs), check both match
 
 ## Switching and gateways
 
+Resolve the spanning tree cost method from explicit settings, then a confirmed model and release from `show version`. The [Catalyst 9500 running 17.9](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9500/software/release/17-9/configuration_guide/lyr2/b_179_lyr2_9500_cg.pdf#page=20) defaults to long. Reprice the surviving aggregate using the negotiated member speeds. Keep a configured port cost independent of the method.
+
 The [IOS-XE switch reader](../../../crates/rsim-ingest/src/iosxe/layer2.rs) uses configured VLANs in VTP transparent and off modes. Other modes require a readable `show vlan brief`. An answer without VLAN rows is unreadable. Check inactive and filtered VLANs on both ports and SVIs. A switch port without an explicit mode has an unknown negotiated mode.
 
 - A trunk maps priority-tagged VLAN 0 to its native VLAN. An access port drops VLAN 0. An explicitly tagged native VLAN on a trunk or access VLAN on an access port gives `Unknown`. The global `vlan dot1q tag native` setting makes trunks unresolved.
@@ -57,6 +59,8 @@ The [IOS-XE switch reader](../../../crates/rsim-ingest/src/iosxe/layer2.rs) uses
 - Prefer readable `show standby` and `show vrrp` details over the brief forms. Brief rows supply no virtual MAC. A conflict with the configured MAC or a contradiction between HSRP state and the active router leaves the group unresolved. An active group without a virtual MAC leaves its port or SVI handoff unresolved.
 
 ## Routing protocols
+
+For [Catalyst 9300 running 17.14](https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-14/configuration_guide/rtng/b_1714_rtng_9300_cg.pdf#page=74), check the directed broadcast of the selected connected IPv4 subnet before ARP. Forwarding is disabled by default. Exercise the same destination on a wider prefix, both with and without a neighbour entry. Keep this release default out of the shared IOS-XR profile.
 
 Preserve the [OSPF redistribution tag](https://www.cisco.com/E-Learning/bulk/public/tac/cim/cib/using_cisco_ios_software/cmdrefs/redistribute.htm) as an unsigned 32-bit value. An explicit zero overrides the source default. For BGP, use the remote AS when the installed paths agree. For connected and static routes, the statement defaults to zero. A missing tag in an observed LSA remains unavailable. A downstream redistribution policy can distinguish two external routes with the same cost and gateway.
 
