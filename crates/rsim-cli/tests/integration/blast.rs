@@ -90,17 +90,10 @@ fn stored<T: serde::Serialize + serde::de::DeserializeOwned>(file: &str, o: &T) 
     assert_eq!(text, want, "{file} differs from the stored answer");
 }
 
-/// The kind of a summary result, the kind of its verdict and the code of
-/// its reason. A set query and a path query give other detail texts.
-fn kinds(r: &SummaryResultJson) -> Value {
-    let v = serde_json::to_value(r).unwrap();
-    json!([v["kind"], v["verdict_kind"], v["verdict"]["reason"]["code"]])
-}
-
 /// The one summary result of an answer.
 fn result(a: &Answer) -> Value {
     assert_eq!(a.summary.len(), 1);
-    kinds(&SummaryResultJson::new(&a.summary[0].summary))
+    json!(SummaryResultJson::new(&a.summary[0].summary))
 }
 
 /// The snapshot twin of a data folder, and the twin with a link-down
@@ -184,8 +177,140 @@ fn the_blast_radius_has_the_packets_with_a_changed_result_and_the_moved_paths() 
     assert_eq!(cut.changed_total, 1);
     assert_eq!(cut.causes_total, 2);
     assert_eq!(cut.paths.counts, o.paths.counts);
+    let text = rsim_cli::text::blast_radius(&cut);
+    assert!(text.contains("causes 2\n  0 of 2 causes"));
+    assert!(!text.contains("Cause count unavailable"));
     let e = blast::radius(&input(), &twin, &base, Some(1001)).unwrap_err();
     assert_eq!(e.detail, "limit is 1001, and the most is 1000");
+}
+
+#[test]
+fn newly_delivered_requests_distinguish_an_external_reply_from_a_missing_reply() {
+    use rsim_core::{PROTO_TCP, VerdictKind};
+    use rsim_functions::{EgressMode, ExitMark, RouteKind, RuleAction};
+    use rsim_topologies::{
+        Dev, Target, add_host, endpoint, generic_router, m_src_dst, rule, with_proto_dport,
+    };
+
+    let router = |name: &str, forward, reply, known_sender| {
+        let r = Dev::new("edge", generic_router());
+        let mut b = rsim_engine::TwinBuilder::new();
+        b.add(r.ingress("wan", "vrf", 1));
+        b.add(r.ingress("lan", "vrf", 2));
+        b.add(r.vrf(&[("wan", "default"), ("lan", "default")], "acl", 3));
+        b.add(r.acl(
+            "acl",
+            "edge/policy",
+            vec![
+                rule(
+                    "web",
+                    with_proto_dport(m_src_dst(&[], &["198.51.100.10/32"]), PROTO_TCP, 443),
+                    forward,
+                    r.span(5, 5),
+                ),
+                rule(
+                    "return",
+                    m_src_dst(&["198.51.100.10/32"], &[]),
+                    reply,
+                    r.span(6, 6),
+                ),
+            ],
+            "route",
+            4,
+        ));
+        b.add(r.routes(
+            "default",
+            &[
+                (
+                    "198.51.100.0/24",
+                    RouteKind::Connected,
+                    &[("lan", None, "nexthop")],
+                ),
+                (
+                    "192.0.2.0/24",
+                    RouteKind::Static,
+                    &[("wan", Some("203.0.113.1"), "nexthop")],
+                ),
+                (
+                    "203.0.113.0/24",
+                    RouteKind::Connected,
+                    &[("wan", None, "nexthop")],
+                ),
+            ],
+            8,
+        ));
+        b.add(r.nexthop(
+            &[
+                ("198.51.100.10", "lan", Target::Endpoint("server")),
+                ("203.0.113.1", "wan", Target::Link("provider")),
+                ("203.0.113.5", "wan", Target::Endpoint("client")),
+            ],
+            &["lan", "wan"],
+            11,
+        ));
+        b.add(r.egress("lan", EgressMode::Routed, None, 12));
+        let mut wan = r.egress("wan", EgressMode::Routed, None, 13);
+        wan.exit = Some(ExitMark::Owner);
+        b.add(wan);
+        add_host(&mut b, endpoint("server", "198.51.100.10", r.id("in/lan")));
+        if known_sender {
+            add_host(&mut b, endpoint("client", "203.0.113.5", r.id("in/wan")));
+        }
+        Loaded {
+            twin: b.build().unwrap(),
+            identity: rsim_contract::twin::TwinJson::builtin(name).unwrap(),
+            ..commands::load("edge-dnat").unwrap()
+        }
+    };
+    use RuleAction::{Deny, Permit};
+    for known in [false, true] {
+        let base = router("denied", Deny, Permit, known);
+        let opened = router("opened", Permit, Permit, known);
+        let closed = router("return-denied", Permit, Deny, known);
+        let raw = json!({
+            "topology": "edge", "ingress": "edge/wan",
+            "source.ip": if known { "203.0.113.5" } else { "192.0.2.5" },
+            "destination.ip": "198.51.100.10", "network.transport": "tcp",
+            "source.port": "40000", "destination.port": "443", "tcp_flags": "syn", "reply": true,
+        });
+        let mut q = args::set_query(raw.as_object().unwrap(), &[]).unwrap();
+        let a = commands::run_set(&q, &opened).unwrap();
+        assert_eq!(a.branch_count(), 1);
+        assert_eq!(a.branch_at(0).unwrap().verdict.kind(), VerdictKind::Deliver);
+        let ret = a.reply_of(0).unwrap();
+        assert_eq!(ret.branch_count(), 1);
+        assert_eq!(
+            ret.branch_at(0).unwrap().verdict.kind(),
+            if known {
+                VerdictKind::Deliver
+            } else {
+                VerdictKind::Exit
+            }
+        );
+        let report = blast::radius(&q, &opened, &base, None).unwrap();
+        assert_eq!(report.changed_total, 1);
+        assert_eq!(report.causes_total, 1);
+        assert_eq!(report.symmetry.before, "not delivered");
+        assert_eq!(
+            report.symmetry.after,
+            if known { "symmetric" } else { "unknown" }
+        );
+        assert_eq!(report.symmetry.regressions_total, 0);
+        assert!(report.incomplete.is_empty());
+        let failed = blast::radius(&q, &closed, &opened, None).unwrap();
+        assert_eq!(failed.symmetry.after, "reply fails");
+        assert_eq!(failed.symmetry.regressions_total, 1);
+        assert_eq!(failed.symmetry.regressions[0].reason, "reply_fails");
+        let restored = blast::radius(&q, &base, &base, None).unwrap();
+        assert_eq!(restored.symmetry.before, "not delivered");
+        assert_eq!(restored.symmetry.after, "not delivered");
+        assert_eq!(restored.causes_total, 0);
+        assert!(restored.incomplete.is_empty());
+        q.reply = Some(false);
+        let skipped = blast::radius(&q, &opened, &base, None).unwrap();
+        assert_eq!(skipped.symmetry.after, "unknown");
+        assert_eq!(skipped.symmetry.incomplete, ["after symmetry"]);
+    }
 }
 
 #[test]
@@ -211,14 +336,80 @@ fn a_packet_of_a_change_has_the_2_results_of_the_change_as_a_path_query() {
         &rsim_core::Values::Ranges(vec![(49152, 65535)])
     );
     assert_eq!(changes.len(), 1);
-    let packet = changes[0].packets.witness().expect("a packet").original;
-    let run = |t: &Loaded| {
-        let q = Query::path(&t.twin, &packet).with_ingress("r1", "Ethernet1/3");
-        result(&Executor::new(&t.twin).run(&q).unwrap())
-    };
-    assert_eq!(Some(run(&base)), changes[0].before.as_ref().map(kinds));
-    assert_eq!(Some(run(&twin)), changes[0].after.as_ref().map(kinds));
-    assert_ne!(run(&base), run(&twin));
+    let gap = "route 192.0.2.128/25 (bgp) in VRF default, bgp route not computed: no bgp process of the vrf";
+    let old = json!(changes[0].before);
+    let new = json!(changes[0].after);
+    assert_eq!(
+        old["verdict"]["reason"],
+        json!({"code":"no_route","detail":"no route in VRF default"})
+    );
+    assert_eq!(
+        new["verdict"]["reason"],
+        json!({"code":"incomplete_table","detail":gap})
+    );
+    // Both corrupted witnesses retain the three values the former test
+    // compared. The responsible router is part of the trace.
+    let codes = |v: &Value| json!([v["kind"], v["verdict_kind"], v["verdict"]["reason"]["code"]]);
+    let mut wrong_reason = new.clone();
+    wrong_reason["verdict"]["reason"]["detail"] = old["verdict"]["reason"]["detail"].clone();
+    assert_eq!(codes(&wrong_reason), codes(&new));
+    assert_ne!(wrong_reason, new);
+    for port in [49152, 57344, 65535] {
+        for (t, changed, via) in [
+            (&base, &old, "198.51.100.2 on Ethernet1/1"),
+            (&twin, &new, "198.51.100.6 on Ethernet1/2"),
+        ] {
+            for dst in ["192.0.2.130", "203.0.113.74"] {
+                let h = rsim_topologies::tcp("203.0.113.10", port, dst, 22).with_tcp_flags(2);
+                let q = Query::path(&t.twin, &h).with_ingress("r1", "Ethernet1/3");
+                let a = Executor::new(&t.twin).run(&q).unwrap();
+                let paths: Vec<_> = a.branches().collect();
+                assert_eq!(paths.len(), 1);
+                let steps = &paths[0].steps;
+                let route = steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "r1/route")
+                    .unwrap();
+                assert_eq!(route.device.as_ref().unwrap().as_str(), "r1");
+                let end = steps.last().unwrap();
+                if dst == "192.0.2.130" {
+                    assert_eq!(&result(&a), changed);
+                    let responsible = end.device.as_ref().unwrap().as_str();
+                    let (owner, other) = if changed == &new {
+                        ("r1", "r2")
+                    } else {
+                        ("r2", "r1")
+                    };
+                    assert_eq!((responsible, result(&a)), (owner, changed.clone()));
+                    assert_ne!((other, result(&a)), (owner, changed.clone()));
+                    if changed == &new {
+                        assert_eq!(route.reason.detail, gap);
+                        assert_eq!(end.function.as_str(), "r1/route");
+                    } else {
+                        assert_eq!(
+                            route.reason.detail,
+                            format!("192.0.2.128/25 (bgp) in VRF default via {via}")
+                        );
+                        assert_eq!(end.function.as_str(), "r2/route");
+                    }
+                } else {
+                    assert_eq!(
+                        route.reason.detail,
+                        format!("203.0.113.64/26 (ospf) in VRF default via {via}")
+                    );
+                    assert_eq!(end.device.as_ref().unwrap().as_str(), "r2");
+                    assert_eq!(
+                        result(&a)["verdict"]["reason"],
+                        json!({"code":"no_link","detail":"no link on interface Ethernet1/3"})
+                    );
+                }
+                assert!(
+                    route.provenance.iter().any(|s| s.file.starts_with("r1/")),
+                    "{route:?}"
+                );
+            }
+        }
+    }
     // A twin against itself has no change.
     let (_, none) = blast::changes(&after, &after, &arena).unwrap();
     assert!(none.is_empty());
@@ -861,4 +1052,119 @@ fn sweep_separates_a_reroute_from_a_verdict_change() {
     assert_eq!(r["changed_total"], 0);
     assert_eq!(r["forwarding"], json!(["rerouted"]));
     assert!(rsim_cli::text::sweep(&sweep).contains("rerouted"));
+}
+
+#[test]
+fn shared_denials_consume_one_return_per_original_destination() {
+    use rsim_functions::{EgressMode, RouteKind, RuleAction};
+    use rsim_topologies::{Dev, Target, add_host, endpoint, generic_router, m_src_dst, rule};
+
+    // Both destinations hit the same returning ACL. Only the set of
+    // addresses in that rule changes. The line number is not its identity.
+    let router = |name: &str, blocked: &[&str], line| {
+        let r = Dev::new("border", generic_router());
+        let mut b = rsim_engine::TwinBuilder::new();
+        b.add(r.ingress("clients", "vrf", 1));
+        b.add(r.ingress("servers", "vrf", 2));
+        b.add(r.vrf(&[("clients", "default"), ("servers", "default")], "acl", 3));
+        b.add(r.acl(
+            "acl",
+            "edge/policy",
+            vec![
+                rule(
+                    "return",
+                    m_src_dst(blocked, &["192.0.2.5/32"]),
+                    RuleAction::Deny,
+                    r.span(line, line),
+                ),
+                rule(
+                    "other",
+                    m_src_dst(&[], &[]),
+                    RuleAction::Permit,
+                    r.span(9, 9),
+                ),
+            ],
+            "route",
+            4,
+        ));
+        b.add(r.routes(
+            "default",
+            &[
+                (
+                    "198.51.100.10/31",
+                    RouteKind::Connected,
+                    &[("servers", None, "nexthop")],
+                ),
+                (
+                    "192.0.2.0/24",
+                    RouteKind::Connected,
+                    &[("clients", None, "nexthop")],
+                ),
+            ],
+            10,
+        ));
+        b.add(r.nexthop(
+            &[
+                ("198.51.100.10", "servers", Target::Endpoint("east")),
+                ("198.51.100.11", "servers", Target::Endpoint("west")),
+                ("192.0.2.5", "clients", Target::Endpoint("source")),
+            ],
+            &["servers", "clients"],
+            11,
+        ));
+        b.add(r.egress("clients", EgressMode::Routed, None, 12));
+        b.add(r.egress("servers", EgressMode::Routed, None, 13));
+        add_host(
+            &mut b,
+            endpoint("east", "198.51.100.10", r.id("in/servers")),
+        );
+        add_host(
+            &mut b,
+            endpoint("west", "198.51.100.11", r.id("in/servers")),
+        );
+        add_host(&mut b, endpoint("source", "192.0.2.5", r.id("in/clients")));
+        Loaded {
+            twin: b.build().unwrap(),
+            identity: rsim_contract::twin::TwinJson::builtin(name).unwrap(),
+            ..commands::load("edge-dnat").unwrap()
+        }
+    };
+    let raw = json!({
+        "topology":"edge","ingress":"border/clients","source.ip":"192.0.2.5",
+        "destination.ip":"198.51.100.10/31","network.transport":"tcp",
+        "source.port":"40000","destination.port":"443","tcp_flags":"syn","reply":true
+    });
+    let q = args::set_query(raw.as_object().unwrap(), &[]).unwrap();
+    let east = router("east", &["198.51.100.10/32"], 5);
+    let moved = router("moved", &["198.51.100.10/32"], 8);
+    let west = router("west", &["198.51.100.11/32"], 5);
+    let both = router("both", &["198.51.100.10/31"], 5);
+    let neither = router("neither", &["198.51.100.12/32"], 5);
+    for (before, after, added) in [
+        (&east, &both, vec!["198.51.100.11"]),
+        (&both, &east, vec![]),
+        (&west, &east, vec!["198.51.100.10"]),
+        (&east, &west, vec!["198.51.100.11"]),
+        (&east, &moved, vec![]),
+        (&both, &neither, vec![]),
+        (&neither, &both, vec!["198.51.100.10", "198.51.100.11"]),
+        (&both, &both, vec![]),
+    ] {
+        for limit in [0, 1, 2] {
+            let comparison = blast::radius(&q, after, before, Some(limit))
+                .unwrap()
+                .symmetry;
+            assert!(comparison.incomplete.is_empty(), "{comparison:?}");
+            assert_eq!(comparison.regressions_total, added.len(), "{comparison:?}");
+            assert_eq!(comparison.regressions.len(), added.len().min(limit));
+            for (record, expected) in comparison.regressions.iter().zip(&added) {
+                assert_eq!(record.reason, "reply_fails");
+                assert!(record.subject.contains(expected), "{record:?}");
+                assert!(
+                    record.provenance.iter().any(|span| span.ends_with(":5-5")),
+                    "{record:?}"
+                );
+            }
+        }
+    }
 }

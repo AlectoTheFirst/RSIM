@@ -2042,3 +2042,34 @@ fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
     }
     remove_dir(&cwd);
 }
+
+#[test]
+fn a_missing_named_peer_is_visible_in_both_claim_representations() {
+    let dir = empty_dir("missing-peer");
+    let messages = [
+        request(1, "server/discover", json!({}), true),
+        call(
+            2,
+            "run_claim",
+            json!({"topology":"leaf-spine","claim":"bgp-peers-up",
+            "devices":["leaf1","absent-router","absent-router"]}),
+            true,
+        ),
+    ];
+    let replies = session(&dir, &messages);
+    remove_dir(&dir);
+    let result = &by_id(&replies, 2)["result"];
+    assert_eq!(result["isError"], false, "{result}");
+    let claim = &result["structuredContent"];
+    assert_eq!(claim["result"], "unknown", "{claim}");
+    assert_eq!(claim["counts"]["unknown"], 1);
+    assert_eq!(claim["evidence"][0]["subject"], "absent-router");
+    assert_eq!(claim["evidence"][0]["reason"], "not_in_twin");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("absent-router"),
+        "{result}"
+    );
+}
