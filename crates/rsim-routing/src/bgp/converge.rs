@@ -192,6 +192,14 @@ impl<'a> RoutePosition<'a> {
             .ok()
     }
 
+    fn evidence(self) -> Option<RowEvidence> {
+        self.table
+            .evidence
+            .as_ref()?
+            .get(&self.row_index()?)
+            .copied()
+    }
+
     pub fn state(self) -> Option<Cow<'a, RouteState>> {
         Some(self.table.state(self.row_index()?))
     }
@@ -421,28 +429,60 @@ pub struct BgpResult {
 }
 
 impl BgpResult {
-    /// A complete set of stable assignments bounds the distance even
-    /// when the next hop differs. A partial set cannot exclude eBGP.
+    /// The distance bound or [`crate::UNKNOWN_DISTANCE`] if the unresolved
+    /// selection cannot install. Use [`Self::unknown_install_distance`] for
+    /// installation so an advertisement alone creates no route.
     pub fn unknown_distance(&self, at: RouteAt, profile: &super::BgpProfile) -> u8 {
-        let minimum = profile.distance(super::SessionKind::Ebgp);
-        if self.routes.resolve(at).is_err() {
-            return minimum;
+        let minimum = profile.distance(SessionKind::Ebgp);
+        self.unknown_install_distance(at, Some(profile), minimum)
+            .unwrap_or(crate::UNKNOWN_DISTANCE)
+    }
+
+    /// The lowest possible distance of an unresolved BGP installation.
+    /// A network or redistribution can advertise the route already in the
+    /// RIB without competing with it. Return `None` if no other offer can
+    /// install. A missing profile uses the caller's minimum distance.
+    pub fn unknown_install_distance(
+        &self,
+        at: RouteAt,
+        profile: Option<&super::BgpProfile>,
+        minimum: u8,
+    ) -> Option<u8> {
+        let distance = |kind| profile.map_or(minimum, |p| p.distance(kind));
+        let external = distance(SessionKind::Ebgp);
+        let Ok(position) = self.routes.resolve(at) else {
+            return Some(external);
+        };
+        if let Some(RowEvidence::Sources {
+            internal,
+            aggregate,
+        }) = position.evidence()
+        {
+            return internal
+                .then(|| distance(SessionKind::Ibgp))
+                .into_iter()
+                .chain(aggregate.then(|| distance(SessionKind::Local(LocalOrigin::Aggregate))))
+                .min();
         }
         let group = &self.groups[self.routes.table_of[at.key as usize] as usize];
         let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
-            return minimum;
+            return Some(external);
         };
-        if group.outcome_count() != Some(outcomes.len()) {
-            return minimum;
+        if outcomes.is_empty()
+            || group.outcome_count() != Some(outcomes.len())
+            || !matches!(position.state().as_deref(), Some(RouteState::Unknown(u))
+                if u.reason == Reason::MultipleStableOutcomes)
+        {
+            return Some(external);
         }
         outcomes
             .iter()
             .filter_map(|outcome| match outcome.routes.get(&at)? {
-                RouteState::Selected(s) => Some(profile.distance(s.best.peer.kind)),
-                RouteState::Unknown(_) => Some(minimum),
+                RouteState::Selected(s) if s.advertises_only() => None,
+                RouteState::Selected(s) => Some(distance(s.best.peer.kind)),
+                RouteState::Unknown(_) => Some(external),
             })
             .min()
-            .unwrap_or(minimum)
     }
 
     /// Resolve a diagnostic position in the group that produced it.
@@ -464,6 +504,15 @@ impl BgpResult {
     }
 }
 
+/// Evidence tied to the exact row of a group. For an unfinished search
+/// retain the limit. For a checked decision that excludes external offers,
+/// retain the other possible installation sources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum RowEvidence {
+    StepLimit,
+    Sources { internal: bool, aggregate: bool },
+}
+
 /// The routes of one prefix group: rows that the groups of a prefix
 /// equivalence class share, with the keys of the group.
 #[derive(Clone, Debug)]
@@ -471,10 +520,7 @@ struct Table {
     /// The routes in the order of [`RouteAt`], with the key indices of the
     /// group that computes them.
     rows: Arc<Vec<(RouteAt, RouteState)>>,
-    // The public state of an unfinished search stays ConvergenceNotDetermined.
-    // Keep its exact row positions so an unrelated component with the same
-    // key cannot inherit or hide the resource cause at installation.
-    step_limited: Option<Arc<BTreeSet<usize>>>,
+    evidence: Option<Arc<BTreeMap<usize, RowEvidence>>>,
     /// The key index of the rows and the key index of this group of each
     /// key that differs, in the order of the key. The map keeps the order.
     keys: Vec<(u32, u32)>,
@@ -487,7 +533,7 @@ impl Table {
     fn own(rows: Vec<(RouteAt, RouteState)>) -> Table {
         Table {
             rows: Arc::new(rows),
-            step_limited: None,
+            evidence: None,
             keys: Vec::new(),
             spans: None,
         }
@@ -542,7 +588,7 @@ impl PartialEq for Routes {
         self.processes == other.processes
             && self.keys == other.keys
             && self.mac_sources == other.mac_sources
-            && self.limited_positions().eq(other.limited_positions())
+            && self.evidence().eq(other.evidence())
             && self.iter().eq(other.iter())
     }
 }
@@ -550,13 +596,16 @@ impl PartialEq for Routes {
 impl Eq for Routes {}
 
 impl Routes {
-    fn limited_positions(&self) -> impl Iterator<Item = RouteAt> + '_ {
+    fn evidence(&self) -> impl Iterator<Item = (RouteAt, RowEvidence)> + '_ {
         self.tables.iter().flat_map(|t| {
-            t.step_limited.iter().flat_map(|set| set.iter()).map(|&i| {
-                let mut at = t.rows[i].0;
-                at.key = t.to_own(at.key);
-                at
-            })
+            t.evidence
+                .iter()
+                .flat_map(|rows| rows.iter())
+                .map(|(&i, &e)| {
+                    let mut at = t.rows[i].0;
+                    at.key = t.to_own(at.key);
+                    (at, e)
+                })
         })
     }
 
@@ -690,10 +739,10 @@ impl Routes {
                     .extend(sel.best.spans.iter().cloned());
             }
         }
-        if let Some(limits) = &mut t.step_limited
+        if let Some(rows) = &mut t.evidence
             && t.rows[i].1 != state
         {
-            Arc::make_mut(limits).remove(&i);
+            Arc::make_mut(rows).remove(&i);
         }
         Arc::make_mut(&mut t.rows)[i].1 = state;
         Ok(true)
@@ -1012,6 +1061,7 @@ fn outcome_where(
         invalid,
         include,
         Some(&mut WitnessBudget::default()),
+        |_, _| {},
     );
     (key.unwrap(), rows)
 }
@@ -1056,6 +1106,7 @@ fn replay_where(
     invalid: &mut BTreeSet<usize>,
     include: impl Fn(usize) -> bool,
     budget: Option<&mut WitnessBudget>,
+    mut unresolved: impl FnMut(usize, &[Cand]),
 ) -> (Option<OutcomeKey>, BTreeMap<RouteAt, RouteState>) {
     let mut routes = BTreeMap::new();
     let mut recording = budget.and_then(|budget| {
@@ -1077,7 +1128,7 @@ fn replay_where(
         if !include(v) {
             continue;
         }
-        let choice = g.choice(v, picks);
+        let choice = g.choice_with_offers(v, picks, |offers| unresolved(v, offers));
         let Ok((route, source)) = checked_effect(pick, choice) else {
             invalid.insert(v);
             continue;
@@ -2209,11 +2260,11 @@ fn solve_group_recording(
     keys: &BTreeSet<RouteKey>,
     options: &ComputeOptions,
     events: &mut Vec<Event>,
-    (probe_limit, budget, witness_bytes, step_limited): (
+    (probe_limit, budget, witness_bytes, evidence): (
         usize,
         DomainBudget,
         usize,
-        &mut BTreeSet<RouteAt>,
+        &mut BTreeSet<(RouteAt, RowEvidence)>,
     ),
     #[cfg(test)] (adjust_fixes, recorded): (
         impl FnOnce(&mut [Option<BestPath>]),
@@ -2419,7 +2470,8 @@ fn solve_group_recording(
         visits: UNIT_SCAN_LIMIT,
         bytes: witness_bytes,
     };
-    let (mut routes, witnesses, invalid_parts, collapsed) = loop {
+    let (mut routes, witnesses, invalid_parts, collapsed, sources) = loop {
+        let mut sources = BTreeMap::new();
         let mut invalid = BTreeSet::new();
         let mut witnesses = Vec::new();
         let mut collapsed = false;
@@ -2430,6 +2482,13 @@ fn solve_group_recording(
             &mut invalid,
             |v| !searched[part_of[v]].limited,
             multiple.then_some(&mut replay),
+            |v, offers| {
+                if searched[part_of[v]].outcomes == 1
+                    && let Some(bound) = installation::sources(&g, v, &picks, offers)
+                {
+                    sources.insert(v, bound);
+                }
+            },
         );
         if multiple {
             // Validate every alternative within its original component,
@@ -2498,6 +2557,7 @@ fn solve_group_recording(
                             &mut invalid,
                             |_| true,
                             Some(&mut replay),
+                            |_, _| {},
                         );
                         if let Some(key) = key {
                             if seen.insert(key) {
@@ -2557,7 +2617,7 @@ fn solve_group_recording(
         }
         let retry: Vec<_> = failed.difference(&retried).copied().collect();
         if retry.is_empty() {
-            break (routes, witnesses, failed, collapsed);
+            break (routes, witnesses, failed, collapsed, sources);
         }
         for pi in retry {
             retried.insert(pi);
@@ -2698,26 +2758,30 @@ fn solve_group_recording(
             ),
         };
         if let Some(u) = &reason {
+            let checked =
+                resource.is_none() && outcomes == 1 && !limited && !invalid_parts.contains(&pi);
+            let exhaustive = checked && method != Method::CollectedState;
             for &v in part {
                 let at = route_at(&g, v);
+                let bound = if exhaustive {
+                    sources.get(&v).copied()
+                } else {
+                    None
+                };
                 // Keep direct evidence on the route while the component records
                 // the broader convergence uncertainty.
-                if resource.is_none()
-                    && outcomes == 1
-                    && !limited
-                    && !invalid_parts.contains(&pi)
+                if checked
                     && matches!(routes.get(&at), Some(RouteState::Unknown(direct))
                         if direct.reason == Reason::AlternativesNotCollected)
                 {
+                    if let Some(bound) = bound {
+                        evidence.insert((at, bound));
+                    }
                     continue;
                 }
                 // A proof of absence after suppression is stronger than the
                 // initial domain. A replay of one observed state is not a proof.
-                if resource.is_none()
-                    && outcomes == 1
-                    && !limited
-                    && !invalid_parts.contains(&pi)
-                    && method != Method::CollectedState
+                if exhaustive
                     && matches!(fixed[v], Some(BestPath::None))
                     && !routes.contains_key(&at)
                 {
@@ -2726,18 +2790,23 @@ fn solve_group_recording(
                 // A direct seed or its verified import is independent when
                 // no transfer can replace it or add a multipath member.
                 let fixed_source = g.vars[v].1.family != Family::EvpnIpPrefix
-                    && resource.is_none()
-                    && outcomes == 1
-                    && !limited
-                    && !invalid_parts.contains(&pi)
-                    && method != Method::CollectedState
+                    && exhaustive
                     && dom[v].iter().all(|b| *b == BestPath::None || Some(b) == fixed[v].as_ref())
                     && (g.seeds[v].iter().any(|(_, offer)| {
                         matches!((&fixed[v], offer), (Some(BestPath::Path(p)), Offer::Path(s)) if s == p)
                     }) || independent_import(&g, v, &fixed, &dom, routes.get(&at)));
                 // A fixed local winner with no unknown in its domain is independent
                 // of a missing observation elsewhere in the component.
+                // A verified path on the unique origin tree that
+                // resolves up to this receiver is independent of an
+                // unresolved tunnel farther down that tree.
+                let independent_mac = exhaustive
+                    && g.vars[v].1.family == Family::EvpnMacIp
+                    && matches!(routes.get(&at),Some(RouteState::Selected(s)) if s.others.is_empty()
+                        && !s.capacity_unknown && g.mac_paths(g.vars[v].1).is_some_and(|paths|
+                            matches!(paths.get(&v),Some((Offer::Path(p),false)) if p==s.best.as_ref())));
                 if fixed_source
+                    || independent_mac
                     || (outcomes == 1
                         && !limited
                         && !invalid_parts.contains(&pi)
@@ -2748,7 +2817,9 @@ fn solve_group_recording(
                 }
                 if stopped[pi].is_some() || possible_path(v) || invalid_parts.contains(&pi) {
                     if limited && u.reason == Reason::ConvergenceNotDetermined {
-                        step_limited.insert(at);
+                        evidence.insert((at, RowEvidence::StepLimit));
+                    } else if let Some(bound) = bound {
+                        evidence.insert((at, bound));
                     }
                     routes.insert(at, RouteState::Unknown(u.clone()));
                 } else {
@@ -2942,6 +3013,11 @@ fn record_received_macs(g: &Group<'_, '_>, routes: &BTreeMap<RouteAt, RouteState
         };
         slot.get_or_init(|| {
             let mut sources = BTreeMap::<usize, MacSources>::new();
+            // The originating VTEP itself can be awaiting resolution.
+            // In that case there is no selected sender to inspect below.
+            // Keep the conditional binding obtained *after* export/import
+            // and record a local witness without creating a remote MAC.
+            let possible = std::cell::OnceCell::new();
             for var in vars {
                 let v = g.index[var];
                 let Some(RouteState::Unknown(u)) = routes.get(&route_at(g, v)) else {
@@ -2951,6 +3027,19 @@ fn record_received_macs(g: &Group<'_, '_>, routes: &BTreeMap<RouteAt, RouteState
                     u.reason,
                     Reason::NextHopNotResolved | Reason::ConvergenceNotDetermined
                 ) {
+                    continue;
+                }
+                if let Some(paths) = possible.get_or_init(|| g.mac_paths(var.1))
+                    && let Some((Offer::Path(path), true)) = paths.get(&v)
+                    && let Some(vni) = path.mac_vni
+                {
+                    let bindings = sources.entry(var.0).or_default();
+                    if !matches!(path.peer.kind, SessionKind::Local(_)) {
+                        bindings
+                            .entry((vni, path.route_targets().collect()))
+                            .or_default()
+                            .extend(path.spans.iter().cloned());
+                    }
                     continue;
                 }
                 for &(l, w) in &g.inlinks[v] {
@@ -3684,7 +3773,7 @@ fn reused(
             }
             // The mapping preserves row order.
             Table {
-                step_limited: t.step_limited.clone(),
+                evidence: t.evidence.clone(),
                 ..Table::own(rows)
             }
         };
@@ -3697,20 +3786,71 @@ fn reused(
     slots
 }
 
-/// True if the groups of a class can take the result `res` and the rows
-/// `rows` of the group of its first prefix `prefix`: the result is known,
-/// no route of it is unknown with the reason "convergence not determined",
-/// and no text of the result holds the prefix.
-fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
+/// Sharing unresolved hosts requires a concrete received binding for
+/// every unresolved MAC and the same cause at each dependent import.
+/// A generic convergence diagnostic alone says nothing about a tunnel.
+fn witnessed_tunnel(net: &Net<'_>, table: &Table) -> bool {
+    let mut witnesses = BTreeSet::new();
+    for (at, row) in table.rows.iter() {
+        let RouteState::Unknown(u) = row else {
+            continue;
+        };
+        let key = net.key_list[at.key as usize];
+        if key.family == Family::EvpnMacIp {
+            if !net
+                .received_macs
+                .get(&key)
+                .and_then(OnceLock::get)
+                .is_some_and(|m| m.contains_key(&(at.process as usize)))
+            {
+                return false;
+            }
+            witnesses.insert(u);
+        }
+    }
+    !witnesses.is_empty()
+        && table.rows.iter().all(|(_, row)| match row {
+            RouteState::Selected(_) => true,
+            RouteState::Unknown(u) => witnesses.contains(u),
+        })
+}
+
+/// A pending next hop is a property of the tunnel, not of its individual
+/// local hosts. The signature proves identical input to every transfer
+/// (including the IGP lookup), with no seed or independent unicast origin.
+/// A bounded or cyclic search cannot supply this proof.
+fn pending_hosts(res: &GroupResult, t: &Table) -> bool {
+    res.fixed_point
+        && matches!(
+            &res.convergence,
+            Convergence::Unknown { reason } if reason.reason == Reason::ConvergenceNotDetermined
+        )
+        && !t
+            .evidence
+            .as_ref()
+            .is_some_and(|e| e.values().any(|v| matches!(v, RowEvidence::StepLimit)))
+        && res.parts.iter().all(|p| {
+            p.outcomes > 0
+                && p.forward_cycle.is_none()
+                && !matches!(p.method, Method::StepLimit | Method::ResourceLimit)
+        })
+}
+
+/// Never translate a diagnostic by replacing a prefix inside its text.
+fn shareable(res: &GroupResult, rows: &Rows, target: PecTarget) -> bool {
     let Rows::Own(t) = rows else {
         return false;
     };
-    let text = prefix.to_string();
+    let text = target.prefix.to_string();
     let has_macs = res.keys.iter().any(|k| k.family == Family::EvpnMacIp);
-    if has_macs && (!res.fixed_point || !matches!(res.convergence, Convergence::Converged { .. })) {
+    let pending = target.host_only && pending_hosts(res, t);
+    if has_macs
+        && !pending
+        && (!res.fixed_point || !matches!(res.convergence, Convergence::Converged { .. }))
+    {
         return false;
     }
-    !matches!(res.convergence, Convergence::Unknown { .. })
+    (pending || !matches!(res.convergence, Convergence::Unknown { .. }))
         && !res.forward_cycles().any(|cycle| {
             cycle.changing.values().flatten().any(
                 |b| matches!(b,BestPath::Unknown(u) if u.details.iter().any(|d|d.contains(&text))),
@@ -3720,10 +3860,12 @@ fn shareable(res: &GroupResult, rows: &Rows, prefix: Prefix) -> bool {
         && t.rows.iter().all(|(_, s)| match s {
             RouteState::Selected(_) => true,
             RouteState::Unknown(u) => {
-                // A missing binding belongs to the evaluated advertisement.
-                // Evaluate each Type-2 member to retain its exact evidence.
-                !has_macs
-                    && !matches!(u.reason, Reason::ConvergenceNotDetermined)
+                let per_tunnel = pending
+                    && matches!(
+                        u.reason,
+                        Reason::NextHopNotResolved | Reason::ConvergenceNotDetermined
+                    );
+                (per_tunnel || (!has_macs && !matches!(u.reason, Reason::ConvergenceNotDetermined)))
                     && !u.details.iter().any(|d| d.contains(&text))
             }
         })
@@ -4008,7 +4150,7 @@ fn compute_round(
     let interner = std::sync::Mutex::new(Interner::default());
     let run = |gi: usize| -> Slot {
         let mut ev = Vec::new();
-        let mut step_limited = BTreeSet::new();
+        let mut evidence = BTreeSet::new();
         let (r, rs) = solve_group_recording(
             &net,
             gi,
@@ -4019,7 +4161,7 @@ fn compute_round(
                 PROBE_LIMIT,
                 DomainBudget::default(),
                 DOMAIN_BYTES,
-                &mut step_limited,
+                &mut evidence,
             ),
             #[cfg(test)]
             (|_: &mut [Option<BestPath>]| {}, |_: &[Outcome]| {}),
@@ -4030,14 +4172,19 @@ fn compute_round(
             .expect("no thread panics while it holds the interner")
             .rows(&mut rows);
         let mut table = Table::own(rows);
-        if !step_limited.is_empty() {
-            let positions = table
-                .rows
-                .iter()
-                .enumerate()
-                .filter_map(|(i, (at, _))| step_limited.contains(at).then_some(i))
+        if !evidence.is_empty() {
+            // The final rows and the evidence use the same RouteAt order.
+            let mut rows = table.rows.iter().enumerate();
+            let positions = evidence
+                .into_iter()
+                .map(|(at, e)| {
+                    let (i, _) = rows
+                        .find(|(_, (a, _))| *a == at)
+                        .expect("evidence of a final row");
+                    (i, e)
+                })
                 .collect();
-            table.step_limited = Some(Arc::new(positions));
+            table.evidence = Some(Arc::new(positions));
         }
         (r, Rows::Own(table), ev)
     };
@@ -4051,9 +4198,11 @@ fn compute_round(
         let rep_gi = *rep_gi;
         let (rep_res, rep_rows, rep_events) = run(rep_gi);
         let reusable = unit.len() > 1
+            && (!matches!(rep_res.convergence, Convergence::Unknown { .. })
+                || matches!(&rep_rows, Rows::Own(t) if witnessed_tunnel(&net,t)))
             && rep_class
                 .as_ref()
-                .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, p.prefix));
+                .is_some_and(|(p, _)| shareable(&rep_res, &rep_rows, *p));
         for (gi, class) in &unit[1..] {
             let gi = *gi;
             let shared = reusable
@@ -4071,6 +4220,37 @@ fn compute_round(
                 keys: key_map(&net, &groups_keys[rep_gi], to),
                 spans,
             };
+            // The mapping of a shared host also applies to the actual
+            // receiver's pre-resolution attributes, including its spans.
+            if let Some(key) = groups_keys[rep_gi]
+                .iter()
+                .find(|k| k.family == Family::EvpnMacIp)
+                && let Some(sources) = net.received_macs.get(key).and_then(OnceLock::get)
+                && !sources.is_empty()
+            {
+                let slot = &net.received_macs[&to.key(*key)];
+                let remapped = sources
+                    .iter()
+                    .map(|(&pi, bindings)| {
+                        let entries = bindings
+                            .iter()
+                            .map(|(binding, spans)| {
+                                let spans = spans
+                                    .iter()
+                                    .map(|s| {
+                                        map.spans
+                                            .binary_search_by(|(from, _)| from.cmp(s))
+                                            .map_or_else(|_| s.clone(), |i| map.spans[i].1.clone())
+                                    })
+                                    .collect();
+                                (binding.clone(), spans)
+                            })
+                            .collect();
+                        (pi, entries)
+                    })
+                    .collect();
+                assert!(slot.set(remapped).is_ok(), "duplicate receiver evidence");
+            }
             let res = map.group(&rep_res, |k| to.key(k));
             let events = map.events(&rep_events, gi);
             publish(
@@ -4172,7 +4352,7 @@ fn compute_round(
                 };
                 Table {
                     rows: t.rows.clone(),
-                    step_limited: t.step_limited.clone(),
+                    evidence: t.evidence.clone(),
                     keys: keys.clone(),
                     spans: (!spans.is_empty()).then(|| Arc::new(spans.clone())),
                 }

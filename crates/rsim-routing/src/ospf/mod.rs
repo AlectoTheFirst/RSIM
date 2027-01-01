@@ -311,108 +311,76 @@ impl Lsa {
         completed == self.body
     }
 
-    /// True when `self` is a compatible same-instance observation that supplies
-    /// at least one external field (`metric_type` or `tag`) missing from
-    /// `incomplete`, without losing any valid field `incomplete` already has.
-    pub fn supplies_external(&self, incomplete: &Lsa) -> bool {
+    /// Fields after reading this observation alongside the receiver.
+    /// Both must describe the same live instance and agree wherever
+    /// both have a value. The caller verifies the flooding scope.
+    fn external_fields(&self, receiver: &Lsa) -> Option<(Option<u8>, Option<u32>)> {
         let (
             Body::External {
-                prefix: p_a,
-                metric: m_a,
-                metric_type: mt_a,
-                forwarding: f_a,
-                tag: t_a,
-                p_bit: pr_a,
+                prefix,
+                metric,
+                forwarding,
+                p_bit,
+                metric_type,
+                tag,
             },
             Body::External {
-                prefix: p_b,
-                metric: m_b,
-                metric_type: mt_b,
-                forwarding: f_b,
-                tag: t_b,
-                p_bit: pr_b,
+                prefix: local_prefix,
+                metric: local_metric,
+                forwarding: local_forwarding,
+                p_bit: local_p_bit,
+                metric_type: local_type,
+                tag: local_tag,
             },
-        ) = (&self.body, &incomplete.body)
+        ) = (&self.body, &receiver.body)
         else {
-            return false;
+            return None;
         };
         if self.generated
-            || incomplete.generated
+            || receiver.generated
             || self.expired()
-            || incomplete.expired()
-            || self.recency(incomplete) != Some(Ordering::Equal)
-            || (p_a, m_a, f_a, pr_a) != (p_b, m_b, f_b, pr_b)
+            || receiver.expired()
+            || self.recency(receiver) != Some(Ordering::Equal)
+            || (prefix, metric, forwarding, p_bit)
+                != (local_prefix, local_metric, local_forwarding, local_p_bit)
         {
-            return false;
+            return None;
         }
-        let has_mt_a = matches!(mt_a, Some(1 | 2));
-        let has_mt_b = matches!(mt_b, Some(1 | 2));
-        if has_mt_b && (!has_mt_a || mt_a != mt_b) {
-            return false;
+        let kind = metric_type.filter(|v| matches!(*v, 1 | 2));
+        let local = local_type.filter(|v| matches!(*v, 1 | 2));
+        if kind.zip(local).is_some_and(|(a, b)| a != b)
+            || tag.zip(*local_tag).is_some_and(|(a, b)| a != b)
+        {
+            return None;
         }
-        if t_b.is_some() && t_a != t_b {
-            return false;
+        if (kind.is_some() && local.is_none()) || (tag.is_some() && local_tag.is_none()) {
+            Some((kind.or(local), tag.or(*local_tag)))
+        } else {
+            None
         }
-        (has_mt_a && !has_mt_b) || (t_a.is_some() && t_b.is_none())
     }
 
-    /// Merge missing external fields (`metric_type` and/or `tag`) from `self`
-    /// into a compatible same-instance `incomplete` observation.
+    /// True when this observation contributes a missing metric type or tag.
+    pub fn contributes_external(&self, receiver: &Lsa) -> bool {
+        self.external_fields(receiver).is_some()
+    }
+
+    /// True when the more complete report retains every known field
+    /// of the other report and settles at least one missing field.
+    pub fn supplies_external(&self, incomplete: &Lsa) -> bool {
+        self.contributes_external(incomplete) && !incomplete.contributes_external(self)
+    }
+
+    /// Combine complementary observations of one external.
     pub fn complete_external(&self, incomplete: &Lsa) -> Option<Lsa> {
-        let (
-            Body::External {
-                prefix: p_a,
-                metric: m_a,
-                metric_type: mt_a,
-                forwarding: f_a,
-                tag: t_a,
-                p_bit: pr_a,
-            },
-            Body::External {
-                prefix: p_b,
-                metric: m_b,
-                metric_type: mt_b,
-                forwarding: f_b,
-                tag: t_b,
-                p_bit: pr_b,
-            },
-        ) = (&self.body, &incomplete.body)
-        else {
-            return None;
-        };
-        if self.generated
-            || incomplete.generated
-            || self.expired()
-            || incomplete.expired()
-            || self.recency(incomplete) != Some(Ordering::Equal)
-            || (p_a, m_a, f_a, pr_a) != (p_b, m_b, f_b, pr_b)
-        {
-            return None;
-        }
-        let has_mt_a = matches!(mt_a, Some(1 | 2));
-        let has_mt_b = matches!(mt_b, Some(1 | 2));
-        if has_mt_a && has_mt_b && mt_a != mt_b {
-            return None;
-        }
-        if t_a.is_some() && t_b.is_some() && t_a != t_b {
-            return None;
-        }
-        let adds_mt = !has_mt_b && has_mt_a;
-        let adds_tag = t_b.is_none() && t_a.is_some();
-        if !adds_mt && !adds_tag {
-            return None;
-        }
+        let (kind, value) = self.external_fields(incomplete)?;
         let mut completed = self.clone();
         if let Body::External {
             metric_type, tag, ..
         } = &mut completed.body
         {
-            if !has_mt_a && has_mt_b {
-                *metric_type = *mt_b;
-            }
-            if t_a.is_none() && t_b.is_some() {
-                *tag = *t_b;
-            }
+            *metric_type = kind;
+            *tag = value;
         }
         Some(completed)
     }
@@ -559,6 +527,88 @@ impl SharedLsas {
     }
 }
 
+/// The representative in `lsas` followed by these other copies. When
+/// complementary reports settle a body, the joined bodies come first.
+/// Keep every original header for the next recency comparison.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Copies {
+    others: Vec<Lsa>,
+    joined: usize,
+}
+
+/// A report with just the E bit and one with just the tag can establish
+/// both. Never combine values from contradictory complete bodies.
+fn complementary(reports: &[Lsa]) -> Vec<Lsa> {
+    #[derive(Default)]
+    struct Fields<'a> {
+        typed: BTreeMap<u8, &'a Lsa>,
+        tagged: BTreeMap<u32, &'a Lsa>,
+        complete_types: BTreeSet<u8>,
+        complete_tags: BTreeSet<u32>,
+    }
+
+    // Only the undominated live headers reach this point. For one
+    // sequence and checksum their ages therefore differ by at most
+    // MaxAgeDiff. Never transfer a field across distinct payloads.
+    let mut groups = BTreeMap::new();
+    for report in reports {
+        let Body::External {
+            prefix,
+            metric,
+            forwarding,
+            p_bit,
+            metric_type,
+            tag,
+        } = report.body
+        else {
+            return Vec::new();
+        };
+        let (Some(seq), Some(sum), Some(_)) = (report.seq, report.checksum, report.age) else {
+            continue;
+        };
+        if report.generated || report.expired() {
+            continue;
+        }
+        let fields = groups
+            .entry((seq, sum, prefix, metric, forwarding, p_bit))
+            .or_insert_with(Fields::default);
+        match (metric_type, tag) {
+            (Some(kind @ (1 | 2)), Some(t)) => {
+                fields.complete_types.insert(kind);
+                fields.complete_tags.insert(t);
+            }
+            (Some(kind @ (1 | 2)), None) => {
+                fields.typed.entry(kind).or_insert(report);
+            }
+            (_, Some(t)) => {
+                fields.tagged.entry(t).or_insert(report);
+            }
+            (_, None) => {}
+        }
+    }
+    let mut joined = Vec::new();
+    for fields in groups.values() {
+        for (kind, a) in &fields.typed {
+            for (tag, b) in &fields.tagged {
+                if !(fields.complete_types.contains(kind) && fields.complete_tags.contains(tag))
+                    && let Some(body) = b.complete_external(a)
+                {
+                    joined.push(body);
+                }
+            }
+        }
+    }
+    joined
+}
+
+/// Additional evidence for a generated AS default, shared by its flooding scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DefaultEvidence {
+    borrowed: bool,
+    spans: Vec<SourceSpan>,
+    tag_choices: Option<Arc<[u32]>>,
+}
+
 /// The link-state database of one OSPF process of a device, in one VRF and
 /// one version. The database is immutable for a calculation, and each
 /// change gives a new database.
@@ -582,7 +632,8 @@ pub struct Database {
     pub lsas: BTreeMap<LsaKey, Lsa>,
     /// Additional instances with no proven order relative to the retained
     /// instance. Only different effects require separate calculations.
-    alternatives: BTreeMap<LsaKey, Vec<Lsa>>,
+    alternatives: BTreeMap<LsaKey, Copies>,
+    defaults: Arc<BTreeMap<RouterId, DefaultEvidence>>,
     /// Immutable shared area and AS link-state stores from [`build::build`].
     pub shared: Vec<SharedLsas>,
     /// The LSAs that the build of the twin leaves out in the flooding scope
@@ -622,6 +673,7 @@ impl Database {
             neighbors: Vec::new(),
             lsas: BTreeMap::new(),
             alternatives: BTreeMap::new(),
+            defaults: Arc::default(),
             shared: Vec::new(),
             gaps: Vec::new(),
             own_gaps: Vec::new(),
@@ -665,42 +717,91 @@ impl Database {
             lsa.area = None;
         }
         let key = lsa.key();
-        if let Some(held) = self.lsas.get(&key) {
-            let other = self.alternatives.get(&key).into_iter().flatten();
-            if std::iter::once(held)
-                .chain(other)
-                .any(|l| *l == lsa || l.fresher(&lsa))
-            {
+        if self.lsas.contains_key(&key) {
+            if self.reports(&key).any(|l| *l == lsa || l.fresher(&lsa)) {
                 return;
             }
-            let mut candidates = self.alternatives.remove(&key).unwrap_or_default();
-            candidates.push(self.lsas.remove(&key).unwrap());
+            let mut candidates = self.take_reports(key);
             candidates.retain(|l| !lsa.fresher(l));
             candidates.push(lsa);
-            // Prefer a complete representative, but keep the incomplete
-            // header. A later instance may be older than that header by
-            // more than MaxAgeDiff even when it ties the complete copy.
-            candidates.sort_by(|a, b| {
-                let missing = |l: &Lsa| -> u8 {
-                    match l.body {
-                        Body::External {
-                            metric_type, tag, ..
-                        } => {
-                            u8::from(!matches!(metric_type, Some(1 | 2))) + u8::from(tag.is_none())
-                        }
-                        _ => 0,
-                    }
-                };
-                missing(a)
-                    .cmp(&missing(b))
-                    .then_with(|| a.span.cmp(&b.span))
-            });
-            lsa = candidates.remove(0);
-            if !candidates.is_empty() {
-                self.alternatives.insert(key, candidates);
-            }
+            self.choose(key, candidates);
+        } else {
+            self.select(key, lsa);
         }
-        self.select(key, lsa);
+    }
+
+    /// The undominated original reports. A derived field cannot serve
+    /// as the observation of a neighbour.
+    pub fn reports(&self, key: &LsaKey) -> impl Iterator<Item = &Lsa> {
+        let copies = self.alternatives.get(key);
+        self.lsas
+            .get(key)
+            .into_iter()
+            .chain(copies.into_iter().flat_map(|c| &c.others))
+            .skip(copies.map_or(0, |c| c.joined))
+    }
+
+    fn take_reports(&mut self, key: LsaKey) -> Vec<Lsa> {
+        let head = self.lsas.remove(&key).unwrap();
+        let Copies { mut others, joined } = self.alternatives.remove(&key).unwrap_or_default();
+        if joined == 0 {
+            others.push(head);
+        } else {
+            others.drain(..joined - 1);
+        }
+        others
+    }
+
+    /// Add direct peer observations from the same flooding scope together.
+    /// The local header can tie both peer ages even though the youngest
+    /// peer supersedes the oldest. Compare before joining any fields.
+    pub fn corroborate_external(&mut self, key: LsaKey, mut peers: Vec<Lsa>) {
+        let Some(local) = self.lsas.get(&key) else {
+            return;
+        };
+        peers.retain(|copy| copy.contributes_external(local));
+        if peers.is_empty() {
+            return;
+        }
+        let youngest = self
+            .reports(&key)
+            .chain(&peers)
+            .filter(|l| l.recency(local) == Some(Ordering::Equal))
+            .min_by_key(|l| l.age)
+            .unwrap()
+            .clone();
+        let mut candidates = self.take_reports(key);
+        candidates.append(&mut peers);
+        candidates.retain(|l| !youngest.fresher(l));
+        self.choose(key, candidates);
+    }
+
+    fn choose(&mut self, key: LsaKey, mut candidates: Vec<Lsa>) {
+        let missing = |l: &Lsa| match l.body {
+            Body::External {
+                metric_type, tag, ..
+            } => u8::from(!matches!(metric_type, Some(1 | 2))) + u8::from(tag.is_none()),
+            _ => 0,
+        };
+        candidates.sort_by(|a, b| {
+            missing(a)
+                .cmp(&missing(b))
+                .then_with(|| a.span.cmp(&b.span))
+        });
+        let mut copies = complementary(&candidates);
+        let joined = copies.len();
+        copies.append(&mut candidates);
+        let head = copies.remove(0);
+        if !copies.is_empty() {
+            self.alternatives.insert(
+                key,
+                Copies {
+                    others: copies,
+                    joined,
+                },
+            );
+        }
+        self.select(key, head);
     }
 
     fn select(&mut self, key: LsaKey, lsa: Lsa) {
@@ -712,7 +813,7 @@ impl Database {
                     .alternatives
                     .get(&key)
                     .into_iter()
-                    .flatten()
+                    .flat_map(|c| &c.others)
                     .all(active)
             {
                 self.virtual_link_endpoints.insert(endpoint);
@@ -723,20 +824,44 @@ impl Database {
         self.lsas.insert(key, lsa);
     }
 
-    /// The incomplete reports whose external fields this instance settles.
-    /// Include their evidence in the route and guard comparison.
+    fn default_evidence(&self, lsa: &Lsa) -> Option<&DefaultEvidence> {
+        if lsa.generated
+            && lsa.lsa_type == LsaType::External
+            && let Body::External { prefix, .. } = lsa.body
+            && prefix.len() == 0
+        {
+            self.defaults.get(&lsa.adv_router)
+        } else {
+            None
+        }
+    }
+
+    /// A projected default borrowed its observed attributes and cannot
+    /// independently confirm the configuration in a guard comparison.
+    pub fn borrowed_default(&self, lsa: &Lsa) -> bool {
+        self.default_evidence(lsa).is_some_and(|e| e.borrowed)
+    }
+
+    /// Other reports settled by this instance, or the effective policy
+    /// and observations that supplied a generated default.
     pub fn companion_spans<'a>(&'a self, lsa: &'a Lsa) -> impl Iterator<Item = SourceSpan> + 'a {
         self.alternatives
             .get(&lsa.key())
             .into_iter()
-            .flatten()
-            .filter(move |other| lsa.supplies_external(other))
+            .flat_map(|c| &c.others)
+            .filter(move |other| other.span != lsa.span && lsa.supplies_external(other))
             .map(|other| other.span.clone())
+            .chain(
+                self.default_evidence(lsa)
+                    .into_iter()
+                    .flat_map(|e| e.spans.iter().cloned()),
+            )
     }
 
     /// The instances whose order could affect the calculation.
     pub fn conflicts(&self) -> impl Iterator<Item = (LsaKey, Vec<&Lsa>)> {
-        self.alternatives.iter().filter_map(|(key, others)| {
+        self.alternatives.iter().filter_map(|(key, copies)| {
+            let others = &copies.others;
             let first = self.lsas.get(key)?;
             let mut choices = vec![first];
             for l in others {
@@ -1095,6 +1220,9 @@ pub struct Route {
     pub advertising_router: Option<RouterId>,
     pub lsa_type: Option<LsaType>,
     pub tag: Option<u32>,
+    /// Exhaustive, distinct tags of the surviving alternatives when no
+    /// single tag is proved. Absent if any surviving report lacks a tag.
+    pub tag_choices: Option<Arc<[u32]>>,
     pub next_hops: Vec<NextHop>,
     /// The spans of the LSAs that give the prefix.
     pub spans: Vec<SourceSpan>,

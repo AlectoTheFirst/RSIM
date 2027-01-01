@@ -300,6 +300,7 @@ enum ChoiceKey {
 
 enum Stop {
     Limit,
+    Tags,
     Choice(ChoiceKey, String),
     Unhandled(String),
 }
@@ -457,6 +458,9 @@ impl<'a> Run<'a> {
                 RouteTypeMatch::External => path.peer.kind == SessionKind::Ebgp,
             }),
             MatchTerm::Tag(tags) => {
+                if path.tag_choices.is_some() {
+                    return Err(Stop::Tags);
+                }
                 if !path.tag_evidence.resolved() {
                     None
                 } else {
@@ -618,6 +622,7 @@ impl<'a> Run<'a> {
             SetAction::Tag(v) => {
                 out.tag = Some(*v);
                 out.tag_evidence = super::AttributeEvidence::Known;
+                out.tag_choices = None;
             }
             SetAction::Unhandled(text) => return Err(unhandled(text)),
         }
@@ -806,6 +811,25 @@ impl<'a> Run<'a> {
     }
 }
 
+/// Only clauses reached on both branches are proven. Source lines
+/// alone never distinguish otherwise equal policy results.
+fn agree(left: Outcome, right: Outcome) -> Option<Outcome> {
+    match (left, right) {
+        (Outcome::Deny, Outcome::Deny) => Some(Outcome::Deny),
+        (Outcome::Permit(mut a, ea), Outcome::Permit(mut b, eb)) if ea == eb => {
+            let mut spans = std::mem::take(&mut a.spans);
+            let other = std::mem::take(&mut b.spans);
+            if a != b {
+                return None;
+            }
+            spans.retain(|span| other.contains(span));
+            a.spans = spans;
+            Some(Outcome::Permit(a, ea))
+        }
+        _ => None,
+    }
+}
+
 fn explore(
     policy: &RoutePolicy,
     key: &RouteKey,
@@ -837,6 +861,50 @@ fn explore(
     };
     match result {
         Ok(o) => Some(o),
+        Err(Stop::Tags) => {
+            // Split only at a reachable tag read. Each run keeps its
+            // concrete value across the entire ordered policy, including
+            // continue and apply. All runs share the exploration budget.
+            let tags = path.tag_choices()?;
+            let mut agreed = None;
+            let mut outputs = BTreeSet::new();
+            for &tag in tags {
+                let mut concrete = path.clone();
+                concrete.tag = Some(tag);
+                concrete.tag_choices = None;
+                concrete.tag_evidence = super::AttributeEvidence::Known;
+                let mut result = explore(policy, key, &concrete, ctx, choices, work, details)?;
+                if let Outcome::Permit(p, _) = &mut result {
+                    outputs.insert(p.tag.take()?);
+                }
+                if let Some(previous) = agreed {
+                    let why = match (&previous, &result) {
+                        (Outcome::Deny, Outcome::Permit(..)) => "deny and permit",
+                        (Outcome::Permit(..), Outcome::Deny) => "permit and deny",
+                        _ => "different path attributes or effects",
+                    };
+                    agreed = agree(previous, result);
+                    if agreed.is_none() {
+                        details.insert(format!(
+                            "{}: OSPF tags {} and {tag} yield {why}",
+                            policy.name, tags[0]
+                        ));
+                        return None;
+                    }
+                } else {
+                    agreed = Some(result);
+                }
+            }
+            if let Some(Outcome::Permit(p, _)) = &mut agreed {
+                if outputs.len() == 1 {
+                    p.tag = outputs.pop_first();
+                } else {
+                    p.tag_choices = Some(outputs.into_iter().collect());
+                    p.tag_evidence = super::AttributeEvidence::Contradicted;
+                }
+            }
+            agreed
+        }
         Err(Stop::Limit) => {
             work.limited = true;
             details.insert("policy execution limit reached".into());
@@ -857,22 +925,7 @@ fn explore(
             choices.insert(choice_key.clone(), true);
             let with = explore(policy, key, path, ctx, choices, work, details);
             choices.remove(&choice_key);
-            // Only clauses reached on both branches are proven. Source
-            // lines do not distinguish otherwise equal policy results.
-            match (without?, with?) {
-                (Outcome::Deny, Outcome::Deny) => Some(Outcome::Deny),
-                (Outcome::Permit(mut a, ea), Outcome::Permit(mut b, eb)) if ea == eb => {
-                    let mut spans = std::mem::take(&mut a.spans);
-                    let other = std::mem::take(&mut b.spans);
-                    if a != b {
-                        return None;
-                    }
-                    spans.retain(|span| other.contains(span));
-                    a.spans = spans;
-                    Some(Outcome::Permit(a, ea))
-                }
-                _ => None,
-            }
+            agree(without?, with?)
         }
     }
 }

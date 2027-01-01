@@ -4503,9 +4503,7 @@ fn assemble_attempt(
                     .iter()
                     .filter_map(|f| Some((f.name.clone(), f.cost?))),
             );
-            let default_lsa = collected_default(d);
-            c.default_originate = default_lsa.map(|(cost, kind, _)| (cost, kind));
-            c.default_originate_tag = default_lsa.and_then(|(_, _, tag)| tag);
+            ospf_inputs::supply_default(d, c);
         }
     }
     match &plan {
@@ -6976,6 +6974,7 @@ fn selected_bgp_rows(
         .collect()
 }
 
+#[cfg(test)]
 use ospf_inputs::collected_default;
 
 /// Adds to `changed` each prefix of each device and VRF whose installed
@@ -8895,7 +8894,12 @@ fn igp_tables(
             t.platform = Some(platform);
             t.ospf = routes.metrics().into_iter().collect();
             t.ospf_types = routes.route_types().into_iter().collect();
-            t.ospf_tags = routes.tags().into_iter().collect();
+            for route in routes.tag_sources() {
+                t.ospf_tags.insert(route.prefix, route.tag);
+                if let Some(tags) = &route.tag_choices {
+                    t.ospf_tag_choices.insert(route.prefix, tags.clone());
+                }
+            }
             t.incomplete = incomplete;
             t.gap_prefixes = gap_prefixes;
             t.import_ranges = import_ranges.into_iter().collect();

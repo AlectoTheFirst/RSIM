@@ -887,6 +887,7 @@ impl DevicePass<'_> {
             p.default_seeds(self.plan),
             p.bandwidths.clone(),
         );
+        nxos::ospf_config::default_maps(doc, source(self.patches, &name, &file), &mut input);
         input
             .default_route_unknown
             .extend(p.defaults_unknown.iter().cloned());

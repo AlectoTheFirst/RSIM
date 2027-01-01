@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 
 use rsim_core::SourceSpan;
+use rsim_routing::ospf::build::{DefaultMap, ExternalType, RouterInput};
 use rsim_routing::ospf::config::{
     Area, DefaultOriginate, NetworkType, OspfInterface, Process, Redistribute, RouterConfig, Source,
 };
@@ -144,6 +145,89 @@ fn scope_table(handled: &[&[&str]]) -> Table {
 
 fn words(s: &str) -> Vec<&str> {
     s.split_whitespace().collect()
+}
+
+/// NX-OS ignores match statements specifically for default-information
+/// originate (Nexus 9000 NX-OS 10.1 unicast guide, OSPFv2 and OSPFv3).
+/// Resolve the first clause in sequence order. A continuation, duplicate
+/// sequence or unknown action precludes this independent calculation.
+pub(crate) fn default_maps(doc: &Document, file: SourceFile<'_>, input: &mut RouterInput) {
+    let names: BTreeSet<_> = input
+        .config
+        .processes
+        .iter()
+        .filter_map(|p| p.default_originate.as_ref()?.route_map.as_deref())
+        .collect();
+    if names.is_empty() {
+        return;
+    }
+    let mut clauses = BTreeMap::<&str, BTreeMap<u32, (&Stanza, bool)>>::new();
+    let mut invalid = BTreeSet::new();
+    for stanza in doc.root.children() {
+        let w = words(&stanza.key);
+        let ["route-map", name, rest @ ..] = w.as_slice() else {
+            continue;
+        };
+        if !names.contains(name) {
+            continue;
+        }
+        let (permit, seq) = match rest {
+            [action @ ("permit" | "deny")] => (*action == "permit", Some(10)),
+            [action @ ("permit" | "deny"), seq] => (*action == "permit", seq.parse().ok()),
+            _ => (false, None),
+        };
+        if let Some(seq @ 1..) = seq
+            && clauses
+                .entry(*name)
+                .or_default()
+                .insert(seq, (stanza, permit))
+                .is_none()
+        {
+            continue;
+        }
+        invalid.insert(*name);
+    }
+    for (name, ordered) in clauses {
+        if !invalid.contains(name)
+            && let Some((_, (stanza, permit))) = ordered.first_key_value()
+            && let Some(map) = default_clause(stanza, *permit, &file)
+        {
+            input.default_maps.insert(name.to_string(), map);
+        }
+    }
+}
+
+fn default_clause(stanza: &Stanza, permit: bool, file: &SourceFile<'_>) -> Option<DefaultMap> {
+    let mut map = DefaultMap {
+        permit,
+        tag: None,
+        metric: None,
+        metric_type: None,
+        span: file.span(stanza.first_line, stanza.last_line),
+    };
+    for line in stanza.children() {
+        match words(&line.key).as_slice() {
+            ["description", ..] | ["match", _, ..] => {}
+            ["set", "tag", value] if map.tag.is_none() => map.tag = Some(value.parse().ok()?),
+            ["set", "metric", value] if map.metric.is_none() => {
+                map.metric = Some(
+                    value
+                        .parse()
+                        .ok()
+                        .filter(|v| *v < rsim_routing::ospf::LS_INFINITY)?,
+                );
+            }
+            ["set", "metric-type", value] if map.metric_type.is_none() => {
+                map.metric_type = Some(match *value {
+                    "type-1" => ExternalType::E1,
+                    "type-2" => ExternalType::E2,
+                    _ => return None,
+                });
+            }
+            _ => return None,
+        }
+    }
+    Some(map)
 }
 
 /// The reader state: the file of the spans, the first line of each stanza

@@ -1628,6 +1628,62 @@ fn malformed_external_type_preserves_common_forwarding_and_both_costs() {
 }
 
 #[test]
+fn tag_aliases_never_erase_a_proved_external_or_resolve_a_contradiction_by_order() {
+    let prefix = "203.0.113.64/26".parse().unwrap();
+    for vendor in ["iosxe", "iosxr", "nxos", "vyos"] {
+        for (a, b, expected, conflict) in [
+            ("42", "0x2a", Some(42), false),
+            ("invalid", "0", Some(0), false),
+            ("7", "invalid", Some(7), false),
+            ("invalid", "4294967296", None, false),
+            ("42", "7", None, true),
+            ("7", "42", None, true),
+            ("42", "42", Some(42), false),
+        ] {
+            let (needle, fields) = match vendor {
+                "nxos" => (
+                    r#""metric": "20""#,
+                    format!(r#""metric": "20", "tag": "{a}", "ext_tag": "{b}""#),
+                ),
+                "vyos" => (
+                    r#""metric": 20"#,
+                    format!(r#""metric": 20, "externalRouteTag": "{a}", "routeTag": "{b}""#),
+                ),
+                _ => (
+                    "External Route Tag: 0",
+                    format!("External Route Tag: {a}\n        Route Tag: {b}"),
+                ),
+            };
+            let inputs = edited(vendor, "ospf_lsdb_external", needle, &fields);
+            let d = ospf::read(vendor, &inputs);
+            let result = calc(vendor, &d, Version::V2);
+            let route = result.route(prefix).unwrap();
+            assert_eq!(route.tag, expected, "{vendor} {a} {b}");
+            assert_eq!(
+                route.tag_choices.as_deref(),
+                conflict.then_some([7, 42].as_slice()),
+                "{vendor} {a} {b}"
+            );
+            assert_eq!(route.known_metric(), Some(40));
+            assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+            let noted = |kind| {
+                result
+                    .notes
+                    .iter()
+                    .any(|n| n.kind == kind && n.detail.contains("r1/ospf_lsdb_external"))
+            };
+            assert_eq!(noted("conflicting-external-tag"), conflict);
+            assert_eq!(
+                noted("unread-external-tag"),
+                a == "invalid" || b == "invalid"
+            );
+            let db = d.of(Version::V2, "default").next().unwrap();
+            assert_eq!(db.conflicts().next().is_some(), conflict);
+        }
+    }
+}
+
+#[test]
 fn every_readable_metric_type_field_constrains_the_external_cost() {
     for (vendor, needle, field, second) in [
         (

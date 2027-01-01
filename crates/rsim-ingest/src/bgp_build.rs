@@ -114,6 +114,8 @@ pub struct IgpTable {
     pub ospf_types: BTreeMap<Prefix, crate::ospf::routes::RouteType>,
     /// The external route tag of each computed OSPF route.
     pub ospf_tags: BTreeMap<Prefix, Option<u32>>,
+    /// Only prefixes with a finite dispute and no unread alternative.
+    pub ospf_tag_choices: BTreeMap<Prefix, Arc<[u32]>>,
     /// The next hops and the MED of each BGP route of the round before
     /// that resolves a next hop, after [`IgpTable::install`].
     pub bgp_hops: BTreeMap<Prefix, (BTreeSet<IpAddr>, u32)>,
@@ -1889,9 +1891,16 @@ fn igp_route(d: &str, v: &str, t: &IgpTable, prefix: Prefix, r: &Route) -> Optio
             let tag = t.ospf_tags.get(&prefix).copied().flatten();
             match t.ospf_types.get(&prefix) {
                 Some(Ok((process, route_type))) => (
-                    IgpSource::Ospf {
-                        process: process.clone(),
-                        route_type: *route_type,
+                    match t.ospf_tag_choices.get(&prefix) {
+                        Some(tags) => IgpSource::OspfTags {
+                            process: process.clone(),
+                            route_type: *route_type,
+                            tags: tags.clone(),
+                        },
+                        None => IgpSource::Ospf {
+                            process: process.clone(),
+                            route_type: *route_type,
+                        },
                     },
                     metric,
                     tag,
@@ -2085,21 +2094,20 @@ fn installed(
         let lowest = || lowest_by_device.get(at_device).copied().unwrap_or(20);
         let state = &*state;
         let (distance, internal) = match state {
-            RouteState::Selected(sel) => match sel.best.peer.kind {
-                SessionKind::Local(LocalOrigin::Network | LocalOrigin::Redistribute)
-                    if sel.best.leaked.is_none() =>
-                {
-                    continue;
-                }
-                kind => (
+            RouteState::Selected(sel) if sel.advertises_only() => continue,
+            RouteState::Selected(sel) => {
+                let kind = sel.best.peer.kind;
+                (
                     profile.map_or_else(lowest, |p| p.distance(kind)),
                     kind != SessionKind::Ebgp,
-                ),
-            },
-            RouteState::Unknown(_) => (
-                profile.map_or_else(lowest, |p| result.unknown_distance(at, p)),
-                false,
-            ),
+                )
+            }
+            RouteState::Unknown(_) => {
+                let Some(distance) = result.unknown_install_distance(at, profile, lowest()) else {
+                    continue;
+                };
+                (distance, false)
+            }
         };
         let prefix = at_key.prefix;
         let key = (at_device.to_string(), at_vrf.to_string());

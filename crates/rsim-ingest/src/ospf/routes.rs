@@ -829,18 +829,19 @@ impl OspfRoutes {
     /// The external route tag of each computed route of each version that is
     /// computed.
     pub fn tags(&self) -> Vec<(Prefix, Option<u32>)> {
-        let mut out = Vec::new();
-        for (_, calcs, by_prefix) in self.computed() {
-            for (prefix, list) in by_prefix {
-                if let [(i, j)] = list.as_slice() {
-                    let r = &calcs[*i].routes[*j];
-                    if r.unknown.is_none() {
-                        out.push((*prefix, r.tag));
-                    }
-                }
-            }
-        }
-        out
+        self.tag_sources().map(|r| (r.prefix, r.tag)).collect()
+    }
+
+    pub(crate) fn tag_sources(&self) -> impl Iterator<Item = &rsim_routing::ospf::Route> {
+        self.computed().flat_map(|(_, calcs, by_prefix)| {
+            by_prefix.values().filter_map(move |list| {
+                let [(i, j)] = list.as_slice() else {
+                    return None;
+                };
+                let r = &calcs[*i].routes[*j];
+                r.unknown.is_none().then_some(r)
+            })
+        })
     }
 
     /// True if `prefix` was advertised by any non-expired LSA in the OSPF

@@ -2,29 +2,22 @@ use super::*;
 use rsim_core::RibGuardFlag;
 use rsim_ingest::estate;
 
-#[test]
-fn an_observed_tag_on_a_mapped_default_controls_import_across_a_cost_change() {
-    use rsim_routing::bgp::{RouteKey, RouteState};
-
-    let prefix = "0.0.0.0/0".parse::<Prefix>().unwrap();
-    let raise = Layer::parse("ospf-cost r1:Ethernet1/2 25").unwrap();
-    let restore = Layer::parse("ospf-cost r1:Ethernet1/2 10").unwrap();
-    for tag in [42, 7, 0, 42] {
-        let mut inputs = ospf_inputs(true, Lsdb::DefaultTag(Some(tag)), &[1, 2, 3]);
-        for input in &mut inputs {
-            let Input::Nxos { name, config, .. } = input else {
-                unreachable!()
-            };
-            if name == "r3" {
-                let mut text = std::str::from_utf8(config).unwrap().replace(
-                    "default-information originate always",
-                    "default-information originate always route-map ANNOUNCE",
-                );
-                text.push_str(&format!("route-map ANNOUNCE permit 10\n  set tag {tag}\n"));
-                *config = text.into_bytes();
-            } else if name == "r2" {
-                config.extend_from_slice(
-                    b"feature bgp
+fn mapped_inputs(observed: u32, map: &str) -> Vec<Input> {
+    let mut inputs = ospf_inputs(true, Lsdb::DefaultTag(Some(observed)), &[1, 2, 3]);
+    for input in &mut inputs {
+        let Input::Nxos { name, config, .. } = input else {
+            unreachable!()
+        };
+        if name == "r3" {
+            let mut text = std::str::from_utf8(config).unwrap().replace(
+                "default-information originate always",
+                "default-information originate always route-map ANNOUNCE",
+            );
+            text.push_str(map);
+            *config = text.into_bytes();
+        } else if name == "r2" {
+            config.extend_from_slice(
+                b"feature bgp
 route-map TAGGED permit 10
   match tag 42
 router bgp 64502
@@ -33,9 +26,241 @@ router bgp 64502
     default-information originate
     redistribute ospf 1 route-map TAGGED
 ",
-                );
+            );
+        }
+    }
+
+    inputs
+}
+
+#[test]
+fn configured_default_attributes_are_independent_of_flooded_observations() {
+    use rsim_guard::ospf::Category;
+
+    // The later numbered deny cannot override permit 10. NX-OS ignores
+    // the match for this command. A tag-only change leaves the path intact.
+    let map =
+        "route-map ANNOUNCE deny 20\nroute-map ANNOUNCE permit 10\n  match tag 999\n  set tag 42\n";
+    for tag in [42, 7, 0, 42] {
+        let inputs = mapped_inputs(tag, map);
+        let held = assemble(inputs.clone());
+        for device in ["r1", "r2", "r3"] {
+            let row = held.ospf_guard[device]
+                .iter()
+                .find(|r| r.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(
+                row.collected_spans,
+                [SourceSpan::line(format!("{device}/ospf"), 104)]
+            );
+            assert_eq!(row.built_spans.len(), 2, "{row:?}");
+            assert!(row.built_spans.iter().any(|s| s.last_line > s.first_line));
+            assert_eq!(
+                row.built.as_deref(),
+                Some("metric 1; metric_type 2; forwarding none; tag 42")
+            );
+            assert_eq!(
+                row.collected,
+                Some(format!(
+                    "metric 1; metric_type 2; forwarding none; tag {tag}"
+                ))
+            );
+            if tag == 42 {
+                assert_eq!(row.category, Category::Match);
+            } else {
+                assert_eq!(row.category, Category::Differ);
+                assert_eq!(row.fields, ["tag"]);
+            }
+            assert!(!row.affects_spf());
+        }
+        let scenario = assemble_scenario(
+            inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[Layer::parse("ospf-cost r1:Ethernet1/2 25").unwrap()],
+        )
+        .unwrap();
+        for (e, expected) in [(held, vec!["r1", "r3"]), (scenario, vec!["r1", "r2", "r3"])] {
+            let route = e
+                .bgp_routing
+                .as_ref()
+                .unwrap()
+                .input
+                .igp_routes
+                .iter()
+                .find(|r| r.device == "r2" && r.prefix.len() == 0)
+                .unwrap();
+            assert_eq!(
+                (route.metric, route.tag, route.next_hop),
+                (1, Some(42), Some(ip("198.51.100.10")))
+            );
+            let (devices, verdict) = path(&run(&twin(e), "198.18.0.1"));
+            assert_eq!(devices, expected);
+            assert_eq!(verdict, VerdictKind::Drop);
+        }
+    }
+}
+
+#[test]
+fn a_mapped_default_distinguishes_denial_metric_changes_and_borrowed_attributes() {
+    use rsim_guard::ospf::Category;
+    for (map, category, expected) in [
+        (
+            "route-map ANNOUNCE deny 10\nroute-map ANNOUNCE permit 20\n",
+            Category::OnlyCollected,
+            None,
+        ),
+        (
+            "route-map ANNOUNCE permit 10\n  set metric 35\n  set metric-type type-1\n  set tag 7\n",
+            Category::Differ,
+            Some("metric 35; metric_type 1; forwarding none; tag 7"),
+        ),
+        (
+            "",
+            Category::NotComputed,
+            Some("metric 1; metric_type 2; forwarding none; tag 7"),
+        ),
+    ] {
+        let e = assemble(mapped_inputs(7, map));
+        for device in ["r1", "r2", "r3"] {
+            let row = e.ospf_guard[device]
+                .iter()
+                .find(|r| r.lsa_type == LsaType::External)
+                .unwrap();
+            assert_eq!(row.category, category, "{row:?}");
+            assert_eq!(row.built.as_deref(), expected, "{row:?}");
+            if category == Category::NotComputed {
+                assert!(row.reason.as_deref().unwrap().contains("observed LSA"));
+                assert!(row.built_spans.contains(&SourceSpan::line("r3/ospf", 104)));
             }
         }
+    }
+}
+
+#[test]
+fn disputed_default_tags_reach_redistribution_without_inventing_a_third_tag() {
+    use rsim_routing::bgp::{IgpSource, RouteKey, RouteState};
+    let prefix = "0.0.0.0/0".parse::<Prefix>().unwrap();
+    for (first, second) in [(7, 42), (42, 7)] {
+        for values in ["7 42", "8 43", "42", "7 42"] {
+            let mut inputs = mapped_inputs(first, "");
+            for input in &mut inputs {
+                let Input::Nxos {
+                    name,
+                    config,
+                    collected,
+                    ..
+                } = input
+                else {
+                    unreachable!()
+                };
+                if name == "r2" {
+                    *config = std::str::from_utf8(config)
+                        .unwrap()
+                        .replace("match tag 42", &format!("match tag {values}"))
+                        .into_bytes();
+                } else if name == "r3" {
+                    let db = &mut collected.ospf.as_mut().unwrap().databases[0];
+                    let mut other = db
+                        .iter_lsas()
+                        .find(|l| l.lsa_type == LsaType::External)
+                        .unwrap()
+                        .clone();
+                    other.span = SourceSpan::line("r3/ospf", 105);
+                    let Body::External { tag, .. } = &mut other.body else {
+                        unreachable!()
+                    };
+                    *tag = Some(second);
+                    db.insert(other);
+                }
+            }
+            let e = assemble(inputs);
+            let bgp = e.bgp_routing.as_ref().unwrap();
+            let route = bgp
+                .input
+                .igp_routes
+                .iter()
+                .find(|r| r.device == "r2" && r.prefix == prefix)
+                .unwrap();
+            assert!(
+                matches!(&route.source, IgpSource::OspfTags { tags, .. } if tags.as_ref() == [7, 42]),
+                "{route:?}"
+            );
+            assert_eq!(
+                (route.metric, route.tag, route.next_hop),
+                (1, None, Some(ip("198.51.100.10")))
+            );
+            for line in [104, 105] {
+                assert!(
+                    route.spans.contains(&SourceSpan::line("r3/ospf", line)),
+                    "{route:?}"
+                );
+            }
+            assert_eq!(route.unknown, None);
+            assert!(
+                bgp.installed
+                    .get(&("r2".into(), "default".into()))
+                    .is_none_or(|installed| !installed.routes.contains_key(&prefix)
+                        && !installed.unknown.contains(&prefix)),
+                "{:?}",
+                bgp.installed
+            );
+            let result = bgp.result.as_deref().unwrap().as_ref().unwrap();
+            let state = result
+                .routes
+                .route("r2", "default", &RouteKey::unicast(prefix));
+            match values {
+                "7 42" => assert!(
+                    matches!(state.as_deref(), Some(RouteState::Selected(s)) if s.best.tag_choices() == Some([7,42].as_slice())),
+                    "{state:?}"
+                ),
+                "8 43" => assert!(state.is_none(), "{state:?}"),
+                "42" => assert!(
+                    matches!(state.as_deref(), Some(RouteState::Unknown(u)) if u.details.iter().any(|d| d.contains("tags 7 and 42"))),
+                    "{state:?}"
+                ),
+                _ => unreachable!(),
+            }
+            // Neither refusing nor exporting the default creates another
+            // exit at r2. Its OSPF gateway remains r3 in both assignments.
+            let t = twin(e);
+            let answer = run_from(&t, "r2", "203.0.113.74", "198.18.0.1");
+            let (devices, verdict) = path(&answer);
+            assert_eq!(devices, ["r2", "r3"], "{:#?}", text(&answer));
+            assert_eq!(verdict, VerdictKind::Drop);
+            assert!(step(&answer, "r2/route").contains("198.51.100.10 on Ethernet1/2"));
+            assert_eq!(
+                answer
+                    .branches()
+                    .next()
+                    .unwrap()
+                    .steps
+                    .last()
+                    .unwrap()
+                    .reason
+                    .code,
+                rsim_core::ReasonCode::NoRoute
+            );
+            let control = run_from(&t, "r2", "203.0.113.74", "203.0.113.1");
+            let (devices, verdict) = path(&control);
+            assert_eq!(devices, ["r2", "r1"]);
+            assert_eq!(verdict, VerdictKind::Deliver);
+        }
+    }
+}
+
+#[test]
+fn an_observed_tag_on_a_mapped_default_controls_import_across_a_cost_change() {
+    use rsim_routing::bgp::{RouteKey, RouteState};
+
+    let prefix = "0.0.0.0/0".parse::<Prefix>().unwrap();
+    let raise = Layer::parse("ospf-cost r1:Ethernet1/2 25").unwrap();
+    let restore = Layer::parse("ospf-cost r1:Ethernet1/2 10").unwrap();
+    for tag in [42, 7, 0, 42] {
+        let inputs = mapped_inputs(
+            tag,
+            &format!("route-map ANNOUNCE permit 10\n  set tag {tag}\n"),
+        );
 
         let base = assemble(inputs.clone());
         assert_eq!(guard_rows(&base).len(), 15);

@@ -96,8 +96,13 @@ pub(super) fn corroborate(devices: &mut BTreeMap<String, DeviceOspf>) {
         return;
     }
     let mut ends = BTreeMap::new();
+    let mut conflicts = BTreeMap::new();
     for (device, d) in devices.iter() {
         for (index, db) in d.databases.iter().enumerate() {
+            conflicts.extend(
+                db.conflicts()
+                    .map(|(key, choices)| ((device, index, key), choices)),
+            );
             for edge in adjacencies(db) {
                 ends.entry(edge)
                     .and_modify(|held| *held = None)
@@ -108,7 +113,7 @@ pub(super) fn corroborate(devices: &mut BTreeMap<String, DeviceOspf>) {
 
     // Decide from the unmodified observations. Never propagate evidence
     // supplied by this pass through another device.
-    let mut updates = Vec::new();
+    let mut updates = BTreeMap::new();
     for (edge, owner) in &ends {
         let Some((device, index)) = *owner else {
             continue;
@@ -131,21 +136,36 @@ pub(super) fn corroborate(devices: &mut BTreeMap<String, DeviceOspf>) {
         let peer = &devices[other].databases[ix];
         for &incomplete in missing {
             let key = incomplete.key();
-            let Some(copy) = peer.lsas.get(&key) else {
+            if !in_scope(here, edge.area, incomplete) || !in_scope(peer, edge.area, incomplete) {
                 continue;
+            }
+            // Ambiguous aliases can still establish a common field, but
+            // only within one instance. Never select one side of a peer
+            // conflict merely because it fits the local report.
+            let local = conflicts.get(&(device, index, key));
+            let remote = conflicts.get(&(other, ix, key));
+            let fits = |copy: &Lsa| {
+                copy.contributes_external(incomplete)
+                    && local.is_none_or(|rows| {
+                        rows.iter()
+                            .all(|l| l.age == incomplete.age && copy.contributes_external(l))
+                    })
             };
-            if let Some(completed) = copy.complete_external(incomplete)
-                && in_scope(here, edge.area, incomplete)
-                && in_scope(peer, edge.area, copy)
-                && !here.conflicts().any(|(k, _)| k == key)
-                && !peer.conflicts().any(|(k, _)| k == key)
-            {
-                updates.push((device.clone(), index, completed));
+            if remote.is_some_and(|rows| rows.iter().any(|l| l.age != rows[0].age || !fits(l))) {
+                continue;
+            }
+            for copy in peer.reports(&key) {
+                if fits(copy) {
+                    updates
+                        .entry((device.clone(), index, key))
+                        .or_insert_with(Vec::new)
+                        .push(copy.clone());
+                }
             }
         }
     }
-    for (device, index, copy) in updates {
-        devices.get_mut(&device).unwrap().databases[index].insert(copy);
+    for ((device, index, key), copies) in updates {
+        devices.get_mut(&device).unwrap().databases[index].corroborate_external(key, copies);
     }
 }
 
@@ -293,6 +313,144 @@ mod tests {
                 let spans: Vec<_> = db.companion_spans(lsa).collect();
                 assert!(spans.contains(&SourceSpan::line("r1/ext", 1)), "{spans:?}");
                 assert!(db.conflicts().next().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn two_direct_reports_settle_different_fields_of_one_external() {
+        for (type_age, tag_age, expected) in [
+            (100, 1000, (Some(2), Some(42))),
+            (100, 1001, (Some(2), None)),
+            (1001, 100, (None, Some(42))),
+            (1000, 100, (Some(2), Some(42))),
+        ] {
+            let report = |age, mt, tag, file| ext(LsaType::External, None, age, mt, tag, file);
+            let mut map = BTreeMap::from([
+                (
+                    "r1".into(),
+                    device(db_with(
+                        "198.51.100.1",
+                        BACKBONE,
+                        AreaType::Normal,
+                        &[
+                            ("Eth1/1", "192.0.2.1", "198.51.100.2", "192.0.2.2"),
+                            ("Eth1/2", "192.0.2.5", "198.51.100.3", "192.0.2.6"),
+                        ],
+                        report(500, None, None, "r1/ext"),
+                    )),
+                ),
+                (
+                    "r2".into(),
+                    device(db_with(
+                        "198.51.100.2",
+                        BACKBONE,
+                        AreaType::Normal,
+                        &[("Eth1/1", "192.0.2.2", "198.51.100.1", "192.0.2.1")],
+                        report(type_age, Some(2), None, "r2/ext"),
+                    )),
+                ),
+                (
+                    "r3".into(),
+                    device(db_with(
+                        "198.51.100.3",
+                        BACKBONE,
+                        AreaType::Normal,
+                        &[("Eth1/1", "192.0.2.6", "198.51.100.1", "192.0.2.5")],
+                        report(tag_age, None, Some(42), "r3/ext"),
+                    )),
+                ),
+            ]);
+            corroborate(&mut map);
+            let d = &map["r1"].databases[0];
+            assert!(d.conflicts().next().is_none());
+            let lsa = d.lsas.values().next().unwrap();
+            let Body::External {
+                metric_type, tag, ..
+            } = lsa.body
+            else {
+                unreachable!()
+            };
+            assert_eq!((metric_type, tag), expected);
+            let spans = std::iter::once(lsa.span.clone())
+                .chain(d.companion_spans(lsa))
+                .collect::<Vec<_>>();
+            for (file, present) in [
+                ("r1/ext", true),
+                ("r2/ext", expected.0.is_some()),
+                ("r3/ext", expected.1.is_some()),
+            ] {
+                assert_eq!(
+                    spans.contains(&SourceSpan::line(file, 1)),
+                    present,
+                    "{spans:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_disputed_tag_cannot_hide_a_common_type_or_select_one_matching_copy() {
+        for (local_tag, peer_type, other_metric, recovered) in [
+            (None, Some(1), 20, true),
+            (Some(8), Some(1), 20, false),
+            (None, Some(1), 25, false),
+            (None, None, 20, true),
+        ] {
+            let mut local = db_with(
+                "198.51.100.1",
+                BACKBONE,
+                AreaType::Normal,
+                &[("Eth1/1", "192.0.2.1", "198.51.100.2", "192.0.2.2")],
+                ext(LsaType::External, None, 100, None, local_tag, "r1/ext"),
+            );
+            let mut peer = db_with(
+                "198.51.100.2",
+                BACKBONE,
+                AreaType::Normal,
+                &[("Eth1/1", "192.0.2.2", "198.51.100.1", "192.0.2.1")],
+                ext(LsaType::External, None, 1000, peer_type, Some(7), "r2/ext"),
+            );
+            let mut second = ext(LsaType::External, None, 1000, peer_type, Some(42), "r2/ext");
+            if let Body::External { metric, .. } = &mut second.body {
+                *metric = other_metric;
+            }
+            peer.insert(second);
+            if peer_type.is_none() {
+                // Invert the missing fields. Both disputed tags need the
+                // same E bit, and neither can be discarded.
+                local.insert(ext(LsaType::External, None, 100, Some(1), None, "r1/ext"));
+            }
+            let mut map =
+                BTreeMap::from([("r1".into(), device(local)), ("r2".into(), device(peer))]);
+            corroborate(&mut map);
+            let name = if peer_type.is_some() { "r1" } else { "r2" };
+            let d = &map[name].databases[0];
+            if recovered {
+                let (_, choices) = d.conflicts().next().unwrap();
+                let mut tags = Vec::new();
+                for l in choices {
+                    let Body::External {
+                        tag: Some(tag),
+                        metric_type: Some(1),
+                        ..
+                    } = l.body
+                    else {
+                        panic!("{l:?}")
+                    };
+                    tags.push(tag);
+                }
+                tags.sort();
+                assert_eq!(tags, [7, 42]);
+            } else {
+                assert!(d.conflicts().next().is_none());
+                assert!(matches!(
+                    d.lsas.values().next().unwrap().body,
+                    Body::External {
+                        metric_type: None,
+                        ..
+                    }
+                ));
             }
         }
     }

@@ -86,6 +86,7 @@ type Fields = Vec<(&'static str, BTreeSet<String>)>;
 #[derive(Default)]
 struct Entry {
     conflict: bool,
+    borrowed: bool,
     fields: Fields,
     spans: Vec<SourceSpan>,
     /// The advertising router and the prefix of each LSA.
@@ -476,6 +477,7 @@ impl<'a> Index<'a> {
             let e = out.entry(k).or_default();
             e.add(fields, lsa.span.clone(), (lsa.adv_router, self.prefix(lsa)));
             if let Body::External { .. } = &lsa.body {
+                e.borrowed |= self.db.borrowed_default(lsa);
                 e.spans.extend(self.db.companion_spans(lsa));
                 e.spans.sort();
                 e.spans.dedup();
@@ -720,6 +722,12 @@ pub fn compare_databases(built: &Database, collected: &Database) -> Vec<LsaRow> 
                     if fields.is_empty() && !missing.is_empty() {
                         reason = Some(format!("unavailable LSA fields {}", missing.join(", ")));
                         (Category::NotComputed, missing)
+                    } else if fields.is_empty() && b.borrowed {
+                        reason = Some(
+                            "default attributes taken from the observed LSA, route map unevaluated"
+                                .to_string(),
+                        );
+                        (Category::NotComputed, fields)
                     } else if fields.is_empty() {
                         (Category::Match, fields)
                     } else {

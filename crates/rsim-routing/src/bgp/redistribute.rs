@@ -11,8 +11,8 @@
 //! the profile does not leave it out. `redistribute ospf` with no `match`
 //! clause offers the OSPF route types of the profile.
 //!
-//! A static route and an external OSPF route with no tag have a tag that is
-//! not known, so a `match tag` term on them gives `Unknown`.
+//! An unread external or static tag leaves a match undecided. When every
+//! surviving external supplies a tag, evaluate exactly those values.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
@@ -36,6 +36,13 @@ pub enum IgpSource {
     Ospf {
         process: String,
         route_type: OspfRouteType,
+    },
+    /// The external's possible tags form an exhaustive finite set.
+    /// This does not add any next hops to the installed route.
+    OspfTags {
+        process: String,
+        route_type: OspfRouteType,
+        tags: std::sync::Arc<[u32]>,
     },
     /// An OSPF route whose process or route type is not known.
     OspfNotKnown,
@@ -71,6 +78,11 @@ fn takes(r: &Redistribution, source: &IgpSource, internal_only: bool) -> bool {
             IgpSource::Ospf {
                 process,
                 route_type,
+            }
+            | IgpSource::OspfTags {
+                process,
+                route_type,
+                ..
             },
         ) => {
             name.as_ref().is_none_or(|n| n == process)
@@ -140,7 +152,9 @@ pub fn redistribute_offer(
         let origin = match route.source {
             IgpSource::Connected => crate::Origin::Connected,
             IgpSource::Static => crate::Origin::Static,
-            IgpSource::Ospf { .. } | IgpSource::OspfNotKnown => crate::Origin::Ospf,
+            IgpSource::Ospf { .. } | IgpSource::OspfTags { .. } | IgpSource::OspfNotKnown => {
+                crate::Origin::Ospf
+            }
         };
         path.redistributed_distance = Some(
             route
@@ -151,7 +165,17 @@ pub fn redistribute_offer(
     path.weight = profile.local_weight;
     path.med = Some(r.metric.unwrap_or(route.metric));
     path.tag = route.tag;
-    if route.tag.is_none()
+    if let IgpSource::OspfTags { tags, .. } = &route.source {
+        path.tag = None;
+        match tags.as_ref() {
+            [] => path.tag_evidence = super::AttributeEvidence::Unread,
+            [tag] => path.tag = Some(*tag),
+            _ => {
+                path.tag_evidence = super::AttributeEvidence::Contradicted;
+                path.tag_choices = Some(tags.clone());
+            }
+        }
+    } else if route.tag.is_none()
         && matches!(
             route.source,
             IgpSource::Static

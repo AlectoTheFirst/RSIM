@@ -82,6 +82,7 @@ pub(super) struct Instance {
     metric: Option<u32>,
     types: u8,
     tag: Option<u32>,
+    conflicting_tag: bool,
     shape: Shape,
 }
 
@@ -148,15 +149,18 @@ impl Instance {
         ])
         .as_deref()
         .and_then(address);
-        row.tag = first(&[
+        for field in [
             "externalRouteTag",
             "routeTag",
             "tag",
             "route_tag",
             "ext_tag",
             "external_tag",
-        ])
-        .and_then(|v| number(&v, false));
+        ] {
+            if let Some(value) = first(&[field]) {
+                row.observe_tag(&value);
+            }
+        }
         row.shape.propagate = first(&["propagate", "p_bit", "pBit"]).is_some_and(|v| {
             matches!(
                 v.to_ascii_lowercase().as_str(),
@@ -216,11 +220,22 @@ impl Instance {
             .strip_prefix("External Route Tag:")
             .or_else(|| line.strip_prefix("Route Tag:"))
         {
-            self.tag = number(v, false);
+            self.observe_tag(v.split_whitespace().next().unwrap_or_default());
         } else if let Some(v) = line.strip_prefix("Metric Type:") {
             self.metric_type(v);
         } else if let Some((_, v)) = line.split_once("Metric:") {
             self.metric = number(v, false);
+        }
+    }
+
+    fn observe_tag(&mut self, value: &str) {
+        let word = value.trim().trim_end_matches(',');
+        let tag = match word.strip_prefix("0x").or_else(|| word.strip_prefix("0X")) {
+            Some(hex) => u32::from_str_radix(hex, 16).ok(),
+            None => word.parse().ok(),
+        };
+        if let Some(tag) = tag {
+            self.conflicting_tag |= *self.tag.get_or_insert(tag) != tag;
         }
     }
 
@@ -434,23 +449,93 @@ struct CopyAge<'a> {
     observed: u32,
     types: u8,
     tag: Option<u32>,
+    conflicting_tag: bool,
 }
 
 impl CopyAge<'_> {
     fn supplies(&self, receiver: &Self) -> bool {
-        let mt_ok = receiver.types == 0 || self.types == 0 || self.types == receiver.types;
-        let tag_ok = receiver.tag.is_none() || self.tag.is_none() || self.tag == receiver.tag;
+        // A disagreement within one row can fill a hole on the other
+        // side only when every reading agrees with the known fields.
+        let mt_ok = receiver.types == 0
+            || self.types == 0
+            || (self.types != 3 && self.types == receiver.types);
+        let tag_ok = receiver.tag.is_none()
+            || self.tag.is_none()
+            || (!self.conflicting_tag && !receiver.conflicting_tag && self.tag == receiver.tag);
         if !mt_ok || !tag_ok {
             return false;
         }
-        (receiver.types == 0 && matches!(self.types, 1 | 2))
-            || (receiver.tag.is_none() && self.tag.is_some())
+        (receiver.types == 0 && self.types != 0) || (receiver.tag.is_none() && self.tag.is_some())
     }
 }
 
 #[derive(Default)]
 struct Copies<'a> {
     rows: Vec<CopyAge<'a>>,
+}
+
+/// A report has to tie the receiver and survive comparison with the
+/// youngest eligible copy. Two neighbours can both tie the receiver
+/// without tying each other (RFC 2328 section 13.1).
+struct Comparison<'a> {
+    local: &'a CopyAge<'a>,
+    peers: Vec<&'a CopyAge<'a>>,
+}
+
+impl Comparison<'_> {
+    fn promote(&self, changed: &BTreeSet<Source>) -> BTreeSet<Source> {
+        let held = |row: &CopyAge<'_>| {
+            if changed.contains(row.source) {
+                row.observed
+            } else {
+                row.held
+            }
+        };
+        let local = self.local;
+        let previous = self
+            .peers
+            .iter()
+            .copied()
+            .filter(|p| held(p).abs_diff(held(local)) <= 900)
+            .min_by_key(|p| held(p))
+            .unwrap_or(local);
+        let current = self
+            .peers
+            .iter()
+            .copied()
+            .filter(|p| p.observed.abs_diff(local.observed) <= 900)
+            .min_by_key(|p| p.observed)
+            .unwrap_or(local);
+        let mut updates = BTreeSet::new();
+        let mut promote = |row: &CopyAge<'_>| {
+            if held(row) != row.observed {
+                updates.insert(row.source.clone());
+            }
+        };
+        for &peer in &self.peers {
+            let before = held(peer).abs_diff(held(local)) <= 900;
+            let after = peer.observed.abs_diff(local.observed) <= 900;
+            let used = before && held(peer) <= held(previous) + 900;
+            let needed = after && peer.observed <= current.observed + 900;
+            if used != needed {
+                promote(peer);
+                if before != after {
+                    promote(local);
+                } else {
+                    promote(previous);
+                    promote(current);
+                    // A change in the receiver clock may change which
+                    // peer establishes the minimum.
+                    if previous.observed.abs_diff(local.observed) > 900
+                        || held(current).abs_diff(held(local)) > 900
+                    {
+                        promote(local);
+                    }
+                }
+            }
+        }
+        updates
+    }
 }
 
 impl Observations {
@@ -671,59 +756,80 @@ impl Observations {
                     observed,
                     types: instance.types,
                     tag: instance.tag,
+                    conflicting_tag: instance.conflicting_tag,
                 };
-                if matches!(instance.types, 0..=2) {
-                    group.rows.push(row);
-                }
+                group.rows.push(row);
             }
         }
-        let mut changed = BTreeSet::new();
         let mut adjacency = BTreeMap::new();
-        // One promoted section can move several clocks together. Resolve
-        // all dependent comparisons until the retained bytes agree with
-        // the observations, without promoting unrelated clock movement.
-        loop {
-            let before = changed.len();
-            for group in groups.values() {
-                for a in &group.rows {
-                    for b in &group.rows {
-                        if a.source.0 == b.source.0 || !b.supplies(a) {
-                            continue;
-                        }
-                        let selected = |row: &CopyAge<'_>| {
-                            if changed.contains(row.source) {
-                                row.observed
-                            } else {
-                                row.held
-                            }
-                        };
-                        if (a.observed.abs_diff(b.observed) <= 900)
-                            == (selected(a).abs_diff(selected(b)) <= 900)
-                        {
-                            continue;
-                        }
+        let mut connected = BTreeMap::new();
+        let mut comparisons = Vec::new();
+        let mut reads = BTreeMap::new();
+        for group in groups.values() {
+            let rows = &group.rows;
+            if rows.len() < 2 || rows.iter().all(|r| r.observed == r.held) {
+                continue;
+            }
+            let youngest = rows.iter().map(|r| r.held.min(r.observed)).min().unwrap();
+            if rows
+                .iter()
+                .all(|r| r.held.max(r.observed) <= youngest + 900)
+            {
+                continue;
+            }
+            let any_type = rows.iter().any(|r| r.types != 0);
+            let any_tag = rows.iter().any(|r| r.tag.is_some());
+            for a in rows
+                .iter()
+                .filter(|r| (r.types == 0 && any_type) || (r.tag.is_none() && any_tag))
+            {
+                let mut peers = Vec::new();
+                for b in rows {
+                    if a.source.0 == b.source.0 || !b.supplies(a) {
+                        continue;
+                    }
+                    let pair = ((a.source, a.reporter), (b.source, b.reporter));
+                    if let std::collections::btree_map::Entry::Vacant(slot) = connected.entry(pair)
+                    {
                         for key in [a.source, b.source] {
-                            if let std::collections::btree_map::Entry::Vacant(slot) =
+                            if let std::collections::btree_map::Entry::Vacant(entry) =
                                 adjacency.entry(key)
                             {
-                                slot.insert(self.neighbours(store, key)?);
+                                entry.insert(self.neighbours(store, key)?);
                             }
                         }
-                        let (left, right) = (&adjacency[a.source], &adjacency[b.source]);
-                        if left.connected(a.reporter, right, b.reporter) {
-                            for row in [a, b] {
-                                if row.held != row.observed {
-                                    changed.insert(row.source.clone());
-                                }
-                            }
-                        }
+                        slot.insert(adjacency[a.source].connected(
+                            a.reporter,
+                            &adjacency[b.source],
+                            b.reporter,
+                        ));
+                    }
+                    if connected[&pair] {
+                        peers.push(b);
                     }
                 }
-            }
-            if changed.len() == before {
-                return Ok(changed);
+                if !peers.is_empty() {
+                    for row in std::iter::once(a).chain(peers.iter().copied()) {
+                        reads
+                            .entry(row.source)
+                            .or_insert_with(Vec::new)
+                            .push(comparisons.len());
+                    }
+                    comparisons.push(Comparison { local: a, peers });
+                }
             }
         }
+        // Moving one section can move several clocks. Recheck only
+        // comparisons that read a newly promoted section.
+        let mut pending = (0..comparisons.len()).collect::<BTreeSet<_>>();
+        let mut changed = BTreeSet::new();
+        while let Some(index) = pending.pop_first() {
+            for source in comparisons[index].promote(&changed) {
+                pending.extend(reads[&source].iter().copied());
+                changed.insert(source);
+            }
+        }
+        Ok(changed)
     }
 }
 
@@ -883,6 +989,66 @@ Metric: 20
             ("2", "", 100, 100, "E2", Some(42), 100, 1000, vec![]),
             ("2", "", 100, 100, "E2", Some(42), 100, 1001, vec!["frr"]),
             ("2", "", 100, 100, "E2", Some(42), 1001, 1000, vec!["frr"]),
+            // A malformed tag leaves the E bit in force. Only an
+            // unsigned decimal or explicitly hexadecimal tag is usable.
+            (
+                "2",
+                "External Route Tag: dead\n",
+                100,
+                100,
+                "E2",
+                Some(42),
+                100,
+                1001,
+                vec!["frr"],
+            ),
+            (
+                "2",
+                "External Route Tag: 42\nRoute Tag: unread\n",
+                100,
+                100,
+                "E2",
+                Some(42),
+                100,
+                1001,
+                vec![],
+            ),
+            (
+                "2",
+                "External Route Tag: 7\nRoute Tag: 42\n",
+                100,
+                100,
+                "E2",
+                Some(42),
+                100,
+                1001,
+                vec![],
+            ),
+            // Both aliases give the E bit and neither receiver value
+            // contradicts the tags. Losing this copy changes the evidence.
+            (
+                "2",
+                "External Route Tag: 7\nRoute Tag: 42\n",
+                100,
+                1001,
+                "unread",
+                None,
+                100,
+                100,
+                vec!["ios"],
+            ),
+            // A tag dispute does not bar an independently known E bit.
+            (
+                "unread",
+                "External Route Tag: 7\nRoute Tag: 42\n",
+                100,
+                100,
+                "E2",
+                None,
+                100,
+                1001,
+                vec!["frr"],
+            ),
             // Reverse direction: IOS ages from 100 to 1001 while FRR stays at 100.
             ("2", "", 100, 1001, "E2", Some(42), 100, 100, vec!["ios"]),
             // Missing both E-bit and tag on IOS, complete on FRR.

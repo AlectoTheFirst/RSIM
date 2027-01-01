@@ -308,6 +308,15 @@ fn check_guard(model: &Loaded, kind: Option<u8>, conflict: bool, reports: usize)
 }
 
 fn network(data: &std::path::Path) -> (Arc<FakeTransport>, Collector) {
+    let second = Device {
+        id: "r2".into(),
+        address: "192.0.2.11".into(),
+        ..device(Vendor::Iosxe)
+    };
+    with_routers(data, vec![device(Vendor::Iosxe), second])
+}
+
+fn with_routers(data: &std::path::Path, devices: Vec<Device>) -> (Arc<FakeTransport>, Collector) {
     let store = Store::open(
         data.join("store"),
         rsim_test_support::fixture_store::keys(data),
@@ -315,14 +324,9 @@ fn network(data: &std::path::Path) -> (Arc<FakeTransport>, Collector) {
     .unwrap();
     let transport = Arc::new(FakeTransport::default());
     routers(&transport);
-    let second = Device {
-        id: "r2".into(),
-        address: "192.0.2.11".into(),
-        ..device(Vendor::Iosxe)
-    };
     let collector = Collector::new(
         store,
-        Box::new(vec![device(Vendor::Iosxe), second]),
+        Box::new(devices),
         Schedule {
             spread: false,
             ..Schedule::default()
@@ -335,6 +339,210 @@ fn network(data: &std::path::Path) -> (Arc<FakeTransport>, Collector) {
         transport.clone(),
     )));
     (transport, collector)
+}
+
+/// Keep the request and static return path of the two-router case. Use
+/// the client-facing network of r1 for a second Full adjacency to r3.
+/// The two peers have no shared link.
+fn two_peers(data: &std::path::Path) -> (Arc<FakeTransport>, Collector) {
+    let devices = (1..=3)
+        .map(|id| Device {
+            id: format!("r{id}"),
+            address: format!("192.0.2.{}", 9 + id),
+            ..device(Vendor::Iosxe)
+        })
+        .collect();
+    let (t, collector) = with_routers(data, devices);
+    advertise_tagged(&t, Some(2), Some(42));
+    let edges = [
+        (
+            1,
+            1,
+            2,
+            1,
+            "192.0.2.1",
+            "192.0.2.2",
+            "192.0.2.0",
+            "255.255.255.252",
+            30,
+        ),
+        (
+            2,
+            1,
+            1,
+            1,
+            "192.0.2.2",
+            "192.0.2.1",
+            "192.0.2.0",
+            "255.255.255.252",
+            30,
+        ),
+        (
+            1,
+            2,
+            3,
+            1,
+            "198.18.0.1",
+            "198.18.0.2",
+            "198.18.0.0",
+            "255.255.255.0",
+            24,
+        ),
+        (
+            3,
+            1,
+            1,
+            2,
+            "198.18.0.2",
+            "198.18.0.1",
+            "198.18.0.0",
+            "255.255.255.0",
+            24,
+        ),
+    ];
+    let mut links = String::new();
+    for n in 1..=3 {
+        let count = edges.iter().filter(|e| e.0 == n).count();
+        links.push_str(&format!(
+            "  LS age: 100
+  LS Type: Router Links
+  Link State ID: 198.51.100.{n}
+  Advertising Router: 198.51.100.{n}
+  LS Seq Number: 80000001
+  Checksum: 0x1A2B
+  Number of Links: {}
+
+",
+            count * 2
+        ));
+        let mut config = format!("hostname r{n}\nip routing\n");
+        let mut ospf = String::new();
+        let mut lldp = String::new();
+        let mut arp = String::from(
+            "Protocol  Address          Age (min)  Hardware Addr   Type   Interface\n",
+        );
+        let mut neighbors = String::from(
+            "Neighbor ID     Pri   State           Dead Time   Address         Interface\n",
+        );
+        for &(_, port, peer, far, local, remote, net, mask, len) in
+            edges.iter().filter(|e| e.0 == n)
+        {
+            links.push_str(&format!(
+                "    Link connected to: another Router (point-to-point)
+     (Link ID) Neighboring Router ID: 198.51.100.{peer}
+     (Link Data) Router Interface address: {local}
+       TOS 0 Metrics: 10
+
+    Link connected to: a Stub Network
+     (Link ID) Network/subnet number: {net}
+     (Link Data) Network Mask: {mask}
+       TOS 0 Metrics: 10
+
+"
+            ));
+            config.push_str(&format!(
+                "interface GigabitEthernet{port}
+ ip address {local} {mask}
+ ip ospf network point-to-point
+ ip ospf 1 area 0
+ ip ospf cost 10
+ no shutdown
+!
+"
+            ));
+            ospf.push_str(&format!(
+                "GigabitEthernet{port} is up, line protocol is up
+  Internet Address {local}/{len}, Area 0, Attached via Interface Enable
+  Process ID 1, Router ID 198.51.100.{n}, Network Type POINT_TO_POINT, Cost: 10
+  Transmit Delay is 1 sec, State POINT_TO_POINT
+"
+            ));
+            neighbors.push_str(&format!("198.51.100.{peer}      0   FULL/  -        00:00:35    {remote}       GigabitEthernet{port}\n"));
+            arp.push_str(&format!("Internet  {remote}              0   0000.5e00.53{far}{peer}  ARPA   GigabitEthernet{port}\n"));
+            lldp.push_str(&format!(
+                "------------------------------------------------
+Local Intf: Gi{port}
+Chassis id: 0000.5e00.531{peer}
+Port id: Gi{far}
+System Name: r{peer}
+
+System Description:
+Example IOS XE Software, Version 17.09.04
+
+Time remaining: 100 seconds
+System Capabilities: R
+Enabled Capabilities: R
+
+"
+            ));
+        }
+        if n != 2 {
+            config.push_str(&format!(
+                "router ospf 1\n router-id 198.51.100.{n}\n!\nend\n"
+            ));
+            reply(&t, n, "config", &config);
+        }
+        lldp.push_str(&format!("Total entries displayed: {count}\n"));
+        reply(&t, n, "lldp", &lldp);
+        reply(&t, n, "arp", &arp);
+        reply(&t, n, "ospf_interfaces", &ospf);
+        reply(&t, n, "ospf_neighbors", &neighbors);
+    }
+    reply(
+        &t,
+        3,
+        "version",
+        &include_str!("../../fixtures/iosxe/version.txt").replace("HOST", "r3"),
+    );
+    reply(
+        &t,
+        3,
+        "interfaces",
+        "GigabitEthernet1 is up, line protocol is up (connected)
+  Hardware is Gigabit Ethernet, address is 0000.5e00.5313 (bia 0000.5e00.5313)
+  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,
+  Encapsulation ARPA, loopback not set
+",
+    );
+    reply(&t, 3, "rib", "Gateway of last resort is not set\n");
+    reply(
+        &t,
+        3,
+        "rib_global",
+        "Gateway of last resort is not set
+
+C        198.18.0.0/24 is directly connected, GigabitEthernet1
+L        198.18.0.2/32 is directly connected, GigabitEthernet1
+O        192.0.2.0/30 [110/20] via 198.18.0.1, 00:00:15, GigabitEthernet1
+O E2     203.0.113.64/26 [110/20] via 198.18.0.1, 00:00:15, GigabitEthernet1
+",
+    );
+    reply(
+        &t,
+        3,
+        "ospf",
+        " Routing Process \"ospf 1\" with ID 198.51.100.3\n Area BACKBONE(0)\n",
+    );
+    for n in 1..=3 {
+        let header = format!("OSPF Router with ID (198.51.100.{n}) (Process ID 1)\n\n");
+        reply(
+            &t,
+            n,
+            "ospf_lsdb_router",
+            &format!("{header}Router Link States (Area 0)\n\n{links}"),
+        );
+        if n == 3 {
+            for name in [
+                "ospf_lsdb_network",
+                "ospf_lsdb_asbr_summary",
+                "ospf_lsdb_summary",
+                "ospf_lsdb_nssa_external",
+            ] {
+                reply(&t, n, name, &header);
+            }
+        }
+    }
+    (t, collector)
 }
 
 #[tokio::test(start_paused = true)]
@@ -524,6 +732,186 @@ async fn only_the_same_instance_on_a_reciprocal_full_peer_supplies_a_missing_e_b
         assert_eq!(row.category.name(), "match");
         assert_eq!(row.collected_spans.len(), 2);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn two_full_peers_can_change_the_tag_while_each_still_ties_the_receiver() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let (transport, mut collector) = two_peers(&data);
+    let external = fixture("iosxe", EXTERNAL)
+        .replace("198.51.100.3", "198.51.100.2")
+        .replace(
+            "Metric Type: 1 (Comparable directly to link state metric)",
+            "Metric Type: 2",
+        );
+    let mut matched = None;
+    let mut first = None;
+    // At r1 both copies are within 900 seconds of age 500. Only
+    // the comparison of the two neighbours changes. Neither can
+    // assert a tag for the other. The E2 metric stays at 20.
+    for (a, b, c, expected, publish) in [
+        (500, 100, 999, None, true),
+        (500, 100, 1000, None, false),
+        (500, 100, 1001, Some(42), true),
+        (500, 100, 1002, Some(42), false),
+        (500, 100, 1000, None, true),
+        (500, 1001, 100, Some(7), true),
+        (500, 1000, 100, None, true),
+        (500, 100, 1001, Some(42), true),
+        (500, 100, 100, None, true),
+        // Changing the local clock excludes r3. With its previous
+        // age of 100, r2 would be lost too. Keep its actual age 500.
+        (1001, 500, 100, Some(42), true),
+    ] {
+        for (router, age, tag) in [(1, a, None), (2, b, Some(42)), (3, c, Some(7))] {
+            let report = external
+                .replace(
+                    "Router with ID (198.51.100.1)",
+                    &format!("Router with ID (198.51.100.{router})"),
+                )
+                .replace("LS age: 100", &format!("LS age: {age}"))
+                .replace(
+                    "External Route Tag: 0",
+                    &tag.map_or_else(String::new, |t| format!("External Route Tag: {t}")),
+                );
+            reply(&transport, router, EXTERNAL, &report);
+        }
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let result = collector.run_cycle().await.unwrap();
+        assert_eq!(result.snapshot.is_some(), publish, "{b} {c}");
+        let snap = collector.store().latest().unwrap().unwrap();
+        let cycle = snap.manifest.cycle;
+        first.get_or_insert(cycle);
+        if expected == Some(42) {
+            matched.get_or_insert(cycle);
+        }
+        let devices = reader::of_snapshot(collector.store(), &snap).unwrap();
+        let db = devices["r1"].of(Version::V2, "default").next().unwrap();
+        let spf = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let route = spf.route(PREFIX.parse().unwrap()).unwrap();
+        assert_eq!(route.tag, expected, "{b} {c}");
+        assert_eq!(route.known_metric(), Some(20));
+        assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+        let model = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+        let row = model.ospf_guard["r1"]
+            .iter()
+            .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+            .unwrap();
+        assert_eq!(
+            row.category.name(),
+            match expected {
+                None => "not_computed",
+                Some(42) => "match",
+                Some(_) => "differ",
+            }
+        );
+        assert_eq!(row.collected_spans, route.spans);
+        for (device, present) in [
+            ("r1", true),
+            ("r2", expected != Some(7)),
+            ("r3", expected != Some(42)),
+        ] {
+            assert_eq!(
+                route
+                    .spans
+                    .iter()
+                    .any(|s| s.file.starts_with(&format!("{device}/ospf_lsdb_external@"))),
+                present,
+                "{b} {c} {:?}",
+                route.spans
+            );
+        }
+        packet(&model, "203.0.113.65", true);
+        packet(&model, "192.0.2.2", true);
+    }
+    for (cycle, category) in [
+        (first.unwrap(), "not_computed"),
+        (matched.unwrap(), "match"),
+    ] {
+        let pin = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+        let row = pin.ospf_guard["r1"]
+            .iter()
+            .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+            .unwrap();
+        assert_eq!(row.category.name(), category);
+        packet(&pin, "203.0.113.65", true);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_disputed_peer_tag_still_proves_the_external_type_until_the_age_boundary() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let (transport, mut collector) = network(&data);
+    advertise(&transport, Some(1));
+    let external = fixture("iosxe", EXTERNAL).replace("198.51.100.3", "198.51.100.2");
+    let local = external
+        .replace("Metric Type: 1", "Metric Type: unread")
+        .replace("External Route Tag: 0", "");
+    let peer = external
+        .replace(
+            "Router with ID (198.51.100.1)",
+            "Router with ID (198.51.100.2)",
+        )
+        .replace(
+            "External Route Tag: 0",
+            "External Route Tag: 7\n        Route Tag: 42",
+        );
+    let mut first = None;
+    for (age, publish) in [
+        (999, true),
+        (1000, false),
+        (1001, true),
+        (1002, false),
+        (1000, true),
+    ] {
+        reply(&transport, 1, EXTERNAL, &local);
+        reply(
+            &transport,
+            2,
+            EXTERNAL,
+            &peer.replace("LS age: 100", &format!("LS age: {age}")),
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        let result = collector.run_cycle().await.unwrap();
+        assert_eq!(result.snapshot.is_some(), publish, "{age}");
+        let snap = collector.store().latest().unwrap().unwrap();
+        let cycle = snap.manifest.cycle;
+        first.get_or_insert(cycle);
+        let devices = reader::of_snapshot(collector.store(), &snap).unwrap();
+        let db = devices["r1"].of(Version::V2, "default").next().unwrap();
+        let spf = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
+        let route = spf.route(PREFIX.parse().unwrap()).unwrap();
+        // Adding internal 10 to external 20 is justified for either
+        // tag. Beyond 900 seconds, E2 with cost 20 is also possible.
+        assert_eq!(route.known_metric(), (age <= 1000).then_some(30));
+        assert_eq!(
+            route.tag_choices.as_deref(),
+            (age <= 1000).then_some([7, 42].as_slice())
+        );
+        assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.2");
+        assert_eq!(
+            route
+                .spans
+                .iter()
+                .any(|s| s.file.starts_with("r2/ospf_lsdb_external@")),
+            age <= 1000
+        );
+        if publish {
+            let model = load_store_at(data.to_str().unwrap(), Some(cycle), &[]).unwrap();
+            packet(&model, "203.0.113.65", true);
+            packet(&model, "192.0.2.2", true);
+        }
+    }
+    let pinned = load_store_at(data.to_str().unwrap(), first, &[]).unwrap();
+    let row = pinned.ospf_guard["r1"]
+        .iter()
+        .find(|r| r.key == "203.0.113.64/26 from 198.51.100.2")
+        .unwrap();
+    assert_eq!(row.category.name(), "not_computed");
+    assert_eq!(row.collected_spans.len(), 2);
+    packet(&pinned, "203.0.113.65", true);
 }
 
 #[tokio::test(start_paused = true)]

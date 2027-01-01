@@ -72,6 +72,7 @@ pub fn evpn_export(
     p.replace_weight(profile.local_weight);
     p.igp_cost = 0;
     p.tag = None;
+    p.tag_choices = None;
     p.tag_evidence = super::AttributeEvidence::Known;
     p.originator_id = None;
     p.cluster_list.clear();
@@ -183,6 +184,11 @@ pub fn vrf_leak(from: &BgpProcess, to: &BgpProcess, best: &BgpPath, key: &RouteK
     p.replace_weight(0);
     p.originator_id = None;
     p.cluster_list.clear();
+    // A redistribution tag describes a local RIB, not an attribute
+    // advertised with the VPN route. Preserve the export targets.
+    p.tag = None;
+    p.tag_choices = None;
+    p.tag_evidence = super::AttributeEvidence::Known;
     p.peer = imported_peer(to, best);
     p.set_reflection(Default::default());
     p.peer.address = None;

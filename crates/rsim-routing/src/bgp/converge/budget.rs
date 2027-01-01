@@ -178,6 +178,9 @@ impl<const DOMAIN: bool> WorkBudget<DOMAIN> {
 
     pub(super) fn path(&mut self, p: &BgpPath) -> Result<(), &'static str> {
         self.charge(1, size_of::<BgpAttr>())?;
+        if let Some(tags) = &p.tag_choices {
+            self.charge(tags.len(), size_of::<u32>())?;
+        }
         self.segments(&p.as_path)?;
         if let Some(receipt) = &p.receipt {
             self.charge(1, size_of::<crate::bgp::IbgpReceipt>())?;

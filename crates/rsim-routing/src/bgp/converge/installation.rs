@@ -64,6 +64,83 @@ fn lowest_ebgp() -> u8 {
         .unwrap_or(0)
 }
 
+/// Bound the installation of an unresolved decision from every offer
+/// in its final replay. A missing peer alternative occupies the network
+/// slot. Its session can still establish the source of the route.
+pub(super) fn sources(
+    g: &Group<'_, '_>,
+    v: usize,
+    picks: &[BestPath],
+    offers: &[Cand],
+) -> Option<RowEvidence> {
+    let (p, key) = g.at(v);
+    if key.family.is_evpn() || offers.is_empty() {
+        return None;
+    }
+    let mut internal = false;
+    if let Some(peers) = p.uncovered.get(&key.prefix) {
+        if peers.is_empty()
+            || peers.iter().any(|a| {
+                p.neighbors
+                    .get(a)
+                    .is_none_or(|n| !p.session_kind(n).is_internal())
+            })
+        {
+            return None;
+        }
+        internal = true;
+    }
+    let mut aggregate = false;
+    for c in offers {
+        if matches!(&c.offer, Err(u) if matches!(u.reason, Reason::ResourceLimit | Reason::Internal | Reason::NoConvergence))
+        {
+            return None;
+        }
+        let kind = match c.source {
+            Source::Network | Source::Redistribute(_) => continue,
+            Source::Aggregate => {
+                aggregate = true;
+                continue;
+            }
+            Source::Seed(i) => p.session_kind(&p.neighbors[&g.net.seeds[i].neighbor]),
+            Source::Link(i) => p.session_kind(&p.neighbors[&g.net.links[i].to_neighbor]),
+            Source::Leak(i) => {
+                // A leak of a local path becomes internal. Preserve an
+                // external sender's distance, including when the import
+                // fails to resolve its next hop.
+                let (_, w) = g.inleaks[v][i];
+                let (from, k) = g.at(w);
+                match &picks[w] {
+                    BestPath::Path(path) => path.peer.kind,
+                    BestPath::Unknown(_)
+                        // Only actual offers for this prefix can change
+                        // the import distance. A peer can have a winner
+                        // learned from us without advertising it back.
+                        if g.candidates(w,&|u|Some(picks[u].clone())).is_some_and(|offers|offers.iter().all(|candidate| match candidate.source {
+                            Source::Seed(si)=>from.session_kind(&from.neighbors[&g.net.seeds[si].neighbor]).is_internal(),
+                            Source::Link(li)=>from.session_kind(&from.neighbors[&g.net.links[li].to_neighbor]).is_internal(),
+                            Source::Network | Source::Redistribute(_) | Source::Aggregate=>true,
+                            Source::Leak(_)=>false,
+                        }))
+                            && !from.uncovered.contains_key(&k.prefix) =>
+                    {
+                        SessionKind::Ibgp
+                    }
+                    _ => return None,
+                }
+            }
+        };
+        if kind == SessionKind::Ebgp {
+            return None;
+        }
+        internal = true;
+    }
+    Some(RowEvidence::Sources {
+        internal,
+        aggregate,
+    })
+}
+
 /// The install candidates of the unicast routes of `result`, by device and
 /// VRF. A best path from a session gives a BGP route through the next hops
 /// of its multipath with the distance of the profile. An aggregate gives a
@@ -71,8 +148,8 @@ fn lowest_ebgp() -> u8 {
 /// redistributed path gives no candidate. An EVPN IP prefix route that a
 /// VRF imports gives no candidate here, and [`overlay_candidates`] gives
 /// it. A path that a VRF leaks from another VRF gives an unknown BGP route
-/// with the distance of the profile. A complete set of stable outcomes
-/// bounds the distance of an unknown route. Otherwise eBGP is possible.
+/// with the distance of the profile. A checked choice or an exhaustive set
+/// of stable outcomes can exclude some or all installation sources.
 pub fn install_candidates(
     result: &BgpResult,
     processes: &[BgpProcess],
@@ -200,12 +277,17 @@ fn project<const UNICAST: bool, const OVERLAY: bool, const MACS: bool>(
                         .get(&position.indices())
                         .cloned()
                         .unwrap_or_default();
-                    for &(origin, m) in origins.get(&key).into_iter().flatten() {
-                        if origin != device {
-                            bindings
-                                .entry((m.vni, m.route_targets.clone()))
-                                .or_insert_with(BTreeSet::new)
-                                .extend(m.spans.iter().cloned());
+                    // The receiver's pre-resolution path already includes
+                    // the wire and import policies. Reconstruct from the
+                    // origin only when no such path could be recovered.
+                    if bindings.is_empty() {
+                        for &(origin, m) in origins.get(&key).into_iter().flatten() {
+                            if origin != device {
+                                bindings
+                                    .entry((m.vni, m.route_targets.clone()))
+                                    .or_insert_with(BTreeSet::new)
+                                    .extend(m.spans.iter().cloned());
+                            }
                         }
                     }
                     for ((vni, targets), spans) in bindings {
@@ -256,6 +338,7 @@ fn project<const UNICAST: bool, const OVERLAY: bool, const MACS: bool>(
         }
         let prefix = key.prefix;
         let cand = match &*state {
+            RouteState::Selected(sel) if sel.advertises_only() => continue,
             RouteState::Selected(sel) => {
                 let kind = sel.best.peer.kind;
                 let distance = profile.map_or(lowest, |p| p.distance(kind));
@@ -314,37 +397,44 @@ fn project<const UNICAST: bool, const OVERLAY: bool, const MACS: bool>(
                     }
                 }
             }
-            RouteState::Unknown(u) => Candidate::new(
-                prefix,
-                profile.map_or(lowest, |p| result.unknown_distance(position.indices(), p)),
-                {
-                    use rsim_core::ReasonCode;
-                    let code = match u.reason {
-                        Reason::ResourceLimit => ReasonCode::RoutingBudget,
-                        Reason::NoConvergence => ReasonCode::RoutingCycle,
-                        Reason::Internal => ReasonCode::RoutingInternal,
-                        Reason::ConvergenceNotDetermined
-                            if position.table.step_limited.as_ref().is_some_and(|limits| {
-                                position.row_index().is_some_and(|i| limits.contains(&i))
-                            }) =>
-                        {
-                            ReasonCode::RoutingBudget
-                        }
-                        _ => ReasonCode::IncompleteTable,
-                    };
-                    let mut spans = Vec::new();
-                    let mut detail = u.to_string();
-                    if code != ReasonCode::IncompleteTable {
-                        let evidence =
-                            evidence.get_or_insert_with(|| route_evidence(processes, input));
-                        if let Some(sources) = evidence.get(&(device, vrf, prefix)) {
-                            spans.extend(sources.iter().cloned());
-                        }
-                        detail.push_str(&format!(", {device} {vrf} {prefix}"));
+            RouteState::Unknown(u) => {
+                let Some(distance) =
+                    result.unknown_install_distance(position.indices(), profile, lowest)
+                else {
+                    continue;
+                };
+                use rsim_core::ReasonCode;
+                let code = match u.reason {
+                    Reason::ResourceLimit => ReasonCode::RoutingBudget,
+                    Reason::NoConvergence => ReasonCode::RoutingCycle,
+                    Reason::Internal => ReasonCode::RoutingInternal,
+                    Reason::ConvergenceNotDetermined
+                        if position.evidence() == Some(RowEvidence::StepLimit) =>
+                    {
+                        ReasonCode::RoutingBudget
                     }
-                    Route::unknown_with(RouteKind::Learned(RouteProtocol::Bgp), code, detail, spans)
-                },
-            ),
+                    _ => ReasonCode::IncompleteTable,
+                };
+                let mut spans = Vec::new();
+                let mut detail = u.to_string();
+                if code != ReasonCode::IncompleteTable {
+                    let evidence = evidence.get_or_insert_with(|| route_evidence(processes, input));
+                    if let Some(sources) = evidence.get(&(device, vrf, prefix)) {
+                        spans.extend(sources.iter().cloned());
+                    }
+                    detail.push_str(&format!(", {device} {vrf} {prefix}"));
+                }
+                Candidate::new(
+                    prefix,
+                    distance,
+                    Route::unknown_with(
+                        RouteKind::Learned(RouteProtocol::Bgp),
+                        code,
+                        detail,
+                        spans,
+                    ),
+                )
+            }
         };
         out.unicast
             .entry((device.to_string(), vrf.to_string()))
