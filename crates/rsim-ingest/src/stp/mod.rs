@@ -426,6 +426,21 @@ impl Network {
             .is_some_and(|p| p.configured_cost)
     }
 
+    /// Keep a collected role when every feasible surviving count gives
+    /// the observed cost. A missing rate cannot prove this equality.
+    pub(crate) fn preserves_cost(&self, end: &SwitchPort, vlan: u16) -> bool {
+        let Some(evidence) = self.observations.get(&end.0) else {
+            return false;
+        };
+        let Ok(port) = evidence.port(vlan, &end.1) else {
+            return false;
+        };
+        port.observed
+            && self.reduced_rates.get(end).is_some_and(|rate| {
+                rate.cost.resolve(evidence.long_cost, port.cost) == Some(port.cost)
+            })
+    }
+
     fn observation(&self, key: &Key) -> Result<&Observation, Issue> {
         self.observations
             .get(&key.1)
@@ -604,6 +619,17 @@ impl Network {
             ),
             Failure::Limit => gap(Kind::Limit, "spanning tree work limit reached", &[]),
         })?;
+        // A decision on a downstream port reports the cost to the root.
+        // Its own link evidence alone cannot explain a changed uplink cost.
+        if !self.reduced_rates.is_empty() {
+            for key in ends.keys() {
+                if let Some(rate) = self.reduced_rates.get(key) {
+                    tree.channel_spans.extend_from_slice(&rate.spans);
+                }
+            }
+            tree.channel_spans.sort();
+            tree.channel_spans.dedup();
+        }
         if !unknown_costs.is_empty() && !tree.retain_independent_costs(&links, &unknown_costs) {
             let spans = unknown_costs
                 .iter()
@@ -734,7 +760,7 @@ impl Network {
                 continue;
             }
             let keys = base.component(seed.clone(), &mut seen);
-            let validated = base.calculate(&keys, None).map(|_| ()).map_err(Arc::new);
+            let validated = base.calculate(&keys, None).map(Arc::new).map_err(Arc::new);
             counts.validated += 1;
             for k in keys {
                 old.insert(k, validated.clone());
@@ -797,12 +823,38 @@ impl Network {
                 }
                 Err(_) => counts.unresolved += 1,
             }
-            resolved.push((keys, result));
+            // A cost change is not a transition into forwarding. Compare
+            // the entire validated component, including blocked ports and
+            // both ends of each segment, before retaining learned MACs.
+            let retained = result.as_ref().is_ok_and(|after| {
+                keys.iter().all(|key @ (v, d)| {
+                    let before = &base.nodes[key];
+                    let current = &self.nodes[key];
+                    devices[d].stp.cost_only(*v)
+                        && before
+                            .links
+                            .iter()
+                            .map(|(p, (far, _))| (p, far))
+                            .eq(current.links.iter().map(|(p, (far, _))| (p, far)))
+                        && before.routed.keys().eq(current.routed.keys())
+                        && before
+                            .proxies
+                            .iter()
+                            .map(|(p, proxy)| (p, &proxy.primary))
+                            .eq(current.proxies.iter().map(|(p, proxy)| (p, &proxy.primary)))
+                }) && old[seed]
+                    .as_ref()
+                    .is_ok_and(|before| before.same_roles(after))
+            });
+            resolved.push((keys, result, retained));
         }
-        for (keys, result) in resolved {
+        for (keys, result, retained) in resolved {
             for (v, d) in keys {
                 if let Some(change) = devices.get_mut(&d) {
                     let ports = change.stp.ports_mut();
+                    if retained {
+                        ports.retained.insert(v);
+                    }
                     // A validated cut invalidates transit rows even on the
                     // failed port. Never infer this for a missing host port.
                     if result.is_ok()
@@ -885,10 +937,16 @@ impl Tree {
         if let Some(lost) = result.lost_by {
             reason.push_str(&format!(", lost root port election on {}", field(lost)));
         }
+        let mut spans = result.spans.clone();
+        if !self.channel_spans.is_empty() {
+            spans.extend_from_slice(&self.channel_spans);
+            spans.sort();
+            spans.dedup();
+        }
         Some(rsim_functions::layer2::BridgePortDecision {
             forwarding: Some(result.forwarding),
             reason,
-            spans: result.spans.clone(),
+            spans,
         })
     }
 }

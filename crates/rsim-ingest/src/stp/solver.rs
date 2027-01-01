@@ -96,11 +96,25 @@ pub(crate) struct Tree {
     /// Each root port points to its sender by bridge and port ID. The
     /// spans of those decisions give the path without duplicating prefixes.
     pub ports: BTreeMap<(String, String), Decision>,
+    /// Member evidence behind automatic channel costs in this election.
+    pub channel_spans: Vec<SourceSpan>,
     /// Designated ports leading to routed interfaces outside the election.
     pub routed: BTreeMap<(String, String), Vec<SourceSpan>>,
 }
 
 impl Tree {
+    pub(super) fn same_roles(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.ports.len() == other.ports.len()
+            && self
+                .ports
+                .iter()
+                .zip(&other.ports)
+                .all(|((port, a), (peer, b))| {
+                    port == peer && a.role == b.role && a.forwarding == b.forwarding
+                })
+    }
+
     /// Removing k links from a connected graph yields k+1 components
     /// exactly when every removed link is a bridge. Each root path on
     /// its downstream side shares the same additive cost. No positive
@@ -347,6 +361,7 @@ pub(crate) fn solve_with_budget(
         root,
         costs,
         ports,
+        channel_spans: Vec::new(),
         routed: BTreeMap::new(),
     })
 }

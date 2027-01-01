@@ -310,7 +310,9 @@ A VLAN number shared by two disconnected networks does not join them. Adding a l
 
 The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, non-vPC shared segments and half-duplex ports.
 
-Switches flush learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
+A port channel can lose a member and keep forwarding. If the remaining members prove the same spanning tree cost, rsim keeps the observed port roles. If the cost can change, rsim recalculates the tree. When only the channel cost changes and all logical links and port roles stay the same, the switches keep their learned MAC entries. See [Cisco’s description of RSTP topology changes](https://www.cisco.com/c/en/us/support/docs/lan-switching/spanning-tree-protocol/24062-146.html).
+
+After a topology change, rsim flushes learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
 
 ## Uncertain results
 

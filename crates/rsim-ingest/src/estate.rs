@@ -2531,7 +2531,7 @@ fn assemble_layers(
                     .filter(|&v| effective.channel_cost_matters(end, v))
                     .collect()
             });
-            stp.change(&end.0, &affected, true, layer);
+            stp.member_loss(end, affected, layer);
         }
         if gone(end)
             && effective
@@ -5049,7 +5049,11 @@ fn assemble_attempt(
     }
     let mut fixed_macs = BTreeMap::new();
     let mut refresh_vpc = false;
+    let mut pending_learning = BTreeMap::new();
     if let Plan::Scenario(sc) = &mut plan {
+        if let Some(network) = &tree {
+            sc.stp.price_channels(network);
+        }
         let membership =
             |end: &SwitchPort| e.bridge_ports.get(end).or_else(|| e.access_ports.get(end));
         for (d, ext) in &joined.devices {
@@ -5108,13 +5112,23 @@ fn assemble_attempt(
                 })
                 .unwrap_or_default();
             let fixed = nxos::layer2::fixed_destinations(rows);
-            let before = sum.macs.len();
-            sum.macs
-                .retain(|key, (p, _)| fixed.contains(key) || !changes.flushes(p, key.0));
+            // Transit learning cannot establish the bridge links used to
+            // validate that same learning. Keep the affected rows apart
+            // until the new election establishes whether any roles moved.
+            for (key, row) in sum.macs.extract_if(.., |key, (p, _)| {
+                !fixed.contains(key) && changes.flushes(p, key.0)
+            }) {
+                flushed = true;
+                if changes.cost_only(key.0) {
+                    pending_learning
+                        .entry(d.clone())
+                        .or_insert_with(Vec::new)
+                        .push((key, row));
+                }
+            }
             if !fixed.is_empty() && !sum.evpn_hosts.is_empty() {
                 fixed_macs.insert(d.clone(), fixed);
             }
-            flushed |= before != sum.macs.len();
         }
         // Placement and link inference both read the learned MAC rows.
         if flushed {
@@ -5163,6 +5177,22 @@ fn assemble_attempt(
     // Project uncertain addresses only after the new tree is available.
     let mut uncertain_addresses = BTreeMap::new();
     if let Plan::Scenario(sc) = &plan {
+        let mut restored = false;
+        for (device, rows) in pending_learning {
+            let changes = &sc.devices[&device].stp;
+            let macs = &mut summaries.get_mut(&device).unwrap().macs;
+            for (key, row) in rows {
+                if !changes.flushes(&row.0, key.0) {
+                    macs.insert(key, row);
+                    restored = true;
+                }
+            }
+        }
+        if restored {
+            let (j, p) = crate::links::join_ports(&summaries);
+            joined = j;
+            placement = Some(p);
+        }
         if refresh_vpc {
             crate::stp::refresh_members(&summaries, &mut joined, &sc.devices);
         }

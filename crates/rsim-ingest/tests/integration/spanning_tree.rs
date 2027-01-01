@@ -1325,9 +1325,8 @@ fn channel_inputs(observed: bool) -> Vec<Input> {
     inputs
 }
 
-fn automatic_channel(speed: Option<&str>, long: bool) -> Vec<Input> {
+fn automatic_channel(speed: Option<&str>, long: bool, initial: u32) -> Vec<Input> {
     let mut inputs = channel_inputs(true);
-    let initial = if long { 10_000 } else { 3 };
     for input in &mut inputs {
         let Input::Iosxe {
             name,
@@ -1388,21 +1387,23 @@ fn automatic_channel(speed: Option<&str>, long: bool) -> Vec<Input> {
     inputs
 }
 
+// The learned A-C destinations stay on the same trunk. Flushing them
+// would send additional copies towards B and R in each direction.
+fn learned_direct(request: &Answer) {
+    let reply = round_trip(request, 11, 13, &["a/mac", "c/mac"], &["c/mac", "a/mac"]);
+    assert_eq!(request.branches().count(), 1);
+    assert_eq!(reply.branches().count(), 1);
+}
+
 #[test]
 fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
     // All paths to R use A's channel. With no speed line the new
     // cost is unknown, but it cancels in every comparison in A-B-C.
     let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
-    let after = build_on(automatic_channel(None, false), true)(&[loss], false);
+    let after = build_on(automatic_channel(None, false, 3), true)(&[loss], false);
     let request = after.path(11, 13);
-    round_trip(
-        &request,
-        11,
-        13,
-        &["a/mac", "a/flood", "c/mac"],
-        &["c/mac", "c/flood", "a/mac"],
-    );
-    let step = gate(&request, "a/port/Port-channel1/stp-out");
+    learned_direct(&request);
+    let step = gate(&request, "a/port/GigabitEthernet1/0/5/stp-out");
     assert!(step.reason.detail.contains("cost undetermined"));
     after.controls(false);
 }
@@ -1410,20 +1411,17 @@ fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
 #[test]
 fn a_measured_survivor_reprices_the_root_port_and_keeps_each_reply() {
     for (long, speed, expected) in [(false, "1Gb/s", 4), (true, "1000Mb/s", 20_000)] {
-        let build = build_on(automatic_channel(Some(speed), long), true);
+        let build = build_on(
+            automatic_channel(Some(speed), long, if long { 10_000 } else { 3 }),
+            true,
+        );
         let before = build(&[], false).path(11, 13);
         for end in ["a:GigabitEthernet1/0/3", "r:GigabitEthernet1/0/8"] {
             let loss = Layer::parse(&format!("link-down {end}")).unwrap();
             let after = build(std::slice::from_ref(&loss), false);
             let request = after.path(11, 13);
-            round_trip(
-                &request,
-                11,
-                13,
-                &["a/mac", "a/flood", "c/mac"],
-                &["c/mac", "c/flood", "a/mac"],
-            );
-            let step = gate(&request, "a/port/Port-channel1/stp-out");
+            learned_direct(&request);
+            let step = gate(&request, "a/port/GigabitEthernet1/0/5/stp-out");
             assert!(
                 step.reason.detail.contains(&format!("cost {expected},")),
                 "{:?}",
@@ -1442,6 +1440,40 @@ fn a_measured_survivor_reprices_the_root_port_and_keeps_each_reply() {
         }
         delta::same_path(&before, &build(&[], false).path(11, 13));
     }
+}
+
+#[test]
+fn an_unchanged_automatic_channel_cost_preserves_learning_and_the_observed_path() {
+    // The hot standby can replace the failed 1 Gb/s member. Both the
+    // observed and resulting short costs are 4, with no configured cost.
+    let mut inputs = automatic_channel(Some("1Gb/s"), false, 4);
+    for input in &mut inputs {
+        if let Input::Iosxe { sections, .. } = input
+            && let Some((rows, _)) = sections.get_mut("bundle_members")
+        {
+            *rows = std::str::from_utf8(rows)
+                .unwrap()
+                .replace("Gi1/0/8(P)", "Gi1/0/8(H)")
+                .into_bytes();
+            let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+            *interfaces = std::str::from_utf8(interfaces)
+                .unwrap()
+                .replace("BW 2000000 ", "BW 1000000 ")
+                .into_bytes();
+        }
+    }
+    let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+    let (after, _) =
+        delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &[loss]).unwrap();
+    assert_eq!(after.spanning_tree.validated, 0);
+    assert_eq!(after.spanning_tree.unresolved, 0);
+    let before = build_on(inputs, true)(&[], false);
+    let pair = Pair {
+        full: with_clients(after.builder, false),
+        held: before.held,
+    };
+    learned_direct(&pair.path(11, 13));
+    pair.controls(false);
 }
 
 #[test]
