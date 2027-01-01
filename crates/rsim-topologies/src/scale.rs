@@ -995,8 +995,10 @@ fn add_endpoint(b: &mut TwinBuilder, id: &str, addr: IpAddr, device: &str, iface
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rsim_core::{Header, PROTO_TCP, VerdictKind};
-    use rsim_engine::{Answer, Executor, Query};
+    use rsim_core::{Destination, Header, HeaderField, PacketSet, Verdict, VerdictKind};
+    use rsim_engine::{Answer, Executor, Query, ReplyResult, ReturnTarget, Twin};
+    use std::any::Any;
+    use std::collections::BTreeSet;
 
     fn kinds(a: &Answer) -> Vec<Option<VerdictKind>> {
         a.summary.iter().map(|p| p.summary.kind()).collect()
@@ -1044,39 +1046,242 @@ mod tests {
         assert_eq!(twin.endpoints().count(), c.endpoints);
     }
 
+    fn same_estate(a: &Twin, b: &Twin) -> bool {
+        a.devices() == b.devices()
+            && a.endpoints().eq(b.endpoints())
+            && a.attachments() == b.attachments()
+            && a.edge_interfaces() == b.edge_interfaces()
+            && a.readers() == b.readers()
+            && a.function_count() == b.function_count()
+            && a.functions().zip(b.functions()).all(|(f, g)| {
+                let left: &dyn Any = f.as_ref();
+                let right: &dyn Any = g.as_ref();
+                if let (Some(x), Some(y)) = (
+                    left.downcast_ref::<RouteLookup>(),
+                    right.downcast_ref::<RouteLookup>(),
+                ) {
+                    // This fixture installs the FIB directly. Group indexes depend on insertion order.
+                    x.meta == y.meta
+                        && x.local == y.local
+                        && x.fallback == y.fallback
+                        && x.tables.len() == y.tables.len()
+                        && x.tables.iter().all(|(vrf, fib)| {
+                            y.tables
+                                .get(vrf)
+                                .is_some_and(|other| fib.same_routes(other))
+                        })
+                } else {
+                    f.id() == g.id() && f.same(g.as_ref()) && g.same(f.as_ref())
+                }
+            })
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Edit {
+        Reorder,
+        Gateway,
+        Provenance,
+        Attachment,
+        DenyReturn,
+        WrongUser,
+    }
+
+    fn edited(twin: &Twin, change: Edit) -> Twin {
+        let mut b = TwinBuilder::new();
+        for f in twin.functions().collect::<Vec<_>>().into_iter().rev() {
+            let any: &dyn Any = f.as_ref();
+            if let Some(lookup) = any.downcast_ref::<RouteLookup>() {
+                let mut lookup = lookup.clone();
+                for table in lookup.tables.values_mut() {
+                    let mut routes = table.entries();
+                    if change == Edit::Gateway && f.id() == &FunctionId::new("s0003-acc1/route") {
+                        let (_, route) = routes
+                            .iter_mut()
+                            .find(|(p, _)| p == &crate::pfx("0.0.0.0/0"))
+                            .unwrap();
+                        let mut hops = route.next_hops().to_vec();
+                        assert_eq!(hops[0].gateway, Some(crate::ip("10.0.127.2")));
+                        hops[0].gateway = Some(crate::ip("10.0.127.3"));
+                        *route = Route::new(route.kind, hops, route.spans.clone());
+                    }
+                    *table = routes.into_iter().rev().collect();
+                }
+                b.add(lookup);
+            } else if f.id() == &FunctionId::new("s0002-fw/policy") {
+                let mut policy = any.downcast_ref::<FirewallPolicy>().unwrap().clone();
+                match change {
+                    Edit::DenyReturn => policy.established = rsim_functions::StateAction::Drop,
+                    Edit::Provenance => {
+                        policy.meta.provenance[0] = SourceSpan::line("s0001-fw.conf", 1)
+                    }
+                    _ => {}
+                }
+                b.add(policy);
+            } else if change == Edit::WrongUser && f.id() == &FunctionId::new("s0003-acc1/nexthop")
+            {
+                let mut lookup = any.downcast_ref::<NextHopResolution>().unwrap().clone();
+                let address = crate::ip("10.0.101.10");
+                let mut neighbour = lookup.neighbours.get(address).next().unwrap().clone();
+                neighbour.target = NeighbourTarget::Endpoint(EndpointId::new("s0003-u33"));
+                neighbour.owner = "s0003-u33".into();
+                lookup.neighbours.insert(address, vec![neighbour]);
+                b.add(lookup);
+            } else {
+                b.add_arc(f.clone());
+            }
+        }
+        for endpoint in twin.endpoints().collect::<Vec<_>>().into_iter().rev() {
+            b.endpoint(endpoint.clone());
+        }
+        for mut record in twin.attachments().iter().rev().cloned() {
+            if change == Edit::Attachment && record.host == "s0003-u05" {
+                record.interface = InterfaceId::new("vlan2");
+            }
+            b.attachment(record);
+        }
+        for edge in twin.edge_interfaces().iter().rev() {
+            b.edge_interface(edge.clone());
+        }
+        b.build().unwrap()
+    }
+
+    fn query(twin: &Twin, port: u16) -> Answer {
+        let h = crate::tcp("10.0.101.10", 40000, "10.0.92.11", port).with_tcp_flags(2);
+        Executor::new(twin).run(&Query::path(twin, &h)).unwrap()
+    }
+
+    fn tuple(set: &PacketSet, expected: &Header) -> bool {
+        use HeaderField::{DstIp, DstPort, Protocol, SrcIp, SrcPort, TcpFlags};
+        let fields = [SrcIp, DstIp, Protocol, SrcPort, DstPort, TcpFlags];
+        set.project(&fields) == PacketSet::single(set.arena(), expected).project(&fields)
+            && set.arena().fault().is_none()
+    }
+
+    fn reaches_sender(a: &Answer) -> Result<(), &'static str> {
+        let endpoint = |name| Verdict::Deliver(Destination::Endpoint(EndpointId::new(name)));
+        let request = crate::tcp("10.0.101.10", 40000, "10.0.92.11", 443).with_tcp_flags(2);
+        let response = crate::tcp("10.0.92.11", 443, "10.0.101.10", 40000).with_tcp_flags(18);
+        // The user has two cores. Both remote sites have a link to each of two hubs.
+        if a.verdict() != Some(&endpoint("s0002-srv1")) || a.branch_count() != 4 {
+            return Err("server delivery");
+        }
+        let mut terminals = BTreeSet::new();
+        for branch in a.branches() {
+            if branch.verdict != &endpoint("s0002-srv1") || !tuple(branch.packets, &request) {
+                return Err("request");
+            }
+            terminals.insert((branch.run, branch.end));
+            let Some(ReplyResult::Ran(reply)) = a.reply_for(&branch) else {
+                return Err("reply missing");
+            };
+            if reply.branch_count() != 4 || !tuple(&reply.input, &response) {
+                return Err("reply coverage");
+            }
+            for ret in reply.branches() {
+                if ret.verdict != &endpoint("s0003-u05")
+                    || reply.runs[ret.run].return_target(ret.end) != ReturnTarget::Sender
+                    || !tuple(ret.packets, &response)
+                    || ret.steps.last().map(|s| &s.function)
+                        != Some(&FunctionId::new("s0003-acc1/out/vlan1"))
+                {
+                    return Err("return delivery");
+                }
+            }
+        }
+        if terminals.len() != a.replies.len() {
+            return Err("extra reply");
+        }
+        Ok(())
+    }
+
     #[test]
     fn two_builds_give_the_same_estate() {
         let a = scale_estate(small());
         let b = scale_estate(small());
         assert_eq!(a.counts, b.counts);
-        let ids = |e: ScaleEstate| {
-            e.builder
-                .build()
-                .unwrap()
-                .functions()
-                .map(|f| f.id().to_string())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(ids(a), ids(b));
+        let a = a.builder.build().unwrap();
+        let b = b.builder.build().unwrap();
+        let reversed = edited(&b, Edit::Reorder);
+        for twin in [&a, &b, &reversed] {
+            assert!(
+                a.functions()
+                    .map(|f| f.id())
+                    .eq(twin.functions().map(|f| f.id()))
+            );
+            assert!(same_estate(&a, twin));
+            assert_eq!(reaches_sender(&query(twin, 443)), Ok(()));
+            assert_eq!(kinds(&query(twin, 444)), [Some(VerdictKind::Drop)]);
+        }
+    }
+
+    #[test]
+    fn equal_counts_and_names_do_not_establish_the_same_routes_policy_sources_or_attachment() {
+        let twin = scale_estate(ScaleOpts {
+            fill_tables: false,
+            ..small()
+        })
+        .builder
+        .build()
+        .unwrap();
+        for edit in [
+            Edit::Gateway,
+            Edit::DenyReturn,
+            Edit::Provenance,
+            Edit::Attachment,
+        ] {
+            let changed = edited(&twin, edit);
+            assert!(
+                twin.functions()
+                    .map(|f| f.id())
+                    .eq(changed.functions().map(|f| f.id()))
+            );
+            assert_eq!(twin.attachments().len(), changed.attachments().len());
+            assert!(!same_estate(&twin, &changed), "{edit:?}");
+        }
     }
 
     #[test]
     fn a_user_reaches_a_server_of_another_site_and_the_reply_comes_back() {
         let twin = scale_estate(small()).builder.build().unwrap();
-        let (_, _, src) = user(3, 5);
-        let h = Header::request(src, server(2, 1), PROTO_TCP)
-            .with_src_port(40000)
-            .with_dst_port(443);
-        let mut q = Query::path(&twin, &h);
-        q.reply = true;
-        let a = Executor::new(&twin).run(&q).unwrap();
-        assert_eq!(
-            kinds(&a),
-            vec![Some(VerdictKind::Deliver)],
-            "{:?}",
-            a.summary
-        );
+        assert_eq!(user(3, 5), (1, 1, crate::ip("10.0.101.10")));
+        assert_eq!(server(2, 1), crate::ip("10.0.92.11"));
+        let a = query(&twin, 443);
+        assert_eq!(kinds(&a), [Some(VerdictKind::Deliver)]);
         assert!(!a.replies.is_empty());
+        assert_eq!(reaches_sender(&a), Ok(()));
+    }
+
+    #[test]
+    fn an_entry_for_a_failed_skipped_or_misdirected_return_does_not_prove_delivery() {
+        let twin = scale_estate(ScaleOpts {
+            fill_tables: false,
+            ..small()
+        })
+        .builder
+        .build()
+        .unwrap();
+        let mut skipped = query(&twin, 443);
+        assert_eq!(reaches_sender(&skipped), Ok(()));
+        skipped.replies[0].result = ReplyResult::NotRun("test budget".into());
+        assert!(!skipped.replies.is_empty());
+        assert_eq!(reaches_sender(&skipped), Err("reply missing"));
+        for edit in [Edit::DenyReturn, Edit::WrongUser] {
+            let answer = query(&edited(&twin, edit), 443);
+            assert_eq!(kinds(&answer), [Some(VerdictKind::Deliver)]);
+            assert!(!answer.replies.is_empty());
+            let reply = answer.reply_of(0).unwrap();
+            if edit == Edit::DenyReturn {
+                assert_eq!(kinds(reply), [Some(VerdictKind::Drop)]);
+            } else {
+                assert_eq!(
+                    reply.verdict(),
+                    Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
+                        "s0003-u33"
+                    ))))
+                );
+            }
+            assert!(reaches_sender(&answer).is_err(), "{edit:?}");
+        }
     }
 
     #[test]

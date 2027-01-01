@@ -32,8 +32,11 @@ use rsim_cli::commands::Loaded;
 use rsim_cli::tables;
 use rsim_contract::table::Selection;
 use rsim_contract::twin::TwinJson;
-use rsim_core::{Header, PROTO_TCP, PROTO_UDP, PacketSet, SetSpec, VerdictKind};
-use rsim_engine::{Answer, ExecOptions, Executor, Query, Twin};
+use rsim_core::{
+    Destination, Header, PROTO_TCP, PROTO_UDP, PacketSet, SetSpec, Verdict, VerdictKind,
+};
+use rsim_engine::{Answer, ExecOptions, Executor, Query, ReplyResult, ReturnTarget, Twin};
+use rsim_functions::RouteLookup;
 use rsim_topologies::{ScaleOpts, dmz_network, scale_estate, server, user, user_network};
 
 #[path = "../../rsim-test-support/benches/support/capped.rs"]
@@ -97,6 +100,53 @@ fn kinds(a: &Answer) -> Vec<String> {
             None => "depends on the path".to_string(),
         })
         .collect()
+}
+
+/// Count the installed prefixes and paths independently of the builder.
+fn installed(twin: &Twin) -> (usize, usize, usize) {
+    let (mut ipv4, mut ipv6, mut paths) = (0, 0, 0);
+    for function in twin.functions() {
+        let any: &dyn std::any::Any = function.as_ref();
+        let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
+            continue;
+        };
+        for route in lookup.tables.values().flat_map(|table| table.ordered()) {
+            if route.prefix.addr().is_ipv4() {
+                ipv4 += 1;
+            } else {
+                ipv6 += 1;
+            }
+            paths += route.group.next_hops.len();
+        }
+    }
+    (ipv4, ipv6, paths)
+}
+
+fn check_path(answer: &Answer, src: usize, dst: usize, reply: bool) {
+    let server = Verdict::Deliver(Destination::Endpoint(
+        format!("s{dst:04}-srv1").as_str().into(),
+    ));
+    let sender = Verdict::Deliver(Destination::Endpoint(
+        format!("s{src:04}-u05").as_str().into(),
+    ));
+    assert!(answer.branch_count() > 0);
+    assert_eq!(answer.replies.is_empty(), !reply);
+    for branch in answer.branches() {
+        assert_eq!(branch.verdict, &server);
+        if reply {
+            let Some(ReplyResult::Ran(back)) = answer.reply_for(&branch) else {
+                panic!("missing reply on path {}", branch.index);
+            };
+            assert!(back.branch_count() > 0);
+            for ret in back.branches() {
+                assert_eq!(ret.verdict, &sender);
+                assert_eq!(
+                    back.runs[ret.run].return_target(ret.end),
+                    ReturnTarget::Sender
+                );
+            }
+        }
+    }
 }
 
 fn main() {
@@ -172,6 +222,20 @@ fn main() {
     let twin_bytes = live() - start;
     let build_peak = PEAK.load(Ordering::Relaxed) - start;
     let devices = twin.device_count();
+    assert_eq!(c.routers, 10 * opts.sites);
+    assert_eq!(c.hubs, opts.sites.div_ceil(25).max(2));
+    assert_eq!(c.firewalls, opts.sites);
+    assert_eq!(c.rules, 60 * opts.sites);
+    assert_eq!(devices, c.routers + c.firewalls);
+    assert_eq!(twin.endpoints().count(), 60 * opts.sites);
+    let (v4, v6, paths) = installed(&twin);
+    assert_eq!(v4 + v6, c.routes);
+    out(format!(
+        "large-table attempts ipv4={} ipv6={} added_prefixes={} all_tables ipv4={v4} ipv6={v6} next_hops={paths}",
+        c.full_table_routers * opts.full_table.0,
+        c.full_table_routers * opts.full_table.1,
+        c.full_table_routes
+    ));
     out(format!(
         "estate: {} sites, {} hubs, {} routers, {} firewalls, {} rules, {} endpoints, {} routes ({} in {} full tables), {:.0} routes per router without the full tables",
         c.sites,
@@ -212,11 +276,13 @@ fn main() {
     if on("path") {
         let h = Header::request(src, dst, PROTO_TCP)
             .with_src_port(40000)
-            .with_dst_port(443);
+            .with_dst_port(443)
+            .with_tcp_flags(2);
         for reply in [false, true] {
             let mut q = Query::path(&twin, &h);
             q.reply = reply;
             let a = ex.run(&q).unwrap();
+            check_path(&a, src_site, dst_site, reply);
             let branches: Vec<_> = a.branches().collect();
             let steps: usize = branches.iter().map(|b| b.steps.len()).max().unwrap_or(0);
             let took = median(20, || {
