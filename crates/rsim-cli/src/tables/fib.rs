@@ -15,6 +15,87 @@ use serde_json::{Value, json};
 
 use super::{Loaded, frame, key_text, spans};
 
+/// A query follows exactly one converged graph per assignment. Keep
+/// mutually exclusive installations separate here too, even if they
+/// have the same route key. A row present in every graph is unconditional.
+pub(super) fn conditional(t: &Loaded, b: &mut super::FrameBuilder) {
+    use super::Cell;
+    let mut tables = BTreeMap::new();
+    let graphs = std::iter::once(&t.twin).chain(t.alternatives());
+    for graph in graphs {
+        let assignment = graph.link_assignment().expect("assigned membership");
+        for f in graph.functions() {
+            let any: &dyn Any = f.as_ref();
+            let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
+                continue;
+            };
+            for (vrf, fib) in &lookup.tables {
+                let key = (f.device(), vrf, f.id());
+                tables
+                    .entry(key)
+                    .or_insert_with(Vec::new)
+                    .push((assignment, fib));
+            }
+        }
+    }
+    for ((device, vrf, id), sources) in tables {
+        let prefixes = sources
+            .iter()
+            .flat_map(|(_, fib)| fib.prefixes())
+            .collect::<BTreeSet<_>>();
+        for prefix in prefixes {
+            rsim_core::work::tick();
+            let mut rows = BTreeMap::new();
+            for &(assignment, fib) in &sources {
+                if let Some(route) = fib.get(&prefix) {
+                    rows.entry(route).or_insert_with(Vec::new).push(assignment);
+                }
+            }
+            for (route, owners) in rows {
+                let mut evidence = route.spans.clone();
+                let mut reasons = Vec::new();
+                if owners.len() != 1 + t.alternatives().len() {
+                    let mut cases = BTreeSet::new();
+                    for state in owners {
+                        cases.insert(state.description());
+                        for span in &state.spans {
+                            if !evidence.contains(span) {
+                                evidence.push(span.clone());
+                            }
+                        }
+                    }
+                    reasons.push(format!(
+                        "installed when {}",
+                        cases.into_iter().collect::<Vec<_>>().join(" or ")
+                    ));
+                }
+                if let Some(detail) = route.selection().or_else(|| route.unknown_reason()) {
+                    reasons.push(detail.to_string());
+                }
+                let detail = reasons.join(". ");
+                b.push(&[
+                    device.map_or(Cell::Null, |d| Cell::Text(d.as_str())),
+                    Cell::Text(vrf.as_str()),
+                    Cell::Text(&prefix.to_string()),
+                    Cell::Text(if route.unknown_reason().is_some() {
+                        "unknown"
+                    } else {
+                        route.kind.name()
+                    }),
+                    Cell::Text(id.as_str()),
+                    Cell::List(&hops(&route)),
+                    Cell::List(&super::spans(&evidence)),
+                    if detail.is_empty() {
+                        Cell::Null
+                    } else {
+                        Cell::Text(&detail)
+                    },
+                ]);
+            }
+        }
+    }
+}
+
 pub(super) fn hops(route: &Route) -> Vec<String> {
     route
         .next_hops()
@@ -24,7 +105,7 @@ pub(super) fn hops(route: &Route) -> Vec<String> {
             None => h.interface.to_string(),
         })
         .chain(route.has_discard().then(|| "discard".to_string()))
-        .chain(route.may_withdraw().then(|| "no route".to_string()))
+        .chain(route.withdrawal().map(|w| w.description()))
         .collect()
 }
 
@@ -133,7 +214,16 @@ impl Source<'_> {
                 route().kind.name()
             }),
             "next_hops" => json!(hops(route())),
-            "provenance" => json!(spans(&route().spans)),
+            "provenance" => {
+                let route = route();
+                let mut sources = spans(&route.spans);
+                if let Some(loss) = route.withdrawal() {
+                    for (_, replacement) in loss.replacements() {
+                        sources.extend(spans(&replacement.spans));
+                    }
+                }
+                json!(sources)
+            }
             "reason" => {
                 let route = route();
                 json!(if route.may_withdraw() {
@@ -587,4 +677,81 @@ fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {
         super::show("leaf-spine", &t, "fib", &sorted).unwrap().rows,
         frame::show(def, &reference, &sorted).unwrap().rows
     );
+}
+
+#[test]
+fn conditional_fib_pages_keep_the_route_exclusive_to_each_assignment() {
+    use rsim_core::SourceSpan;
+    use rsim_engine::{LinkAssignment, TwinBuilder};
+    use rsim_functions::{Ingress, Meta, RouteKind, VrfSelection};
+    let graph = |active| {
+        let mut b = TwinBuilder::new();
+        let meta = |name| Meta::new(name, "r1", &rsim_topologies::generic_router());
+        b.add(Ingress {
+            meta: meta("r1/in"),
+            interface: "eth0".into(),
+            next: "r1/vrf".into(),
+        });
+        b.add(VrfSelection {
+            meta: meta("r1/vrf"),
+            by_interface: BTreeMap::new(),
+            default_vrf: Some("red".into()),
+            next: "r1/route".into(),
+        });
+        let mut table = Fib::new();
+        for p in [
+            "192.0.2.0/24",
+            if active { "10.0.0.0/8" } else { "10.0.0.0/16" },
+        ] {
+            table.insert(
+                p.parse().unwrap(),
+                Route::new(
+                    RouteKind::Null,
+                    Vec::new(),
+                    vec![SourceSpan::line("r1/routes", 2)],
+                ),
+            );
+        }
+        b.add(RouteLookup {
+            meta: meta("r1/route"),
+            tables: BTreeMap::from([("red".into(), table)]),
+            fallback: None,
+            local: None,
+        });
+        b
+    };
+    let choice = |active| LinkAssignment {
+        links: vec![("r1".into(), "Po1".into(), active)],
+        spans: vec![SourceSpan::line("r1/member", 4)],
+        reason: "unread role".into(),
+    };
+    let mut b = graph(true);
+    b.select_links(choice(true), vec![(choice(false), graph(false))]);
+    let mut t = crate::commands::load("leaf-spine").unwrap();
+    t.twin = b.build().unwrap();
+    let sel = Selection {
+        columns: Some(vec!["prefix".into(), "reason".into(), "provenance".into()]),
+        ..Default::default()
+    };
+    let page = super::show("conditional", &t, "fib", &sel).unwrap();
+    assert_eq!(page.rows.len(), 3);
+    for (p, role) in [("10.0.0.0/8", "up"), ("10.0.0.0/16", "down")] {
+        let row = page.rows.iter().find(|r| r[0] == p).unwrap();
+        assert_eq!(row[1], format!("installed when r1:Po1 {role}"));
+        assert_eq!(row[2], json!(["r1/routes:2-2", "r1/member:4-4"]));
+    }
+    assert!(
+        page.rows
+            .iter()
+            .any(|r| r[0] == "192.0.2.0/24" && r[1].is_null())
+    );
+    let (csv, _) = super::export(&t, "fib", "csv", &sel).unwrap();
+    let csv = String::from_utf8(csv).unwrap();
+    for state in ["down", "up"] {
+        assert_eq!(
+            csv.matches(&format!("installed when r1:Po1 {state}"))
+                .count(),
+            1
+        );
+    }
 }

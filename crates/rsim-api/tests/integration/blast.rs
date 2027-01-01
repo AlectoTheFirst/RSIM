@@ -152,24 +152,22 @@ fn check_trunk_sweep(members: &Value) {
         json!(["par-core1:TenGigabitEthernet1/0/14"])
     );
 
-    // The two hosts on par-acc4 hit the missing egress of their learned MAC.
-    let lost = &members[0];
-    check_change(
-        lost,
-        &["10.22.110.32/31"],
-        ("same_kind", "unknown"),
-        ("same", "unknown"),
-    );
-    assert_eq!(
-        lost["changed"][0]["after"]["verdict"]["reason"]["detail"],
-        "no egress function of port TenGigabitEthernet1/1/1"
-    );
-    assert_eq!(lost["paths"], counts(0, 8, 2));
-
-    // Losing the alternate removes two copies without changing a verdict.
-    assert_eq!(members[1]["changed_total"], 0);
-    assert_eq!(members[1]["changed"], json!([]));
-    assert_eq!(members[1]["paths"], counts(0, 2, 0));
+    // The gateway MAC is dynamic on Te1/1/1. Neither a topology change
+    // nor losing that port can pin traffic to a missing egress. Each
+    // original uplink carries one flood copy per host on par-acc4.
+    for (i, lost) in members[..2].iter().enumerate() {
+        assert_eq!(
+            lost["far"],
+            json!([format!("par-core{}:TenGigabitEthernet1/0/13", i + 1)])
+        );
+        assert_eq!(lost["changed_total"], 0);
+        assert_eq!(lost["changed"], json!([]));
+        assert_eq!(lost["forwarding"], json!(["rerouted"]));
+        assert_eq!(lost["paths"], counts(0, 2, 0));
+        assert_eq!(lost["symmetry"]["before"], "unknown");
+        assert_eq!(lost["symmetry"]["after"], "unknown");
+        assert_eq!(lost["symmetry"]["regressions_total"], 0);
+    }
 
     // Removing the unobserved trunk leaves a complete tree.
     check_change(
@@ -179,6 +177,54 @@ fn check_trunk_sweep(members: &Value) {
         ("same_kind", "deliver"),
     );
     assert_eq!(members[2]["paths"], counts(4, 0, 8));
+}
+
+fn check_surviving_copies(base: &Loaded, data: &str) {
+    // Build the cuts individually. A count alone would miss a lost
+    // copy on one source and an extra copy on the other.
+    for cut in 1..=2 {
+        let mut edits = trunk();
+        edits.push(Layer::link_down(&format!("par-acc4:TenGigabitEthernet1/1/{cut}")).unwrap());
+        let failed = commands::load_on(base, data, &edits, None).unwrap();
+        let answer = commands::set(&input(), &failed).unwrap().answer;
+        assert!(answer.replies.is_empty());
+        assert!(answer.branches_cut.is_none());
+        let mut actual = Vec::new();
+        for branch in &answer.branches {
+            assert_eq!(branch.verdict.kind, "unknown");
+            let host = &branch.steps[0].function;
+            let copy = branch
+                .steps
+                .iter()
+                .find_map(|s| s.flood_copy.as_ref())
+                .unwrap();
+            actual.push((host.clone(), copy.flood.clone(), copy.port.clone()));
+        }
+        let mut expected = Vec::new();
+        for (switch, ingress) in [("par-acc1", 2), ("par-acc4", 1), ("par-acc4", 2)] {
+            let host = format!("{switch}/host/GigabitEthernet1/0/{ingress}");
+            let flood = format!("{switch}/flood");
+            for port in 1..=3 {
+                if port != ingress {
+                    expected.push((
+                        host.clone(),
+                        flood.clone(),
+                        format!("GigabitEthernet1/0/{port}"),
+                    ));
+                }
+                if (switch == "par-acc1" && port <= 2) || (switch == "par-acc4" && port != cut) {
+                    expected.push((
+                        host.clone(),
+                        flood.clone(),
+                        format!("TenGigabitEthernet1/1/{port}"),
+                    ));
+                }
+            }
+        }
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[test]
@@ -209,6 +255,7 @@ fn a_scenario_with_an_added_trunk_has_a_blast_radius_and_a_sweep_on_the_demo_sto
     assert_eq!(o.twin.id, twin.identity.id);
     assert_eq!(o.links_total, 80);
     check_trunk_sweep(&json!(o.members));
+    check_surviving_copies(&base, &data);
 
     // A second run gives the same bytes.
     let again = blast::radius(&input(), &twin, &base, None).unwrap();

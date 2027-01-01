@@ -116,6 +116,7 @@ struct PecIgp {
     proc_idx: usize,
     source: super::super::IgpSource,
     metric: u32,
+    distance: Option<u8>,
     tag: Option<u32>,
     next_hop: Option<IpAddr>,
     unknown: Option<String>,
@@ -164,6 +165,7 @@ struct PecHost {
 pub(super) struct PecTarget {
     pub(super) prefix: Prefix,
     pub(super) binding: Option<(u32, [u8; 6])>,
+    pub(super) host_only: bool,
 }
 
 impl PecTarget {
@@ -241,6 +243,7 @@ pub(super) fn pec_signature<'a>(
     let mut target = PecTarget {
         prefix,
         binding: None,
+        host_only: false,
     };
     let mut host = None;
     for key in keys {
@@ -306,8 +309,13 @@ pub(super) fn pec_signature<'a>(
                 return None;
             }
             if let Some(&r) = net.igp_routes.get(&(pi, prefix)) {
-                if let super::super::IgpSource::Ospf { process, .. } = &r.source {
+                if let super::super::IgpSource::Ospf { process, .. }
+                | super::super::IgpSource::OspfTags { process, .. } = &r.source
+                {
                     budget.charge(process.len(), 1).ok()?;
+                }
+                if let super::super::IgpSource::OspfTags { tags, .. } = &r.source {
+                    budget.charge(tags.len(), size_of::<u32>()).ok()?;
                 }
                 if let Some(why) = &r.unknown {
                     budget.charge(why.len(), 1).ok()?;
@@ -316,6 +324,7 @@ pub(super) fn pec_signature<'a>(
                     proc_idx: pi,
                     source: r.source.clone(),
                     metric: r.metric,
+                    distance: r.distance,
                     tag: r.tag,
                     next_hop: r.next_hop,
                     unknown: r.unknown.clone(),
@@ -375,20 +384,18 @@ pub(super) fn pec_signature<'a>(
             next_hops: o.next_hops.clone(),
         });
     }
-    Some((
-        target,
-        PecSig {
-            host,
-            is_ipv4: prefix.is_ipv4(),
-            key_shape,
-            policy_bits,
-            networks,
-            igp_routes,
-            seeds,
-            observed,
-        },
-        spans,
-    ))
+    let signature = PecSig {
+        host,
+        is_ipv4: prefix.is_ipv4(),
+        key_shape,
+        policy_bits,
+        networks,
+        igp_routes,
+        seeds,
+        observed,
+    };
+    target.host_only = signature.host_only();
+    Some((target, signature, spans))
 }
 
 /// The spans of the routes and of the paths of `net` that do not come from

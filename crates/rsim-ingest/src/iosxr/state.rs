@@ -34,6 +34,9 @@ pub const SECTIONS: &[(&str, &str)] = &[
 /// The state of an interface from `show interfaces`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IfState {
+    pub evidence: crate::interface::Evidence,
+    /// Operational IPv4 address and prefix length, when printed.
+    pub ipv4: Option<(std::net::Ipv4Addr, u8)>,
     /// True if the interface and its line protocol are up, false if either
     /// is down, and `None` for another word.
     pub oper_up: Option<bool>,
@@ -422,7 +425,8 @@ pub(crate) fn read_with_routes(
     let lldp = sections
         .get("lldp")
         .map(|(bytes, file)| lldp_section(bytes, file, names, &mut lldp_unread));
-    let (bundles, bundle_coverage) = bundles(sections, &super::profile::BUNDLE, names);
+    let (bundles, mut bundle_coverage) = bundles(sections, &super::profile::BUNDLE, names);
+    bundle_coverage.connected(&rib);
     State {
         interfaces: section(sections, "interfaces", |p| Ok(interfaces(p, names))),
         vrfs: section(sections, "vrfs", |p| Ok(vrfs(p, names))),
@@ -447,25 +451,24 @@ pub(crate) fn read_with_routes(
 #[derive(Clone)]
 pub(crate) struct BundleCapacity {
     minimum: u64,
-    speeds: Option<BTreeMap<String, u64>>,
+    speeds: Option<crate::bundles::Rates>,
 }
 
 impl BundleCapacity {
     pub(crate) fn survives(&self, down: &BTreeSet<String>) -> Option<bool> {
-        let speeds = self.speeds.as_ref()?;
-        if !speeds.keys().any(|port| down.contains(port)) {
-            return None;
+        let (low, high) = self.speeds.as_ref()?.remaining(down)?;
+        if low >= self.minimum {
+            Some(true)
+        } else if high.is_some_and(|kbps| kbps < self.minimum) {
+            Some(false)
+        } else {
+            None
         }
-        let remaining = speeds
-            .iter()
-            .filter(|(port, _)| !down.contains(*port))
-            .try_fold(0_u64, |sum, (_, kbps)| sum.checked_add(*kbps))?;
-        Some(remaining >= self.minimum)
     }
 }
 
-/// A standby member can replace a failed member. An inferred local sum
-/// is insufficient for those bundles or a partner-selected threshold.
+/// A standby replaces a lost active slot. The operational port ID
+/// includes the priority, with the lowest priority value selected first.
 pub(crate) fn bundle_capacities(
     cfg: &super::Config,
     state: &State,
@@ -491,35 +494,20 @@ pub(crate) fn bundle_capacities(
     else {
         return out;
     };
-    let names = super::names(cfg);
-    let mut rates = BTreeMap::new();
     let mut disputed = BTreeSet::new();
     let mut current = String::new();
     for line in String::from_utf8_lossy(bytes).lines() {
         let line = line.trim();
         if let Some(id) = line.strip_prefix("Bundle-Ether") {
             current = format!("Bundle-Ether{}", id.trim());
-        } else if line.starts_with("Minimum active links / bandwidth:") {
-            if let Some(limit) = out.get(&current) {
-                let words: Vec<_> = line.split_whitespace().collect();
-                let confirmed = matches!(words.as_slice(), [.., "/", n, "kbps"]
-                    if n.parse().ok() == Some(limit.minimum));
-                if !confirmed {
-                    disputed.insert(current.clone());
-                }
-            }
-        } else {
+        } else if line.starts_with("Minimum active links / bandwidth:")
+            && let Some(limit) = out.get(&current)
+        {
             let words: Vec<_> = line.split_whitespace().collect();
-            if let [port, "Local", "Active", _, _, kbps] = words.as_slice() {
-                let rate = kbps.parse::<u64>().ok().filter(|x| *x > 0);
-                rates
-                    .entry(names.resolve(port))
-                    .and_modify(|prior| {
-                        if *prior != rate {
-                            *prior = None;
-                        }
-                    })
-                    .or_insert(rate);
+            let confirmed = matches!(words.as_slice(), [.., "/", n, "kbps"]
+                if n.parse().ok() == Some(limit.minimum));
+            if !confirmed {
+                disputed.insert(current.clone());
             }
         }
     }
@@ -543,16 +531,25 @@ pub(crate) fn bundle_capacities(
         {
             continue;
         }
-        cap.speeds = ports
-            .iter()
-            .map(|port| {
-                let m = members.get(port)?;
-                if m.aggregate != *name || m.bundled != Some(true) {
-                    return None;
-                }
-                Some((port.clone(), rates.get(port).copied().flatten()?))
-            })
-            .collect();
+        let Some(group) = state.bundle_coverage.groups.get(name) else {
+            continue;
+        };
+        let mut measured = crate::bundles::Rates::default();
+        let complete = ports.iter().all(|port| {
+            let Some(m) = members.get(port).filter(|m| m.aggregate == *name) else {
+                return false;
+            };
+            let (priority, rate) = group.rates.get(port).copied().unwrap_or_default();
+            if m.bundled == Some(true) {
+                measured.active.insert(port.clone(), rate);
+            } else if m.standby() {
+                measured.standby.insert(port.clone(), (priority, rate));
+            } else {
+                return m.bundled == Some(false);
+            }
+            true
+        });
+        cap.speeds = complete.then_some(measured);
     }
     out
 }
@@ -630,12 +627,10 @@ pub fn interface_bandwidths(
 /// The bandwidth of each record of a parsed `show interfaces` section.
 pub(crate) fn bandwidths_of(p: &Parsed) -> BTreeMap<String, u64> {
     let names = Names::default();
-    p.records()
-        .filter_map(|(r, _)| {
-            let bw = kbit(p.text(r, "BANDWIDTH"))?;
-            Some((names.resolve(p.text(r, "INTERFACE")), bw))
-        })
-        .collect()
+    crate::interface::bandwidths(p.records().filter_map(|(r, _)| {
+        let bw = kbit(p.text(r, "BANDWIDTH"))?;
+        Some((names.resolve(p.text(r, "INTERFACE")), bw))
+    }))
 }
 
 /// A bandwidth text such as `1000000 Kbit` in kbit/s.
@@ -714,6 +709,51 @@ fn vrf_headers(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+pub(crate) fn interface_ipv4(ip: &str, len: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let ip = ip.parse::<std::net::Ipv4Addr>().ok()?;
+    let len = len.parse::<u8>().ok()?;
+    (len <= 32 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+        .then_some((ip, len))
+}
+
+#[derive(Default)]
+pub(crate) struct InterfaceFields {
+    pub admin: rsim_store::transport::Observation<bool>,
+    pub oper: rsim_store::transport::Observation<bool>,
+    pub ipv4: rsim_store::transport::Observation<(std::net::Ipv4Addr, u8)>,
+    pub mac: rsim_store::transport::Observation<Mac>,
+    pub speed: rsim_store::transport::Observation<u64>,
+    pub full: rsim_store::transport::Observation<bool>,
+    pub mtu: rsim_store::transport::Observation<u64>,
+}
+
+pub(crate) fn resolve_interfaces(
+    reports: BTreeMap<String, crate::interface::Report<InterfaceFields>>,
+) -> BTreeMap<String, IfState> {
+    reports
+        .into_iter()
+        .map(|(name, report)| {
+            let admin = report.fields.admin;
+            let oper = report.fields.oper;
+            let (span, evidence, fields) = report.finish(admin, oper);
+            (
+                name,
+                IfState {
+                    evidence,
+                    ipv4: fields.ipv4.value(),
+                    oper_up: oper.value(),
+                    admin_down: admin.value() == Some(false),
+                    mac: fields.mac.value(),
+                    speed_mbps: fields.speed.value(),
+                    full_duplex: fields.full.value(),
+                    mtu: fields.mtu.value(),
+                    span,
+                },
+            )
+        })
+        .collect()
+}
+
 fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
     let mut out = BTreeMap::new();
     for (r, span) in p.records() {
@@ -724,28 +764,37 @@ fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
             (STATE_DOWN | STATE_ADMIN_DOWN, _) | (_, STATE_DOWN) => Some(false),
             _ => None,
         };
-        out.insert(
+        let fields = crate::interface::Report::<InterfaceFields>::row(
+            &mut out,
             names.resolve(p.text(r, "INTERFACE")),
-            IfState {
-                oper_up,
-                admin_down: link == STATE_ADMIN_DOWN,
-                mac: mac(p.text(r, "MAC_ADDRESS")),
-                speed_mbps: speed(p.text(r, "SPEED")),
-                full_duplex: match p.text(r, "DUPLEX").trim().to_ascii_lowercase().as_str() {
-                    "full" | "full-duplex" => Some(true),
-                    "half" | "half-duplex" => Some(false),
-                    _ => None,
-                },
-                mtu: layer3_mtu(
-                    p.text(r, "MTU"),
-                    p.text(r, "ENCAPSULATION"),
-                    p.text(r, "VLAN_ID"),
-                ),
-                span,
+            span,
+        );
+        if matches!(link, STATE_ADMIN_DOWN | STATE_UP | STATE_DOWN) {
+            fields.admin.record(link != STATE_ADMIN_DOWN);
+        }
+        fields.oper.record_if_present(oper_up);
+        fields.ipv4.record_if_present(
+            p.text(r, "IP_ADDRESS")
+                .trim()
+                .split_once('/')
+                .and_then(|(ip, len)| interface_ipv4(ip, len)),
+        );
+        fields.mac.record_if_present(mac(p.text(r, "MAC_ADDRESS")));
+        fields.speed.record_if_present(speed(p.text(r, "SPEED")));
+        fields.full.record_if_present(
+            match p.text(r, "DUPLEX").trim().to_ascii_lowercase().as_str() {
+                "full" | "full-duplex" => Some(true),
+                "half" | "half-duplex" => Some(false),
+                _ => None,
             },
         );
+        fields.mtu.record_if_present(layer3_mtu(
+            p.text(r, "MTU"),
+            p.text(r, "ENCAPSULATION"),
+            p.text(r, "VLAN_ID"),
+        ));
     }
-    out
+    resolve_interfaces(out)
 }
 
 /// The layer 3 MTU of a record of `show interfaces`: the printed MTU less

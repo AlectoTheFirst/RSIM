@@ -36,6 +36,12 @@ type Suspended = BTreeMap<Option<Arc<HeaderScope>>, Arc<FlowState>>;
 type Writers = BTreeMap<HeaderField, Slot>;
 type Pools = BTreeMap<(HeaderField, Option<Slot>), Pool>;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct LinkStates {
+    selected: BTreeMap<(DeviceId, InterfaceId), bool>,
+    peer_ingress: Option<DeviceId>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct Pool {
     function: FunctionId,
@@ -57,9 +63,9 @@ struct Binding {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct FlowState {
-    /// Interfaces whose availability was selected on this path. This is a
-    /// property of the network, shared by every header and its reply.
-    selected_links: Option<Arc<BTreeSet<(DeviceId, InterfaceId)>>>,
+    /// Path-wide aggregate choices and the frame's peer-link ingress.
+    /// Only the aggregate choices survive the start of a reply.
+    selected_links: Option<Arc<LinkStates>>,
     /// Inactive headers retain their own sessions, writers and pending NAT hooks.
     inactive: Arc<Suspended>,
     active: Option<Arc<HeaderScope>>,
@@ -96,14 +102,52 @@ pub struct TransportId {
 
 impl FlowState {
     pub fn selected_link(&self, device: &DeviceId, interface: &InterfaceId) -> bool {
+        self.link_state(device, interface) == Some(true)
+    }
+
+    /// The observed alternatives share one aggregate across all its
+    /// subinterfaces. An unselected link still admits either outcome.
+    pub fn link_state(&self, device: &DeviceId, interface: &InterfaceId) -> Option<bool> {
         self.selected_links
-            .as_ref()
-            .is_some_and(|links| links.iter().any(|(d, i)| d == device && i == interface))
+            .as_ref()?
+            .selected
+            .get(&(device.clone(), interface.clone()))
+            .copied()
     }
 
     pub fn select_link(&mut self, device: &DeviceId, interface: &InterfaceId) {
+        self.choose_link(device, interface, true);
+    }
+
+    pub fn choose_link(&mut self, device: &DeviceId, interface: &InterfaceId, active: bool) {
         Arc::make_mut(self.selected_links.get_or_insert_with(Arc::default))
-            .insert((device.clone(), interface.clone()));
+            .selected
+            .insert((device.clone(), interface.clone()), active);
+    }
+
+    /// The switch that received this frame on its vPC peer link. Routing
+    /// through a local SVI preserves the restriction on member egress.
+    pub fn peer_ingress(&self) -> Option<&DeviceId> {
+        self.selected_links.as_ref()?.peer_ingress.as_ref()
+    }
+
+    pub fn enter_peer_link(&mut self, device: &DeviceId) {
+        Arc::make_mut(self.selected_links.get_or_insert_with(Arc::default)).peer_ingress =
+            Some(device.clone());
+    }
+
+    /// The next switch and the reply have their own ingress. Aggregate
+    /// choices still belong to the same observation on both paths.
+    pub fn clear_peer_ingress(&mut self) {
+        if let Some(links) = &mut self.selected_links
+            && links.peer_ingress.is_some()
+        {
+            if links.selected.is_empty() {
+                self.selected_links = None;
+            } else {
+                Arc::make_mut(links).peer_ingress = None;
+            }
+        }
     }
 
     fn switch_header(&self, target: Option<Arc<HeaderScope>>) -> Self {
@@ -291,6 +335,7 @@ impl FlowState {
 
     /// The packet headers of a reply have the source and destination swapped.
     pub fn start_reply(&mut self) {
+        self.clear_peer_ingress();
         self.inherited = Arc::new(
             self.sessions
                 .iter()

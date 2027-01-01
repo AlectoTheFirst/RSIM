@@ -18,6 +18,8 @@ Preserve the host, port, key type and SHA-256 fingerprint in `HostKeyPin`. A dev
 
 ## Sections and tables
 
+Preserve the exact [change hash](../../../crates/rsim-store/src/canonical.rs) for historical JSON sections. Remove volatile fields before selecting kept paths. Array selectors use the original indices. A matched array slot with a scalar where a child was expected contributes null. Filter the owned tree in place, sort object keys and stream the two-space representation with its final newline into the keyed hash. For kept paths retain the rounding of the old second decode on floating values. Compare both bytes and hashes with the original projection before changing this path.
+
 Use `SectionEntry::partial()` to detect a partial extract. A usable partial route extract replaces the complete blob in the new snapshot. The nonvolatile section is `Fresh` with a blob and no change hash. The [collector](../../../crates/rsim-collect/src/pipeline.rs) reports the extraction error in `CycleReport::extract_errors`. Limit uncertainty to the affected rows. The [NX-OS tests](../../../crates/rsim-collect/tests/integration/nxos.rs) check a missing next hop, the same prefix in another VRF and recovery after a complete read.
 
 `Store::read_table` returns one batch per device in device order. Keep the filter in `read_table_of` ahead of file reads. Validate each row range against the file and use the schema version in its `TableRef`.

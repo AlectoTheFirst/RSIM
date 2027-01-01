@@ -35,6 +35,8 @@ pub struct Interface {
     pub addresses: Vec<Address>,
     /// The IPv6 addresses with their prefix lengths, as written.
     pub ipv6: Vec<(String, Lines)>,
+    /// Enables IPv6 without a global address.
+    pub ipv6_enable: Option<Lines>,
     /// The IPv4 ACLs of the `ingress` and the `egress` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
@@ -53,6 +55,8 @@ pub struct Interface {
     pub bundle: Option<(u32, Lines)>,
     /// Configured `bundle minimum-active links <N>` on a bundle interface.
     pub min_links: Option<u32>,
+    /// Maximum simultaneous active ports. Standby members occupy no slot.
+    pub max_links: Option<u32>,
     /// Minimum total bandwidth of locally active members, in kbps.
     pub min_bandwidth: Option<u64>,
     /// The layer 2 MTU of the `mtu` line.
@@ -166,6 +170,8 @@ pub struct Config {
     /// The OSPFv2 and OSPFv3 processes of `router ospf` and `router
     /// ospfv3`.
     pub ospf: Vec<super::ospf_config::OspfProcess>,
+    /// Management Plane Protection for requests to the router.
+    pub management: super::management::Protection,
     /// The unhandled top-level and VRF stanzas with a scope
     /// ([`crate::gate::find`]).
     pub gates: Vec<crate::gate::Gate>,
@@ -273,6 +279,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         &|k| table.report_key(k),
         &mut r.read,
     );
+    cfg.management = super::management::read(doc, &mut r.read);
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
     cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
@@ -503,7 +510,10 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 i.ipv6.push(((*a).to_string(), lines));
                 true
             }
-            ["ipv6", "address", _, "link-local"] => true,
+            ["ipv6", "address", _, "link-local"] | ["ipv6", "enable"] => {
+                i.ipv6_enable = Some(lines);
+                true
+            }
             ["ipv6", "address", ..] => {
                 unreadable = true;
                 true
@@ -570,6 +580,14 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
             ["bundle", "minimum-active", "links", n] => {
                 match n.parse::<u32>() {
                     Ok(n) if n > 0 => i.min_links = Some(n),
+                    _ => unreadable = true,
+                }
+                true
+            }
+            ["bundle", "maximum-active", "links", n]
+            | ["bundle", "maximum-active", "links", n, "hot-standby"] => {
+                match n.parse::<u32>() {
+                    Ok(n) if n > 0 => i.max_links = Some(n),
                     _ => unreadable = true,
                 }
                 true

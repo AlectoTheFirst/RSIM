@@ -11,6 +11,7 @@ use rsim_core::{
     NetFunction, ObjectId, PortCond, Prefix, Rewrite, RulePredicate, SourceSpan, ValueCond, VrfId,
 };
 use rsim_engine::EdgeInterface;
+use rsim_functions::forwarding::{IpIngress, IpProcessing};
 use rsim_functions::{
     AclMatch, DestinationNat, DeviceDelivery, Egress, EgressMode, Fib, Ingress, Link, LocalInput,
     Meta, NatAction, NatOrder, NatOrderAcl, NatScope, Neighbour, NextHopResolution,
@@ -89,6 +90,9 @@ pub(crate) struct L<'a> {
 /// The name of the function between the local input and the delivery of a
 /// device with a gate of the scope `LocalInput`.
 pub(crate) const LOCAL_GATE: &str = "local/gate";
+
+/// An unevaluated local restriction after the management ACL.
+pub(crate) const LOCAL_RESIDUAL: &str = "local/unhandled";
 
 /// The name of the function before the delivery of a device with a control
 /// plane policy.
@@ -180,15 +184,16 @@ impl<'a> L<'a> {
             policy: ObjectId::new(format!("{}:control-plane:{policy}", self.dev)),
             next: self.id("deliver"),
         });
-        self.local_input_with(gates, policer);
+        self.local_input_with(gates, policer, Vec::new());
     }
 
     /// Build the local gate, any hardware policer, then delivery. Transit
     /// packets never visit these functions.
-    fn local_input_with(
+    pub(crate) fn local_input_with(
         &mut self,
         gates: &[crate::gate::Gate],
         policer: Option<impl NetFunction + 'static>,
+        management: Vec<rsim_functions::policy::IngressRule>,
     ) {
         let local: Vec<&crate::gate::Gate> = gates
             .iter()
@@ -199,8 +204,18 @@ impl<'a> L<'a> {
         } else {
             "deliver"
         };
-        let next = if local.is_empty() {
+        let residual = if management.is_empty() {
+            LOCAL_GATE
+        } else {
+            LOCAL_RESIDUAL
+        };
+        let after_management = if local.is_empty() {
             after_gate
+        } else {
+            residual
+        };
+        let next = if management.is_empty() {
+            after_management
         } else {
             LOCAL_GATE
         };
@@ -210,6 +225,20 @@ impl<'a> L<'a> {
             zone: None,
             next: self.id(next),
         });
+        if !management.is_empty() {
+            let mut spans: Vec<_> = management
+                .iter()
+                .flat_map(|(_, rule)| rule.spans.iter().cloned())
+                .collect();
+            spans.sort();
+            spans.dedup();
+            self.add(rsim_functions::policy::IngressAcl::new(
+                self.meta(LOCAL_GATE, spans),
+                ObjectId::new(format!("{}:{LOCAL_GATE}", self.dev)),
+                management,
+                self.id(after_management),
+            ));
+        }
         if let Some(first) = local.first() {
             let spans: Vec<SourceSpan> = local.iter().map(|g| self.span(g.lines)).collect();
             let why = local
@@ -219,10 +248,10 @@ impl<'a> L<'a> {
                 .join(", ");
             let mut rule = FRule::unhandled(why, self.span(first.lines));
             rule.spans = spans.clone();
-            let meta = self.meta(LOCAL_GATE, spans);
+            let meta = self.meta(residual, spans);
             self.add(AclMatch {
                 meta,
-                acl: ObjectId::new(format!("{}:{LOCAL_GATE}", self.dev)),
+                acl: ObjectId::new(format!("{}:{residual}", self.dev)),
                 rules: vec![rule],
                 default: RuleAction::Permit,
                 next: self.id(after_gate),
@@ -419,6 +448,27 @@ pub fn state_of(
 ) -> super::state::State {
     let names = super::names::new(cfg.interfaces.iter().map(|i| i.name.as_str()));
     let mut st = super::state::read_with_mst(sections, &names, cfg.mst.as_ref());
+    for row in &col.routes {
+        if row.selected
+            && row.active != Some(false)
+            && !null_path(row)
+            && matches!(
+                row.protocol,
+                RouteProtocol::Direct | RouteProtocol::Connected | RouteProtocol::Local
+            )
+            && row.prefix.value().is_some()
+            && let Some(port) = &row.interface
+        {
+            st.bundle_coverage.working(&names.resolve(port), &row.span);
+        }
+    }
+    if let Some(stp) = &st.stp {
+        for ((port, _), (forward, span)) in stp {
+            if *forward == Some(true) {
+                st.bundle_coverage.working(port, span);
+            }
+        }
+    }
     st.no_mac_table = !col.unread_macs().is_empty()
         || !super::state::mac_table_collected(sections, !col.macs.is_empty());
     st
@@ -449,6 +499,30 @@ fn added_links(l: &L, device: &str, cfg: &Config, col: &Collected) -> Collected 
     c
 }
 
+/// Every interface alias must agree on the address. A missing field
+/// on an additional row says nothing about the known address.
+pub(super) fn link_macs<'a>(
+    col: &'a Collected,
+    names: &super::names::Names,
+) -> BTreeMap<String, &'a crate::collected::LinkRow> {
+    let mut resolved = BTreeMap::new();
+    for row in &col.links {
+        let Some(mac) = row.mac.as_ref().and_then(|v| super::state::mac(&v.text())) else {
+            continue;
+        };
+        let found = resolved
+            .entry(names.resolve(&row.interface))
+            .or_insert(Some((mac, row)));
+        if found.is_some_and(|(previous, _)| previous != mac) {
+            *found = None;
+        }
+    }
+    resolved
+        .into_iter()
+        .filter_map(|(name, result)| Some((name, result?.1)))
+        .collect()
+}
+
 /// The collected state with a link row for each routed sub-interface with
 /// a dot1q VLAN on a port of `ports` that is not shut down and has no row
 /// and no `mac-address` line: the MAC and the span of the row of its port.
@@ -462,6 +536,7 @@ fn port_mac_rows(
 ) -> (Option<Collected>, BTreeSet<String>) {
     let mut out: Option<Collected> = None;
     let mut subs = BTreeSet::new();
+    let macs = std::cell::OnceCell::new();
     for i in &cfg.interfaces {
         let Some((port, _)) = i.name.split_once('.') else {
             continue;
@@ -477,11 +552,7 @@ fn port_mac_rows(
         {
             continue;
         }
-        let Some(row) = col
-            .links
-            .iter()
-            .find(|r| names.resolve(&r.interface) == port && r.mac.is_some())
-        else {
+        let Some(row) = macs.get_or_init(|| link_macs(col, names)).get(port) else {
             continue;
         };
         let row = crate::collected::LinkRow {
@@ -499,6 +570,69 @@ fn port_mac_rows(
     (out, subs)
 }
 
+/// Keep the processing evidence separate from the address rows. An
+/// unnumbered or forwarding-only interface needs no global address.
+#[derive(Default)]
+struct Processing {
+    ipv4: Option<SourceSpan>,
+    ipv6: Option<SourceSpan>,
+}
+
+fn observed_families(
+    cfg: &Config,
+    file: SourceFile<'_>,
+    col: &Collected,
+    names: &Names,
+) -> BTreeMap<String, Processing> {
+    let ports: BTreeMap<_, _> = cfg
+        .interfaces
+        .iter()
+        .filter(|i| i.switchport != Some(true))
+        .map(|i| (i.name.as_str(), i))
+        .collect();
+    let mut families = BTreeMap::<String, Processing>::new();
+    let mut record = |name: &str, vrf: Option<&str>, ipv4: bool, span: &SourceSpan| {
+        let name = names.resolve(name);
+        let Some(i) = ports.get(name.as_str()) else {
+            return;
+        };
+        if vrf.is_some_and(|v| vrf_of(i) != v) || file.addressing_changed(i.lines.first, ipv4) {
+            return;
+        }
+        let proof = families.entry(name).or_default();
+        let row = if ipv4 {
+            &mut proof.ipv4
+        } else {
+            &mut proof.ipv6
+        };
+        row.get_or_insert_with(|| span.clone());
+    };
+    for row in &col.addresses {
+        if let Some((ip, len)) = iface_addr(&row.prefix)
+            && !ip.is_unspecified()
+            && !ip.is_multicast()
+            && len <= if ip.is_ipv4() { 32 } else { 128 }
+        {
+            record(&row.interface, None, ip.is_ipv4(), &row.span);
+        }
+    }
+    for row in &col.routes {
+        if row.selected
+            && row.active != Some(false)
+            && !null_path(row)
+            && matches!(
+                row.protocol,
+                RouteProtocol::Direct | RouteProtocol::Connected | RouteProtocol::Local
+            )
+            && let Some(iface) = &row.interface
+            && let Some(prefix) = row.prefix.value()
+        {
+            record(iface, Some(&row.vrf), prefix.is_ipv4(), &row.span);
+        }
+    }
+    families
+}
+
 /// The layer 3 interfaces that the lowering lowers: each interface that is
 /// not down and has an address or an `ip unnumbered` line, with its
 /// unhandled lines.
@@ -507,22 +641,25 @@ fn active_interfaces(
     cfg: &Config,
     st: &super::state::State,
     added: bool,
+    families: &BTreeMap<String, Processing>,
 ) -> Vec<Interface> {
     let mut active: Vec<Interface> = Vec::new();
     l.channels = super::layer2::channels(cfg, st.bundles.as_ref(), &st.bundle_coverage, |name| {
-        let observed = st.interfaces.get(name);
-        crate::bundles::Port {
-            shut: observed.is_some_and(|s| s.admin_up == Some(false)),
-            oper: observed.and_then(|s| s.oper_up),
-            span: observed.and_then(|s| s.span.clone()),
-            minimum: None,
-        }
+        crate::bundles::Port::switch(st.interfaces.get(name))
     });
     for i in &cfg.interfaces {
         let collected = st.interfaces.get(&i.name);
+        if let Some(row) = collected
+            && let Some(span) = &row.span
+            && i.channel_group.is_none()
+            && i.admin_up != Some(false)
+            && row.oper_up != Some(false)
+        {
+            l.channels.observe_port(&i.name, &row.evidence, span);
+        }
         let admin = i
             .admin_up
-            .or(collected.and_then(|s| s.admin_up))
+            .or(collected.and_then(|s| s.enabled()))
             .or_else(|| added.then_some(true));
         let oper = collected.and_then(|s| s.oper_up);
         // A port channel whose member state is not known stays when it is
@@ -534,6 +671,8 @@ fn active_interfaces(
             || crate::scenario::is_down(&l.channels.down, &i.name)
             || (i.addresses.is_empty()
                 && i.ipv6.is_empty()
+                && i.ipv6_enable.is_none()
+                && !families.contains_key(&i.name)
                 && !i.dynamic_address
                 && !i.ip_forward
                 && i.unnumbered.is_none())
@@ -607,7 +746,8 @@ pub fn igp_tables(
     let col = synthetic.as_ref().unwrap_or(col);
     let (port_macs, _) = port_mac_rows(cfg, col, &names, &ext.added_ports);
     let col = port_macs.as_ref().unwrap_or(col);
-    let active = active_interfaces(&mut l, cfg, st, added);
+    let families = observed_families(cfg, file, col, &names);
+    let active = active_interfaces(&mut l, cfg, st, added, &families);
     if active.is_empty() {
         return Vec::new();
     }
@@ -718,7 +858,8 @@ pub fn lower_state(
     let col = synthetic.as_ref().unwrap_or(col);
     let (port_macs, port_mac_subs) = port_mac_rows(cfg, col, &names, &ext.added_ports);
     let col = port_macs.as_ref().unwrap_or(col);
-    let active = active_interfaces(&mut l, cfg, &st, added);
+    let families = observed_families(cfg, file, col, &names);
+    let active = active_interfaces(&mut l, cfg, &st, added, &families);
     let nat_ifs = |role: NatRole| -> BTreeSet<InterfaceId> {
         active
             .iter()
@@ -855,12 +996,12 @@ pub fn lower_state(
             sum.arp.push((vlan, ip, m, n.span.clone()));
         }
     }
-    for r in &col.links {
-        let p = names.resolve(&r.interface);
-        if sum.entries.contains_key(&p)
+    let macs = link_macs(col, &names);
+    for (p, r) in &macs {
+        if sum.entries.contains_key(p)
             && let Some(m) = r.mac.as_ref().and_then(|m| super::state::mac(&m.text()))
         {
-            sum.port_macs.insert(p, m);
+            sum.port_macs.insert(p.clone(), m);
         }
     }
     // The MAC of each routed sub-interface with a dot1q VLAN: the MAC of its
@@ -871,10 +1012,8 @@ pub fn lower_state(
         if i.name == port || !sum.routed.contains(port) {
             continue;
         }
-        let collected = col
-            .links
-            .iter()
-            .find(|r| names.resolve(&r.interface) == i.name)
+        let collected = macs
+            .get(&i.name)
             .and_then(|r| Some((super::state::mac(&r.mac.as_ref()?.text())?, r.span.clone())));
         let configured = super::config::configured_mac(i).map(|m| (m, l.span(i.lines)));
         sum.sub_macs.insert(
@@ -1014,14 +1153,39 @@ pub fn lower_state(
         };
         let span = l.span(i.lines);
         let meta = l.meta(&format!("in/{}", i.name), vec![span]);
-        l.add(Ingress {
+        let entry = Ingress {
             meta,
             interface: InterfaceId::new(&i.name),
             next: l.id(&match &i.qos_in {
                 Some(_) => format!("qos-in/{}", i.name),
                 None => after_qos.clone(),
             }),
-        });
+        };
+        let proof = families.get(&i.name);
+        let ipv4 = if !i.addresses.is_empty() || i.ip_forward || i.unnumbered.is_some() {
+            IpProcessing::Enabled
+        } else if let Some(row) = proof.and_then(|p| p.ipv4.as_ref()) {
+            IpProcessing::Observed(vec![row.clone()])
+        } else if i.dynamic_address {
+            IpProcessing::Unsupported(vec![l.span(i.lines)])
+        } else {
+            IpProcessing::Disabled(vec![l.span(i.lines)])
+        };
+        let ipv6 = if !i.ipv6.is_empty() || i.ipv6_enable.is_some() {
+            IpProcessing::Enabled
+        } else if let Some(row) = proof.and_then(|p| p.ipv6.as_ref()) {
+            IpProcessing::Observed(vec![row.clone()])
+        } else {
+            IpProcessing::Disabled(vec![l.span(i.lines)])
+        };
+        if matches!(
+            (&ipv4, &ipv6),
+            (IpProcessing::Enabled, IpProcessing::Enabled)
+        ) {
+            l.add(entry);
+        } else {
+            l.add(IpIngress { entry, ipv4, ipv6 });
+        }
         if let Some((policy, lines)) = &i.qos_in {
             let f = l.qos(&format!("qos-in/{}", i.name), policy, *lines, &after_qos);
             l.add(f);
@@ -1257,7 +1421,7 @@ pub fn lower_state(
         });
     }
     let policer = control_plane(&mut l, &st, &names);
-    l.local_input_with(&cfg.gates, policer);
+    l.local_input_with(&cfg.gates, policer, Vec::new());
 
     // The NAT, the next hops and the routed egress exist when a route
     // sends packets to the NAT.
@@ -1638,6 +1802,11 @@ pub fn lower_state(
             .iter()
             .filter_map(|a| iface_addr(&a.prefix))
             .filter(|(_, len)| *len < 32)
+            .chain(
+                ipv6_addresses(i)
+                    .filter(|(_, len, _)| *len < 128)
+                    .map(|(ip, len, _)| (ip, len)),
+            )
             .map(|(a, len)| Prefix::new(a, len))
             .collect();
         if !nets.is_empty() {
@@ -2840,7 +3009,9 @@ impl L<'_> {
         };
         let pending_link = crate::bundles::reason(&self.channels.uncertain, &i.name).map(|why| {
             Box::new(rsim_functions::policy::PendingLink {
-                interface: InterfaceId::new(&i.name),
+                interface: InterfaceId::new(
+                    i.name.split_once('.').map_or(i.name.as_str(), |(p, _)| p),
+                ),
                 reason: why.clone(),
                 spans: self.channels.spans(&i.name).to_vec(),
             })
@@ -3649,12 +3820,12 @@ impl L<'_> {
                 Route::new(RouteKind::Local, Vec::new(), spans.clone()),
             );
         }
-        if v6 {
-            for i in active.iter().filter(|i| vrf_of(i) == vrf) {
-                for (ip, _, lines) in ipv6_addresses(i) {
-                    owners.push((Prefix::host(ip), i.name.as_str(), self.span(lines)));
-                    local(Prefix::host(ip), local_route(&i.name, self.span(lines)));
-                }
+        // A missing IPv6 route table leaves transit unresolved. The
+        // active port still owns its configured global unicast addresses.
+        for i in active.iter().filter(|i| vrf_of(i) == vrf) {
+            for (ip, _, lines) in ipv6_addresses(i) {
+                owners.push((Prefix::host(ip), i.name.as_str(), self.span(lines)));
+                local(Prefix::host(ip), local_route(&i.name, self.span(lines)));
             }
         }
         // The unknown `::/0` of `unread_fib` stays in a VRF with an unread row.
@@ -3678,10 +3849,12 @@ impl L<'_> {
         // A scenario pass writes no guard row. A secondary lookup (`!guard`,
         // such as the VXLAN underlay) marks its routes without emitting
         // duplicate guard rows or IGP inputs.
+        self.channels.attach_svis(vx.pass);
         let withdrawals = if (collected || v6) && unread.is_empty() {
             self.guard(
                 &mut t,
                 locals,
+                &owners,
                 vrf,
                 active,
                 col,
@@ -3732,7 +3905,6 @@ impl L<'_> {
                 t.insert(all, unknown);
             }
         }
-        self.channels.attach_svis(vx.pass);
         self.channels.apply(&mut t, vx.pass, &owners, &withdrawals);
         t
     }
@@ -3881,6 +4053,7 @@ impl L<'_> {
         &mut self,
         t: &mut Fib,
         locals: Vec<(Prefix, Route)>,
+        owners: &[(Prefix, &str, SourceSpan)],
         vrf: &str,
         active: &[Interface],
         col: &Collected,
@@ -4124,7 +4297,7 @@ impl L<'_> {
         }
         crate::scenario::finish_imports(pass, bgp.as_ref(), t, &sides, PLATFORM);
         self.channels
-            .withdrawals(pass, vrf, &cands, vx.rules, PLATFORM)
+            .withdrawals(pass, vrf, &cands, vx.rules, PLATFORM, owners)
     }
 }
 

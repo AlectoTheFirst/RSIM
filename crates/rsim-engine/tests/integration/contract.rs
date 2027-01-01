@@ -3675,6 +3675,246 @@ fn ip_ingress_splits_families_and_keeps_conflicting_reports_as_candidates() {
 }
 
 #[test]
+fn conditional_ecmp_keeps_each_live_hop_and_tests_the_backup_on_its_own_link() {
+    use rsim_core::{PROTO_TCP, VrfId};
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteNextHop};
+    let target: Prefix = "10.9.9.0/24".parse().unwrap();
+    let span = |port: &str| SourceSpan::line(port, 7);
+    let hop = |port: &str| RouteNextHop {
+        interface: port.into(),
+        next: fid(port),
+        gateway: None,
+    };
+    let default = Route::new(
+        RouteKind::Static,
+        vec![hop("Ethernet1")],
+        vec![span("Ethernet1")],
+    );
+    let floating = Route::new(RouteKind::Static, vec![hop("Po3")], vec![span("Po3")])
+        .with_link_choice(
+            "Po3".into(),
+            "Po3 status missing",
+            Some(("0.0.0.0/0".parse().unwrap(), default)),
+        );
+    let primary = Route::new(
+        RouteKind::Static,
+        vec![hop("Po1.5"), hop("Po2.9")],
+        vec![span("Po1"), span("Po2")],
+    )
+    .with_link_choices(
+        "Po1".into(),
+        vec!["Po2".into()],
+        "missing survivor rows",
+        Some((target, floating)),
+    );
+    let mut fib = Fib::new();
+    fib.insert(target, primary);
+    let lookup = RouteLookup {
+        meta: Meta::new("acc1/route", "acc1", &generic_router()).with_span(span("config")),
+        tables: BTreeMap::from([(VrfId::new("default"), fib)]),
+        fallback: None,
+        local: None,
+    };
+    assert!(lookup.successors().contains(&fid("Ethernet1")));
+    let arena = SetArena::standalone();
+    let packets = PacketSet::single(
+        &arena,
+        &Header::request(ip("198.51.100.2"), ip("10.9.9.9"), PROTO_TCP),
+    );
+    let ctx = Context {
+        device: Attr::Known("acc1".into()),
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let apply = |state: &FlowState| {
+        let out = lookup.apply(&packets, &ctx, state);
+        check_contract(&lookup, &packets, &ctx, &out).unwrap();
+        assert!(
+            lookup
+                .apply_bounded(&packets, &ctx, state, out.len())
+                .is_some()
+        );
+        if out.len() > 1 {
+            assert!(
+                lookup
+                    .apply_bounded(&packets, &ctx, state, out.len() - 1)
+                    .is_none()
+            );
+        }
+        out
+    };
+    let mut work = vec![FlowState::new()];
+    let mut outcomes = BTreeSet::new();
+    while let Some(state) = work.pop() {
+        let out = apply(&state);
+        for b in &out {
+            let Outcome::Forward(next) = &b.outcome else {
+                panic!("{b:#?}")
+            };
+            if next == &lookup.meta.id {
+                assert_eq!(
+                    b.alternative.as_ref().unwrap().kind,
+                    AlternativeKind::Candidate
+                );
+                assert_ne!(b.state, state);
+                work.push(b.state.clone());
+                continue;
+            }
+            assert_eq!(
+                b.alternative.as_ref().map(|a| a.kind),
+                (out.len() > 1).then_some(AlternativeKind::Choice)
+            );
+            let status = |port: &str| b.state.link_state(&"acc1".into(), &port.into());
+            assert!(outcomes.insert((
+                status("Po1").unwrap(),
+                status("Po2").unwrap(),
+                status("Po3"),
+                next.to_string()
+            )));
+            let mut reply = b.state.for_branch(&packets);
+            reply.start_reply();
+            let rerun = apply(&reply);
+            assert_eq!(rerun.len(), out.len());
+            assert!(rerun.iter().any(|r| r.outcome == b.outcome));
+            if next.as_str() == "Ethernet1" {
+                assert!(b.spans.contains(&span("Po3")) && b.spans.contains(&span("Ethernet1")));
+            }
+        }
+    }
+    assert_eq!(
+        outcomes,
+        BTreeSet::from([
+            (true, true, None, "Po1.5".to_string()),
+            (true, true, None, "Po2.9".to_string()),
+            (true, false, None, "Po1.5".to_string()),
+            (false, true, None, "Po2.9".to_string()),
+            (false, false, Some(true), "Po3".to_string()),
+            (false, false, Some(false), "Ethernet1".to_string()),
+        ])
+    );
+}
+
+#[test]
+fn two_svis_on_the_same_trunk_use_one_physical_choice_in_both_directions() {
+    use rsim_core::{PROTO_TCP, VrfId};
+    use rsim_functions::routing::SviCarriers;
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup, RouteNextHop};
+    let arena = SetArena::standalone();
+    let packets = PacketSet::single(
+        &arena,
+        &Header::request(ip("198.51.100.2"), ip("10.9.9.9"), PROTO_TCP),
+    );
+    let ctx = Context {
+        device: Attr::Known("acc1".into()),
+        vrf: Attr::Known(VrfId::new("default")),
+        ..Context::default()
+    };
+    let lookup = |svi: &str, second: bool, missing: bool| {
+        let span = SourceSpan::line("acc1/bundle_members", 7);
+        let mut carriers = SviCarriers {
+            interface: svi.into(),
+            forwarding: vec!["Po30".into()],
+            possible: Vec::new(),
+            independent: false,
+        };
+        if second {
+            carriers.forwarding.push("Po40".into());
+        }
+        if missing {
+            carriers.possible.push("Po50".into());
+        }
+        let route = Route::new(
+            RouteKind::Connected,
+            vec![RouteNextHop {
+                interface: svi.into(),
+                gateway: None,
+                next: fid(svi),
+            }],
+            vec![span.clone()],
+        )
+        .with_link_choice(svi.into(), "unread survivor", None)
+        .with_svi_carriers(vec![carriers]);
+        let mut table = Fib::new();
+        table.insert("10.9.9.0/24".parse().unwrap(), route);
+        RouteLookup {
+            meta: Meta::new("acc1/route", "acc1", &generic_router()).with_span(span),
+            tables: BTreeMap::from([(VrfId::new("default"), table)]),
+            fallback: Some(fid("miss")),
+            local: None,
+        }
+    };
+    let apply = |route: &RouteLookup, state: &FlowState| {
+        let out = route.apply(&packets, &ctx, state);
+        check_contract(route, &packets, &ctx, &out).unwrap();
+        assert_eq!(
+            route
+                .apply_bounded(&packets, &ctx, state, out.len())
+                .unwrap()
+                .len(),
+            out.len()
+        );
+        out
+    };
+    for (first, second) in [("Vlan10", "Vlan20"), ("Vlan20", "Vlan10")] {
+        let initial = apply(&lookup(first, false, false), &FlowState::new());
+        assert_eq!(initial.len(), 2);
+        for branch in initial {
+            let up = branch
+                .state
+                .link_state(&"acc1".into(), &"Po30".into())
+                .unwrap();
+            let reached = apply(&lookup(first, false, false), &branch.state);
+            assert_eq!(reached.len(), 1);
+            let back = apply(&lookup(second, false, false), &reached[0].state);
+            assert_eq!(back.len(), 1);
+            for (svi, b) in [(first, &reached[0]), (second, &back[0])] {
+                assert_eq!(
+                    b.outcome,
+                    Outcome::Forward(fid(if up { svi } else { "miss" }))
+                );
+                assert_eq!(b.state.link_state(&"acc1".into(), &svi.into()), Some(up));
+                assert_eq!(b.state.link_state(&"other".into(), &"Po30".into()), None);
+            }
+        }
+    }
+    // A confirmed forwarding carrier suffices. A pending role can
+    // matter only when its physical group remains active.
+    let route = lookup("Vlan30", true, true);
+    for a in [true, false] {
+        for b in [true, false] {
+            for c in [true, false] {
+                let mut state = FlowState::new();
+                for (port, up) in [("Po30", a), ("Po40", b), ("Po50", c)] {
+                    state.choose_link(&"acc1".into(), &port.into(), up);
+                }
+                let out = apply(&route, &state);
+                if a || b || !c {
+                    assert_eq!(out.len(), 1);
+                    assert_eq!(
+                        out[0].outcome,
+                        Outcome::Forward(fid(if a || b { "Vlan30" } else { "miss" }))
+                    );
+                } else {
+                    assert_eq!(out.len(), 2);
+                    let targets: BTreeSet<_> = out
+                        .iter()
+                        .map(|selected| {
+                            let one = apply(&route, &selected.state);
+                            assert_eq!(one.len(), 1);
+                            let Outcome::Forward(next) = &one[0].outcome else {
+                                unreachable!()
+                            };
+                            next.clone()
+                        })
+                        .collect();
+                    assert_eq!(targets, BTreeSet::from([fid("Vlan30"), fid("miss")]));
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn conditional_route_withdrawal_and_pending_link_satisfy_the_contract() {
     use rsim_core::{ObjectId, PROTO_TCP, VrfId};
     use rsim_functions::policy::PendingLink;
@@ -3753,4 +3993,221 @@ fn conditional_route_withdrawal_and_pending_link_satisfy_the_contract() {
         selected[0].outcome,
         Outcome::Forward(fid("acc1/out/port-channel30"))
     );
+    let port = InterfaceId::new("port-channel30");
+    let mut return_fib = Fib::new();
+    let next = |name: &str| RouteNextHop {
+        interface: InterfaceId::new(name),
+        gateway: None,
+        next: fid("acc1/nexthop"),
+    };
+    let fallback = Route::new(
+        RouteKind::Static,
+        vec![next("Ethernet1/9")],
+        vec![SourceSpan::line("backup", 1)],
+    );
+    return_fib.insert(
+        "10.9.9.0/24".parse().unwrap(),
+        Route::new(
+            RouteKind::Connected,
+            vec![next("port-channel30.20")],
+            Vec::new(),
+        )
+        .with_link_choice(
+            port.clone(),
+            "unread membership",
+            Some(("0.0.0.0/0".parse().unwrap(), fallback)),
+        ),
+    );
+    let reentry = RouteLookup {
+        meta: Meta::new("acc1/second", "acc1", &profile),
+        tables: BTreeMap::from([(VrfId::new("default"), return_fib)]),
+        fallback: None,
+        local: None,
+    };
+    for selected in &branches {
+        let active = selected.state.link_state(&"acc1".into(), &port).unwrap();
+        assert_eq!(selected.state.link_state(&"acc2".into(), &port), None);
+        assert_eq!(selected.delay, Delay::zero());
+        let again = lookup.apply(&packets, &ctx, &selected.state);
+        assert_eq!(again.len(), 1);
+        assert_eq!(
+            again[0].outcome,
+            if active {
+                Outcome::Forward(fid("acc1/nexthop"))
+            } else {
+                Outcome::Drop
+            }
+        );
+        let projected = selected.state.for_branch(&packets);
+        let mut from_peer = selected.state.clone();
+        from_peer.enter_peer_link(&"acc1".into());
+        let mut from_peer = from_peer.for_branch(&packets);
+        assert!(!from_peer.same_shape(&projected));
+        assert!(from_peer.same_for_branch(&projected, &packets).is_empty());
+        assert_eq!(from_peer.peer_ingress(), Some(&"acc1".into()));
+        let mut crossed = from_peer.clone();
+        crossed.clear_peer_ingress();
+        assert_eq!(crossed, projected);
+        from_peer.start_reply();
+        assert_eq!(from_peer.peer_ingress(), None);
+        assert_eq!(from_peer.link_state(&"acc1".into(), &port), Some(active));
+        let next = reentry.apply(&packets, &ctx, &projected);
+        check_contract(&reentry, &packets, &ctx, &next).unwrap();
+        assert_eq!(next.len(), 1);
+        assert!(next[0].alternative.is_none());
+        assert_eq!(
+            next[0].ctx.egress_interface,
+            Attr::Known(InterfaceId::new(if active {
+                "port-channel30.20"
+            } else {
+                "Ethernet1/9"
+            }))
+        );
+        assert_eq!(
+            next[0].spans.contains(&SourceSpan::line("backup", 1)),
+            !active
+        );
+        if !active {
+            let blocked = acl.apply(&packets, &ctx, &projected);
+            assert_eq!(blocked[0].outcome, Outcome::Drop);
+        }
+    }
+}
+
+#[test]
+fn converged_adjacency_preserves_longest_matches_and_an_inactive_only_route() {
+    use rsim_core::{PROTO_TCP, RibGuardFlag, VerdictKind, VrfId};
+    use rsim_engine::LinkAssignment;
+    use rsim_functions::{Fib, Route, RouteKind, RouteLookup};
+    let assignment = |active| LinkAssignment {
+        links: vec![
+            ("a".into(), "Po1".into(), active),
+            ("b".into(), "Po7".into(), active),
+        ],
+        reason: "one unclassified survivor".into(),
+        spans: vec![
+            SourceSpan::line("a/ports", 5),
+            SourceSpan::line("b/ports", 8),
+        ],
+    };
+    let graph = |rows: &[(&str, &str)], guard| {
+        let mut b = TwinBuilder::new();
+        let d = Dev::new("third", generic_router());
+        b.add(d.ingress("eth0", "vrf", 1));
+        b.add(rsim_functions::VrfSelection {
+            meta: Meta::new("third/vrf", "third", &generic_router()),
+            by_interface: BTreeMap::new(),
+            default_vrf: Some(VrfId::new("default")),
+            next: fid("third/route"),
+        });
+        let mut table = Fib::new();
+        for &(prefix, out) in rows {
+            let p = prefix.parse().unwrap();
+            let hop = rsim_functions::RouteNextHop {
+                interface: out.into(),
+                gateway: None,
+                next: fid(out),
+            };
+            table.insert(
+                p,
+                Route::new(RouteKind::Static, vec![hop], vec![SourceSpan::line(out, 1)]),
+            );
+            table.set_guard(&p, guard);
+        }
+        for out in rows.iter().map(|(_, out)| *out).chain(["miss"]) {
+            b.add(rsim_functions::DeviceDelivery {
+                meta: Meta::new(out, "third", &generic_router()),
+            });
+        }
+        b.add(RouteLookup {
+            meta: Meta::new("third/route", "third", &generic_router())
+                .with_span(SourceSpan::line("third/config", 1)),
+            tables: BTreeMap::from([(VrfId::new("default"), table)]),
+            fallback: Some(fid("miss")),
+            local: None,
+        });
+        b
+    };
+    let mut primary = graph(
+        &[("10.0.0.0/8", "coarse"), ("10.0.0.0/24", "child")],
+        RibGuardFlag::MatchesCollected,
+    );
+    let backup = graph(
+        &[("10.0.0.0/16", "middle"), ("192.0.2.0/24", "backup")],
+        RibGuardFlag::DiffersFromCollected,
+    );
+    primary.select_links(assignment(true), vec![(assignment(false), backup)]);
+    let t = primary.build().unwrap();
+    let mut all = PacketSet::single(
+        &t.arena(None),
+        &Header::request(ip("198.51.100.2"), ip("10.0.0.7"), PROTO_TCP),
+    )
+    .empty();
+    for (dst, yes, no) in [
+        ("10.0.0.7", "child", "middle"),
+        ("10.0.1.7", "coarse", "middle"),
+        ("10.1.1.7", "coarse", "miss"),
+        ("192.0.2.7", "miss", "backup"),
+    ] {
+        let header = Header::request(ip("198.51.100.2"), ip(dst), PROTO_TCP);
+        all = all.union(&PacketSet::single(all.arena(), &header));
+        let query = Query::path(&t, &header)
+            .with_ingress("third", "eth0")
+            .without_reply();
+        let a = Executor::new(&t).run(&query).unwrap();
+        assert_eq!(
+            a.single_summary().unwrap().kind(),
+            Some(VerdictKind::Deliver)
+        );
+        assert_eq!(a.branches().count(), 2);
+        for b in a.branches() {
+            let up = b.state.link_state(&"a".into(), &"Po1".into()).unwrap();
+            assert_eq!(b.state.link_state(&"b".into(), &"Po7".into()), Some(up));
+            assert_eq!(b.state.link_state(&"third".into(), &"Po1".into()), None);
+            let out = if up { yes } else { no };
+            assert_eq!(b.steps.last().unwrap().function, fid(out));
+            let hit = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "third/route")
+                .unwrap();
+            let expected = if out == "miss" {
+                RibGuardFlag::NotChecked
+            } else if up {
+                RibGuardFlag::MatchesCollected
+            } else {
+                RibGuardFlag::DiffersFromCollected
+            };
+            assert_eq!(hit.rib_guard, expected);
+            if out == "coarse" {
+                assert!(hit.reason.detail.contains("10.0.0.0/8"));
+            }
+        }
+        let limited = Executor::with_options(
+            &t,
+            ExecOptions {
+                max_runs: 1,
+                ..Default::default()
+            },
+        )
+        .run(&query)
+        .unwrap();
+        assert!(
+            matches!(limited.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::SetBudget)
+        );
+        assert!(
+            limited
+                .branches()
+                .any(|b| matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::SetBudget))
+        );
+    }
+    let set = Query::set(all)
+        .with_ingress("third", "eth0")
+        .without_reply();
+    let answer = Executor::new(&t).run(&set).unwrap();
+    assert_eq!(
+        answer.single_summary().unwrap().kind(),
+        Some(VerdictKind::Deliver)
+    );
+    assert_eq!(answer.runs.len(), 2);
 }

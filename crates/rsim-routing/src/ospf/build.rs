@@ -74,6 +74,7 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use rsim_core::{Prefix, SourceSpan};
 
@@ -98,11 +99,23 @@ pub struct Address {
     pub up: bool,
 }
 
+/// The first effective clause of an NX-OS default origination map.
+/// A missing map or an unsupported action leaves the decision unevaluated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultMap {
+    pub permit: bool,
+    pub metric: Option<u32>,
+    pub metric_type: Option<ExternalType>,
+    pub tag: Option<u32>,
+    pub span: SourceSpan,
+}
+
 /// The OSPF config of one router and the facts of the router that the
 /// builder needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouterInput {
     pub config: RouterConfig,
+    pub default_maps: BTreeMap<String, DefaultMap>,
     pub platform: Platform,
     /// Explicit (HelloInterval, RouterDeadInterval) pairs in seconds.
     pub timers: BTreeMap<(Version, String), (u16, u16)>,
@@ -183,6 +196,10 @@ pub struct CollectedProcess {
     /// External tag of that default. Zero is a reported tag. An unread
     /// or disputed tag leaves the metric and external type usable.
     pub default_originate_tag: Option<u32>,
+    /// The reports used to project a live default, including peer copies.
+    pub default_originate_spans: Vec<SourceSpan>,
+    /// Distinct admissible tags when every surviving report supplied one.
+    pub default_tag_choices: Option<Arc<[u32]>>,
 }
 
 /// The metric type of an AS-external LSA, the E bit.
@@ -215,6 +232,7 @@ impl RouterInput {
     pub fn new(config: RouterConfig, platform: Platform) -> RouterInput {
         RouterInput {
             config,
+            default_maps: BTreeMap::new(),
             platform,
             connected: BTreeMap::new(),
             timers: BTreeMap::new(),
@@ -532,6 +550,7 @@ impl UnionFind {
 /// One external route of an ASBR.
 #[derive(Clone, Debug)]
 struct Ext {
+    default: Option<super::DefaultEvidence>,
     tag: Option<u32>,
     metric: u32,
     metric_type: u8,
@@ -571,6 +590,7 @@ struct Builder<'a> {
     as_nodes: BTreeMap<usize, usize>,
     area_store: BTreeMap<usize, SharedLsas>,
     as_store: BTreeMap<usize, SharedLsas>,
+    defaults: BTreeMap<usize, Arc<BTreeMap<RouterId, super::DefaultEvidence>>>,
     /// Next OSPFv3 link-state ID per `(scope_id, area, lsa_type, adv_router)`.
     v3_lsid: BTreeMap<(usize, Option<AreaId>, LsaType, RouterId), u32>,
     link_store: BTreeMap<Ref, Lsa>,
@@ -755,6 +775,7 @@ impl<'a> Builder<'a> {
             as_nodes: BTreeMap::new(),
             area_store: BTreeMap::new(),
             as_store: BTreeMap::new(),
+            defaults: BTreeMap::new(),
             v3_lsid: BTreeMap::new(),
             link_store: BTreeMap::new(),
             asbrs: BTreeSet::new(),
@@ -2663,6 +2684,7 @@ impl<'a> Builder<'a> {
             for (prefix, forwarding) in with_fa {
                 let gateways = gateways(&prefix).cloned().unwrap_or_default();
                 out.entry(prefix).or_insert(Ext {
+                    default: None,
                     tag: r.tag.or_else(|| {
                         if platform == Platform::Iosxe && r.source == Source::Bgp {
                             bgp?.remote_as.get(&prefix).copied()
@@ -2686,16 +2708,23 @@ impl<'a> Builder<'a> {
             .filter(|c| c.router_id.is_none_or(|id| id == rid))
             .and_then(|c| {
                 let (metric, kind) = c.default_originate?;
-                Some((metric, kind, c.default_originate_tag))
+                Some((metric, kind, c))
             });
         if let Some(d) = &p.cfg.default_originate {
+            let configured = d
+                .route_map
+                .as_ref()
+                .filter(|_| platform == Platform::Nxos)
+                .and_then(|name| p.input.default_maps.get(name));
             let key = (vrf.clone(), version);
             let prefix = default_prefix(version);
             let bgp = p.input.bgp.get(vrf);
             let active = d.always
                 || p.input.default_route.contains(&key)
                 || bgp.is_some_and(|b| b.routes.contains_key(&prefix));
-            if !active
+            if configured.is_some_and(|map| !map.permit) {
+                // A denied default stays absent even if the RIB is incomplete.
+            } else if !active
                 && (p.input.default_route_unknown.contains(&key)
                     || bgp.is_some_and(|b| {
                         b.unknown.contains(&prefix)
@@ -2710,14 +2739,23 @@ impl<'a> Builder<'a> {
                     GapReach::Prefixes(vec![default_prefix(version)]),
                     format!("the external LSA of the default route by {rid} is left out"),
                 ));
-            } else if let (Some(_), Platform::Nxos, true, Some((metric, kind, tag))) =
-                (&d.route_map, platform, active, collected_default)
-            {
+            } else if let (None, Some(_), Platform::Nxos, true, Some((metric, kind, c))) = (
+                configured,
+                &d.route_map,
+                platform,
+                active,
+                collected_default,
+            ) {
                 out.insert(
                     default_prefix(version),
                     Ext {
+                        default: Some(super::DefaultEvidence {
+                            borrowed: true,
+                            spans: c.default_originate_spans.clone(),
+                            tag_choices: c.default_tag_choices.clone(),
+                        }),
                         metric,
-                        tag,
+                        tag: c.default_originate_tag,
                         metric_type: kind.number(),
                         connected: false,
                         forwarding: None,
@@ -2725,7 +2763,9 @@ impl<'a> Builder<'a> {
                         span: d.span.clone(),
                     },
                 );
-            } else if let Some(map) = &d.route_map {
+            } else if let Some(map) = &d.route_map
+                && configured.is_none()
+            {
                 notes.push((
                     "ospf-default-unknown",
                     format!(
@@ -2739,17 +2779,27 @@ impl<'a> Builder<'a> {
                     ),
                 ));
             } else if active {
-                match d
-                    .metric
+                match configured
+                    .and_then(|m| m.metric)
+                    .or(d.metric)
                     .or_else(|| OspfProfile::of(platform).default_originate_metric(d.always))
                 {
                     Some(metric) => {
                         out.insert(
                             default_prefix(version),
                             Ext {
+                                default: configured.map(|m| super::DefaultEvidence {
+                                    borrowed: false,
+                                    spans: vec![m.span.clone()],
+                                    tag_choices: None,
+                                }),
                                 metric,
-                                tag: Some(0),
-                                metric_type: d.metric_type.unwrap_or(2),
+                                tag: Some(configured.and_then(|m| m.tag).unwrap_or(0)),
+                                metric_type: configured
+                                    .and_then(|m| m.metric_type)
+                                    .map(ExternalType::number)
+                                    .or(d.metric_type)
+                                    .unwrap_or(2),
                                 connected: false,
                                 forwarding: None,
                                 gateways: BTreeSet::new(),
@@ -2989,6 +3039,9 @@ impl<'a> Builder<'a> {
                         lsa(LsaType::External, None, prefix, e, e.forwarding, false),
                     ) {
                         as_lost.push(prefix);
+                    } else if let Some(evidence) = &e.default {
+                        Arc::make_mut(self.defaults.entry(as_id).or_default())
+                            .insert(rid, evidence.clone());
                     }
                 }
                 if !as_lost.is_empty() {
@@ -3524,6 +3577,9 @@ impl<'a> Builder<'a> {
             && let Some(store) = self.as_store.get(&self.as_of(pi))
         {
             db.shared.push(store.clone());
+            if let Some(defaults) = self.defaults.get(&self.as_of(pi)) {
+                db.defaults = defaults.clone();
+            }
         }
         for a in areas {
             if let Some(gaps) = self.inst(pi, *a).and_then(|i| self.area_gaps.get(&i)) {

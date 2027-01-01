@@ -184,7 +184,13 @@ fn sections_down(
         .iter()
         .map(|i| (i, "up"))
         .chain(down.iter().map(|i| (i, "down")))
-        .map(|(i, st)| format!(r#"{{"interface":"{i}","admin_state":"up","state":"{st}","svi_admin_state":"up","svi_line_proto":"up"}}"#))
+        .map(|(i, st)| {
+            if i.starts_with("Vlan") {
+                format!(r#"{{"interface":"{i}","svi_admin_state":"up","svi_line_proto":"{st}"}}"#)
+            } else {
+                format!(r#"{{"interface":"{i}","admin_state":"up","state":"{st}"}}"#)
+            }
+        })
         .collect();
     let mut m = BTreeMap::from([
         (
@@ -632,7 +638,7 @@ fn the_pair_reports_no_false_notes_and_the_reply_comes_back() {
 }
 
 #[test]
-fn a_frame_from_the_peer_link_to_layer_3_gives_unknown() {
+fn a_frame_from_the_peer_link_without_a_route_drops_on_the_owner() {
     // No peer-gateway and no HSRP: vpcb has the SVI MAC of vpca on the peer
     // link, and only vpca has the ARP row of the host, so the gateway of the
     // host is the SVI MAC of vpca.
@@ -649,8 +655,13 @@ fn a_frame_from_the_peer_link_to_layer_3_gives_unknown() {
         .iter()
         .find(|b| has(&b.1, "vpcb/port/port-channel20/in"))
         .expect("a branch through vpcb");
-    assert_eq!(via_b.0, VerdictKind::Unknown, "{via_b:#?}");
-    assert!(has(&via_b.1, "vpca/vpc/routed/Vlan10"), "{via_b:#?}");
+    assert_eq!(branches.len(), 2, "{branches:#?}");
+    assert!(has(&via_b.1, "vpca/mac-peer"), "{via_b:#?}");
+    for (verdict, steps) in &branches {
+        assert_eq!(*verdict, VerdictKind::Drop, "{steps:#?}");
+        assert!(has(steps, "vpca/route no route"), "{steps:#?}");
+        assert!(!has(steps, "vpcb/route"), "{steps:#?}");
+    }
 }
 
 #[test]
@@ -663,7 +674,13 @@ fn a_frame_that_the_standby_peer_routes_uses_the_collected_row() {
         ..Opts::default()
     };
     let t = estate_with(&o).builder.build().expect("the twin builds");
-    let branches = routed_by_b(&t, "192.0.2.2");
+    let h = Header::request(ip("192.0.2.40"), ip("192.0.2.2"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let answer = Executor::new(&t)
+        .run(&Query::path(&t, &h).with_ingress("vpcb", "Vlan10"))
+        .unwrap();
+    let branches = show(&answer);
     assert_eq!(branches.len(), 1, "{branches:#?}");
     let (verdict, steps) = &branches[0];
     assert!(
@@ -673,8 +690,89 @@ fn a_frame_that_the_standby_peer_routes_uses_the_collected_row() {
         ),
         "{steps:#?}"
     );
-    assert!(has(steps, "vpca/vpc/routed/Vlan10"), "{steps:#?}");
-    assert_eq!(*verdict, VerdictKind::Unknown);
+    assert!(has(steps, "vpca/mac-peer"), "{steps:#?}");
+    assert!(has(steps, "vpca/route"), "{steps:#?}");
+    assert_eq!(*verdict, VerdictKind::Deliver);
+    // The local reply is a new frame and may use the local vPC member.
+    let reply = answer.reply_of(0).expect("reply from vpca");
+    let paths = show(reply);
+    assert_eq!(paths.len(), 1, "{paths:#?}");
+    assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:#?}");
+    assert!(
+        has(&paths[0].1, "vpca/port/port-channel20/out"),
+        "{paths:#?}"
+    );
+    assert!(has(&paths[0].1, "acc1/port/Ethernet1/3/out"), "{paths:#?}");
+    assert!(!has(&paths[0].1, "vpc/loop"), "{paths:#?}");
+}
+
+#[test]
+fn vpc_loop_avoidance_follows_a_routed_frame_to_the_egress_member() {
+    // The /32 sends the packet from vpcb to the SVI of vpca on Po1.
+    // vpca routes the packet back to VLAN 10. Only now is its egress
+    // known to be Po20, with the original peer-link restriction.
+    let mut inputs = bundled_pair(paired_inputs(), false);
+    let Input::Nxos {
+        name,
+        config,
+        collected,
+        ..
+    } = &mut inputs[1]
+    else {
+        unreachable!()
+    };
+    assert_eq!(name, "vpcb");
+    config.extend_from_slice(b"\nip route 192.0.2.43/32 192.0.2.2\n");
+    // The base lookup reads the installed table. Without this host
+    // route the connected /26 would use .43's MAC directly.
+    collected.routes.push(RouteRow {
+        prefix: "192.0.2.43/32".into(),
+        protocol: "static".into(),
+        next_hop: Some("192.0.2.2".into()),
+        distance: Some(1),
+        span: row_span("vpcb", "routes", "b1", 1),
+        ..route("vpcb")
+    });
+    let mac = "00:00:5e:00:53:1a";
+    collected
+        .neighbours
+        .push(arp("vpcb", "Vlan10", "192.0.2.2", mac, 3));
+    collected.macs.push(mac_row("vpcb", mac, "Po1", 3));
+    for down in [false, true, false] {
+        let edits = ["link-down vpcb:port-channel20"];
+        let e = cut_vpc(inputs.clone(), if down { &edits } else { &[] });
+        let t = e.builder.build().unwrap();
+        let paths = routed_by_b(&t, "192.0.2.43");
+        assert_eq!(paths.len(), 1, "{paths:#?}");
+        let (verdict, steps) = &paths[0];
+        for step in [
+            "vpcb/route 192.0.2.43/32",
+            "vpcb/port/port-channel1/out",
+            "vpca/mac-peer",
+            "vpca/route",
+        ] {
+            assert!(has(steps, step), "{steps:#?}");
+        }
+        assert_eq!(
+            has(steps, "vpca/vpc/loop/port-channel20"),
+            !down,
+            "{steps:#?}"
+        );
+        assert_eq!(
+            has(steps, "vpca/port/port-channel20/out"),
+            down,
+            "{steps:#?}"
+        );
+        assert_eq!(
+            *verdict,
+            if down {
+                VerdictKind::Deliver
+            } else {
+                VerdictKind::Drop
+            },
+            "{steps:#?}"
+        );
+    }
 }
 
 #[test]
@@ -784,10 +882,11 @@ fn a_host_with_the_arp_rows_of_2_svi_macs_has_2_candidate_gateways() {
 }
 
 #[test]
-fn candidate_gateways_that_end_differently_give_unknown() {
-    // No peer-gateway: a frame to the SVI MAC of one peer that reaches the
-    // other peer crosses the peer link, so the result depends on the
-    // gateway of the host.
+fn candidate_gateways_with_the_same_path_outcomes_keep_both_outcomes() {
+    // The local leg reaches the SVI and drops for lack of a route.
+    // On the other leg there is no FDB entry for the peer SVI. A flood
+    // reaches the peer and also an unobserved access port. The choices
+    // of host gateway have the same set of outcomes.
     let o = Opts {
         peer_gateway: false,
         hsrp: false,
@@ -802,10 +901,42 @@ fn candidate_gateways_that_end_differently_give_unknown() {
         gateway_assumptions(&["00:00:5e:00:53:1a", "00:00:5e:00:53:1b"]),
         "{branches:#?}"
     );
-    let Some(Verdict::Unknown(r)) = a.verdict() else {
-        panic!("not unknown: {:#?}", a.summary);
+    assert_eq!(
+        a.single_summary(),
+        Some(&rsim_engine::Summary::DependsOnPath(
+            [VerdictKind::Drop, VerdictKind::Unknown].into()
+        )),
+        "{branches:?}"
+    );
+    for gateway in gateway_assumptions(&["00:00:5e:00:53:1a", "00:00:5e:00:53:1b"]) {
+        let kinds = a
+            .branches()
+            .filter(|b| {
+                b.steps
+                    .iter()
+                    .any(|s| s.assumption.as_ref() == Some(&gateway))
+            })
+            .map(|b| b.verdict.kind())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            kinds,
+            [VerdictKind::Drop, VerdictKind::Unknown].into(),
+            "{branches:?}"
+        );
+    }
+
+    // Only the A gateway now has a known unicast path from B.
+    let opts = Opts {
+        b_macs: vec![("00:00:5e:00:53:1a", "Po1")],
+        ..o
     };
-    assert_eq!(r.code, ReasonCode::SelectionNotCollected, "{r:?}");
+    let t = estate_with(&opts).builder.build().unwrap();
+    let different = run(&t, "10.9.9.9");
+    assert!(
+        matches!(different.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::SelectionNotCollected),
+        "{:?}",
+        show(&different)
+    );
 }
 
 #[test]
@@ -1107,6 +1238,29 @@ fn bundled_pair(mut inputs: Vec<Input>, routed: bool) -> Vec<Input> {
     inputs
 }
 
+// Both vPC members and the peer link forward VLAN 10. Reuse the two
+// independently parsed switch observations, without adding HSRP or a
+// routed interface to the access switch.
+fn forwarding_pair() -> Vec<Input> {
+    let mut inputs = bundled_pair(paired_inputs(), false);
+    for (input, obs) in inputs.iter_mut().zip(gateway_inputs()).take(2) {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        let Input::Nxos {
+            name: observed,
+            sections: mut raw,
+            ..
+        } = obs
+        else {
+            unreachable!()
+        };
+        assert_eq!(*name, observed);
+        sections.insert("spanning_tree".into(), raw.remove("spanning_tree").unwrap());
+    }
+    inputs
+}
+
 // Independently observed after the cable to vpca goes down. The surviving
 // peer learns the sender locally and vpca learns it across the peer link.
 fn observed_without_a(mut inputs: Vec<Input>, routed: bool) -> Vec<Input> {
@@ -1235,7 +1389,7 @@ fn the_shared_port_keeps_each_surviving_vpc_leg_and_loses_the_last() {
 
 #[test]
 fn a_vpc_failure_layer_changes_the_peer_link_loop_check() {
-    let inputs = bundled_pair(paired_inputs(), false);
+    let inputs = forwarding_pair();
     let t = cut_vpc(inputs.clone(), &["link-down vpcb:port-channel20"])
         .builder
         .build()
@@ -1758,35 +1912,466 @@ fn missing_peer_link_stp_cannot_certify_hsrp_across_a_routed_vpc_access_link() {
     );
 }
 
-#[test]
-fn a_vpc_mac_does_not_fail_over_to_the_peer_link_when_both_members_are_down() {
-    let inputs = bundled_pair(paired_inputs(), false);
-    let t = cut_vpc(
-        inputs,
-        &[
-            "link-down vpca:port-channel20",
-            "link-down vpcb:port-channel20",
-        ],
-    )
-    .builder
-    .build()
-    .unwrap();
+fn orphan_packet(t: &Twin, ingress: &str) -> Answer {
     let h = Header::request(ip("192.0.2.41"), ip("192.0.2.40"), PROTO_TCP)
         .with_src_port(443)
         .with_dst_port(40000);
-    let a = Executor::new(&t)
+    Executor::new(t)
         .run(
-            &Query::path(&t, &h)
-                .with_ingress("vpca", "Ethernet1/5")
+            &Query::path(t, &h)
+                .with_ingress("vpca", ingress)
                 .without_reply(),
         )
-        .unwrap();
-    let branches = show(&a);
-    assert_eq!(branches.len(), 1, "{branches:#?}");
-    assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+        .unwrap()
+}
+
+fn from_orphan(inputs: Vec<Input>, edits: &[&str]) -> Answer {
+    let t = cut_vpc(inputs, edits).builder.build().unwrap();
+    orphan_packet(&t, "Ethernet1/5")
+}
+
+// Keep the sender's own ARP cache even when neither switch knows
+// the location of the destination. Inject the identical Ethernet frame
+// at the same ingress as the normal endpoint resolution.
+fn from_bound_orphan(inputs: Vec<Input>, edits: &[&str]) -> Answer {
+    use rsim_core::{Prefix, PrefixTable, SourceSpan, TriePrefixTable};
+    use rsim_functions::{HostMac, HostResolution, Meta};
+    let mut builder = cut_vpc(inputs, edits).builder;
+    let mut hosts = TriePrefixTable::new();
+    for (addr, mac, file) in [
+        ("192.0.2.41", ORPHAN, "orphan/interface"),
+        ("192.0.2.40", HOST, "orphan/arp"),
+    ] {
+        hosts.insert(
+            Prefix::host(ip(addr)),
+            HostMac {
+                mac: mac.parse().unwrap(),
+                spans: vec![SourceSpan::line(file, 1)],
+            },
+        );
+    }
+    builder.add(HostResolution {
+        meta: Meta::new("vpca/bound", "vpca", &rsim_ingest::nxos::profile()),
+        interface: "bound".into(),
+        hosts,
+        local: vec![Prefix::new(ip("192.0.2.41"), 26)],
+        gateway: Vec::new(),
+        next: "vpca/port/Ethernet1/5/in".into(),
+    });
+    orphan_packet(&builder.build().unwrap(), "bound")
+}
+
+#[test]
+fn a_vpc_destination_floods_when_neither_member_survives() {
+    let both = [
+        "link-down vpca:port-channel20",
+        "link-down vpcb:port-channel20",
+    ];
+    let inputs = observed_vpc_tree("vpca", true);
+    let mut empty = inputs.clone();
+    for input in &mut empty[..2] {
+        let Input::Nxos { collected, .. } = input else {
+            unreachable!()
+        };
+        collected.macs.retain(|r| r.mac != HOST);
+    }
+    let paths = show(&from_bound_orphan(inputs.clone(), &both));
+    assert_eq!(paths, show(&from_bound_orphan(empty.clone(), &both)));
+    let unresolved = show(&from_orphan(empty.clone(), &both));
+    assert_eq!(unresolved.len(), 1);
+    assert_eq!(unresolved[0].0, VerdictKind::Unknown);
+    assert!(has(&unresolved[0].1, "no MAC of the local destination"));
+    // Neither SVI owns c4. Ingress A:5 is excluded from its own flood.
+    // B:5 is a different, live access port with no far-end observation.
+    let copies = |paths: &[(VerdictKind, Vec<String>)]| {
+        let mut leaves = Vec::new();
+        for (verdict, steps) in paths {
+            assert!(!has(steps, "no egress function"), "{steps:#?}");
+            assert!(!has(steps, "/port/port-channel20/out"), "{steps:#?}");
+            assert!(
+                has(steps, "vpca/mac broadcast or unknown MAC"),
+                "{steps:#?}"
+            );
+            let peer = has(steps, "vpca/flood flood copy to port port-channel1,");
+            let edge = has(steps, "vpcb/port/Ethernet1/5/out");
+            if edge {
+                assert!(peer, "{steps:#?}");
+                if *verdict == VerdictKind::Unknown {
+                    assert!(has(steps, "no known host or link on port Ethernet1/5"));
+                    assert!(has(
+                        steps,
+                        "vpcb/flood-peer flood copy to port Ethernet1/5,"
+                    ));
+                }
+            } else {
+                assert!(has(steps, "flood copy to port svi/Vlan10,"), "{steps:#?}");
+            }
+            leaves.push(((peer, edge), *verdict));
+        }
+        leaves.sort_by_key(|r| r.0);
+        leaves
+    };
+    let svis = [
+        ((false, false), VerdictKind::Drop),
+        ((true, false), VerdictKind::Drop),
+    ];
+    let with_edge = |kind| [svis[0], svis[1], ((true, true), kind)];
+    assert_eq!(
+        copies(&paths),
+        with_edge(VerdictKind::Unknown),
+        "{paths:#?}"
+    );
+    let closed = [both[0], both[1], "link-down vpcb:Ethernet1/5"];
+    assert_eq!(
+        copies(&show(&from_bound_orphan(empty.clone(), &closed))),
+        svis
+    );
+    // A separate capture resolves c4 at the surviving B access port.
+    // Remove the previous access-switch sighting before moving the host.
+    let mut moved = empty.clone();
+    for input in &mut moved {
+        let Input::Nxos {
+            name, collected, ..
+        } = input
+        else {
+            unreachable!()
+        };
+        collected.macs.retain(|row| row.mac != HOST);
+        if name == "vpcb" {
+            collected.macs.push(mac_row(name, HOST, "Eth1/5", 3));
+        }
+    }
+    let reached = show(&from_bound_orphan(moved, &both));
+    // A floods to its SVI and the peer link. B now has a *known*
+    // unicast destination, so it emits no second SVI copy.
+    assert_eq!(
+        copies(&reached),
+        [svis[0], ((true, true), VerdictKind::Deliver)],
+        "{reached:#?}"
+    );
+    assert!(reached.iter().any(|(v, s)| *v == VerdictKind::Deliver
+        && has(s, "vpcb/mac-peer 00:00:5e:00:53:c4 on port Ethernet1/5")));
+    assert_eq!(paths, show(&from_bound_orphan(empty, &both)));
+    let restored = show(&from_orphan(inputs, &[]));
+    assert_eq!(restored.len(), 1, "{restored:#?}");
+    assert_eq!(restored[0].0, VerdictKind::Deliver, "{restored:#?}");
     assert!(
-        has(&branches[0].1, "no egress function of port port-channel20"),
-        "{branches:#?}"
+        has(&restored[0].1, "vpca/port/port-channel20/out"),
+        "{restored:#?}"
+    );
+}
+
+/// Both chassis run STP on the peer link. The primary alone advertises
+/// the downstream BPDU. A is the STP root even when B is vPC primary.
+fn observed_vpc_tree(primary: &str, roles: bool) -> Vec<Input> {
+    let mut inputs = forwarding_pair();
+    for input in &mut inputs {
+        let Input::Nxos {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if name == "acc1" {
+            *config = String::from_utf8_lossy(config)
+                .replace(
+                    "interface port-channel30\n",
+                    "interface port-channel30\n  spanning-tree vlan 10 cost 2\n",
+                )
+                .into_bytes();
+            let cost = if primary == "vpca" { 2 } else { 4 };
+            let tree = format!(
+                "VLAN0010
+  Spanning tree enabled protocol rstp
+  Root ID    Priority    32778
+             Address     0000.5e00.531a
+             Cost        {cost}
+             Port        4125 (port-channel30)
+  Bridge ID  Priority    32778  (priority 32768 sys-id-ext 10)
+             Address     0000.5e00.531c
+Interface           Role Sts Cost      Prio.Nbr Type
+------------------- ---- --- --------- -------- --------------------------------
+Po30                Root FWD 2         128.4125   P2p
+Eth1/3              Desg FWD 2         128.3      P2p Edge
+"
+            );
+            sections.insert(
+                "spanning_tree".into(),
+                (tree.into_bytes(), "acc1/spanning_tree".into()),
+            );
+        } else {
+            if roles {
+                let vpc = &mut sections.get_mut("vpc").unwrap().0;
+                let mut status: serde_json::Value = serde_json::from_slice(vpc).unwrap();
+                status["vpc-role"] = if name == primary {
+                    "primary"
+                } else {
+                    "secondary"
+                }
+                .into();
+                *vpc = status.to_string().into_bytes();
+            }
+            let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+            *tree = String::from_utf8_lossy(tree)
+                .replace("128.5      P2p\n", "128.5      P2p Edge\n")
+                .into_bytes();
+        }
+    }
+    inputs
+}
+
+#[test]
+fn the_vpc_primary_controls_the_logical_port_even_after_losing_its_local_cable() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    // A:Po20 fails. Changing the downstream cost forces an election.
+    // The active data leg is always on B. The expected root cost after
+    // the edit is 3 via A or 5 via B, independent of device order.
+    let loss = Layer::parse("link-down vpca:port-channel20").unwrap();
+    let cost = Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: "interface port-channel30\n  spanning-tree vlan 10 cost 3\n".into(),
+    });
+    let packet = Header::request(ip("192.0.2.41"), ip("192.0.2.40"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    for (primary, roles, distance) in [("vpca", true, 3), ("vpcb", true, 5), ("vpcb", false, 5)] {
+        let mut inputs = observed_vpc_tree(primary, roles);
+        if primary == "vpcb" {
+            inputs.reverse();
+        }
+        for layers in [
+            vec![cost.clone()],
+            vec![cost.clone(), loss.clone()],
+            vec![loss.clone(), cost.clone()],
+            vec![cost.clone()],
+        ] {
+            let e = rsim_test_support::delta::assemble_scenario(
+                inputs.clone(),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &layers,
+            )
+            .unwrap();
+            assert!(
+                e.spanning_tree.calculated > 0,
+                "{primary} {roles} {:?} {:?}",
+                e.spanning_tree,
+                e.notes
+            );
+            assert_eq!(
+                e.spanning_tree.unresolved, 0,
+                "{primary} {roles} {:?}",
+                e.notes
+            );
+            let t = e.builder.build().unwrap();
+            let answer = Executor::new(&t)
+                .run(&Query::path(&t, &packet).with_ingress("vpca", "Ethernet1/5"))
+                .unwrap();
+            let paths = show(&answer);
+            let delivered = answer
+                .branches()
+                .find(|b| b.verdict.kind() == VerdictKind::Deliver)
+                .unwrap_or_else(|| panic!("{primary} {roles} {paths:#?}"));
+            let trace = &paths[delivered.index].1;
+            assert!(
+                has(trace, &format!("cost {distance}, designated by")),
+                "{primary} {trace:#?}"
+            );
+            if layers.len() == 2 {
+                assert!(
+                    has(trace, "vpca/mac 00:00:5e:00:53:c4 on port port-channel1"),
+                    "{trace:#?}"
+                );
+                assert!(has(trace, "vpcb/port/port-channel20/out"), "{trace:#?}");
+                assert!(!has(trace, "vpca/port/port-channel20/out"), "{trace:#?}");
+            }
+            let reply = answer.reply_of(delivered.index).unwrap();
+            assert!(
+                reply
+                    .branches()
+                    .any(|b| b.verdict.kind() == VerdictKind::Deliver
+                        && reply.runs[b.run].return_target(b.end)
+                            == rsim_engine::ReturnTarget::Sender),
+                "{:#?}",
+                show(reply)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_unique_observed_sender_cost_resolves_contradictory_vpc_roles() {
+    use rsim_ingest::scenario::{Layer, SourcePatch};
+    // Both switches claim primary. A advertises cost zero, B advertises
+    // two. The observed root path at acc1 cost four over a cost-two
+    // interface. Only B could have advertised the selected vector.
+    let mut inputs = observed_vpc_tree("vpcb", true);
+    let Input::Nxos { sections, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
+    let raw = &mut sections.get_mut("vpc").unwrap().0;
+    *raw = String::from_utf8_lossy(raw)
+        .replace("secondary", "primary")
+        .into_bytes();
+    let layers = [Layer::Source(SourcePatch::MergeSnippet {
+        device: "acc1".into(),
+        section: "config".into(),
+        text: "interface port-channel30\n  spanning-tree vlan 10 cost 3\n".into(),
+    })];
+    let e = rsim_test_support::delta::assemble_scenario(
+        inputs,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+        &layers,
+    )
+    .unwrap();
+    assert!(e.spanning_tree.calculated > 0);
+    assert_eq!(e.spanning_tree.unresolved, 0);
+    let t = e.builder.build().unwrap();
+    let a = run_reply(&t, "192.0.2.41");
+    let paths = show(&a);
+    assert!(
+        paths
+            .iter()
+            .any(|(k, steps)| *k == VerdictKind::Deliver && has(steps, "cost 5, designated by")),
+        "{paths:#?}"
+    );
+}
+
+#[test]
+fn an_unread_member_role_cannot_validate_a_learned_vpc_destination() {
+    // Po1 is forwarding. Neither chassis reports a VLAN 10 role for
+    // Po20. The previous destination row on B can outlive a block.
+    // The local miss on A floods, the known lookup on B must still
+    // check the forwarding role of the surviving member.
+    let complete = forwarding_pair();
+    let loss = ["link-down vpca:port-channel20"];
+    let mut missing = complete.clone();
+    for input in &mut missing[..2] {
+        let Input::Nxos { sections, .. } = input else {
+            unreachable!()
+        };
+        let raw = &mut sections.get_mut("spanning_tree").unwrap().0;
+        *raw = String::from_utf8_lossy(raw)
+            .lines()
+            .filter(|s| !s.starts_with("Po20 "))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into_bytes();
+    }
+    let paths = show(&from_orphan(missing, &loss));
+    assert!(
+        paths.iter().any(|(k, steps)| *k == VerdictKind::Unknown
+            && has(steps, "vpca/mac broadcast or unknown MAC")
+            && has(steps, "vpcb/port/port-channel20/stp-out")),
+        "{paths:#?}"
+    );
+    assert!(
+        paths.iter().all(|(k, _)| *k != VerdictKind::Deliver),
+        "{paths:#?}"
+    );
+    let restored = show(&from_orphan(complete, &loss));
+    assert_eq!(restored.len(), 1, "{restored:#?}");
+    assert_eq!(restored[0].0, VerdictKind::Deliver);
+}
+
+#[test]
+fn a_learned_vpc_mac_moves_only_to_a_peer_forwarding_its_vlan() {
+    let loss = ["link-down vpca:port-channel20"];
+    let inputs = forwarding_pair();
+    let answer = from_orphan(inputs.clone(), &loss);
+    let paths = show(&answer);
+    assert_eq!(paths.len(), 1, "{paths:#?}");
+    assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:#?}");
+    assert!(
+        has(
+            &paths[0].1,
+            "vpca/mac 00:00:5e:00:53:c4 on port port-channel1"
+        ),
+        "{paths:#?}"
+    );
+    assert!(
+        has(&paths[0].1, "vpcb/port/port-channel20/out"),
+        "{paths:#?}"
+    );
+    let branch = answer.branches().next().unwrap();
+    let step = branch
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "vpca/mac")
+        .unwrap();
+    for dev in ["vpca", "vpcb"] {
+        assert!(
+            step.provenance
+                .iter()
+                .any(|sp| sp.file.as_ref() == format!("{dev}/spanning_tree")),
+            "{step:#?}"
+        );
+    }
+    for blocked in [false, true] {
+        let mut altered = inputs.clone();
+        let Input::Nxos {
+            config, sections, ..
+        } = &mut altered[1]
+        else {
+            unreachable!()
+        };
+        if blocked {
+            let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+            *tree = String::from_utf8_lossy(tree)
+                .replace(
+                    "Po20                Desg FWD",
+                    "Po20                Altn BLK",
+                )
+                .into_bytes();
+        } else {
+            *config = String::from_utf8_lossy(config)
+                .replace("allowed vlan 10\n  vpc 20", "allowed vlan 1\n  vpc 20")
+                .into_bytes();
+        }
+        let paths = show(&from_orphan(altered, &loss));
+        assert!(
+            paths.iter().any(|(_, steps)| has(steps, "vpcb/mac-peer")),
+            "{paths:#?}"
+        );
+        for (verdict, steps) in &paths {
+            assert!(
+                has(steps, "vpca/mac broadcast or unknown MAC"),
+                "{steps:#?}"
+            );
+            // A learned hit on B still has to pass its egress gates.
+            // The final VLAN check runs inside the port function.
+            assert!(!has(steps, "leave port port-channel20"), "{steps:#?}");
+            assert!(!has(steps, "acc1/"), "{steps:#?}");
+            if has(steps, "vpcb/mac-peer") {
+                assert_eq!(*verdict, VerdictKind::Drop, "{steps:#?}");
+                let why = if blocked {
+                    "spanning tree blocks port port-channel20"
+                } else {
+                    "bridge domain vpcb/vlan10 not on port port-channel20"
+                };
+                assert!(has(steps, why), "{steps:#?}");
+            }
+        }
+    }
+    let mut fixed = inputs;
+    for input in &mut fixed[..2] {
+        let Input::Nxos { collected, .. } = input else {
+            unreachable!()
+        };
+        let row = collected.macs.iter_mut().find(|r| r.mac == HOST).unwrap();
+        row.kind = Some("static".into());
+    }
+    let static_paths = show(&from_orphan(fixed, &loss));
+    assert_eq!(static_paths.len(), 1, "{static_paths:#?}");
+    assert_eq!(static_paths[0].0, VerdictKind::Drop, "{static_paths:#?}");
+    assert!(
+        has(&static_paths[0].1, "vpca/mac-static-down/port-channel20"),
+        "{static_paths:#?}"
     );
 }
 
@@ -1931,8 +2516,7 @@ fn an_unread_vpc_member_can_change_vip_delivery_without_changing_the_remote_drop
     }
 }
 
-#[test]
-fn a_backup_default_prevents_treating_an_uncertain_channel_as_a_pure_miss() {
+fn floating_default() -> Vec<Input> {
     let mut inputs = gateway_inputs();
     let Input::Nxos {
         name,
@@ -1963,8 +2547,14 @@ fn a_backup_default_prevents_treating_an_uncertain_channel_as_a_pure_miss() {
         interface: Some("Ethernet1/9".into()),
         ..route(name)
     });
-    // With a floating static backup via Ethernet1/9, losing Po30 would
-    // fail over rather than miss; the route must not claim a pure miss.
+    inputs
+}
+
+#[test]
+fn a_backup_default_prevents_treating_an_uncertain_channel_as_a_pure_miss() {
+    // The failed primary can reach the leaf only when the member joined.
+    // The backup lacks an ARP row. Keep this gap on Ethernet1/9 alone.
+    let inputs = floating_default();
     let t = cut_vpc(inputs, &["link-down vpca:port-channel20"])
         .builder
         .build()
@@ -1976,11 +2566,254 @@ fn a_backup_default_prevents_treating_an_uncertain_channel_as_a_pure_miss() {
         "{:#?}",
         show(&remote)
     );
+    let paths = show(&remote);
+    assert_eq!(paths.len(), 2, "{paths:#?}");
+    assert!(
+        paths
+            .iter()
+            .any(|(verdict, steps)| *verdict == VerdictKind::Drop
+                && has(steps, "vpcb/route no route")),
+        "{paths:#?}"
+    );
+    assert!(
+        paths
+            .iter()
+            .any(|(verdict, steps)| *verdict == VerdictKind::Unknown
+                && has(steps, "198.51.100.6 on Ethernet1/9")),
+        "{paths:#?}"
+    );
     let local = gateway_probe(&t, "198.51.100.1");
     assert_eq!(
         local.single_summary().unwrap().kind(),
         Some(VerdictKind::Deliver)
     );
+}
+
+#[test]
+fn an_unread_member_falls_back_to_the_covering_discard_only_for_its_partition() {
+    // The leaf has no route to 10.9.9.9. The floating default instead
+    // discards at acc1. A separately installed host route always wins.
+    let mut inputs = gateway_inputs();
+    let Input::Nxos {
+        name,
+        config,
+        collected,
+        ..
+    } = inputs.last_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    *config = String::from_utf8(config.clone())
+        .unwrap()
+        .replace(
+            "ip route 0.0.0.0/0 192.0.2.1",
+            "ip route 10.9.9.0/24 192.0.2.1\nip route 0.0.0.0/0 Null0\nip route 10.9.9.8/32 Null0",
+        )
+        .into_bytes();
+    collected.routes.last_mut().unwrap().prefix = "10.9.9.0/24".into();
+    for prefix in ["0.0.0.0/0", "10.9.9.8/32"] {
+        collected.routes.push(RouteRow {
+            prefix: prefix.into(),
+            protocol: "static".into(),
+            interface: Some("Null0".into()),
+            distance: Some(1),
+            ..route(name)
+        });
+    }
+    for (cut, peer) in [("vpca", "vpcb"), ("vpcb", "vpca")] {
+        let t = cut_vpc(
+            inputs.clone(),
+            &[&format!("link-down {cut}:port-channel20")],
+        )
+        .builder
+        .build()
+        .unwrap();
+        let a = gateway_probe(&t, "10.9.9.9");
+        let paths = show(&a);
+        assert_eq!(
+            a.single_summary().unwrap().kind(),
+            Some(VerdictKind::Drop),
+            "{paths:#?}"
+        );
+        assert_eq!(paths.len(), 2, "{paths:#?}");
+        assert!(a.replies.is_empty());
+        assert!(
+            paths
+                .iter()
+                .any(|(_, steps)| has(steps, &format!("{peer}/route no route"))),
+            "{paths:#?}"
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|(_, steps)| has(steps, "acc1/route discard route 0.0.0.0/0")),
+            "{paths:#?}"
+        );
+        let other = gateway_probe(&t, "10.9.9.8");
+        assert_eq!(other.branch_count(), 1);
+        assert_eq!(
+            other
+                .branches()
+                .next()
+                .unwrap()
+                .steps
+                .last()
+                .unwrap()
+                .reason
+                .code,
+            ReasonCode::NullRoute
+        );
+        assert!(other.replies.is_empty());
+    }
+}
+
+fn with_backup_host() -> Vec<Input> {
+    let mut inputs = with_sender(floating_default());
+    let Input::Nxos {
+        name,
+        sections: state,
+        collected,
+        ..
+    } = inputs.last_mut().unwrap()
+    else {
+        unreachable!()
+    };
+    let bytes = &mut state.get_mut("lldp").unwrap().0;
+    let mut lldp: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    lldp["TABLE_nbor_detail"]["ROW_nbor_detail"].as_array_mut().unwrap().push(
+        serde_json::json!({"l_port_id": "Eth1/9", "sys_name": "backup", "port_id": "Ethernet1/1"})
+    );
+    *bytes = serde_json::to_vec(&lldp).unwrap();
+    collected.neighbours.push(arp(
+        name,
+        "Ethernet1/9",
+        "198.51.100.6",
+        "00:00:5e:00:53:36",
+        2,
+    ));
+    inputs.push(Input::Nxos {
+        name: "backup".into(),
+        file: "backup/config".into(),
+        config: b"hostname backup\nfeature lldp\ninterface Ethernet1/1\n  no switchport\n  ip address 198.51.100.6/30\n  no shutdown\ninterface loopback0\n  ip address 10.9.9.9/32\n  no shutdown\nip route 198.51.100.0/30 198.51.100.5\n".to_vec(),
+        sections: sections("backup", &[("Eth1/1", "acc1", "Ethernet1/9")], &["Ethernet1/1","loopback0"], &[]),
+        collected: Collected {
+            links: vec![link("backup", "Ethernet1/1", "00:00:5e:00:53:36")],
+            routes: vec![
+                RouteRow { prefix: "198.51.100.4/30".into(), interface: Some("Ethernet1/1".into()), ..route("backup") },
+                RouteRow { prefix: "10.9.9.9/32".into(), interface: Some("loopback0".into()), protocol: "local".into(), ..route("backup") },
+                RouteRow { prefix: "198.51.100.0/30".into(), interface: Some("Ethernet1/1".into()), protocol: "static".into(), next_hop: Some("198.51.100.5".into()), distance: Some(1), ..route("backup") },
+            ],
+            neighbours: vec![arp("backup","Ethernet1/1","198.51.100.5","00:00:5e:00:53:39",0)],
+            ..Default::default()
+        },
+    });
+    inputs
+}
+
+#[test]
+fn an_unread_member_preserves_the_other_equal_cost_hop_in_both_states() {
+    let mut inputs = with_backup_host();
+    for input in &mut inputs {
+        let Input::Nxos {
+            name,
+            config,
+            collected,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if name != "acc1" {
+            continue;
+        }
+        *config = String::from_utf8_lossy(config)
+            .replace("198.51.100.6 200", "198.51.100.6")
+            .into_bytes();
+        collected.routes.push(RouteRow {
+            prefix: "0.0.0.0/0".into(),
+            protocol: "static".into(),
+            next_hop: Some("198.51.100.6".into()),
+            interface: Some("Ethernet1/9".into()),
+            distance: Some(1),
+            ..route(name)
+        });
+    }
+    let t = cut_vpc(inputs, &["link-down vpcb:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let answer = gateway_probe(&t, "10.9.9.9");
+    let paths = show(&answer);
+    // Both hops at AD 1 if Po30 forwards, Ethernet1/9 alone if it does not.
+    assert_eq!(paths.len(), 3, "{paths:#?}");
+    let mut backup_states = BTreeSet::new();
+    let mut leaf = 0;
+    for b in answer.branches() {
+        let (kind, steps) = &paths[b.index];
+        let up = has(steps, "(port-channel30 active)");
+        assert_ne!(up, has(steps, "(port-channel30 inactive)"), "{steps:#?}");
+        assert_eq!(
+            b.steps.iter().any(|s| s.function.as_str() == "acc1/route"
+                && s.alternative
+                    .as_ref()
+                    .is_some_and(|a| a.kind == AlternativeKind::Choice)),
+            up,
+            "{steps:#?}"
+        );
+        if has(steps, "acc1/out/Ethernet1/9") {
+            backup_states.insert(up);
+            assert_eq!(*kind, VerdictKind::Deliver, "{steps:#?}");
+            let reply = answer.reply_of(b.index).expect("reply from backup");
+            assert_eq!(
+                reply.single_summary().unwrap().kind(),
+                Some(VerdictKind::Deliver),
+                "{:#?}",
+                show(reply)
+            );
+        } else {
+            leaf += 1;
+            assert!(up && has(steps, "vpca/route no route"), "{steps:#?}");
+            assert_eq!(*kind, VerdictKind::Drop, "{steps:#?}");
+            assert!(answer.reply_for(&b).is_none());
+        }
+    }
+    assert_eq!(backup_states, BTreeSet::from([false, true]));
+    assert_eq!(leaf, 1);
+}
+
+#[test]
+fn the_floating_default_delivers_only_the_reply_of_the_inactive_selection() {
+    let t = cut_vpc(with_backup_host(), &["link-down vpcb:port-channel20"])
+        .builder
+        .build()
+        .unwrap();
+    let remote = gateway_probe(&t, "10.9.9.9");
+    let paths = show(&remote);
+    assert_eq!(paths.len(), 2, "{paths:#?}");
+    assert!(
+        matches!(remote.single_summary().unwrap().verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected),
+        "{paths:#?}"
+    );
+    assert_eq!(remote.replies.len(), 1, "{paths:#?}");
+    for b in remote.branches() {
+        let (kind, steps) = &paths[b.index];
+        if has(steps, "acc1/out/Ethernet1/9") {
+            assert_eq!(*kind, VerdictKind::Deliver, "{steps:#?}");
+            assert!(has(steps, "backup/route"), "{steps:#?}");
+            let reply = remote.reply_of(b.index).expect("only the backup replies");
+            assert_eq!(
+                reply.single_summary().unwrap().kind(),
+                Some(VerdictKind::Deliver),
+                "{:#?}",
+                show(reply)
+            );
+            assert!(has(&show(reply)[0].1, "sender/route"));
+        } else {
+            assert_eq!(*kind, VerdictKind::Drop, "{steps:#?}");
+            assert!(has(steps, "vpca/route no route"), "{steps:#?}");
+            assert!(remote.reply_for(&b).is_none());
+        }
+    }
 }
 
 #[test]
@@ -2196,6 +3029,93 @@ fn only_a_confirmed_local_carrier_in_the_same_vlan_settles_autostate() {
 }
 
 #[test]
+fn an_up_trunk_without_a_forwarding_role_cannot_prove_svi_carrier() {
+    // Po30 was forwarding before either cut. In one completion the
+    // surviving member is suspended and a Rapid PVST+ dispute leaves
+    // the designated trunk discarding. In the other the same member
+    // is suspended but the trunk forwards without a dispute.
+    // Nothing in the two up interface rows distinguishes these trees.
+    for (mode, option, guaranteed) in [
+        ("mode trunk\n  switchport trunk allowed vlan 10", "", false),
+        ("access vlan 10", "", true),
+        (
+            "mode trunk\n  switchport trunk allowed vlan 10",
+            "  no autostate\n",
+            true,
+        ),
+    ] {
+        let mut inputs = with_sender(svi_inputs("", option));
+        let Input::Nxos {
+            config, sections, ..
+        } = inputs.last_mut().unwrap()
+        else {
+            unreachable!()
+        };
+        config.extend_from_slice(
+            format!("interface Ethernet1/4\n  switchport\n  switchport {mode}\n  no shutdown\n")
+                .as_bytes(),
+        );
+        let bytes = &mut sections.get_mut("interfaces").unwrap().0;
+        let mut state: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        state["TABLE_interface"]["ROW_interface"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({"interface":"Ethernet1/4","admin_state":"up","state":"up"}));
+        *bytes = serde_json::to_vec(&state).unwrap();
+        for edits in [
+            vec![],
+            vec!["link-down vpca:port-channel20"],
+            vec!["link-down vpcb:port-channel20"],
+            vec![],
+        ] {
+            let t = cut_vpc(inputs.clone(), &edits).builder.build().unwrap();
+            for dst in ["192.0.2.50", "198.51.100.1"] {
+                let answer = gateway_probe(&t, dst);
+                let unresolved = dst == "192.0.2.50" && !edits.is_empty() && !guaranteed;
+                let expected = if unresolved {
+                    VerdictKind::Unknown
+                } else {
+                    VerdictKind::Deliver
+                };
+                assert_eq!(
+                    answer.single_summary().unwrap().kind(),
+                    Some(expected),
+                    "{mode} {option} {edits:?} {:#?}",
+                    show(&answer)
+                );
+                assert_eq!(answer.replies.len(), 1);
+                let delivered = answer
+                    .branches()
+                    .find(|b| b.verdict.kind() == VerdictKind::Deliver)
+                    .unwrap();
+                assert_eq!(
+                    answer
+                        .reply_of(delivered.index)
+                        .unwrap()
+                        .single_summary()
+                        .unwrap()
+                        .kind(),
+                    Some(VerdictKind::Deliver)
+                );
+                if unresolved {
+                    let paths = show(&answer);
+                    assert_eq!(paths.len(), 2);
+                    assert!(paths.iter().any(|(k, _)| *k == VerdictKind::Drop));
+                    assert!(paths.iter().any(|(k, _)| *k == VerdictKind::Deliver));
+                    assert!(
+                        paths
+                            .iter()
+                            .any(|(_, steps)| has(steps, "Ethernet1/4")
+                                && has(steps, "port-channel30")),
+                        "{paths:#?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn unresolved_channels_preserve_both_possible_carriers_of_the_svi() {
     let mut inputs = svi_inputs("", "");
     let Input::Nxos {
@@ -2270,6 +3190,29 @@ fn an_unread_surviving_vpc_member_affects_only_an_svi_with_autostate() {
                         Some(VerdictKind::Unknown),
                         "{cut} {system} {option} {paths:#?}"
                     );
+                    assert_eq!(paths.len(), 2, "{paths:#?}");
+                    assert_eq!(answer.replies.len(), 1, "{paths:#?}");
+                    for (result, steps) in &paths {
+                        let carrier = if *result == VerdictKind::Deliver {
+                            "(port-channel30 active)"
+                        } else {
+                            "(port-channel30 inactive)"
+                        };
+                        assert!(has(steps, carrier), "{cut} {paths:#?}");
+                        assert!(!has(steps, "(Vlan10 "), "{cut} {paths:#?}");
+                    }
+                    for branch in answer.branches() {
+                        if branch.verdict.kind() == VerdictKind::Deliver {
+                            let reply = answer.reply_of(branch.index).unwrap();
+                            assert_eq!(
+                                reply.single_summary().unwrap().kind(),
+                                Some(VerdictKind::Deliver)
+                            );
+                        } else {
+                            assert_eq!(branch.verdict.kind(), VerdictKind::Drop);
+                            assert!(answer.reply_for(&branch).is_none());
+                        }
+                    }
                     assert!(
                         paths
                             .iter()

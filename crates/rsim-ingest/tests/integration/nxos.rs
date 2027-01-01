@@ -588,10 +588,188 @@ fn the_static_nat_translates_the_outside_destination_before_the_route_lookup() {
     assert!(has(&steps, "dnat not translated"), "{steps:#?}");
 }
 
+/// Enable processing without adding an on-link global prefix to the
+/// route table used by the routing, ACL and empty-table tests.
+fn ipv6_ingress(port: &str) -> String {
+    let source = std::str::from_utf8(CONFIG).unwrap();
+    let header = format!("interface {port}\n");
+    assert!(source.contains(&header));
+    source.replacen(
+        &header,
+        &format!("{header}  ipv6 address use-link-local-only\n"),
+        1,
+    )
+}
+
+#[test]
+fn the_nexus_ingress_requires_an_enabled_family_before_local_or_transit_lookup() {
+    for command in [
+        "",
+        "  ipv6 address use-link-local-only\n",
+        "  ipv6 forward\n",
+        "",
+    ] {
+        let config = format!(
+            "hostname leaf1\nfeature interface-vlan\nvlan 30\ninterface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n{command}interface Ethernet1/5\n  switchport\n  switchport access vlan 30\n  no shutdown\ninterface Ethernet1/2\n  no switchport\n  no shutdown\n  ipv6 address 2001:db8:0:2::1/64\n"
+        );
+        let mut col = collected();
+        col.routes
+            .retain(|row| row.interface.as_deref() != Some("Eth1/2"));
+        col.routes
+            .push(route("default", "2001:db8:1::/48", "static", "Null0", None));
+        let mut raw = sections();
+        raw.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: config.into_bytes(),
+            file: "leaf1/config".into(),
+            collected: col,
+            sections: raw,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        for dst in ["2001:db8:0:2::1", "2001:db8:1::7"] {
+            let packet = Header::request(ip("2001:db8::1"), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(443);
+            let answer = Executor::new(&t)
+                .run(&Query::path(&t, &packet).with_ingress("leaf1", "Vlan30"))
+                .unwrap();
+            let (kind, steps) = only(&answer);
+            if command.is_empty() {
+                assert_eq!(kind, VerdictKind::Drop, "{steps:?}");
+                assert!(has(&steps, "IPv6 processing disabled on Vlan30"));
+                assert!(!has(&steps, "leaf1/route"));
+                assert!(answer.replies.is_empty());
+            } else if dst == "2001:db8:0:2::1" {
+                assert_eq!(kind, VerdictKind::Deliver, "{command} {steps:?}");
+                assert!(has(&steps, "address of leaf1"));
+            } else {
+                assert_eq!(kind, VerdictKind::Drop, "{command} {steps:?}");
+                assert!(has(&steps, "discard route 2001:db8:1::/48"));
+            }
+        }
+        let v4 = run(&t, "Vlan30", "192.0.2.130", "192.0.2.129", PROTO_TCP, 443);
+        assert_eq!(only(&v4).0, VerdictKind::Deliver, "{:?}", show(&v4));
+    }
+}
+
+#[test]
+fn the_nexus_observation_has_to_identify_the_receiving_interface_and_vrf() {
+    for (iface, vrf, active) in [
+        ("Vlan30", "default", true),
+        ("Vlan30", "RED", true),
+        ("Vlan20", "default", true),
+        ("Vlan30", "default", false),
+    ] {
+        let mut col = collected();
+        let mut observed = route(vrf, "2001:db8:30::/64", "direct", iface, None);
+        observed.active = Some(active);
+        col.routes.extend([
+            observed,
+            route("default", "2001:db8:1::/48", "static", "Null0", None),
+        ]);
+        let mut raw = sections();
+        raw.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
+        let t = assemble(vec![Input::Nxos {
+            name: "leaf1".into(),
+            config: CONFIG.to_vec(),
+            file: "leaf1/config".into(),
+            collected: col,
+            sections: raw,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let answer = run(
+            &t,
+            "Vlan30",
+            "2001:db8:30::8",
+            "2001:db8:1::7",
+            PROTO_TCP,
+            443,
+        );
+        let (kind, steps) = only(&answer);
+        assert_eq!(kind, VerdictKind::Drop, "{steps:?}");
+        let enabled = iface == "Vlan30" && vrf == "default" && active;
+        assert_eq!(
+            has(&steps, "discard route 2001:db8:1::/48"),
+            enabled,
+            "{steps:?}"
+        );
+        assert_eq!(
+            has(&steps, "IPv6 processing disabled"),
+            !enabled,
+            "{steps:?}"
+        );
+    }
+}
+
+#[test]
+fn a_missing_nexus_ipv6_rib_does_not_remove_the_active_routers_own_address() {
+    let config = ipv6_ingress("Vlan30").replace(
+        "  ip address 198.51.100.1/30\n",
+        "  ipv6 address 2001:db8:0:2::1/64\n",
+    );
+    let mut col = collected();
+    col.routes
+        .retain(|row| row.interface.as_deref() != Some("Eth1/2"));
+    let t = estate_of(config.as_bytes(), col.clone())
+        .builder
+        .build()
+        .unwrap();
+    let packet = Header::request(ip("2001:db8:0:2::9"), ip("2001:db8:0:2::1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    // Local ownership is certain before policing. With strict CoPP the
+    // disposition at the CPU depends on tokens at the instant of arrival.
+    let plain = config.replace("copp profile strict\n", "");
+    let clear = estate_of(plain.as_bytes(), col).builder.build().unwrap();
+    for (twin, verdict) in [
+        (&t, VerdictKind::Unknown),
+        (&clear, VerdictKind::Deliver),
+        (&t, VerdictKind::Unknown),
+    ] {
+        let local = Executor::new(twin)
+            .run(&Query::path(twin, &packet).without_reply())
+            .unwrap();
+        let (kind, steps) = only(&local);
+        assert_eq!(kind, verdict, "{steps:?}");
+        assert!(has(&steps, "leaf1/in/Ethernet1/2"));
+        assert!(has(&steps, "2001:db8:0:2::1/128, address of leaf1"));
+        if verdict == VerdictKind::Unknown {
+            for why in [
+                "leaf1/local/policer",
+                "transmit to the CPU",
+                "exhausted bucket drops",
+            ] {
+                assert!(has(&steps, why), "{steps:?}");
+            }
+        }
+    }
+    let remote = run(&t, "Vlan30", "2001:db8::1", "2001:db8:1::7", PROTO_TCP, 443);
+    assert_eq!(only(&remote).0, VerdictKind::Unknown);
+    assert!(has(&only(&remote).1, "vrf route table not collected"));
+    let v4 = run(
+        &t,
+        "Ethernet1/2",
+        "198.51.100.2",
+        "192.0.2.129",
+        PROTO_TCP,
+        443,
+    );
+    assert_eq!(only(&v4).0, VerdictKind::Drop, "{:?}", show(&v4));
+    assert!(has(&only(&v4).1, "IPv4 processing disabled"));
+}
+
 #[test]
 fn what_is_not_lowered_gives_unknown() {
-    let t = twin();
-    // IPv6.
+    let t = estate_of(ipv6_ingress("Vlan30").as_bytes(), collected())
+        .builder
+        .build()
+        .unwrap();
+    // The enabled SVI reaches the absent IPv6 table.
     let (verdict, steps) = only(&run(
         &t,
         "Vlan30",
@@ -631,7 +809,7 @@ fn estate_ipv6() -> Estate {
 /// The estate of [`estate_ipv6`] with the lines `lines` at the end of the
 /// config.
 fn estate_ipv6_and(lines: &str) -> Estate {
-    let mut config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
+    let mut config = ipv6_ingress("Vlan30").replace(
         "  ip address 198.51.100.1/30\n",
         "  ip address 198.51.100.1/30\n  ipv6 address 2001:db8:0:2::1/64\n",
     );
@@ -2033,7 +2211,7 @@ fn with_unread_route(vrf: Option<&str>) -> Estate {
         vrf: vrf.map(Into::into),
         span: row_span("leaf1", "routes", "b1", 20),
     });
-    estate_of(CONFIG, col)
+    estate_of(ipv6_ingress("Vlan20").as_bytes(), col)
 }
 
 #[test]
@@ -2805,7 +2983,8 @@ vlan 10,30
 interface Vlan30
   no shutdown
   ip address 192.0.2.129/26
-{binding}interface Vlan10
+{binding}  ipv6 address use-link-local-only
+interface Vlan10
   no shutdown
   ip address 192.0.2.2/26
 interface Ethernet1/6
@@ -3232,7 +3411,18 @@ fn a_routed_port_channel_with_a_bundle_section_that_is_not_read_is_unknown() {
         low.functions.iter().map(|f| f.id().to_string()).collect()
     };
     let acl = "sw9/acl-in/port-channel2".to_string();
-    assert!(!ids(&BTreeMap::new()).contains(&acl));
+    // Neither omission nor a command error proves participation. A
+    // MAC-only link observation has no line protocol state.
+    assert!(ids(&BTreeMap::new()).contains(&acl));
+    let (verdict, steps) = only(&run(
+        &channels_twin(&BTreeMap::new()),
+        "port-channel2",
+        "192.0.2.10",
+        "192.0.2.9",
+        PROTO_TCP,
+        22,
+    ));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
     let sections = BTreeMap::from([(
         "bundle_members".to_string(),
         (
@@ -4784,7 +4974,7 @@ fn estate_ipv6_acl(entries: &str) -> Estate {
         )
         .replace(
             "  ip access-group FROM30 in\n",
-            "  ip access-group FROM30 in\n  ipv6 traffic-filter V6IN in\n",
+            "  ip access-group FROM30 in\n  ipv6 traffic-filter V6IN in\n  ipv6 address use-link-local-only\n",
         );
     config.push_str(&format!("ipv6 access-list V6IN\n{entries}"));
     let mut sections = sections();
@@ -4869,7 +5059,7 @@ fn ipv6_acl_implicit_icmpv6_follows_nexus_platform_from_version_section() {
             )
             .replace(
                 "  ip access-group FROM30 in\n",
-                "  ip access-group FROM30 in\n  ipv6 traffic-filter V6IN in\n",
+                "  ip access-group FROM30 in\n  ipv6 traffic-filter V6IN in\n  ipv6 address use-link-local-only\n",
             );
         config.push_str("ipv6 access-list V6IN\n  10 permit tcp 2001:db8::/64 any eq 443\n");
         let mut secs = sections();
@@ -4934,7 +5124,7 @@ fn ipv6_acl_implicit_icmpv6_follows_nexus_platform_from_version_section() {
 fn an_undefined_ipv6_access_list_requires_the_platform_rule() {
     let config = String::from_utf8(CONFIG.to_vec()).unwrap().replace(
         "  ip access-group FROM30 in\n",
-        "  ip access-group FROM30 in\n  ipv6 traffic-filter NONE in\n",
+        "  ip access-group FROM30 in\n  ipv6 traffic-filter NONE in\n  ipv6 address use-link-local-only\n",
     );
     let mut sections = sections();
     sections.insert("rib_ipv6".into(), (b"{}".to_vec(), "leaf1/rib_ipv6".into()));
@@ -4999,7 +5189,7 @@ fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table()
         );
         assemble(vec![Input::Nxos {
             name: "leaf1".into(),
-            config: CONFIG.to_vec(),
+            config: ipv6_ingress("Vlan20").into_bytes(),
             file: "leaf1/config@000000000000".into(),
             collected: col,
             sections: s,
@@ -5090,7 +5280,7 @@ fn an_unread_prefix_container_affects_only_its_family() {
     raw.insert("rib".into(), (rib.as_bytes().to_vec(), "leaf1/rib".into()));
     let t = assemble(vec![Input::Nxos {
         name: "leaf1".into(),
-        config: CONFIG.to_vec(),
+        config: ipv6_ingress("Vlan30").into_bytes(),
         file: "leaf1/config".into(),
         collected: col,
         sections: raw,
@@ -5605,6 +5795,9 @@ fn a_nexus_9000_unpopulated_interface_acl_permits_only_on_known_releases() {
                 let mut config = format!(
                     "interface Vlan30\n  no shutdown\n  ip address 192.0.2.129/26\n  {bind}\n"
                 );
+                if v6 {
+                    config.push_str("  ipv6 address use-link-local-only\n");
+                }
                 if let Some(lines) = body {
                     config.push_str(&format!("{family} access-list TEST\n{lines}"));
                 }

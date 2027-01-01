@@ -58,6 +58,8 @@ pub(crate) struct Port {
     pub(crate) id: u16,
     number_mask: u16,
     pub(crate) cost: u32,
+    /// Cost in the same observation as the root, before a local cost edit.
+    pub(super) observed_cost: u32,
     pub(crate) role: Role,
     pub(crate) forwarding: bool,
     pub(crate) edge: bool,
@@ -90,6 +92,7 @@ pub(crate) struct Evidence {
     removed: BTreeMap<u16, BTreeMap<String, Issue>>,
     members: BTreeMap<String, crate::bundles::Member>,
     member_span: Option<SourceSpan>,
+    pub(super) vpc_role: Option<(bool, SourceSpan)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -327,6 +330,18 @@ impl Evidence {
         vendor: &str,
         sections: &BTreeMap<String, (Vec<u8>, String)>,
     ) {
+        if vendor == "nxos"
+            && let Some((bytes, file)) = sections.get("vpc")
+            && let Ok(raw) = serde_json::from_slice::<serde_json::Value>(bytes)
+            && let Some(role) = raw.get("vpc-role").and_then(|v| v.as_str())
+        {
+            let primary = match role.trim().to_ascii_lowercase().as_str() {
+                "primary" | "secondary, operational primary" => Some(true),
+                "secondary" | "primary, operational secondary" => Some(false),
+                _ => None,
+            };
+            self.vpc_role = primary.map(|value| (value, SourceSpan::line(file, 1)));
+        }
         let (types, rules) = match vendor {
             "iosxe" => (iosxe::INTERFACE_TYPES, &iosxe::profile::BUNDLE),
             "nxos" => (nxos::names::TYPES, &nxos::profile::BUNDLE),
@@ -365,12 +380,17 @@ impl Evidence {
             if channel != name {
                 continue;
             }
-            count += 1;
-            if !self
+            let member = self
                 .members
                 .get(port)
-                .is_some_and(|m| m.aggregate.eq_ignore_ascii_case(name) && m.bundled == Some(true))
-            {
+                .filter(|m| m.aggregate.eq_ignore_ascii_case(name));
+            // The physical map includes hot standby for later cable
+            // selection. An idle spare contributes no current path cost.
+            if member.is_some_and(crate::bundles::Member::standby) {
+                continue;
+            }
+            count += 1;
+            if !member.is_some_and(|m| m.bundled == Some(true)) {
                 return Err(issue(
                     Kind::Missing,
                     "active channel membership not established",
@@ -1002,10 +1022,12 @@ impl Block<'_> {
         {
             return Err(bad());
         }
+        let cost = path_cost(cost).ok_or_else(bad)?;
         let mut port = Port {
             id: (priority << 8) | number,
             number_mask,
-            cost: path_cost(cost).ok_or_else(bad)?,
+            cost,
+            observed_cost: cost,
             role,
             forwarding,
             edge,
@@ -1114,7 +1136,9 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
 
     #[test]
     fn the_active_members_of_a_channel_must_agree_with_the_observation() {
-        let cfg = format!("{XE}interface Port-channel1\n switchport mode trunk\n");
+        let cfg = format!(
+            "{XE}interface GigabitEthernet1/0/6\n switchport mode trunk\ninterface Port-channel1\n switchport mode trunk\n"
+        );
         let mut data = observe(&cfg, TREE, false);
         let mut active = BTreeMap::from([(P.to_string(), "Port-channel1".to_string())]);
         assert!(data.channel("Port-channel1", &active).is_err());
@@ -1135,6 +1159,15 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
         active.insert("GigabitEthernet1/0/6".into(), "Port-channel1".into());
         assert!(data.channel("Port-channel1", &active).is_err());
         assert_eq!(data.channel(P, &active), Ok(None));
+        let with_spare = text.replace("Gi1/0/1(P)", "Gi1/0/1(P) Gi1/0/6(H)");
+        data.read_members(
+            "iosxe",
+            &BTreeMap::from([(
+                "bundle_members".into(),
+                (with_spare.into_bytes(), "members".into()),
+            )]),
+        );
+        assert!(data.channel("Port-channel1", &active).is_ok());
     }
 
     #[test]

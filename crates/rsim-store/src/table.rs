@@ -95,20 +95,28 @@ pub const ADDRESSES: TableSchema = TableSchema {
     older: &[],
 };
 
-/// Link state of the interfaces.
-pub const LINKS: TableSchema = TableSchema {
-    name: "links",
-    version: 1,
-    columns: &[
+const fn link_columns(optional_admin: bool) -> [Column; 7] {
+    [
         col("interface", Str, false),
         col("mac", Str, true),
         col("mtu", U64, true),
-        col("admin_up", Bool, false),
+        col("admin_up", Bool, optional_admin),
         col("oper_state", Str, true),
         col("parent", Str, true),
         col("vlan", U64, true),
-    ],
-    older: &[],
+    ]
+}
+
+/// Link state of the interfaces. Version 1 required an administrative
+/// state even when the device supplied only a line protocol.
+pub const LINKS: TableSchema = TableSchema {
+    name: "links",
+    version: 2,
+    columns: &link_columns(true),
+    older: &[OlderSchema {
+        version: 1,
+        columns: &link_columns(false),
+    }],
 };
 
 /// Link speeds in Mbit/s and the duplex.
@@ -497,12 +505,56 @@ mod tests {
                 assert!(o.version < t.version, "{}", t.name);
                 for c in t.columns {
                     match o.columns.iter().find(|x| x.name == c.name) {
-                        Some(x) => assert_eq!(x, c, "{} {}", t.name, c.name),
+                        Some(x) => {
+                            assert_eq!(x.ty, c.ty, "{} {}", t.name, c.name);
+                            assert!(!x.nullable || c.nullable, "{} {}", t.name, c.name);
+                            if x.nullable != c.nullable {
+                                assert_eq!((t.name, o.version, c.name), ("links", 1, "admin_up"));
+                            }
+                        }
                         None => assert!(c.nullable, "{} {}", t.name, c.name),
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn optional_admin_preserves_every_previous_link_cell_and_source() {
+        let old = TableSchema {
+            name: "links",
+            version: 1,
+            columns: LINKS.columns_of(1).unwrap(),
+            older: &[],
+        };
+        let row = |admin| {
+            vec![
+                Cell::Str("Ethernet1/1".into()),
+                Cell::Str("00:00:5e:00:53:01".into()),
+                Cell::U64(9216),
+                admin,
+                Cell::Str("down".into()),
+                Cell::Null,
+                Cell::Null,
+            ]
+        };
+        let previous = [row(Cell::Bool(false)), row(Cell::Bool(true))];
+        let parts = std::iter::once(("switch", "original", previous.as_slice()));
+        let before = old.batch(parts.clone()).unwrap();
+        let after = LINKS.upgrade(&before).unwrap();
+        assert_eq!(after, LINKS.batch(parts).unwrap());
+        assert_ne!(before.schema(), after.schema());
+        let current = [row(Cell::Null)];
+        assert!(old.check(&current).is_err());
+        assert!(LINKS.check(&current).is_ok());
+        assert!(
+            LINKS
+                .batch(std::iter::once(("switch", "new", current.as_slice())))
+                .unwrap()
+                .column_by_name("admin_up")
+                .unwrap()
+                .is_null(0)
+        );
     }
 
     #[test]

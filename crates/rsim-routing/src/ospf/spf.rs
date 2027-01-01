@@ -1477,6 +1477,7 @@ struct NetEntry {
     advertising_router: Option<RouterId>,
     lsa_type: Option<LsaType>,
     tag: Option<u32>,
+    tag_choices: Option<Arc<[u32]>>,
     p_bit: bool,
     forward_cost: Option<u32>,
     direct: bool,
@@ -1501,6 +1502,7 @@ impl NetEntry {
             advertising_router: None,
             lsa_type: None,
             tag: None,
+            tag_choices: None,
             p_bit: false,
             forward_cost: None,
             direct: entry.direct,
@@ -1654,6 +1656,7 @@ fn inter_area(
                                 advertising_router: Some(adv),
                                 lsa_type: Some(LsaType::Summary),
                                 tag: None,
+                                tag_choices: None,
                                 p_bit: false,
                                 forward_cost: None,
                                 direct: false,
@@ -2026,6 +2029,10 @@ fn externals(
             advertising_router: Some(lsa.adv_router),
             lsa_type: Some(lsa.lsa_type),
             tag: *tag,
+            tag_choices: cx
+                .db
+                .default_evidence(lsa)
+                .and_then(|e| e.tag_choices.clone()),
             p_bit: *p_bit,
             forward_cost: Some(distance),
             direct: false,
@@ -2105,6 +2112,22 @@ fn externals(
     }
 }
 
+/// A finite union is justified only when every surviving route supplies
+/// its entire set. One unread tag or a withdrawal leaves that proof open.
+fn tag_union<'a>(
+    routes: impl Iterator<Item = (Option<u32>, Option<&'a [u32]>)>,
+) -> Option<Arc<[u32]>> {
+    let mut tags = BTreeSet::new();
+    for (tag, choices) in routes {
+        if let Some(tag) = tag {
+            tags.insert(tag);
+        } else {
+            tags.extend(choices?.iter().copied());
+        }
+    }
+    (tags.len() > 1).then(|| tags.into_iter().collect())
+}
+
 fn merge_externals(entries: Vec<NetEntry>, order: ExternalOrder) -> NetEntry {
     let mut by_fa: BTreeMap<IpAddr, (NetEntry, bool)> = BTreeMap::new();
     let mut no_fa: Vec<(NetEntry, bool)> = Vec::new();
@@ -2148,6 +2171,11 @@ fn merge_externals(entries: Vec<NetEntry>, order: ExternalOrder) -> NetEntry {
         ExternalOrder::Merge => ranked.into_iter().map(|(e, _)| e).collect(),
     };
     survivors.sort_by_key(lsa_rank);
+    let tag_choices = if survivors.len() > 1 {
+        tag_union(survivors.iter().map(|r| (r.tag, r.tag_choices.as_deref())))
+    } else {
+        survivors.first().and_then(|e| e.tag_choices.clone())
+    };
     let mut merged = survivors
         .into_iter()
         .reduce(|mut acc, e| {
@@ -2160,6 +2188,7 @@ fn merge_externals(entries: Vec<NetEntry>, order: ExternalOrder) -> NetEntry {
             acc
         })
         .expect("at least one eligible external");
+    merged.tag_choices = tag_choices;
     if let Some(adv) = merged.advertising_router {
         merged.advertisers.insert(adv);
     }
@@ -2494,9 +2523,17 @@ fn reconcile(mut outcomes: Vec<Option<Route>>, reason: &str, evidence: &[SourceS
         }
     }
     if route.unknown.is_some() {
+        route.tag_choices = None;
         route.next_hops.clear();
         route.advertising_router = None;
         route.selection = None;
+    } else if route.tag.is_none() {
+        route.tag_choices = tag_union(
+            outcomes
+                .iter()
+                .flatten()
+                .map(|r| (r.tag, r.tag_choices.as_deref())),
+        );
     }
     spans.extend(evidence.iter().cloned());
     route.spans = spans.into_iter().collect();
@@ -2665,6 +2702,7 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
                 advertising_router: e.advertising_router,
                 lsa_type: e.lsa_type,
                 tag: e.tag,
+                tag_choices: e.tag_choices,
                 next_hops,
                 spans: e.spans.into_iter().collect(),
                 unknown: gap.map(|g| format!("database gap: {}", g.detail)),

@@ -407,7 +407,7 @@ fn line_of_lsa(t: &str, r: &mut RawLsa) {
     {
         r.forwarding = first(v);
     } else if let Some(v) = field(t, "External Route Tag:").or_else(|| field(t, "Route Tag:")) {
-        r.tag = first(v);
+        r.observe_tag(v.split_whitespace().next().unwrap_or_default());
     } else if let Some(v) = field(t, "Prefix Address:") {
         r.prefixes.push(RawPrefix {
             prefix: v.to_string(),

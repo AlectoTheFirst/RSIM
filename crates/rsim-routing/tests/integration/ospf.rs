@@ -2264,4 +2264,65 @@ fn corroborating_an_external_tag_preserves_the_younger_header_and_detects_confli
     let conflicts: Vec<_> = d.conflicts().collect();
     assert_eq!(conflicts.len(), 1);
     assert_eq!(conflicts[0].1.len(), 2);
+    let c = run(&d, R1, Platform::Nxos);
+    assert_eq!(
+        route(&c, dst).tag_choices.as_deref(),
+        Some([7, 42].as_slice())
+    );
+    assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+
+    // A copy without its sequence or tag cannot be completed by either
+    // known instance. It could be newer and carry any tag.
+    let mut unread = external(dst, 20, R2, 2, None);
+    unread.seq = None;
+    unread.span = SourceSpan::line("lsdb", 4);
+    d.insert(unread);
+    let c = run(&d, R1, Platform::Nxos);
+    assert_eq!(route(&c, dst).tag_choices, None);
+    assert_eq!(gateways(&c, dst), ["192.0.2.2"]);
+}
+
+#[test]
+fn complementary_reports_prove_the_external_until_the_tag_report_is_superseded() {
+    let dst = "203.0.113.0/26";
+    let mut typed = external(dst, 20, R2, 2, None);
+    typed.age = Some(900);
+    let mut tagged = Lsa {
+        age: Some(1800),
+        span: SourceSpan::line("lsdb", 2),
+        ..typed.clone()
+    };
+    if let Body::External {
+        tag, metric_type, ..
+    } = &mut tagged.body
+    {
+        *metric_type = None;
+        *tag = Some(42);
+    }
+    let younger = Lsa {
+        age: Some(899),
+        span: SourceSpan::line("lsdb", 3),
+        ..typed.clone()
+    };
+    for (a, b) in [(&tagged, &typed), (&typed, &tagged)] {
+        let mut d = db(single_area());
+        d.insert(a.clone());
+        d.insert(b.clone());
+        assert!(d.conflicts().next().is_none());
+        let c = run(&d, R1, Platform::Nxos);
+        let r = route(&c, dst);
+        assert_eq!(
+            (r.known_type(), r.known_metric(), r.tag),
+            (Some(PathType::External2), Some(20), Some(42))
+        );
+        assert!(r.spans.contains(&typed.span) && r.spans.contains(&tagged.span));
+
+        // The new copy ties the E2 header. It beats the only observation
+        // of tag 42 by 901 seconds. Do not retain the derived tag.
+        d.insert(younger.clone());
+        let c = run(&d, R1, Platform::Nxos);
+        let r = route(&c, dst);
+        assert_eq!((r.known_metric(), r.tag), (Some(20), None));
+        assert!(!r.spans.contains(&tagged.span));
+    }
 }

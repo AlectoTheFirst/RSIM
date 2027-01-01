@@ -14,12 +14,23 @@ use super::names::Names;
 /// The state of an interface from the kept fields of `show interface`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IfState {
+    pub evidence: crate::interface::Evidence,
     pub admin_up: Option<bool>,
     pub oper_up: Option<bool>,
     /// The kept field `eth_mode`, for example `access`, `trunk` or
     /// `routed`, in lower case.
     pub mode: Option<String>,
     pub span: Option<SourceSpan>,
+}
+
+impl IfState {
+    /// A working line needs an enabled port. A stopped line says
+    /// nothing about a shutdown command.
+    pub(crate) fn enabled(&self) -> Option<bool> {
+        self.admin_up.or_else(|| {
+            (self.oper_up == Some(true) && !self.evidence.admin_conflict).then_some(true)
+        })
+    }
 }
 
 /// The state of an HSRP or a VRRP group.
@@ -702,10 +713,7 @@ impl State {
 }
 
 fn rows<'a>(v: &'a Value, t: &str) -> &'a [Value] {
-    v.get(format!("TABLE_{t}"))
-        .and_then(|x| x.get(format!("ROW_{t}")))
-        .and_then(Value::as_array)
-        .map_or(&[], Vec::as_slice)
+    rib_rows(v, t).unwrap_or_default()
 }
 
 fn text<'a>(row: &'a Value, key: &str) -> Option<&'a str> {
@@ -773,17 +781,14 @@ pub fn interface_bandwidths(
     else {
         return BTreeMap::new();
     };
-    rows(&v, "interface")
-        .iter()
-        .filter_map(|r| {
+    crate::interface::bandwidths(rows(&v, "interface").iter().flat_map(|r| {
+        ["eth_bw", "svi_bw"].into_iter().filter_map(move |k| {
             let name = text(r, "interface")?;
-            let bw = ["eth_bw", "svi_bw"].iter().find_map(|k| {
-                let x = r.get(*k)?;
-                x.as_u64().or_else(|| x.as_str()?.trim().parse().ok())
-            })?;
-            (bw > 0).then(|| (Names::default().resolve(name), bw))
+            let x = r.get(k)?;
+            let bw = x.as_u64().or_else(|| x.as_str()?.trim().parse().ok())?;
+            (bw > 0).then(|| (name.to_owned(), bw))
         })
-        .collect()
+    }))
 }
 
 /// A recomputed operational bandwidth of a surviving NX-OS channel.
@@ -791,6 +796,7 @@ pub fn interface_bandwidths(
 /// bandwidth on the active links and STP cost on their aggregate.
 pub(crate) struct ChannelRate {
     pub(crate) kbps: u64,
+    pub(crate) unchanged: bool,
     pub(crate) spans: Vec<SourceSpan>,
 }
 
@@ -832,14 +838,14 @@ pub(crate) fn surviving_rate(
         return None;
     }
     let mut total = 0u64;
-    let mut remaining = 0u64;
+    let mut measured = crate::bundles::Rates::default();
     let mut spans = Vec::new();
     for port in configured.keys().filter(|p| belongs(p)) {
         let member = members.get(port)?;
         if !member.aggregate.eq_ignore_ascii_case(channel) {
             return None;
         }
-        if member.bundled != Some(true) {
+        if member.bundled != Some(true) && !member.standby() {
             if member.bundled == Some(false) && matches!(member.status.as_str(), "s" | "D") {
                 continue;
             }
@@ -850,17 +856,22 @@ pub(crate) fn surviving_rate(
             return None;
         }
         spans.extend(status.span.iter().cloned());
-        let rate = rates.get(port).copied().flatten()?;
-        total = total.checked_add(rate)?;
-        if !down.contains(port) {
-            remaining = remaining.checked_add(rate)?;
+        let rate = rates.get(port).copied().flatten();
+        if member.standby() {
+            measured.standby.insert(port.clone(), (None, rate));
+        } else {
+            total = total.checked_add(rate?)?;
+            measured.active.insert(port.clone(), rate);
         }
     }
-    if remaining == 0 || remaining == total || rates.get(channel).copied().flatten()? != total {
+    let (remaining, upper) = measured.remaining(down)?;
+    if remaining == 0 || upper != Some(remaining) || rates.get(channel).copied().flatten()? != total
+    {
         return None;
     }
     Some(ChannelRate {
         kbps: remaining,
+        unchanged: remaining == total,
         spans,
     })
 }
@@ -913,24 +924,30 @@ pub(super) fn read_with_mst(
     let line =
         |file: &str, i: usize| SourceSpan::row(file, u32::try_from(i + 1).unwrap_or(u32::MAX));
     if let Some((v, file)) = json("interfaces") {
+        use crate::interface::{Report, SwitchFields};
+        let mut reports = BTreeMap::new();
         for (i, r) in rows(&v, "interface").iter().enumerate() {
             let Some(name) = text(r, "interface") else {
                 continue;
             };
-            // The first of these fields that the row has decides, as in the
-            // HST parser.
-            let admin = ["admin_state", "svi_admin_state", "state", "svi_line_proto"]
-                .iter()
-                .find_map(|k| text(r, k))
-                .map(|v| v == "up");
-            let oper = up(text(r, "state")).or_else(|| up(text(r, "svi_line_proto")));
+            let fields =
+                Report::<SwitchFields>::row(&mut reports, names.resolve(name), line(file, i));
+            fields.status.observe(r);
+            if let Some(mode) = text(r, "eth_mode") {
+                fields.mode.record(mode.to_ascii_lowercase());
+            }
+        }
+        for (name, report) in reports {
+            let status = report.fields.status;
+            let (span, evidence, fields) = report.finish(status.admin, status.oper);
             st.interfaces.insert(
-                names.resolve(name),
+                name,
                 IfState {
-                    admin_up: admin,
-                    oper_up: oper,
-                    mode: text(r, "eth_mode").map(str::to_ascii_lowercase),
-                    span: Some(line(file, i)),
+                    admin_up: status.admin.value(),
+                    oper_up: status.oper.value(),
+                    mode: fields.mode.value(),
+                    span: Some(span),
+                    evidence,
                 },
             );
         }
@@ -1210,6 +1227,73 @@ pub(super) fn read_with_mst(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn nxos_uses_only_the_occupied_lacp_slots_for_channel_speed() {
+        let doc = crate::stanza::read_indented(
+            "interface port-channel1\n  lacp max-bundle 1\n  lacp min-links 1\ninterface Ethernet1/1\n  channel-group 1 mode active\ninterface Ethernet1/2\n  channel-group 1 mode active\n",
+        );
+        let tables = crate::route_tables::RouteTables::uniform(true, Default::default());
+        let cfg = crate::nxos::config::read(&doc, &crate::nxos::table(&tables));
+        let names = Names::with_types(
+            crate::nxos::names::TYPES,
+            cfg.interfaces.iter().map(|i| i.name.as_str()),
+        );
+        let mut state = read(
+            &BTreeMap::from([(
+                "bundle_members".into(),
+                (
+                    b"1 Po1(SU) Eth LACP Eth1/1(P) Eth1/2(H)\n".to_vec(),
+                    "members".into(),
+                ),
+            )]),
+            &names,
+        );
+        let channel = "port-channel1";
+        let mut rates = BTreeMap::new();
+        for port in [channel, "Ethernet1/1", "Ethernet1/2"] {
+            rates.insert(port.to_string(), Some(1_000_000));
+            state.interfaces.insert(
+                port.to_string(),
+                IfState {
+                    oper_up: Some(true),
+                    ..IfState::default()
+                },
+            );
+        }
+        let channel_config = cfg.interfaces.iter().find(|i| i.name == channel).unwrap();
+        assert_eq!(channel_config.max_links, Some(1));
+        assert_eq!(channel_config.min_links, Some(1));
+        for port in ["Ethernet1/1", "Ethernet1/2"] {
+            let lost = BTreeSet::from([port.to_string()]);
+            let selected = crate::nxos::layer2::channels(
+                &cfg,
+                state.bundles.as_ref(),
+                &state.bundle_coverage,
+                |p| crate::bundles::Port {
+                    shut: p == port,
+                    oper: Some(true),
+                    ..crate::bundles::Port::default()
+                },
+            );
+            assert!(selected.down.is_empty() && selected.uncertain.is_empty());
+            let rate = surviving_rate(&cfg, &state, &rates, channel, &lost).unwrap();
+            assert_eq!(rate.kbps, 1_000_000);
+            assert_eq!(rate.path_cost(true), Some(20_000));
+            assert_eq!(rate.path_cost(false), Some(4));
+        }
+        let lost = BTreeSet::from(["Ethernet1/1".into()]);
+        rates.insert(channel.into(), Some(2_000_000));
+        assert!(surviving_rate(&cfg, &state, &rates, channel, &lost).is_none());
+        rates.insert(channel.into(), Some(1_000_000));
+        assert!(surviving_rate(&cfg, &state, &rates, channel, &BTreeSet::new()).is_none());
+        assert_eq!(
+            surviving_rate(&cfg, &state, &rates, channel, &lost)
+                .unwrap()
+                .kbps,
+            1_000_000
+        );
+    }
+
+    #[test]
     fn nxos_show_interface_bandwidth_is_in_kbit_per_second_for_both_pathcost_methods() {
         // Nexus 9000 NX-OS 9.3(x), Configuring Rapid PVST+, table 10.
         for (rate, short, long) in [
@@ -1234,6 +1318,7 @@ mod tests {
             for name in ["Ethernet1/1", "port-channel1"] {
                 let measured = super::ChannelRate {
                     kbps: bandwidths[name],
+                    unchanged: false,
                     spans: vec![],
                 };
                 assert_eq!(measured.path_cost(false), short, "{name} {rate}");

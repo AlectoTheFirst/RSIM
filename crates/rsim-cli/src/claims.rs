@@ -885,7 +885,28 @@ pub(crate) fn symmetry_report(a: &Answer) -> (Vec<Evidence>, bool) {
 fn configured_symmetry(a: &Answer, incomplete: &mut bool) -> Vec<Evidence> {
     use rsim_engine::ReturnTarget;
     const WRONG_RETURN: &str = "The reply did not return to the sender on the original connection.";
-    if let Some(row) = evidence_limit(a) {
+    if let Some(mut row) = evidence_limit(a) {
+        // The executor records an accepted reset on the delivered terminal.
+        // One terminal can own thousands of paths with no automatic reply.
+        // Require an explicit record for every owner. An omitted reply,
+        // hypothetical response or refusal cannot supply this proof.
+        if !a.replies.is_empty()
+            && a.replies.iter().all(
+                |r| matches!(&r.result, ReplyResult::NotRun(why) if why == ReplyResult::TCP_RESET),
+            )
+            && replies_complete(a)
+        {
+            row.subject = "delivered terminals".into();
+            row.result = ClaimResult::Confirmed;
+            row.reason = "tcp_reset".into();
+            row.expected = Some(json!("no reply"));
+            if let Some(counts) = &mut row.observed {
+                counts["reply"] = json!("no reply");
+            }
+            row.detail
+                .push_str(". All delivered packets are TCP resets with no automatic reply.");
+            return vec![row];
+        }
         *incomplete = true;
         // A wrong recipient or a dropped reply refutes symmetry independent
         // of the stateful devices along the request.
@@ -1134,9 +1155,13 @@ fn symmetry_cause(rows: &[Evidence]) -> Option<(&'static str, &Evidence)> {
             return Some((state, row));
         }
     }
-    rows.iter()
-        .find(|row| row.result == ClaimResult::Unknown)
-        .map(|row| ("unknown", row))
+    if let Some(row) = rows.iter().find(|row| row.result == ClaimResult::Unknown) {
+        return Some(("unknown", row));
+    }
+    if rows.iter().all(|row| row.reason == "tcp_reset") {
+        return rows.first().map(|row| ("no reply expected", row));
+    }
+    None
 }
 
 fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
@@ -1144,8 +1169,6 @@ fn rows_state(rows: &[Evidence]) -> Option<&'static str> {
         None
     } else if let Some((state, _)) = symmetry_cause(rows) {
         Some(state)
-    } else if rows.iter().all(|e| e.reason == "tcp_reset") {
-        Some("no reply expected")
     } else {
         Some("symmetric")
     }
@@ -2270,16 +2293,19 @@ mod tests {
             });
         }
         let twin = builder.build().unwrap();
-        for (source, flags, expected) in [
-            ("192.0.2.2", 2, ClaimResult::Refuted),
-            ("192.0.2.3", 2, ClaimResult::Unknown),
-            ("192.0.2.2", 4, ClaimResult::Unknown),
+        for (source, flags, response, expected) in [
+            ("192.0.2.2", 2, None, ClaimResult::Refuted),
+            ("192.0.2.3", 2, None, ClaimResult::Unknown),
+            ("192.0.2.2", 4, None, ClaimResult::Confirmed),
+            ("192.0.2.2", 4, Some(16), ClaimResult::Refuted),
+            ("192.0.2.2", 4, None, ClaimResult::Confirmed),
         ] {
             let h = rsim_topologies::tcp(source, 40000, "192.0.2.1", 80).with_tcp_flags(flags);
-            let q = Query::path(&twin, &h).with_ingress("r1", "eth0");
+            let mut q = Query::path(&twin, &h).with_ingress("r1", "eth0");
+            q.reply_tcp_flags = response;
             let answer = Executor::new(&twin).run(&q).unwrap();
             assert_eq!(answer.replies.len(), 1);
-            if flags == 4 {
+            if flags == 4 && response.is_none() {
                 assert_eq!(
                     answer.replies[0].result,
                     ReplyResult::NotRun(ReplyResult::TCP_RESET.into())
@@ -2292,6 +2318,12 @@ mod tests {
                 assert_eq!(rows[0].reason, "reply_fails");
                 assert!(rows[0].detail.contains("did not return"));
                 assert_eq!(symmetry_state(&answer, &rows), "reply fails");
+            } else if expected == ClaimResult::Confirmed {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].reason, "tcp_reset");
+                assert_eq!(rows[0].observed.as_ref().unwrap()["forward_paths"], 8192);
+                assert_eq!(symmetry_state(&answer, &rows), "no reply expected");
+                assert!(!symmetry_report(&answer).1);
             } else {
                 assert_eq!(symmetry_state(&answer, &rows), "unknown");
             }
@@ -2300,11 +2332,64 @@ mod tests {
             no_unknown(&answer, "", &mut rows);
             // Return ownership can be wrong or unknown even though
             // every packet verdict is a known delivery. A reset
-            // requires no reply. All three are complete calculations.
+            // requires no reply. All of these calculations are complete.
             assert_eq!(claim::combine(&rows).0, ClaimResult::Confirmed);
             assert_eq!(rows.len(), 1);
             assert!(rows[0].detail.contains("abbreviated"));
         }
+    }
+
+    #[test]
+    fn abbreviated_reset_proof_requires_exact_coverage_of_every_delivered_terminal() {
+        use rsim_engine::{Executor, Query};
+        let twin = rsim_topologies::fan_stages(13, 2).build().unwrap();
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let run = |flags| {
+            let q = Query::path(&twin, &h.clone().with_tcp_flags(flags)).with_ingress("r1", "eth0");
+            Executor::new(&twin).run(&q).unwrap()
+        };
+        let mut both = run(4);
+        assert_eq!(both.replies.len(), 1);
+        both.runs.push(both.runs[0].clone());
+        let mut second = both.replies[0].clone();
+        second.run = 1;
+        both.replies.push(second);
+        both.replies.reverse();
+        let (rows, incomplete) = symmetry_report(&both);
+        assert!(!incomplete);
+        assert_eq!(symmetry_state(&both, &rows), "no reply expected");
+        assert_eq!(rows[0].observed.as_ref().unwrap()["forward_paths"], 16384);
+        assert!(unfinished(&both).is_empty());
+
+        let check = |a: &Answer| {
+            let (rows, incomplete) = symmetry_report(a);
+            assert!(incomplete, "{rows:?}");
+            assert_eq!(claim::combine(&rows).0, ClaimResult::Unknown, "{rows:?}");
+            assert_eq!(symmetry_state(a, &rows), "unknown");
+            assert!(rows.iter().any(|r| r.reason == "evidence_budget"));
+        };
+        let mut missing = both.clone();
+        missing.replies.pop();
+        check(&missing);
+        missing.replies.clear();
+        check(&missing);
+        let mut duplicate = both.clone();
+        duplicate.replies[0].run = 0;
+        check(&duplicate);
+        let mut refused = both.clone();
+        refused.replies[0].result = ReplyResult::NotRun("reply run limit 1 reached".into());
+        check(&refused);
+        let omitted = unfinished(&refused);
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].reason, "reply_not_run");
+        assert_eq!(omitted[0].detail, "reply run limit 1 reached");
+        let syn = run(2);
+        let mut mixed = both.clone();
+        mixed.runs[1] = syn.runs[0].clone();
+        mixed.replies[0] = syn.replies[0].clone();
+        mixed.replies[0].run = 1;
+        check(&mixed);
+        assert_eq!(claim::combine(&symmetry(&both)).0, ClaimResult::Confirmed);
     }
 
     #[cfg(feature = "test-fixtures")]

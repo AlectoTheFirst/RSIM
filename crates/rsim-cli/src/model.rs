@@ -819,6 +819,26 @@ impl Loaded {
                 bytes = bytes.saturating_add(lookup.cache_bytes());
             }
         }
+        // Count each alternative's indexes and only the retained
+        // forwarding tables not already charged to the primary graph.
+        for graph in self.twin.alternatives() {
+            bytes = bytes
+                .saturating_add(graph.device_count().saturating_mul(64 * 1024))
+                .saturating_add(graph.function_count().saturating_mul(4096));
+            for f in graph.functions() {
+                if self
+                    .twin
+                    .function(f.id())
+                    .is_some_and(|other| std::sync::Arc::ptr_eq(f, other))
+                {
+                    continue;
+                }
+                let any: &dyn std::any::Any = f.as_ref();
+                if let Some(lookup) = any.downcast_ref::<rsim_functions::RouteLookup>() {
+                    bytes = bytes.saturating_add(lookup.cache_bytes());
+                }
+            }
+        }
         for rows in self.guard.values() {
             bytes = bytes.saturating_add(
                 rows.capacity()

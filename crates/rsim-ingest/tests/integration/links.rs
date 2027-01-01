@@ -204,6 +204,63 @@ fn a_named_device_with_a_port_mac_as_the_port_id_gives_the_port_of_the_mac() {
 }
 
 #[test]
+fn a_named_peer_cannot_override_a_contradictory_unique_chassis() {
+    let ports = [
+        ("a", "00:00:5e:00:53:01"),
+        ("b", "00:00:5e:00:53:02"),
+        ("c", "00:00:5e:00:53:03"),
+    ];
+    for (chassis, expected) in [
+        (Some(ports[1].1), true),
+        (Some(ports[2].1), false),
+        (None, true),
+        (Some(ports[1].1), true),
+    ] {
+        let mut devices: BTreeMap<_, _> = ports
+            .into_iter()
+            .map(|(d, address)| {
+                let report = [("p1", Some("b"), "p1", chassis)];
+                (
+                    d.to_owned(),
+                    device(
+                        d,
+                        &[("p1", address)],
+                        if d == "a" { &report } else { &[] },
+                        d == "a",
+                    ),
+                )
+            })
+            .collect();
+        for dev in devices.values_mut() {
+            dev.channel.insert("p1".into(), "Po1".into());
+            dev.entries
+                .insert("Po1".into(), FunctionId::new("aggregate"));
+            dev.ports.insert("Po1".into(), Some(PortVlans::default()));
+        }
+        let joined = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+        let endpoint = |d: &str| (d.to_owned(), "p1".to_owned());
+        assert_eq!(
+            joined.member_links.get(&endpoint("a")).cloned(),
+            expected.then(|| endpoint("b"))
+        );
+        assert_eq!(
+            joined.member_links.get(&endpoint("b")).cloned(),
+            expected.then(|| endpoint("a"))
+        );
+        assert!(!joined.member_links.contains_key(&endpoint("c")));
+        let (paths, notes) = peers(&devices);
+        assert_eq!(paths.contains_key("a:Po1"), expected, "{paths:?} {notes:?}");
+        if !expected {
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("conflicting neighbour identities"))
+            );
+        }
+    }
+}
+
+#[test]
 fn a_chassis_mac_names_the_device_and_the_port_name_the_port() {
     let devices = BTreeMap::from([
         (

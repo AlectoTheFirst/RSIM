@@ -1325,21 +1325,155 @@ fn channel_inputs(observed: bool) -> Vec<Input> {
     inputs
 }
 
-#[test]
-fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
+fn automatic_channel(speed: Option<&str>, long: bool, initial: u32) -> Vec<Input> {
     let mut inputs = channel_inputs(true);
     for input in &mut inputs {
-        if let Input::Iosxe { config, .. } = input {
-            *config = std::str::from_utf8(config)
+        let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+        else {
+            unreachable!()
+        };
+        if !matches!(name.as_str(), "a" | "b" | "c" | "r") {
+            continue;
+        }
+        let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+        let text = std::str::from_utf8(tree).unwrap();
+        let (first, rest) = text.split_at(text.find("\nVLAN0020").unwrap_or(text.len()));
+        let mut vlan = first
+            .replace("Cost        4\n", &format!("Cost        {initial}\n"))
+            .replace("Cost        8\n", &format!("Cost        {}\n", initial + 4))
+            .replace(
+                "Po1                 Root FWD 4",
+                &format!("Po1                 Root FWD {initial}"),
+            )
+            .replace(
+                "Po1                 Desg FWD 4",
+                &format!("Po1                 Desg FWD {initial}"),
+            )
+            .into_bytes();
+        vlan.extend_from_slice(rest.as_bytes());
+        *tree = vlan;
+        if !matches!(name.as_str(), "a" | "r") {
+            continue;
+        }
+        *config = std::str::from_utf8(config)
+            .unwrap()
+            .replace(" spanning-tree vlan 10 cost 4\n", "")
+            .into_bytes();
+        if long {
+            config.extend_from_slice(b"spanning-tree pathcost method long\n");
+        }
+        if let Some(speed) = speed {
+            let bytes = &mut sections.get_mut("interfaces").unwrap().0;
+            let mut observed = String::new();
+            let mut member = false;
+            for line in std::str::from_utf8(bytes).unwrap().lines() {
+                if !line.starts_with(' ') {
+                    member = line.starts_with("GigabitEthernet1/0/3 ")
+                        || line.starts_with("GigabitEthernet1/0/8 ");
+                }
+                writeln!(observed, "{line}").unwrap();
+                if member && line.contains("Encapsulation") {
+                    writeln!(observed, "  Full-duplex, {speed}, media type is SFP").unwrap();
+                }
+            }
+            *bytes = observed.into_bytes();
+        }
+    }
+    inputs
+}
+
+// The learned A-C destinations stay on the same trunk. Flushing them
+// would send additional copies towards B and R in each direction.
+fn learned_direct(request: &Answer) {
+    let reply = round_trip(request, 11, 13, &["a/mac", "c/mac"], &["c/mac", "a/mac"]);
+    assert_eq!(request.branches().count(), 1);
+    assert_eq!(reply.branches().count(), 1);
+}
+
+#[test]
+fn a_member_loss_invalidates_an_automatic_spanning_tree_cost() {
+    // All paths to R use A's channel. With no speed line the new
+    // cost is unknown, but it cancels in every comparison in A-B-C.
+    let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+    let after = build_on(automatic_channel(None, false, 3), true)(&[loss], false);
+    let request = after.path(11, 13);
+    learned_direct(&request);
+    let step = gate(&request, "a/port/GigabitEthernet1/0/5/stp-out");
+    assert!(step.reason.detail.contains("cost undetermined"));
+    after.controls(false);
+}
+
+#[test]
+fn a_measured_survivor_reprices_the_root_port_and_keeps_each_reply() {
+    for (long, speed, expected) in [(false, "1Gb/s", 4), (true, "1000Mb/s", 20_000)] {
+        let build = build_on(
+            automatic_channel(Some(speed), long, if long { 10_000 } else { 3 }),
+            true,
+        );
+        let before = build(&[], false).path(11, 13);
+        for end in ["a:GigabitEthernet1/0/3", "r:GigabitEthernet1/0/8"] {
+            let loss = Layer::parse(&format!("link-down {end}")).unwrap();
+            let after = build(std::slice::from_ref(&loss), false);
+            let request = after.path(11, 13);
+            learned_direct(&request);
+            let step = gate(&request, "a/port/GigabitEthernet1/0/5/stp-out");
+            assert!(
+                step.reason.detail.contains(&format!("cost {expected},")),
+                "{:?}",
+                step.reason
+            );
+            assert!(step.provenance.contains(&loss.span(1)));
+            for section in ["a/bundle_members", "a/interfaces", "r/interfaces"] {
+                assert!(
+                    step.provenance
+                        .iter()
+                        .any(|span| span.file.as_ref() == section),
+                    "{section}"
+                );
+            }
+            after.controls(false);
+        }
+        delta::same_path(&before, &build(&[], false).path(11, 13));
+    }
+}
+
+#[test]
+fn an_unchanged_automatic_channel_cost_preserves_learning_and_the_observed_path() {
+    // The hot standby can replace the failed 1 Gb/s member. Both the
+    // observed and resulting short costs are 4, with no configured cost.
+    let mut inputs = automatic_channel(Some("1Gb/s"), false, 4);
+    for input in &mut inputs {
+        if let Input::Iosxe { sections, .. } = input
+            && let Some((rows, _)) = sections.get_mut("bundle_members")
+        {
+            *rows = std::str::from_utf8(rows)
                 .unwrap()
-                .replace(" spanning-tree vlan 10 cost 4\n", "")
+                .replace("Gi1/0/8(P)", "Gi1/0/8(H)")
+                .into_bytes();
+            let interfaces = &mut sections.get_mut("interfaces").unwrap().0;
+            *interfaces = std::str::from_utf8(interfaces)
+                .unwrap()
+                .replace("BW 2000000 ", "BW 1000000 ")
                 .into_bytes();
         }
     }
     let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
-    let after = build_on(inputs, false)(&[loss], false);
-    no_delivery(&after.path(11, 13), VerdictKind::Unknown);
-    after.controls(false);
+    let (after, _) =
+        delta::held_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &[loss]).unwrap();
+    assert_eq!(after.spanning_tree.validated, 0);
+    assert_eq!(after.spanning_tree.unresolved, 0);
+    let before = build_on(inputs, true)(&[], false);
+    let pair = Pair {
+        full: with_clients(after.builder, false),
+        held: before.held,
+    };
+    learned_direct(&pair.path(11, 13));
+    pair.controls(false);
 }
 
 #[test]
@@ -1614,6 +1748,98 @@ fn a_missing_router_attachment_cannot_prove_an_adjacency_on_a_switched_subnet() 
         for peer in &e.control.sessions {
             assert_eq!(peer.state, SessionState::Unknown, "{peer:?}");
             assert!(peer.cause.contains("bridge path"));
+        }
+    }
+}
+
+#[test]
+fn the_new_tree_blocks_the_last_eligible_carrier_of_each_svi() {
+    // R is lost. A and C both cost 4 to B. C's lower bridge ID wins
+    // A-C, so A:5 changes from designated to alternate. A:4 still
+    // forwards, but an excluded port does not sustain an SVI.
+    for (mode, exclude_root, exclude_voice) in [
+        ("rapid-pvst", true, false),
+        ("rstp", true, true),
+        ("rstp", true, false),
+        ("rapid-pvst", false, false),
+    ] {
+        let mut inputs = snapshot(mode);
+        let Input::Iosxe {
+            config, sections, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        let mut cfg = String::from_utf8(config.clone()).unwrap();
+        for p in [1, 2, 4] {
+            let line = format!("interface {}\n", port(p));
+            let cancel = if (p == 4 && !exclude_root) || (p == 2 && !exclude_voice) {
+                " no switchport autostate exclude\n"
+            } else {
+                ""
+            };
+            cfg = cfg.replace(
+                &line,
+                &format!("{line} switchport autostate exclude\n{cancel}"),
+            );
+        }
+        let mut rib = String::from(
+            "Gateway of last resort is not set\n\nC        192.0.2.4/32 is directly connected, Loopback0\n",
+        );
+        cfg.push_str(
+            "interface Loopback0\n ip address 192.0.2.4 255.255.255.255\n no shutdown\n!\n",
+        );
+        let ifs = &mut sections.get_mut("interfaces").unwrap().0;
+        ifs.extend_from_slice(b"Loopback0 is up, line protocol is up\n  Hardware is Loopback\n  Internet address is 192.0.2.4/32\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation LOOPBACK, loopback not set\n");
+        for (vlan, subnet) in [(10, "198.51.100"), (20, "203.0.113")] {
+            writeln!(cfg, "interface Vlan{vlan}\n ip address {subnet}.4 255.255.255.0\n ip ospf 1 area 0\n ip ospf cost 10\n no shutdown\n!").unwrap();
+            ifs.extend_from_slice(format!("Vlan{vlan} is up, line protocol is up (connected)\n  Hardware is EtherSVI, address is 0000.5e00.54{vlan} (bia 0000.5e00.54{vlan})\n  MTU 1500 bytes, BW 1000000 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n").as_bytes());
+            writeln!(rib,"C        {subnet}.0/24 is directly connected, Vlan{vlan}\nL        {subnet}.4/32 is directly connected, Vlan{vlan}").unwrap();
+        }
+        cfg.push_str("router ospf 1\n router-id 192.0.2.4\n!\n");
+        *config = cfg.into_bytes();
+        sections.insert(
+            "rib_global".into(),
+            (rib.into_bytes(), "a/rib_global".into()),
+        );
+        for end in [None, Some("a"), Some("r"), None] {
+            let loss: Vec<_> = end
+                .into_iter()
+                .map(|d| Layer::parse(&format!("link-down {d}:{}", port(3))).unwrap())
+                .collect();
+            let e =
+                delta::assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &loss)
+                    .unwrap();
+            if end.is_some() {
+                assert!(e.spanning_tree.calculated > 0, "{:?}", e.spanning_tree);
+                assert_eq!(e.spanning_tree.unresolved, 0, "{:?}", e.spanning_tree);
+            }
+            let t = e.builder.build().unwrap();
+            let f = t.function(&FunctionId::new("a/route")).unwrap();
+            let any: &dyn Any = f.as_ref();
+            let lookup = any.downcast_ref::<rsim_functions::RouteLookup>().unwrap();
+            let table = &lookup.tables[&rsim_core::VrfId::new("default")];
+            assert!(table.get(&"192.0.2.4/32".parse().unwrap()).is_some());
+            for (vlan, subnet, up) in [
+                (10, "198.51.100", end.is_none() || !exclude_root),
+                (20, "203.0.113", end.is_none() || !exclude_voice),
+            ] {
+                assert_eq!(
+                    e.ospf_active.contains(&("a".into(), format!("Vlan{vlan}"))),
+                    up,
+                    "{mode} {end:?} {vlan} {:?}",
+                    e.notes
+                );
+                for suffix in ["0/24", "4/32"] {
+                    let prefix = format!("{subnet}.{suffix}").parse().unwrap();
+                    assert_eq!(
+                        table.get(&prefix).is_some(),
+                        up,
+                        "{mode} {end:?} {prefix} {:?}",
+                        e.notes
+                    );
+                }
+            }
         }
     }
 }

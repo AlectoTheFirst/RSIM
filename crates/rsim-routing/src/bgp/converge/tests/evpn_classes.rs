@@ -264,11 +264,16 @@ fn repeated_lists_share_one_check_but_different_decisions_stay_separate() {
 }
 
 #[test]
-fn an_unknown_tunnel_route_keeps_every_group_independent() {
-    struct Pending;
+fn pending_tunnel_classes_keep_every_host_and_resolve_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Pending(AtomicUsize, &'static str, bool);
     impl IgpView for Pending {
-        fn resolve(&self, _: &str, _: &str, _: IpAddr) -> Resolution {
-            Resolution::Unknown("tunnel route pending".into())
+        fn resolve(&self, device: &str, _: &str, _: IpAddr) -> Resolution {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            if self.2 && device == "r1" {
+                return Resolution::Resolved { cost: 0 };
+            }
+            Resolution::Unknown(self.1.into())
         }
 
         fn network_route(&self, _: &str, _: &str, _: Prefix) -> crate::bgp::NetworkRoute {
@@ -281,14 +286,127 @@ fn an_unknown_tunnel_route_keeps_every_group_independent() {
         round_events: true,
         ..Default::default()
     };
-    let separate = compute_classes(&input, &Pending, &options, None, false).unwrap();
-    let result = compute_classes(&input, &Pending, &options, None, true).unwrap();
-    assert_eq!(result, separate);
+    let compare = |input: &BgpInput, view: &Pending, opts: &ComputeOptions| {
+        view.0.store(0, Ordering::Relaxed);
+        let separate = compute_classes(input, view, opts, None, false).unwrap();
+        let full = view.0.swap(0, Ordering::Relaxed);
+        let result = compute_classes(input, view, opts, None, true).unwrap();
+        let grouped = view.0.load(Ordering::Relaxed);
+        let p = &input.processes;
+        assert_eq!(result, separate);
+        assert_eq!(rows(&result), rows(&separate));
+        assert_eq!(remote_macs(&result, p), remote_macs(&separate, p));
+        assert_eq!(
+            overlay_candidates(&result, p),
+            overlay_candidates(&separate, p)
+        );
+        assert_eq!(
+            install_candidates(&result, p),
+            install_candidates(&separate, p)
+        );
+        (result, full, grouped)
+    };
+    let pending = Pending(AtomicUsize::new(0), "tunnel route pending", false);
+    let (result, full, grouped) = compare(&input, &pending, &options);
     assert_eq!(result.worst, ConvergenceKind::Unknown);
-    assert_eq!(shared(&result), 0);
+    assert_eq!(result.groups.len(), 4);
+    assert_eq!(shared(&result), 3, "{:?}", result.groups[0]);
+    assert!(full > 0);
+    assert_eq!(full, 4 * grouped);
+    // Compare with a known local VTEP and a pending remote tunnel.
+    let receiver = Pending(AtomicUsize::new(0), "tunnel route pending", true);
+    let (remote_only, raw, shared_work) = compare(&input, &receiver, &options);
+    for host in &input.processes[0].mac_ips {
+        assert!(matches!(
+            remote_only
+                .routes
+                .route("r1", DEFAULT_VRF, &host.nlri())
+                .as_deref(),
+            Some(RouteState::Selected(_))
+        ));
+    }
+    assert_eq!(raw, 4 * shared_work, "{:?}", remote_only.groups[0]);
+    assert_eq!(remote_macs(&remote_only, &input.processes)["r2"].len(), 4);
+    assert!(
+        remote_macs(&remote_only, &input.processes)["r2"]
+            .iter()
+            .all(|m| m.tunnel_end.is_err())
+    );
+    // Compare each MAC and its own row, not just equality of two
+    // projections that may have made the same mistake at reception.
+    for enabled in [true, false, true] {
+        let mut changed = input.clone();
+        for n in changed.processes[0].neighbors.values_mut() {
+            n.send_community_extended = enabled;
+        }
+        let (r, individual, combined) = compare(&changed, &pending, &options);
+        assert_eq!(individual, 4 * combined);
+        let remote = remote_macs(&r, &changed.processes);
+        assert_eq!(remote["r2"].len(), 4);
+        for host in &changed.processes[0].mac_ips {
+            let item = remote["r2"].iter().find(|row| row.mac == host.mac).unwrap();
+            assert!(item.tunnel_end.is_err());
+            assert_eq!(item.spans, host.spans);
+            assert_eq!(item.vni, host.vni);
+            assert_eq!(
+                item.route_targets,
+                if enabled {
+                    host.route_targets.clone()
+                } else {
+                    BTreeSet::new()
+                }
+            );
+            let key = RouteKey::unicast(host.key.prefix);
+            let imported = r
+                .routes
+                .at("r2", "tenant", &key)
+                .and_then(|at| r.routes.get(at));
+            assert_eq!(imported.is_some(), enabled, "{key:?}");
+        }
+    }
+    let mut no_router = input.clone();
+    for host in &mut no_router.processes[0].mac_ips {
+        host.router_mac = None;
+    }
+    let (l2, _, _) = compare(&no_router, &pending, &options);
+    assert_eq!(remote_macs(&l2, &no_router.processes)["r2"].len(), 4);
+    for host in &no_router.processes[0].mac_ips {
+        let key = RouteKey::unicast(host.key.prefix);
+        assert!(
+            l2.routes
+                .at("r2", "tenant", &key)
+                .and_then(|at| l2.routes.get(at))
+                .is_none()
+        );
+    }
+    // Key-specific prose cannot be remapped as structured provenance.
+    let specific = Pending(
+        AtomicUsize::new(0),
+        "unresolved route for 198.51.100.1/32",
+        false,
+    );
+    let (independent, _, _) = compare(&input, &specific, &options);
+    assert_eq!(shared(&independent), 0);
+    let mut different = input.clone();
+    different.processes[0].mac_ips[1].next_hop = Some(ip4(203, 0, 113, 9));
+    let (split, _, _) = compare(&different, &pending, &options);
+    assert_eq!(shared(&split), 2);
+    let _ = compare(
+        &input,
+        &pending,
+        &ComputeOptions {
+            limit: 0,
+            ..options
+        },
+    );
+    for stop in [Method::StepLimit, Method::ResourceLimit] {
+        let mut unfinished = result.groups[0].clone();
+        unfinished.parts[0].method = stop;
+        assert!(!pending_hosts(&unfinished, &result.routes.tables[0]));
+    }
     let held = BaseBgp {
         input: &input,
-        igp: &Pending,
+        igp: &pending,
         result: &result,
     };
     let settled = equivalent(&input, Some(&held));

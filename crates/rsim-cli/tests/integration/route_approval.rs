@@ -237,6 +237,40 @@ fn no_unknown_can_check_a_shared_terminal_while_unfinished_path_proofs_cannot_pa
 }
 
 #[test]
+fn a_delivered_reset_needs_no_return_below_at_or_above_the_path_listing_limit() {
+    let mut t = model::load("ecmp").unwrap();
+    let query = json!({"ingress":"r1/eth0","source.ip":"192.0.2.1","destination.ip":"198.51.100.1",
+        "source.port":40000,"destination.port":80,"network.transport":"tcp","tcp_flags":["rst"],"reply":true});
+    let suite: SuiteFile = serde_json::from_value(json!({
+        "rsim_suite":1, "name":"resets", "assertions":[
+            {"name":"terminals", "claim":"no-unknown", "query":query},
+            {"name":"return", "claim":"stateful-symmetry", "query":query}
+        ]
+    }))
+    .unwrap();
+    for stages in [2, 12, 13] {
+        let paths = 1usize << stages;
+        t.twin = rsim_topologies::fan_stages(stages, 2).build().unwrap();
+        let claims = suites::claims("lab", &t, &suite).unwrap();
+        assert_eq!(claims.len(), 2);
+        let rows = &claims[1].evidence;
+        assert_eq!(rows.len(), if paths > 4096 { 1 } else { paths });
+        assert!(rows.iter().all(|r| r.reason == "tcp_reset"));
+        assert_eq!(rows[0].detail.contains("abbreviated"), paths > 4096);
+        if paths > 4096 {
+            assert_eq!(rows[0].observed.as_ref().unwrap()["forward_paths"], paths);
+        }
+        let out = suites::out("lab", &t, &suite, claims);
+        assert_eq!(out.assertions.len(), 2);
+        for assertion in &out.assertions {
+            assert_eq!(assertion.claim_result, ClaimResult::Confirmed);
+            assert_eq!(assertion.result, SuiteResult::Pass);
+        }
+        assert_eq!(out.result, SuiteResult::Pass);
+    }
+}
+
+#[test]
 fn omitting_replies_does_not_prove_a_symmetry_assertion() {
     let t = client(projected(false));
     let mut s = suite();

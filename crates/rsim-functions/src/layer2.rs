@@ -2,6 +2,7 @@
 //! flood, port egress and the hand-off to a router.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use rsim_core::{
     AddrField, Alternative, AlternativeKind, Attr, Branch, BridgeDomainId, Context, ContextAttr,
@@ -1083,10 +1084,20 @@ struct MacDomain {
     rows: Vec<(u32, u32)>,
 }
 
+/// The member restrictions and eligible flood copies for frames received
+/// over a vPC peer link. Each switch computes these once for its lookups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PeerForwarding {
+    pub egress: BTreeMap<PortId, FunctionId>,
+    pub flood: FunctionId,
+}
+
 /// The MAC tables of a [`MacLookup`]. The ports and the span lists are
 /// interned in sorted order, so 2 tables with the same entries are equal.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct MacTables {
+    from_peer: bool,
+    peer_forwarding: Option<Arc<PeerForwarding>>,
     unresolved_local: BTreeMap<BridgeDomainId, Vec<(Prefix, String, SourceSpan)>>,
     direct: BTreeMap<FunctionId, (BTreeSet<BridgeDomainId>, FunctionId)>,
     domains: BTreeMap<BridgeDomainId, MacDomain>,
@@ -1128,6 +1139,8 @@ impl From<&BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
             })
             .collect();
         MacTables {
+            from_peer: false,
+            peer_forwarding: None,
             unresolved_local: BTreeMap::new(),
             direct: BTreeMap::new(),
             domains,
@@ -1146,6 +1159,19 @@ impl From<BTreeMap<BridgeDomainId, BTreeMap<Mac, MacEntry>>> for MacTables {
 }
 
 impl MacTables {
+    /// Mark frames at the lookup dedicated to peer-link ingress.
+    pub fn with_peer_ingress(mut self) -> Self {
+        self.from_peer = true;
+        self
+    }
+
+    /// A frame can come back to this table after routing on the same
+    /// switch. Apply peer-link restrictions to its new destination too.
+    pub fn with_peer_forwarding(mut self, paths: Option<Arc<PeerForwarding>>) -> Self {
+        self.peer_forwarding = paths;
+        self
+    }
+
     /// Local addresses with no observed MAC. On a lookup miss the bridge
     /// might itself accept this destination instead of flooding it.
     pub fn with_unresolved_local(
@@ -1276,6 +1302,10 @@ impl NetFunction for MacLookup {
     }
     fn successors(&self) -> Vec<FunctionId> {
         let mut v: Vec<FunctionId> = self.egress.values().cloned().collect();
+        if let Some(peer) = &self.tables.peer_forwarding {
+            v.extend(peer.egress.values().cloned());
+            v.push(peer.flood.clone());
+        }
         v.extend(
             self.egress
                 .values()
@@ -1298,6 +1328,11 @@ impl NetFunction for MacLookup {
                 )];
             };
             let mut out = Vec::new();
+            let peer = self
+                .tables
+                .peer_forwarding
+                .as_ref()
+                .filter(|_| state.peer_ingress() == Some(&self.meta.device));
             let domain = self.tables.domains.get(bd).filter(|d| !d.macs.is_empty());
             let (rest, unclear) = if let Some(domain) = domain {
                 let inport = ctx.ingress_port.known();
@@ -1399,7 +1434,10 @@ impl NetFunction for MacLookup {
                             ctx,
                             state,
                         )
-                    } else if let Some(next) = self.egress.get(port) {
+                    } else if let Some(next) = peer
+                        .and_then(|p| p.egress.get(port))
+                        .or_else(|| self.egress.get(port))
+                    {
                         let next = self
                             .tables
                             .direct
@@ -1450,7 +1488,7 @@ impl NetFunction for MacLookup {
                 &mut out,
                 self.meta.forward(
                     rest,
-                    &self.flood,
+                    peer.map_or(&self.flood, |p| &p.flood),
                     ReasonCode::Classified,
                     format!("broadcast or unknown MAC, bridge domain {bd}"),
                     ctx.clone(),
@@ -1467,6 +1505,11 @@ impl NetFunction for MacLookup {
                     state,
                 ),
             );
+            if self.tables.from_peer {
+                for branch in &mut out {
+                    branch.state.enter_peer_link(&self.meta.device);
+                }
+            }
             out
         })
     }

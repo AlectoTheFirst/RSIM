@@ -695,6 +695,7 @@ fn shape(section: &mut RawSection) {
         if (matches!(section.spec.name, "rib" | RIB_IPV6)
             && validate_rib(&v, section.spec.name == "rib").is_err())
             || (section.spec.name == "mac_table" && rib_rows(&v, "mac_address").is_err())
+            || (section.spec.name == "interfaces" && rib_rows(&v, "interface").is_err())
         {
             section.spec.keep = &[];
         }
@@ -813,6 +814,9 @@ fn top_rows<'v>(v: &'v Value, table: &str) -> Result<&'v [Value], String> {
     if !m.contains_key(&format!("TABLE_{table}")) {
         return Err(format!("the answer has no TABLE_{table}"));
     }
+    if table == "interface" {
+        return rib_rows(v, table);
+    }
     Ok(rows(v, table))
 }
 
@@ -898,11 +902,17 @@ impl Extract for LinkExtract {
             .iter()
             .map(|r| {
                 let name = text(r, "interface").ok_or("an interface has no name")?;
-                let admin = first(
-                    r,
-                    &["admin_state", "svi_admin_state", "state", "svi_line_proto"],
-                );
-                let oper = first(r, &["state", "svi_line_proto"]);
+                let mut status = rsim_store::transport::NxosLink::default();
+                status.observe(r);
+                let oper = match status.oper {
+                    rsim_store::transport::Observation::Known(up) => {
+                        Some(if up { "up" } else { "down" }.to_owned())
+                    }
+                    rsim_store::transport::Observation::Missing => {
+                        first(r, &["state", "svi_line_proto"])
+                    }
+                    rsim_store::transport::Observation::Conflict => None,
+                };
                 let parent = name.split_once('.').map(|(p, _)| p.to_string());
                 let vlan = name
                     .strip_prefix("Vlan")
@@ -911,7 +921,7 @@ impl Extract for LinkExtract {
                     Cell::Str(name.clone()),
                     cell(first(r, &["eth_hw_addr", "svi_mac"]).and_then(|m| mac(&m))),
                     number(r, &["eth_mtu", "svi_mtu"]).map_or(Cell::Null, Cell::U64),
-                    Cell::Bool(admin.as_deref() == Some("up")),
+                    status.admin.value().map_or(Cell::Null, Cell::Bool),
                     cell(oper),
                     cell(parent),
                     vlan.map_or(Cell::Null, Cell::U64),

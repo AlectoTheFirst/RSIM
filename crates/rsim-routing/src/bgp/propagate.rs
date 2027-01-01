@@ -243,6 +243,18 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// A local network or redistributed path advertises a route from
+    /// another source. It contributes no new route to this VRF.
+    pub fn advertises_only(&self) -> bool {
+        self.multipath().all(|p| {
+            p.leaked.is_none()
+                && matches!(
+                    p.peer.kind,
+                    SessionKind::Local(LocalOrigin::Network | LocalOrigin::Redistribute)
+                )
+        })
+    }
+
     /// True when installing every next hop in the context of the best
     /// path would change the resolution VRF or tunnel encapsulation.
     pub fn mixed_resolution(&self) -> bool {
@@ -1121,7 +1133,14 @@ impl<'a> Net<'a> {
         let mut seeds_by_prefix: BTreeMap<rsim_core::Prefix, Vec<usize>> = BTreeMap::new();
         let mut has_seed = vec![false; procs.len()];
         let mut mac_sources = BTreeMap::new();
+        // A locally originated Type 2 can be stripped or rewritten on
+        // the way to a peer just like a seeded advertisement.
         let mut received_macs = BTreeMap::new();
+        for p in &procs {
+            for m in &p.mac_ips {
+                received_macs.entry(m.nlri()).or_default();
+            }
+        }
         let mut uncovered: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for (i, p) in procs.iter().enumerate() {
             for &prefix in p.uncovered.keys() {
@@ -2013,6 +2032,110 @@ impl<'n, 'a> Group<'n, 'a> {
         }
     }
 
+    /// At a single origin on a tree of sessions, the only path a
+    /// receiver could select if the tunnel resolves is the one from
+    /// its parent. Replay the wire and receiver policies on that path.
+    /// This bounds an unknown, never elects a winner. Stop at a second
+    /// origin, a second path, or an undecidable policy.
+    pub(super) fn mac_paths(&self, key: RouteKey) -> Option<BTreeMap<usize, (Offer, bool)>> {
+        if key.family != Family::EvpnMacIp
+            || self.net.seeds_by_prefix.contains_key(&key.prefix)
+            || self.net.uncovered.contains_key(&key.prefix)
+        {
+            return None;
+        }
+        let &[(origin, mi)] = self.net.mac_ips_by_prefix.get(&key.prefix)?.as_slice() else {
+            return None;
+        };
+        let p = self.net.procs[origin];
+        let mac = &p.mac_ips[mi];
+        if mac.nlri() != key {
+            return None;
+        }
+        let root = *self.index.get(&(origin, key))?;
+        let source = match self.network[root].as_ref()? {
+            Offer::Path(path) => Offer::Path(path.clone()),
+            Offer::Unknown(u) if u.reason == Reason::NextHopNotResolved => mac_ip_offer(p, mac),
+            _ => return None,
+        };
+        // The flag is a witnessed, unresolved next hop on this exact
+        // path. A generic component diagnostic is insufficient.
+        let pending = matches!(self.network[root], Some(Offer::Unknown(_)));
+        let mut paths = BTreeMap::from([(root, (source, pending))]);
+        let mut todo = vec![(root, None)];
+        while let Some((v, parent)) = todo.pop() {
+            rsim_core::work::tick();
+            if !self.suppressors[v].is_empty()
+                || self.has_aggregate[v]
+                || !self.inleaks[v].is_empty()
+                || (v != root && self.network[v].is_some())
+            {
+                return None;
+            }
+            for &l in &self.outlinks[v] {
+                let wire = &self.net.links[l];
+                let Some(&next) = self.index.get(&(wire.to, key)) else {
+                    continue;
+                };
+                if parent == Some((next, wire.from_neighbor, wire.to_neighbor)) {
+                    continue;
+                }
+                if paths.contains_key(&next) {
+                    return None;
+                }
+                let (prior, pending) = &paths[&v];
+                let offer = match prior {
+                    Offer::None => Offer::None,
+                    Offer::Unknown(_) => return None,
+                    Offer::Path(path) => {
+                        // This proof also runs inside the memoized transfer
+                        // of an unknown sender. Replay only concrete paths
+                        // without re-entering that mutable memo.
+                        let wire_offer = self.transfer_policy(l, v, &BestPath::Path(path.clone()));
+                        self.own_next_hop(wire.to, true, wire_offer)
+                    }
+                };
+                if matches!(offer, Offer::Unknown(_)) {
+                    return None;
+                }
+                let path = match self.resolve(wire.to, true, offer.clone()) {
+                    Offer::Unknown(u) if u.reason == Reason::NextHopNotResolved => (offer, true),
+                    Offer::Unknown(_) => return None,
+                    Offer::None => (Offer::None, false),
+                    resolved => (resolved, *pending),
+                };
+                paths.insert(next, path);
+                todo.push((next, Some((v, wire.to_neighbor, wire.from_neighbor))));
+            }
+        }
+        Some(paths)
+    }
+
+    /// Loss of a tunnel at the receiver cannot make it a new
+    /// source back toward the only speaker that supplied this MAC.
+    fn mac_return(&self, w: usize, peer: IpAddr, key: RouteKey) -> bool {
+        if key.family != Family::EvpnMacIp {
+            return false;
+        }
+        self.mac_paths(key)
+            .is_some_and(|paths| match paths.get(&w) {
+                Some((Offer::None, _)) => true,
+                Some((Offer::Path(p), _)) => p.peer.address == Some(peer),
+                _ => false,
+            })
+    }
+
+    fn excludes_mac_import(&self, w: usize, tenant: &BgpProcess, key: RouteKey) -> bool {
+        let Some(paths) = self.mac_paths(key) else {
+            return false;
+        };
+        match paths.get(&w) {
+            Some((Offer::None, _)) => true,
+            Some((Offer::Path(p), _)) => matches!(evpn_import(tenant, p, &key), Offer::None),
+            _ => false,
+        }
+    }
+
     /// The offer of leak `li` for the best path `best` of its source
     /// variable `w`, with the IGP cost at the receiver.
     pub fn leak(&self, li: usize, w: usize, best: &BestPath) -> Offer {
@@ -2044,7 +2167,10 @@ impl<'n, 'a> Group<'n, 'a> {
                 LeakKind::EvpnImport => {
                     let family = RouteKey::unicast(key.prefix).family;
                     let imports = to.targets.evpn_import_for(family);
-                    if to.vrf == DEFAULT_VRF || imports.is_empty() {
+                    if to.vrf == DEFAULT_VRF
+                        || imports.is_empty()
+                        || self.excludes_mac_import(w, to, key)
+                    {
                         Offer::None
                     } else if let Some(rd) = key.rd {
                         let only_self = self
@@ -2187,6 +2313,52 @@ impl<'n, 'a> Group<'n, 'a> {
             && self.observed_from(l, key, wire)
     }
 
+    /// When the only possible local winner is a redistribution with a
+    /// finite tag domain, keep the same tag through both policy decisions.
+    /// No path rejected by redistribution can reach the outbound map.
+    fn conditional_export(&self, l: usize, w: usize) -> Option<Offer> {
+        let (sender, key) = self.at(w);
+        let (pi, _) = self.vars[w];
+        let &[(ri, Offer::Unknown(_))] = self.redistributed[w].as_slice() else {
+            return None;
+        };
+        if self.network[w].is_some()
+            || self.has_aggregate[w]
+            || !self.inleaks[w].is_empty()
+            || !self.seeds[w].is_empty()
+            || self.net.igp_conflicts.contains_key(&(pi, key.prefix))
+            || self.inlinks[w].iter().any(|&(link, other)| {
+                link != l && !self.only_from(other, self.net.links[link].from_neighbor)
+            })
+        {
+            return None;
+        }
+        let installed = *self.net.igp_routes.get(&(pi, key.prefix))?;
+        let super::IgpSource::OspfTags { tags, .. } = &installed.source else {
+            return None;
+        };
+        let mut agreed = None;
+        for tag in tags.iter().copied() {
+            rsim_core::work::tick();
+            let mut r = installed.clone();
+            let super::IgpSource::OspfTags { tags, .. } = &mut r.source else {
+                unreachable!()
+            };
+            *tags = [tag].into();
+            let offered = redistribute_offer(sender, &sender.redistributions[ri], &key, &r);
+            let wire = match self.resolve(pi, false, offered) {
+                Offer::None => Offer::None,
+                Offer::Path(p) => self.sent(l, w, &BestPath::Path(p)),
+                Offer::Unknown(_) => return None,
+            };
+            if agreed.as_ref().is_some_and(|a| a != &wire) {
+                return None;
+            }
+            agreed = Some(wire);
+        }
+        agreed
+    }
+
     /// The sent path over link `l` for the best path `best` of variable
     /// `w` at the sender, with no summary-only check. An unknown best path
     /// gives no path to an iBGP neighbour that is not a route-reflector
@@ -2212,10 +2384,12 @@ impl<'n, 'a> Group<'n, 'a> {
                     && !n.client_in(key.family)
                     && self.ibgp_only(w))
                     || self.only_from(w, link.from_neighbor)
+                    || self.mac_return(w, link.from_neighbor, key)
                 {
                     Offer::None
                 } else {
-                    Offer::Unknown(u.clone())
+                    self.conditional_export(l, w)
+                        .unwrap_or_else(|| Offer::Unknown(u.clone()))
                 }
             }
             BestPath::Path(p) => {
@@ -2733,12 +2907,27 @@ impl<'n, 'a> Group<'n, 'a> {
 
     /// The selection of `v` for the best paths of `state`.
     pub fn choice(&self, v: usize, state: &[BestPath]) -> Choice {
+        self.choice_with_offers(v, state, |_| {})
+    }
+
+    /// Preserve the offers of an unresolved decision at replay without
+    /// evaluating its policy, transfer or next-hop resolution again.
+    pub fn choice_with_offers(
+        &self,
+        v: usize,
+        state: &[BestPath],
+        unresolved: impl FnOnce(&[Cand]),
+    ) -> Choice {
         rsim_core::work::tick();
         let get = |w: usize| Some(state[w].clone());
         let cands = self
             .candidates(v, &get)
             .expect("a full state gives each variable");
-        self.choose(v, &cands)
+        let choice = self.choose(v, &cands);
+        if matches!(choice, Choice::Unknown(_)) {
+            unresolved(&cands);
+        }
+        choice
     }
 }
 

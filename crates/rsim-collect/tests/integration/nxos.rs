@@ -717,6 +717,54 @@ async fn an_empty_path_list_with_a_positive_count_shadows_only_its_prefix() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn wire_state_never_fills_an_absent_shutdown_field() {
+    let mut e = env();
+    e.c.run_cycle().await.unwrap();
+    let pinned = latest(&e);
+    for (admin, oper, expected) in [
+        (None, "down", None),
+        (None, "up", None),
+        (Some("unknown"), "unknown", None),
+        (Some("down"), "down", Some(false)),
+        (Some("up"), "down", Some(true)),
+        (Some("up"), "up", Some(true)),
+    ] {
+        let mut v: serde_json::Value = serde_json::from_str(&fixture("interface.json")).unwrap();
+        let row = &mut v["TABLE_interface"]["ROW_interface"][0];
+        row["state"] = oper.into();
+        if let Some(word) = admin {
+            row["admin_state"] = word.into();
+        } else {
+            row.as_object_mut().unwrap().remove("admin_state");
+        }
+        e.t.clear_log();
+        set(&e.t, "interfaces", &v.to_string());
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
+        assert!(
+            e.t.log()
+                .contains(&("n1".into(), "show interface | json".into()))
+        );
+        let current = latest(&e);
+        assert_eq!(current.devices["n1"].tables["links"].version, 2);
+        let col = rsim_ingest::collected::read(e.c.store(), &current, "n1").unwrap();
+        assert_eq!(col.links.len(), 3);
+        assert_eq!(col.links[0].admin_up, expected);
+        assert_eq!(col.links[0].oper_state.as_deref(), Some(oper));
+        assert_eq!(col.link_mtu["Ethernet1/1"], 9216);
+        assert_eq!(
+            col.links[0].mac.as_ref().unwrap().text(),
+            "00:00:5e:00:53:01"
+        );
+        assert_eq!(col.links[1].admin_up, Some(true));
+        assert_eq!(col.links[2].admin_up, Some(true));
+        let original = rsim_ingest::collected::read(e.c.store(), &pinned, "n1").unwrap();
+        assert_eq!(original.links[0].admin_up, Some(true));
+        assert_eq!(original.links[0].oper_state.as_deref(), Some("up"));
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn svi_bandwidth_changes_refresh_the_interface_section() {
     let answer = |bw: u64, packets: u64| {
         let mut v: serde_json::Value = serde_json::from_str(&fixture("interface.json")).unwrap();
@@ -783,6 +831,9 @@ async fn svi_bandwidth_changes_refresh_the_interface_section() {
         .unwrap();
     assert_eq!(entry.change_hash, current_hash);
     assert_eq!(entry.blob, previous.section("interfaces").unwrap().blob);
+    assert!(next.tables.contains_key("links"));
+    assert!(next.tables.contains_key("link_speeds"));
+    assert!(next.tables.contains_key("addresses"));
     let fresh = blob(&e, "interfaces");
     set(&e.t, "interfaces", &answer(10_000_000, 6));
     tokio::time::advance(Duration::from_secs(60)).await;
@@ -1590,6 +1641,16 @@ async fn ordinary_capture_tracks_control_plane_attachments_across_changes() {
 async fn an_empty_ipv6_response_has_to_match_the_requested_family() {
     use rsim_core::ReasonCode;
     let mut e = env();
+    // The device fixture only enables IPv4 on this SVI. Exercise an
+    // IPv6 lookup without contributing a global connected prefix.
+    let config = fixture("config.txt");
+    let svi = "interface Vlan10\n";
+    assert_eq!(config.matches(svi).count(), 1);
+    set(
+        &e.t,
+        "config",
+        &config.replace(svi, &format!("{svi}  ipv6 address use-link-local-only\n")),
+    );
     assert_eq!(command("rib_ipv6"), "show ipv6 route vrf all | json");
     let empty = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv6","TABLE_prefix":{"ROW_prefix":[]}}]}}]}}"#;
     let ask = |e: &Env| route_lookup(e, "Vlan10", "2001:db8:bb::2");

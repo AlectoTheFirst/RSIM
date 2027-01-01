@@ -13,6 +13,27 @@ use crate::scenario::ImpactTable;
 use crate::scenario::{LineRule, MergeRules};
 use crate::session_check::FilterRules;
 
+/// Catalyst 9300, IOS XE 17.9, Layer 2/3 Commands, "spanning-tree
+/// pathcost method" (short by default). Cisco document 24330,
+/// "Spanning Tree Port Cost Calculation", gives the IOS short table
+/// and the recalculation rule for a channel member failure. The long
+/// method uses the aggregate bit rate. Do not interpolate short costs.
+pub(crate) fn channel_cost(member_mbps: u64, active: usize, long: bool) -> Option<u32> {
+    let mbps = member_mbps.checked_mul(active.try_into().ok()?)?;
+    if long {
+        return Some((20_000_000_u64.checked_div(mbps)?).clamp(1, 200_000_000) as u32);
+    }
+    match (member_mbps, active) {
+        (10, 1) => Some(100),
+        (100, 1) => Some(19),
+        (1000, 1) => Some(4),
+        (1000, 2) => Some(3),
+        (1000, 3..=7) | (10_000, 1) => Some(2),
+        (1000, 8) | (10_000, 2) => Some(1),
+        _ => None,
+    }
+}
+
 /// The VRF of an interface with no `vrf forwarding` line, and of the global
 /// table of `show ip route vrf *`: "Forwarding table | The default for an
 /// interface is the global routing table", table "Default VRF
@@ -362,6 +383,7 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 1,
     last_line: Some("end"),
     lines: &[
+        ("interface */lacp max-bundle ..", LineRule::Replace(2)),
         ("spanning-tree vlan * priority *", LineRule::Replace(4)),
         ("spanning-tree priority *", LineRule::Replace(2)),
         ("interface */spanning-tree cost *", LineRule::Replace(2)),
@@ -402,6 +424,7 @@ pub const MERGE: MergeRules = MergeRules {
         ("interface */vrrp * ip * secondary", LineRule::Add),
         ("interface */vrrp * track ..", LineRule::Replace(4)),
         ("interface */vrrp * ..", LineRule::Replace(3)),
+        ("interface */switchport autostate exclude", LineRule::Same),
         ("interface */switchport mode ..", LineRule::Replace(2)),
         (
             "interface */switchport access vlan ..",
@@ -499,6 +522,14 @@ pub const IMPACT: &ImpactTable = &[
     ("ip nat ..", &[ForwardingOnly]),
     ("interface */ip nat ..", &[ForwardingOnly]),
     ("vlan ..", &[L2Topology]),
+    (
+        "interface */switchport autostate exclude",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
+    (
+        "interface */no switchport autostate exclude",
+        &[ForwardingOnly, L2Topology, Igp, Bgp],
+    ),
     ("interface */switchport ..", &[L2Topology]),
     ("spanning-tree ..", &[L2Topology]),
     ("no spanning-tree vlan *", &[L2Topology]),
@@ -516,6 +547,7 @@ pub const IMPACT: &ImpactTable = &[
     ),
     ("interface */port-channel min-links *", &[L2Topology]),
     ("interface */lacp min-bundle *", &[L2Topology]),
+    ("interface */lacp max-bundle ..", &[L2Topology]),
     ("interface */mtu ..", &[LinkAttributes]),
     ("interface */ip mtu ..", &[LinkAttributes]),
     ("interface */speed ..", &[LinkAttributes]),
@@ -653,13 +685,15 @@ pub const VLAN_MAPPING_ENABLED: bool = true;
 pub const VLAN_MAPPING_RESERVED: &[(u16, u16)] = &[(1002, 1005)];
 
 /// The member states of `show etherchannel summary`, after HST
-/// `cisco_common.parse_mtu`: `P` is a member that forwards. The
+/// `cisco_common.parse_mtu`. Cisco NCS 520, IOS XE 17 EtherChannel
+/// Configuration Guide, EtherChannel Summary, also prints `bndl`
+/// for `P`, `hot-sby` for `H` and `susp` for `s`. The
 /// flag `I` of a member that forwards on its own is not in `known`, so the
 /// port channel of such a member gives `Unknown`.
 pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
     form: crate::bundles::Form::Summary,
     bundled: "P",
-    known: &["P", "D", "H", "s", "r", "M", "w"],
+    known: &["P", "bndl", "D", "H", "hot-sby", "s", "susp", "r", "M", "w"],
 };
 
 /// The scope of each unhandled top-level stanza and VRF stanza

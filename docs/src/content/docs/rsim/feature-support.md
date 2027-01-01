@@ -27,7 +27,9 @@ An [inventory route](/RSIM/rsim/remote-collection/#configure-a-route-in-inventor
 
 The collector requests IPv4 unicast routes from IPv4 BGP peers. On NX-OS, IOS-XE and IOS-XR it also requests IPv6 unicast routes from IPv6 peers.
 
-On IOS-XE, IPv6 transit requires `ipv6 unicast-routing`. A configured global IPv6 address on an active interface can still receive local traffic with forwarding disabled.
+IOS-XE, IOS-XR and NX-OS check IPv4 and IPv6 processing on the receiving interface. An interface with only a link-local IPv6 address can receive IPv6 traffic. On IOS-XE, IPv6 transit requires `ipv6 unicast-routing`. A configured global IPv6 address on an active interface can still receive local traffic with forwarding disabled.
+
+IOS-XR Management Plane Protection filters new requests to the router by receiving interface, VRF, protocol and peer address. The model covers SSH, Telnet, HTTP, HTTPS, SNMP, TFTP and configured NETCONF over SSH. It reads SSH and NETCONF port changes. A management Ethernet port keeps its default permit unless parity with data interfaces is enabled. Local delivery means that IP traffic reached the router. It does not confirm that a service is listening.
 
 On Nexus 9000 switches, rsim collects `show copp status` and checks the [strict control-plane policy](/RSIM/rsim/assumptions/) for traffic to the switch. In-band delivery depends on tokens at arrival. Management ingress bypasses this policer.
 
@@ -152,7 +154,7 @@ A circuit can reach a Network Edge device whose interface has no binding. The tr
 |---|---|
 | Devices and interfaces | Match cable endpoints to devices and ports in the twin. |
 | Cables and patch panels | Follow a physical connection through the front and rear ports of patch panels. |
-| Port channels | Combine member cables into a logical link when the endpoints agree. |
+| Port channels | Combine member cables into a logical link when the endpoints agree. Check the surviving members against the minimum. On IOS-XE and NX-OS, use measured rates to recalculate automatic costs after a member failure. Compare the resulting route with any backup. |
 | Sites | Import site assignments to group devices in Inventory and [filter the topology map by site](/RSIM/rsim/browser-ui/#views). |
 
 Infrahub supplies inventory and cabling. It adds no forwarding device. The map uses current Inventory assignments even on a pinned snapshot. A site cannot serve as a [failure target](/RSIM/rsim/what-if/#limits).

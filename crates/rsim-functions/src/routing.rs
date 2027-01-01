@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rsim_core::{
     AddrField, Alternative, AlternativeKind, Attr, Branch, Context, ContextAttr, Dependency,
     Destination, FieldValue, FlowState, FunctionId, FunctionKind, InterfaceId, Mac,
-    NeighbourTarget, NetFunction, NextHop, ObjectId, Outcome, PacketSet, Reason, ReasonCode,
-    Rewrite, RibGuardFlag, RulePredicate, SourceSpan, Tri, VrfId,
+    NeighbourTarget, NetFunction, NextHop, ObjectId, Outcome, PacketSet, Prefix, Reason,
+    ReasonCode, Rewrite, RibGuardFlag, RulePredicate, SourceSpan, Tri, VrfId,
 };
 
 use crate::common::{Derived, Meta, push_nonempty};
@@ -97,7 +98,171 @@ pub struct RouteNextHop {
     pub next: FunctionId,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The physical conditions that can keep one VLAN interface up.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SviCarriers {
+    pub interface: InterfaceId,
+    /// An active group in this set is sufficient to keep the SVI up.
+    pub forwarding: Vec<InterfaceId>,
+    /// An active group in this set might still be blocked in this VLAN.
+    pub possible: Vec<InterfaceId>,
+    /// A further unresolved port can carry the VLAN independently.
+    pub independent: bool,
+}
+
+impl SviCarriers {
+    fn status<'a>(
+        &'a self,
+        device: &rsim_core::DeviceId,
+        state: &FlowState,
+    ) -> Result<bool, &'a InterfaceId> {
+        let active = |id: &InterfaceId| state.link_state(device, id) == Some(true);
+        let pending = |id: &&InterfaceId| state.link_state(device, id).is_none();
+        if self.forwarding.iter().any(active) {
+            return Ok(true);
+        }
+        if let Some(link) = self.forwarding.iter().find(pending) {
+            return Err(link);
+        }
+        if self.independent || self.possible.iter().any(active) {
+            // The disjunction of the remaining VLAN-specific roles
+            // can be true or false. Both choices respect the group state.
+            return Err(&self.interface);
+        }
+        if let Some(link) = self.possible.iter().find(pending) {
+            return Err(link);
+        }
+        Ok(false)
+    }
+}
+
+/// The lookup after losing the aggregate. The replacement can be a
+/// floating route for the same prefix or a less specific route.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Withdrawal {
+    pub interface: InterfaceId,
+    /// Independent conditional members of the same forwarding group.
+    /// The replacement is installed only when all these links are down.
+    pub additional: Vec<InterfaceId>,
+    pub autostate: Vec<SviCarriers>,
+    pub replacement: Option<(Prefix, Route)>,
+}
+
+enum LinkCase<'a> {
+    Select(&'a InterfaceId),
+    Active,
+    Withdrawn,
+}
+
+impl Withdrawal {
+    fn links(&self) -> impl Iterator<Item = &InterfaceId> {
+        std::iter::once(&self.interface).chain(&self.additional)
+    }
+
+    /// Record every SVI state forced by the carrier choices already made.
+    /// The egress policy and reply must observe those same decisions.
+    fn resolve<'a>(
+        &self,
+        device: &rsim_core::DeviceId,
+        state: &'a FlowState,
+    ) -> std::borrow::Cow<'a, FlowState> {
+        let mut result = std::borrow::Cow::Borrowed(state);
+        for svi in &self.autostate {
+            if state.link_state(device, &svi.interface).is_none()
+                && let Ok(active) = svi.status(device, state)
+            {
+                result.to_mut().choose_link(device, &svi.interface, active);
+            }
+        }
+        result
+    }
+
+    fn decision(&self, device: &rsim_core::DeviceId, state: &FlowState) -> LinkCase<'_> {
+        let mut active = false;
+        for link in self.links() {
+            match state.link_state(device, link) {
+                Some(up) => active |= up,
+                None => {
+                    let unresolved = self
+                        .autostate
+                        .iter()
+                        .find(|s| s.interface == *link)
+                        .and_then(|s| s.status(device, state).err());
+                    return LinkCase::Select(unresolved.unwrap_or(link));
+                }
+            }
+        }
+        if active {
+            LinkCase::Active
+        } else {
+            LinkCase::Withdrawn
+        }
+    }
+
+    /// Every lower-ranked or less-specific route in order of selection.
+    pub fn replacements(&self) -> impl Iterator<Item = &(Prefix, Route)> {
+        std::iter::successors(self.replacement.as_ref(), |(_, r)| {
+            r.withdrawal()?.replacement.as_ref()
+        })
+    }
+
+    /// The alternative to the installed next hops in tables and comparisons.
+    pub fn description(&self) -> String {
+        let Some((prefix, route)) = &self.replacement else {
+            return format!("{} inactive, no route", self.names());
+        };
+        let actions = route
+            .next_hops()
+            .iter()
+            .map(|hop| match hop.gateway {
+                Some(gw) => format!("{gw}@{}", hop.interface),
+                None => hop.interface.to_string(),
+            })
+            .chain(route.has_discard().then(|| "discard".into()))
+            .chain(route.unknown_reason().map(str::to_string))
+            .chain(route.withdrawal().map(Self::description))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "{} inactive, {prefix} {} {actions}",
+            self.names(),
+            route.kind.name()
+        )
+        .trim_end()
+        .to_owned()
+    }
+
+    fn names(&self) -> String {
+        self.links()
+            .map(InterfaceId::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.additional.capacity() * std::mem::size_of::<InterfaceId>()
+            + self.autostate.capacity() * std::mem::size_of::<SviCarriers>()
+            + self
+                .autostate
+                .iter()
+                .map(|s| {
+                    (s.forwarding.capacity() + s.possible.capacity())
+                        * std::mem::size_of::<InterfaceId>()
+                })
+                .sum::<usize>()
+            + 2 * std::mem::size_of::<usize>()
+            + self.replacement.as_ref().map_or(0, |(_, r)| {
+                r.next_hops.capacity() * std::mem::size_of::<RouteNextHop>()
+                    + r.spans.capacity() * std::mem::size_of::<SourceSpan>()
+                    + r.unknown.as_ref().map_or(0, |(_, why)| why.capacity())
+                    + r.selection.as_ref().map_or(0, String::capacity)
+                    + r.withdrawal().map_or(0, Self::retained_bytes)
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Route {
     pub kind: RouteKind,
     /// The next hops in the fixed order of the alternatives: sorted by
@@ -105,16 +270,14 @@ pub struct Route {
     next_hops: Vec<RouteNextHop>,
     /// An installed discard alternative alongside the forwarding hops.
     discard: bool,
-    /// With the sole egress unavailable the lookup misses, including
-    /// every less specific prefix. This is distinct from a null route.
-    may_withdraw: bool,
+    pub(crate) withdrawal: Option<Arc<Withdrawal>>,
     pub spans: Vec<SourceSpan>,
     /// The code and the text of the reason of a route with no next hop.
     /// `None` gives the reason that the route has no next hop.
     unknown: Option<(ReasonCode, String)>,
     /// The assumption of a route whose device installs a selection of the
     /// next hops that is not collected. The next hops are then candidates.
-    selection: Option<String>,
+    pub(crate) selection: Option<String>,
 }
 
 impl Route {
@@ -125,7 +288,7 @@ impl Route {
             kind,
             next_hops,
             discard: false,
-            may_withdraw: false,
+            withdrawal: None,
             spans,
             unknown: None,
             selection: None,
@@ -165,7 +328,7 @@ impl Route {
             kind,
             next_hops: Vec::new(),
             discard: false,
-            may_withdraw: false,
+            withdrawal: None,
             spans,
             unknown: Some((code, why.into())),
             selection: None,
@@ -186,14 +349,63 @@ impl Route {
 
     /// Record the two outcomes of a conditional single-egress lookup.
     /// The caller has checked the inactive table for replacement routes.
-    pub fn with_withdrawal(mut self, why: impl Into<String>) -> Self {
+    pub fn with_withdrawal(self, why: impl Into<String>) -> Self {
         assert!(self.next_hops.len() == 1 && !self.discard);
-        self.may_withdraw = true;
-        self.with_selection(why)
+        let link = self.next_hops[0].interface.clone();
+        self.with_link_choice(link, why, None)
+    }
+
+    /// The primary and replacement are mutually exclusive. The same
+    /// interface decides this choice on re-entry and on the reply.
+    pub fn with_link_choice(
+        self,
+        interface: InterfaceId,
+        why: impl Into<String>,
+        replacement: Option<(Prefix, Route)>,
+    ) -> Self {
+        self.with_link_choices(interface, Vec::new(), why, replacement)
+    }
+
+    /// Conditional ECMP members remain independent. A replacement can
+    /// itself depend on another aggregate at a lower preference.
+    pub fn with_link_choices(
+        mut self,
+        interface: InterfaceId,
+        additional: Vec<InterfaceId>,
+        why: impl Into<String>,
+        replacement: Option<(Prefix, Route)>,
+    ) -> Self {
+        assert!(self.unknown.is_none() && self.selection.is_none());
+        self.withdrawal = Some(Arc::new(Withdrawal {
+            interface,
+            additional,
+            autostate: Vec::new(),
+            replacement,
+        }));
+        self.selection = Some(why.into());
+        self
+    }
+
+    /// Bind an SVI to the physical choices of the same captured tree.
+    pub fn with_svi_carriers(mut self, carriers: Vec<SviCarriers>) -> Self {
+        if !carriers.is_empty() {
+            let loss = Arc::make_mut(self.withdrawal.as_mut().expect("conditional SVI route"));
+            assert!(
+                carriers
+                    .iter()
+                    .all(|s| loss.links().any(|id| id == &s.interface))
+            );
+            loss.autostate = carriers;
+        }
+        self
     }
 
     pub fn may_withdraw(&self) -> bool {
-        self.may_withdraw
+        self.withdrawal.is_some()
+    }
+
+    pub fn withdrawal(&self) -> Option<&Withdrawal> {
+        self.withdrawal.as_deref()
     }
 
     pub fn next_hops(&self) -> &[RouteNextHop] {
@@ -270,7 +482,10 @@ impl NetFunction for RouteLookup {
     /// The branches of the packets with no route and of a local route keep
     /// the context.
     fn provides_to(&self, next: &FunctionId) -> Vec<ContextAttr> {
-        if self.fallback.as_ref() == Some(next) || self.local.as_ref() == Some(next) {
+        if self.fallback.as_ref() == Some(next)
+            || self.local.as_ref() == Some(next)
+            || next == &self.meta.id
+        {
             Vec::new()
         } else {
             self.provides()
@@ -283,18 +498,16 @@ impl NetFunction for RouteLookup {
             .collect()
     }
     fn successors(&self) -> Vec<FunctionId> {
-        let mut v: Vec<FunctionId> = self
-            .tables
-            .values()
-            .flat_map(|t| {
-                t.active_groups()
-                    .into_iter()
-                    .flat_map(|g| g.next_hops.iter().map(|n| n.next.clone()))
-                    .collect::<Vec<_>>()
-            })
-            .chain(self.fallback.clone())
-            .chain(self.local.clone())
-            .collect();
+        let mut v: Vec<_> = self.fallback.iter().chain(&self.local).cloned().collect();
+        for g in self.tables.values().flat_map(Fib::active_groups) {
+            v.extend(g.next_hops.iter().map(|n| n.next.clone()));
+            if let Some(loss) = &g.withdrawal {
+                v.push(self.meta.id.clone());
+                for (_, route) in loss.replacements() {
+                    v.extend(route.next_hops().iter().map(|n| n.next.clone()));
+                }
+            }
+        }
         v.sort();
         v.dedup();
         v
@@ -385,10 +598,11 @@ impl RouteLookup {
                 }
                 let count = self.action_count(g.group, state);
                 if g.group.unknown.is_none()
-                    && matches!(
-                        g.group.kind,
-                        RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_)
-                    )
+                    && (g.group.withdrawal.is_some()
+                        || matches!(
+                            g.group.kind,
+                            RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_)
+                        ))
                     && count > room.saturating_sub(out.len())
                 {
                     out.push(
@@ -444,6 +658,78 @@ impl RouteLookup {
         ctx: &Context,
         state: &FlowState,
     ) {
+        let resolved = g
+            .group
+            .withdrawal
+            .as_ref()
+            .map(|loss| loss.resolve(&self.meta.device, state));
+        let state = resolved.as_deref().unwrap_or(state);
+        if let Some(loss) = &g.group.withdrawal {
+            match loss.decision(&self.meta.device, state) {
+                LinkCase::Select(link) => {
+                    // Resolve membership before making any independent ECMP
+                    // choice. Re-entry consumes the decision on either path.
+                    // Charge the lookup once, when the next hop is known.
+                    let why = g.group.selection.as_deref().expect("conditional route");
+                    let key = Arc::<str>::from(format!("{vrf} {link} {:?}", g.sample));
+                    for (index, label) in [(0, "active"), (1, "inactive")] {
+                        let detail = format!("{why} ({link} {label})");
+                        let mut b = self
+                            .meta
+                            .forward(
+                                g.packets.clone(),
+                                &self.meta.id,
+                                ReasonCode::Classified,
+                                detail.clone(),
+                                ctx.clone(),
+                                state,
+                            )
+                            .with_spans(g.spans.clone())
+                            .with_assumption(why)
+                            .with_alternative(Alternative {
+                                kind: AlternativeKind::Candidate,
+                                choice: self.meta.id.clone(),
+                                key: Arc::clone(&key),
+                                index,
+                                count: 2,
+                                label: detail,
+                            });
+                        b.delay = rsim_core::Delay::zero();
+                        b.state.choose_link(&self.meta.device, link, index == 0);
+                        out.push(b);
+                    }
+                    return;
+                }
+                LinkCase::Withdrawn => {
+                    let Some((prefix, replacement)) = &loss.replacement else {
+                        out.push(
+                            self.miss(g.packets, vrf, ctx, state)
+                                .with_spans(g.spans)
+                                .with_rib_guard(RibGuardFlag::NotChecked),
+                        );
+                        return;
+                    };
+                    let mut spans = g.spans;
+                    spans.extend_from_slice(&replacement.spans);
+                    let group = crate::NextHopGroup::from(replacement);
+                    let next = GroupRoutes {
+                        group: &group,
+                        count: 1,
+                        exact: true,
+                        sample: vec![*prefix],
+                        protocols: vec![replacement.kind.protocol()],
+                        guards: vec![RibGuardFlag::NotChecked],
+                        differs: false,
+                        matches_collected: false,
+                        spans,
+                        packets: g.packets,
+                    };
+                    self.route_branches(out, vrf, next, ctx, state);
+                    return;
+                }
+                LinkCase::Active => {}
+            }
+        }
         let flag = group_guard(&g);
         let start = out.len();
         self.group_branches(out, vrf, g, ctx, state);
@@ -472,10 +758,45 @@ impl RouteLookup {
         }
     }
 
+    fn active_hops<'a>(
+        &'a self,
+        group: &'a crate::NextHopGroup,
+        state: &'a FlowState,
+    ) -> impl Iterator<Item = &'a RouteNextHop> + Clone {
+        group.next_hops.iter().filter(move |hop| {
+            group.withdrawal.as_ref().is_none_or(|loss| {
+                loss.additional.is_empty()
+                    || !loss.links().any(|link| {
+                        let name = hop.interface.as_str();
+                        (name == link.as_str()
+                            || name
+                                .strip_prefix(link.as_str())
+                                .is_some_and(|s| s.starts_with('.')))
+                            && state.link_state(&self.meta.device, link) == Some(false)
+                    })
+            })
+        })
+    }
+
     fn action_count(&self, group: &crate::NextHopGroup, state: &FlowState) -> usize {
-        let missing = group.may_withdraw
-            && !state.selected_link(&self.meta.device, &group.next_hops[0].interface);
-        group.next_hops.len() + usize::from(group.discard) + usize::from(missing)
+        if let Some(loss) = &group.withdrawal {
+            let resolved = loss.resolve(&self.meta.device, state);
+            let state = resolved.as_ref();
+            match loss.decision(&self.meta.device, state) {
+                LinkCase::Select(_) => return 2,
+                LinkCase::Withdrawn => {
+                    return loss.replacement.as_ref().map_or(1, |(_, r)| {
+                        self.action_count(&crate::NextHopGroup::from(r), state)
+                            .max(1)
+                    });
+                }
+                LinkCase::Active if !loss.additional.is_empty() => {
+                    return self.active_hops(group, state).count() + usize::from(group.discard);
+                }
+                LinkCase::Active => {}
+            }
+        }
+        group.next_hops.len() + usize::from(group.discard)
     }
 
     fn group_branches(
@@ -585,7 +906,7 @@ impl RouteLookup {
             }
             RouteKind::Connected | RouteKind::Static | RouteKind::Learned(_) => {}
         }
-        let hops = &g.group.next_hops;
+        let hops = self.active_hops(g.group, state);
         let count = u32::try_from(self.action_count(g.group, state)).expect("too many next hops");
         if count == 0 {
             let (code, detail) = match &g.group.unknown {
@@ -609,7 +930,7 @@ impl RouteLookup {
                 format!("{vrf} {what}")
             } else {
                 let mut key = format!("{vrf:?} group {:?}", g.group.selection);
-                for nh in hops {
+                for nh in hops.clone() {
                     use std::fmt::Write;
                     write!(
                         &mut key,
@@ -623,20 +944,18 @@ impl RouteLookup {
                 if g.group.discard {
                     key.push_str(" discard");
                 }
-                if g.group.may_withdraw {
-                    key.push_str(" no route");
-                }
                 key
             };
             std::sync::Arc::<str>::from(key)
         });
         let emit = |mut b: Branch, index: u32, label: String| {
             if let Some(key) = &key {
-                if let Some(why) = &g.group.selection {
+                let candidate = g.group.withdrawal.is_none() && g.group.selection.is_some();
+                if let Some(why) = g.group.selection.as_ref().filter(|_| candidate) {
                     b = b.with_assumption(why.clone());
                 }
                 b = b.with_alternative(Alternative {
-                    kind: if g.group.selection.is_some() {
+                    kind: if candidate {
                         AlternativeKind::Candidate
                     } else {
                         AlternativeKind::Choice
@@ -650,7 +969,7 @@ impl RouteLookup {
             }
             b
         };
-        for (i, nh) in hops.iter().enumerate() {
+        for (i, nh) in hops.enumerate() {
             let mut c = ctx.clone();
             c.egress_interface = Attr::Known(nh.interface.clone());
             c.next_hop = Attr::Known(match nh.gateway {
@@ -672,27 +991,9 @@ impl RouteLookup {
                     state,
                 )
                 .with_spans(spans.clone());
-            let mut b = b;
-            let label = if g.group.may_withdraw && count > 1 {
-                b.state.select_link(&self.meta.device, &nh.interface);
-                format!(
-                    "{via}, {} (active)",
-                    g.group.selection.as_deref().expect("conditional route")
-                )
-            } else {
-                via
-            };
-            out.push(emit(
-                b,
-                u32::try_from(i).expect("too many next hops"),
-                label,
-            ));
+            out.push(emit(b, u32::try_from(i).expect("too many next hops"), via));
         }
-        if g.group.may_withdraw && count > 1 {
-            let b = self.miss(set, vrf, ctx, state).with_spans(spans);
-            let why = g.group.selection.as_deref().expect("conditional route");
-            out.push(emit(b, count - 1, format!("no route, {why} (inactive)")));
-        } else if g.group.discard {
+        if g.group.discard {
             let b = self
                 .meta
                 .drop(

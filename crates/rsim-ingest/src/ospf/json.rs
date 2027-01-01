@@ -161,7 +161,11 @@ fn nx_lsa(lsa: &Stanza, vrf: &str, process: &str, area: Option<String>, file: &s
         }
     }
     r.forwarding = first(lsa, &["fwdaddr", "fwd_addr", "forwarding_address"]);
-    r.tag = first(lsa, &["tag", "route_tag", "ext_tag", "external_tag"]);
+    for key in ["tag", "route_tag", "ext_tag", "external_tag"] {
+        if let Some(value) = scalar(lsa, key) {
+            r.observe_tag(&value);
+        }
+    }
     r.p_bit = first(lsa, &["p_bit", "propagate"]).is_some_and(|x| truthy(&x))
         || first(lsa, &["options", "lsa_options"])
             .is_some_and(|o| o.contains("NP") || o.contains("N/P"));
@@ -467,6 +471,11 @@ fn frr_lsa(
             r.metric_type.observe(&value);
         }
     }
+    for key in ["externalRouteTag", "routeTag", "tag"] {
+        if let Some(value) = scalar(lsa, key) {
+            r.observe_tag(&value);
+        }
+    }
     match version {
         Version::V2 => {
             r.lsid = first(lsa, &["lsId", "linkStateId"]);
@@ -493,7 +502,6 @@ fn frr_lsa(
                 lsa,
                 &["forwardAddress", "forwardingAddress", "nssaForwardAddress"],
             );
-            r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = first(lsa, &["propagate", "pBit"]).is_some_and(|x| truthy(&x))
                 || first(lsa, &["options", "lsaOptions"])
                     .is_some_and(|o| o.contains("NP") || o.contains("N/P"));
@@ -513,7 +521,6 @@ fn frr_lsa(
                 }
             }
             r.forwarding = first(lsa, &["forwardingAddress"]);
-            r.tag = first(lsa, &["externalRouteTag", "routeTag", "tag"]);
             r.p_bit = scalar(lsa, "prefixOptions").is_some_and(|o| o.contains('P'))
                 || first(lsa, &["propagate", "pBit"]).is_some_and(|x| truthy(&x));
             r.router = first(lsa, &["destinationRouterId"]);

@@ -4903,6 +4903,10 @@ fn cross_family_withdrawal_cannot_use_an_empty_sibling_as_negative_evidence() {
     let v6 = "2001:db8:1::2";
     let config = fixture("n1-config.txt")
         .replace(
+            "  ip address 203.0.113.65/26",
+            "  ip address 203.0.113.65/26\n  ipv6 address 2001:db8:3::1/64",
+        )
+        .replace(
             "  ip address 203.0.113.1/30",
             "  ip address 203.0.113.1/30\n  ipv6 address 2001:db8:1::1/64",
         )
@@ -4946,9 +4950,11 @@ fn cross_family_withdrawal_cannot_use_an_empty_sibling_as_negative_evidence() {
             .unwrap();
         target.prefix = prefix.into();
         target.next_hop = Some(primary.into());
-        for (prefix, protocol) in [
-            ("2001:db8:1::/64", "direct"),
-            ("2001:db8:1::1/128", "local"),
+        for (prefix, protocol, interface) in [
+            ("2001:db8:1::/64", "direct", "Ethernet1/2"),
+            ("2001:db8:1::1/128", "local", "Ethernet1/2"),
+            ("2001:db8:3::/64", "direct", "Ethernet1/3"),
+            ("2001:db8:3::1/128", "local", "Ethernet1/3"),
         ] {
             let mut r = collected
                 .routes
@@ -4958,6 +4964,7 @@ fn cross_family_withdrawal_cannot_use_an_empty_sibling_as_negative_evidence() {
                 .clone();
             r.prefix = prefix.into();
             r.protocol = protocol.into();
+            r.interface = Some(interface.into());
             r.span = row_span("n1", "routes", "b1", collected.routes.len() as u64);
             collected.routes.push(r);
         }

@@ -148,6 +148,7 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
             let routed = i.switchport == Some(false)
                 || !i.addresses.is_empty()
                 || !i.ipv6.is_empty()
+                || i.ipv6_enable.is_some()
                 || i.ipv6_dynamic.is_some()
                 || i.dynamic_address.is_some()
                 || i.name.contains('.')
@@ -188,6 +189,7 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
                 channel_group: i.channel_group.map(|c| c.0),
                 lacp: i.lacp,
                 min_links: i.min_links,
+                max_links: i.max_links,
                 fhrp_unread: i.glbp.iter().map(|x| ("GLBP", *x)).collect(),
                 unhandled,
                 lines: i.lines,
@@ -220,7 +222,8 @@ pub(super) fn switch_state(st: &State) -> nxos::state::State {
             out.interfaces.insert(
                 name.clone(),
                 nxos::state::IfState {
-                    admin_up: Some(!s.admin_down),
+                    admin_up: (!s.evidence.admin_conflict).then_some(!s.admin_down),
+                    evidence: s.evidence.clone(),
                     oper_up: s.oper_up,
                     mode: None,
                     span: Some(s.span.clone()),

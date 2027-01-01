@@ -19,6 +19,8 @@ use rsim_routing::bgp::{
 };
 use rsim_routing::rounds::{self, Rounds};
 
+mod tag_distance;
+
 /// An IGP view by device, VRF and next hop. A next hop resolves with the
 /// cost 0 unless it is in `unknown`.
 #[derive(Clone, Debug, Default)]
@@ -225,6 +227,257 @@ fn an_unknown_route_of_the_route_table_makes_its_redistributed_route_unknown() {
         u.to_string().contains("redistributed route not known"),
         "{u}"
     );
+}
+
+#[test]
+fn uncertain_redistribution_keeps_the_source_route_unless_a_peer_can_compete() {
+    use rsim_routing::bgp::{BaseBgp, Reason, Unknown, compute_on};
+
+    let mut local = Lab::default();
+    let prefix = "203.0.113.0/24";
+    let control = "198.51.100.0/24";
+    let p = local.router("r1", Platform::Iosxe, 65001, "192.0.2.1");
+    p.redistributions = vec![redistribute(RedistSource::Ospf(None), None)];
+    let mut igp = route("r1", "default", prefix, OSPF, 30);
+    igp.unknown = Some("unread metric".into());
+    local.input.igp_routes.push(igp);
+    local.seed("r1", "192.0.2.2", 64500, control, &[64500], None);
+    let vrf = ("r1".to_string(), "default".to_string());
+    let profile = local.get("r1").profile().unwrap();
+    let check = |lab: &Lab, result: &BgpResult, expected: Option<u8>| {
+        let at = result.routes.at("r1", "default", &key(prefix)).unwrap();
+        assert!(matches!(
+            result.routes.get(at).as_deref(),
+            Some(RouteState::Unknown(_))
+        ));
+        let distance = result.unknown_install_distance(at, Some(&profile), 20);
+        assert_eq!(distance, expected);
+        assert_eq!(
+            result.unknown_distance(at, &profile),
+            expected.unwrap_or(rsim_routing::UNKNOWN_DISTANCE)
+        );
+        let routes = install_candidates(result, &lab.input.processes);
+        let installed = &routes[&vrf];
+        assert_eq!(installed.len(), 1 + usize::from(expected.is_some()));
+        let peer = installed.iter().find(|c| c.prefix == pfx(control)).unwrap();
+        assert_eq!(peer.distance, 20);
+        assert_eq!(peer.gateways, [ip("192.0.2.2")]);
+        let maybe = installed.iter().find(|c| c.prefix == pfx(prefix));
+        assert_eq!(maybe.map(|c| c.distance), expected);
+        assert!(maybe.is_none_or(|c| c.route.unknown_reason().is_some()));
+    };
+    let original = local.run();
+    check(&local, &original, None);
+    for (peer_as, distance) in [(64501, 20), (65001, 200)] {
+        let mut competing = local.clone();
+        competing.seed("r1", "192.0.2.3", peer_as, prefix, &[64501], None);
+        competing.input.seeds.last_mut().unwrap().received = false;
+        let result = competing.run();
+        check(&competing, &result, Some(distance));
+        for (now, before, previous, fresh) in [
+            (&competing, &local, &original, &result),
+            (&local, &competing, &result, &original),
+        ] {
+            let held = compute_on(
+                &now.input,
+                &now.igp,
+                &BaseBgp {
+                    input: &before.input,
+                    igp: &before.igp,
+                    result: previous,
+                },
+            )
+            .unwrap();
+            assert_eq!(held, *fresh);
+        }
+        competing
+            .igp
+            .unresolved
+            .insert(("r1".into(), ip("192.0.2.3")));
+        check(&competing, &competing.run(), None);
+    }
+    let mut missing = local.clone();
+    missing
+        .proc("r1")
+        .uncovered
+        .insert(pfx(prefix), [ip("192.0.2.2")].into());
+    check(&missing, &missing.run(), Some(20));
+
+    // Replacing a completed decision with an unfinished one removes
+    // the proof on the clone and leaves the original intact.
+    let mut stopped = original.clone();
+    let at = stopped.routes.at("r1", "default", &key(prefix)).unwrap();
+    stopped.routes.set(
+        at,
+        RouteState::Unknown(Unknown::new(Reason::ResourceLimit, "replay")),
+    );
+    check(&local, &stopped, Some(20));
+    let routes = install_candidates(&stopped, &local.input.processes);
+    let row = routes[&vrf]
+        .iter()
+        .find(|c| c.prefix == pfx(prefix))
+        .unwrap();
+    assert_eq!(
+        row.route.unknown_code().unwrap().0,
+        rsim_core::ReasonCode::RoutingBudget
+    );
+    check(&local, &original, None);
+}
+
+#[test]
+fn an_unobserved_alternative_keeps_its_session_distance() {
+    use rsim_routing::bgp::{BaseBgp, Reason, compute_on};
+    let mut lab = Lab::default();
+    let prefix = "203.0.113.0/24";
+    let p = lab.router("r1", Platform::Iosxe, 65001, "192.0.2.1");
+    let inside = ip("192.0.2.2");
+    let outside = ip("192.0.2.3");
+    let missing = ip("192.0.2.4");
+    p.neighbors
+        .insert(inside, neighbor("192.0.2.2", 65001, "192.0.2.1"));
+    p.neighbors
+        .insert(outside, neighbor("192.0.2.3", 65002, "192.0.2.1"));
+    let mut prior = None;
+    for (peers, distance) in [
+        (vec![inside], 200),
+        (vec![inside, outside], 20),
+        (vec![inside, missing], 20),
+        (vec![inside], 200),
+    ] {
+        lab.proc("r1")
+            .uncovered
+            .insert(pfx(prefix), peers.into_iter().collect());
+        let r = lab.run();
+        assert!(
+            matches!(state(&r, "r1", prefix), Some(RouteState::Unknown(u)) if u.reason == Reason::AlternativesNotCollected)
+        );
+        let installs = install_candidates(&r, &lab.input.processes);
+        let rows = &installs[&("r1".into(), "default".into())];
+        assert_eq!(rows.len(), 1);
+        assert_eq!((rows[0].prefix, rows[0].distance), (pfx(prefix), distance));
+        assert!(rows[0].route.unknown_reason().is_some());
+        if let Some((before, previous)) = &prior {
+            let held = compute_on(
+                &lab.input,
+                &lab.igp,
+                &BaseBgp {
+                    input: before,
+                    igp: &lab.igp,
+                    result: previous,
+                },
+            )
+            .unwrap();
+            assert_eq!(held, r);
+        }
+        prior = Some((lab.input.clone(), r));
+    }
+}
+
+#[test]
+fn an_uncertain_network_can_install_an_aggregate_and_a_route_at_its_peer() {
+    use rsim_routing::bgp::Aggregate;
+    let mut lab = Lab::default();
+    let prefix = "203.0.113.0/25";
+    let summary = "203.0.113.0/24";
+    lab.router("a", Platform::Nxos, 65001, "192.0.2.1");
+    lab.router("b", Platform::Iosxe, 65002, "192.0.2.2");
+    lab.peer("a", "192.0.2.1", "b", "192.0.2.2");
+    lab.originate("a", prefix);
+    let p = lab.proc("a");
+    let mut clause = Clause::new(10, true);
+    clause
+        .matches
+        .push(MatchTerm::Unhandled("unread condition".into()));
+    p.policy.policies.insert(
+        "CHECK".into(),
+        RoutePolicy {
+            name: "CHECK".into(),
+            body: PolicyBody::RouteMap(vec![clause]),
+            spans: vec![],
+        },
+    );
+    p.networks[0].policy = Some("CHECK".into());
+    p.aggregates.push(Aggregate {
+        key: key(summary),
+        summary_only: false,
+        as_set: false,
+        spans: vec![],
+    });
+    let r = lab.run();
+    let rows = install_candidates(&r, &lab.input.processes);
+    for device in ["a", "b"] {
+        for target in [prefix, summary] {
+            assert!(
+                matches!(state(&r, device, target), Some(RouteState::Unknown(_))),
+                "{:?}",
+                r.routes
+            );
+        }
+    }
+    let installs = |device: &str| {
+        rows[&(device.into(), "default".into())]
+            .iter()
+            .map(|c| {
+                assert!(c.route.unknown_reason().is_some());
+                (c.prefix, c.distance)
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    assert_eq!(installs("a"), [(pfx(summary), 220)].into());
+    assert_eq!(
+        installs("b"),
+        [(pfx(summary), 20), (pfx(prefix), 20)].into()
+    );
+}
+
+#[test]
+fn an_unresolved_local_export_competes_only_in_the_importing_vrf() {
+    let mut a = BgpProcess::new(
+        "d1",
+        "A",
+        Some(Platform::Iosxe),
+        Asn(65000),
+        v4("192.0.2.1"),
+    );
+    let b = BgpProcess::new(
+        "d1",
+        "B",
+        Some(Platform::Iosxe),
+        Asn(65000),
+        v4("192.0.2.1"),
+    );
+    a.targets.export = [rt("65000:1")].into();
+    a.redistributions
+        .push(redistribute(RedistSource::Static, None));
+    let target = "203.0.113.0/24";
+    let mut source = route("d1", "A", target, IgpSource::Static, 1);
+    source.unknown = Some("unread metric".into());
+    let mut input = BgpInput {
+        processes: vec![a, b],
+        igp_routes: vec![source],
+        ..Default::default()
+    };
+    for imported in [true, false, true] {
+        input.processes[1].targets.import = if imported {
+            [rt("65000:1")].into()
+        } else {
+            [rt("65000:2")].into()
+        };
+        let r = compute(&input, &View::default()).unwrap();
+        assert!(matches!(
+            get(&r, &at("d1", "A", target)),
+            Some(RouteState::Unknown(_))
+        ));
+        assert_eq!(get(&r, &at("d1", "B", target)).is_some(), imported);
+        let inst = install_candidates(&r, &input.processes);
+        assert_eq!(inst.len(), usize::from(imported));
+        if imported {
+            let rows = &inst[&("d1".into(), "B".into())];
+            assert_eq!(rows.len(), 1);
+            assert_eq!((rows[0].prefix, rows[0].distance), (pfx(target), 200));
+            assert!(rows[0].route.unknown_reason().is_some());
+        }
+    }
 }
 
 /// A process of a VRF of a leaf with the EVPN targets of the VNI
@@ -680,6 +933,101 @@ fn a_vrf_imports_no_local_evpn_route_with_its_own_tunnel_end_and_per_af_default_
         redistribute_offer(&p, &r_static, &key("10.9.0.0/24"), &static_route),
         Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated
     ));
+}
+
+#[test]
+fn finite_tag_choices_settle_only_policies_with_the_same_effect_for_every_value() {
+    use rsim_routing::bgp::{Offer, Reason, SetAction, export, redistribute_offer};
+
+    let mut p = BgpProcess::new(
+        "r1",
+        "default",
+        Some(Platform::Iosxe),
+        Asn(65100),
+        v4("192.0.2.1"),
+    );
+    let mut n = neighbor("192.0.2.2", 65200, "192.0.2.1");
+    let permit = |seq, tags| {
+        let mut c = Clause::new(seq, true);
+        c.matches.push(MatchTerm::Tag(tags));
+        c
+    };
+    let mut set = permit(10, vec![7]);
+    set.sets.push(SetAction::Tag(42));
+    for (name, clauses) in [
+        ("ALL", vec![permit(10, vec![7, 42])]),
+        ("EACH", vec![permit(10, vec![7]), permit(20, vec![42])]),
+        ("NONE", vec![permit(10, vec![8, 43])]),
+        ("ONE", vec![permit(10, vec![42])]),
+        ("SET", vec![set, permit(20, vec![42])]),
+    ] {
+        p.policy.policies.insert(
+            name.into(),
+            RoutePolicy {
+                name: name.into(),
+                body: PolicyBody::RouteMap(clauses),
+                spans: vec![],
+            },
+        );
+    }
+
+    let prefix = "203.0.113.0/24";
+    let key = key(prefix);
+    let ty = OspfRouteType::External2;
+    let mut igp = route(
+        "r1",
+        "default",
+        prefix,
+        IgpSource::OspfTags {
+            process: "1".into(),
+            route_type: ty,
+            tags: [7, 42].into(),
+        },
+        20,
+    );
+    let offer = |name, igp: &IgpRoute| {
+        let mut spec = redistribute(RedistSource::Ospf(Some("1".into())), Some(name));
+        spec.ospf_match = Some(BTreeSet::from([ty]));
+        redistribute_offer(&p, &spec, &key, igp)
+    };
+    let undecided = |o: Offer| {
+        assert!(
+            matches!(&o, Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated
+            && u.details.iter().any(|d| d.contains("tags 7 and 42") && d.contains("deny and permit"))),
+            "{o:?}"
+        );
+    };
+    for name in ["ALL", "EACH", "SET"] {
+        let Offer::Path(path) = offer(name, &igp) else {
+            panic!("{name} rejects a legal assignment")
+        };
+        if name == "SET" {
+            assert_eq!(path.tag, Some(42));
+            assert_eq!(path.tag_choices(), None);
+        } else {
+            assert_eq!(path.tag, None);
+            assert_eq!(path.tag_choices(), Some([7, 42].as_slice()));
+            n.export_policy = Some("ONE".into());
+            undecided(export(&p, &n, ip("192.0.2.1"), &key, &path));
+        }
+        n.export_policy = Some("NONE".into());
+        assert_eq!(export(&p, &n, ip("192.0.2.1"), &key, &path), Offer::None);
+        n.export_policy = Some("ALL".into());
+        let sent = export(&p, &n, ip("192.0.2.1"), &key, &path);
+        assert!(
+            matches!(&sent, Offer::Path(s) if s.tag.is_none() && s.tag_choices().is_none()),
+            "{sent:?}"
+        );
+    }
+    assert_eq!(offer("NONE", &igp), Offer::None);
+    undecided(offer("ONE", &igp));
+    igp.source = IgpSource::Ospf {
+        process: "1".into(),
+        route_type: ty,
+    };
+    for name in ["ALL", "NONE", "ONE"] {
+        assert!(matches!(offer(name, &igp), Offer::Unknown(_)), "{name}");
+    }
 }
 
 #[test]

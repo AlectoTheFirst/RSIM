@@ -646,6 +646,7 @@ pub(super) fn export_checked(
     });
     q.igp_cost = 0;
     q.tag = None;
+    q.tag_choices = None;
     q.redistributed_distance = None;
     q.tag_evidence = super::AttributeEvidence::Known;
     q.leaked = None;
@@ -939,6 +940,7 @@ pub(crate) fn receive_with_local(
     p.replace_weight(0);
     p.igp_cost = 0;
     p.tag = None;
+    p.tag_choices = None;
     p.redistributed_distance = None;
     p.tag_evidence = super::AttributeEvidence::Known;
     if kind == SessionKind::Ebgp {

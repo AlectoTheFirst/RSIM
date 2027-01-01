@@ -102,6 +102,9 @@ pub struct StpChange {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StpPorts {
+    /// Includes logical cuts and source edits, but excludes cost changes
+    /// caused only by a surviving channel losing a member.
+    structural: BTreeSet<Option<u16>>,
     pub(crate) trees: BTreeMap<u16, crate::stp::ResultTree>,
     /// Surviving ports toward another bridge, including newly linked access ports.
     pub(crate) transit: BTreeSet<String>,
@@ -109,6 +112,8 @@ pub(crate) struct StpPorts {
     pub(crate) reduced: BTreeSet<String>,
     /// Validated bridge links which disappeared from the new component.
     pub(crate) removed: BTreeSet<(u16, String)>,
+    /// VLANs where a validated cost change left the logical tree intact.
+    pub(crate) retained: BTreeSet<u16>,
     /// SVIs whose only potential forwarding ports have unresolved state.
     pub(crate) carriers: BTreeMap<String, SviCarrier>,
 }
@@ -117,8 +122,19 @@ pub(crate) struct StpPorts {
 pub(crate) struct SviCarrier {
     pub(crate) reasons: Vec<String>,
     pub(crate) spans: Vec<SourceSpan>,
-    /// A new election can admit these fully negotiated alternate ports.
-    pub(crate) alternates: Vec<String>,
+    /// Old designated and alternate roles can both change in a new tree.
+    pub(crate) alternates: Vec<SviAlternative>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SviAlternative {
+    pub(crate) port: String,
+    /// A forwarding role alone cannot establish LACP or VLAN membership.
+    pub(crate) eligible: bool,
+    /// The group is the only unresolved eligibility predicate on this port.
+    pub(crate) eligible_if_active: bool,
+    pub(crate) observed: Option<bool>,
+    pub(crate) independent: bool,
 }
 
 impl StpChange {
@@ -153,8 +169,16 @@ impl StpChange {
     pub(crate) fn flushes(&self, port: &str, vlan: u16) -> bool {
         self.has(vlan)
             && self.ports.as_ref().is_some_and(|p| {
-                p.transit.contains(port)
-                    || !p.removed.is_empty() && p.removed.contains(&(vlan, port.to_owned()))
+                !p.retained.contains(&vlan)
+                    && (p.transit.contains(port)
+                        || !p.removed.is_empty() && p.removed.contains(&(vlan, port.to_owned())))
+            })
+    }
+
+    pub(crate) fn cost_only(&self, vlan: u16) -> bool {
+        self.has(vlan)
+            && self.ports.as_ref().is_none_or(|p| {
+                !p.structural.contains(&None) && !p.structural.contains(&Some(vlan))
             })
     }
 
@@ -182,29 +206,67 @@ impl StpChange {
 pub(crate) type SwitchPort = (String, String);
 pub(crate) type Membership = Option<BTreeSet<u16>>;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StpCause {
+    Cut,
+    Topology,
+    ChannelCost,
+}
+
 /// Each edge lists the VLANs present at both ends of a bridge link.
 /// A missing membership leaves the VLANs unrestricted at that end.
 #[derive(Clone, Default)]
 pub(crate) struct StpScope {
-    seeds: Vec<(String, bool, Option<u16>, usize)>,
+    seeds: Vec<(String, StpCause, Option<u16>, usize)>,
+    channels: Vec<(SwitchPort, Membership, usize)>,
     sources: BTreeMap<String, BTreeSet<usize>>,
     links: BTreeMap<String, Vec<(String, Membership)>>,
 }
 
 impl StpScope {
     pub(crate) fn is_empty(&self) -> bool {
-        self.seeds.is_empty()
+        self.seeds.is_empty() && self.channels.is_empty()
     }
 
     pub fn change(&mut self, device: &str, vlans: &Membership, topology: bool, layer: usize) {
+        self.seed(
+            device,
+            vlans,
+            if topology {
+                StpCause::Topology
+            } else {
+                StpCause::Cut
+            },
+            layer,
+        );
+    }
+
+    pub fn member_loss(&mut self, port: &SwitchPort, vlans: Membership, layer: usize) {
+        if vlans.as_ref().is_none_or(|vs| !vs.is_empty()) {
+            self.channels.push((port.clone(), vlans, layer));
+        }
+    }
+
+    /// Resolve the member count and rate before propagating a cost change
+    /// across the VLAN. Other edits on the same VLAN remain independent.
+    pub fn price_channels(&mut self, network: &crate::stp::Network) {
+        for (port, mut vlans, layer) in std::mem::take(&mut self.channels) {
+            if let Some(vs) = &mut vlans {
+                vs.retain(|&vlan| !network.preserves_cost(&port, vlan));
+            }
+            self.seed(&port.0, &vlans, StpCause::ChannelCost, layer);
+        }
+    }
+
+    fn seed(&mut self, device: &str, vlans: &Membership, cause: StpCause, layer: usize) {
         if let Some(vlans) = vlans {
             self.seeds.extend(
                 vlans
                     .iter()
-                    .map(|&v| (device.to_owned(), topology, Some(v), layer)),
+                    .map(|&v| (device.to_owned(), cause, Some(v), layer)),
             );
         } else {
-            self.seeds.push((device.to_owned(), topology, None, layer));
+            self.seeds.push((device.to_owned(), cause, None, layer));
         }
     }
 
@@ -218,13 +280,13 @@ impl StpScope {
             self.seeds.extend(
                 layers
                     .iter()
-                    .map(|&layer| (far.to_owned(), true, None, layer)),
+                    .map(|&layer| (far.to_owned(), StpCause::Topology, None, layer)),
             );
         }
     }
 
     pub fn link(&mut self, a: &str, b: &str, left: &Membership, right: &Membership) {
-        if self.seeds.is_empty() || a == b {
+        if self.is_empty() || a == b {
             return;
         }
         let vlans = match (left, right) {
@@ -249,25 +311,26 @@ impl StpScope {
     pub fn resolve(self, devices: &mut BTreeMap<String, DeviceScenario>) {
         let mut pending = self.seeds;
         let mut seen = BTreeSet::new();
-        while let Some((device, topology, vlan, layer)) = pending.pop() {
-            if !seen.insert((device.clone(), topology, vlan, layer)) {
+        while let Some((device, cause, vlan, layer)) = pending.pop() {
+            if !seen.insert((device.clone(), cause, vlan, layer)) {
                 continue;
             }
             if let Some(d) = devices.get_mut(&device) {
                 d.stp.layers.entry(vlan).or_default().insert(layer);
-                if topology {
+                if cause != StpCause::Cut {
                     d.stp.topology.insert(vlan);
+                }
+                if cause != StpCause::ChannelCost {
+                    d.stp.ports_mut().structural.insert(vlan);
                 }
             }
             for (far, link) in self.links.get(&device).into_iter().flatten() {
                 match (vlan, link) {
-                    (None, Some(vlans)) => pending.extend(
-                        vlans
-                            .iter()
-                            .map(|&v| (far.clone(), topology, Some(v), layer)),
-                    ),
+                    (None, Some(vlans)) => {
+                        pending.extend(vlans.iter().map(|&v| (far.clone(), cause, Some(v), layer)))
+                    }
                     (Some(v), Some(vlans)) if !vlans.contains(&v) => {}
-                    _ => pending.push((far.clone(), topology, vlan, layer)),
+                    _ => pending.push((far.clone(), cause, vlan, layer)),
                 }
             }
         }
@@ -1042,10 +1105,18 @@ pub(crate) fn finish<'a>(
                 }
                 None => fallback_for(t, &s.down, &s.spans, s.routing),
             };
-            let new = if s.uncertain.is_empty() {
+            // Bundle lowering still has both candidate tables. Let it
+            // resolve SVI autostate before losing the active route.
+            let unresolved: BTreeSet<_> = s
+                .uncertain
+                .iter()
+                .filter(|name| !s.stp.carriers().any(|(svi, _)| svi == *name))
+                .cloned()
+                .collect();
+            let new = if unresolved.is_empty() {
                 new
             } else {
-                through_uncertain(&new, &s.uncertain, &s.spans)
+                through_uncertain(&new, &unresolved, &s.spans)
             };
             if !new.same_routes(t) {
                 *t = new;
@@ -1352,6 +1423,32 @@ pub fn forward(
         None,
         None,
         &rsim_guard::Sides::default(),
+    )
+}
+
+/// Guard the inactive completion of a membership decision against the
+/// same pinned observation as the active completion.
+pub(crate) fn without_links(
+    change: &DeviceScenario,
+    base: &BaseVrf,
+    vrf: &str,
+    lost: &BTreeSet<String>,
+    computed: &Fib,
+    sides: &rsim_guard::Sides,
+) -> Fib {
+    let mut down = change.down.clone();
+    down.extend(lost.iter().cloned());
+    forward_with_attributes(
+        &base.collected,
+        base,
+        computed,
+        &down,
+        &change.spans,
+        true,
+        &base.ospf.in_areas(&change.ospf_differs, vrf),
+        change.ospf_cost_conflicts.get(vrf),
+        None,
+        sides,
     )
 }
 

@@ -91,12 +91,93 @@ pub(crate) struct Decision {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Tree {
     pub root: BridgeId,
+    /// Only exact root costs. Port roles may be known without this value.
     pub costs: BTreeMap<String, u32>,
     /// Each root port points to its sender by bridge and port ID. The
     /// spans of those decisions give the path without duplicating prefixes.
     pub ports: BTreeMap<(String, String), Decision>,
+    /// Member evidence behind automatic channel costs in this election.
+    pub channel_spans: Vec<SourceSpan>,
     /// Designated ports leading to routed interfaces outside the election.
     pub routed: BTreeMap<(String, String), Vec<SourceSpan>>,
+}
+
+impl Tree {
+    pub(super) fn same_roles(&self, other: &Self) -> bool {
+        self.root == other.root
+            && self.ports.len() == other.ports.len()
+            && self
+                .ports
+                .iter()
+                .zip(&other.ports)
+                .all(|((port, a), (peer, b))| {
+                    port == peer && a.role == b.role && a.forwarding == b.forwarding
+                })
+    }
+
+    /// Removing k links from a connected graph yields k+1 components
+    /// exactly when every removed link is a bridge. Each root path on
+    /// its downstream side shares the same additive cost. No positive
+    /// value can change a role, including on the bridge itself.
+    pub(super) fn retain_independent_costs(
+        &mut self,
+        links: &[(Endpoint, Endpoint)],
+        unknown: &BTreeSet<(String, String)>,
+    ) -> bool {
+        let mut adjacent = BTreeMap::<&str, Vec<&str>>::new();
+        let mut removed = 0;
+        let mut downstream = Vec::new();
+        for (a, b) in links {
+            let mut cut = false;
+            for local in [a, b] {
+                let key = (local.device.clone(), local.port.clone());
+                if unknown.contains(&key) {
+                    cut = true;
+                    if self.ports[&key].role == Role::Root {
+                        downstream.push(local.device.as_str());
+                    }
+                }
+            }
+            if cut {
+                removed += 1;
+            } else {
+                adjacent.entry(&a.device).or_default().push(&b.device);
+                adjacent.entry(&b.device).or_default().push(&a.device);
+            }
+        }
+        let mut seen = BTreeSet::new();
+        let mut components = 0;
+        for device in self.costs.keys() {
+            if seen.insert(device.as_str()) {
+                components += 1;
+                let mut stack = vec![device.as_str()];
+                while let Some(node) = stack.pop() {
+                    for &peer in adjacent.get(node).into_iter().flatten() {
+                        if seen.insert(peer) {
+                            stack.push(peer);
+                        }
+                    }
+                }
+            }
+        }
+        if components != removed + 1 {
+            return false;
+        }
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        for (a, b) in links {
+            for (local, far) in [(a, b), (b, a)] {
+                if self.ports[&(local.device.clone(), local.port.clone())].role == Role::Root {
+                    children.entry(&far.device).or_default().push(&local.device);
+                }
+            }
+        }
+        while let Some(device) = downstream.pop() {
+            if self.costs.remove(device).is_some() {
+                downstream.extend(children.get(device).into_iter().flatten().copied());
+            }
+        }
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -280,6 +361,7 @@ pub(crate) fn solve_with_budget(
         root,
         costs,
         ports,
+        channel_spans: Vec::new(),
         routed: BTreeMap::new(),
     })
 }
@@ -333,6 +415,43 @@ mod tests {
                 assert_eq!(d.lost_by.is_none(), r == Root);
             }
         }
+    }
+
+    #[test]
+    fn only_costs_using_the_unmeasured_direction_are_withheld() {
+        let (bridges, mut links) = triangle();
+        let roles = |t: &Tree| {
+            t.ports
+                .iter()
+                .map(|(port, d)| (port.clone(), d.role))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut tree = solve(&bridges, &links).unwrap();
+        let expected = roles(&tree);
+        let port = |name: &str, id| (name.to_owned(), format!("p{id}"));
+        let unknown = BTreeSet::from([port("A", 1)]);
+        assert!(tree.retain_independent_costs(&links, &unknown));
+        assert_eq!(tree.costs, BTreeMap::from([("R".to_owned(), 0)]));
+        for cost in [1, 2, 4, 19, 20_000, 200_000_000] {
+            links[0].1.cost = cost;
+            let mut observed = solve(&bridges, &links).unwrap();
+            assert_eq!(roles(&observed), expected);
+            let costs = observed.costs.clone();
+            assert!(observed.retain_independent_costs(&links, &BTreeSet::from([port("R", 1)])));
+            assert_eq!(observed.costs, costs);
+        }
+        // On the triangle C can instead choose B's advertisement.
+        let mut alternate = solve(&bridges, &links).unwrap();
+        assert!(!alternate.retain_independent_costs(&links, &BTreeSet::from([port("C", 1)])));
+        links[2].1.cost = 9;
+        assert_ne!(roles(&solve(&bridges, &links).unwrap()), expected);
+        // Parallel links are distinct even with the same incident bridges.
+        links.push((end("R", 4), end("A", 4)));
+        assert!(
+            !solve(&bridges, &links)
+                .unwrap()
+                .retain_independent_costs(&links, &unknown)
+        );
     }
 
     #[test]

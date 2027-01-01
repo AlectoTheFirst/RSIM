@@ -457,6 +457,8 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
         map.insert(
             i.name.clone(),
             state::IfState {
+                evidence: Default::default(),
+                ipv4: None,
                 oper_up: Some(true),
                 admin_down: false,
                 mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
@@ -470,12 +472,34 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
     map
 }
 
-/// The ports of the layer 3 interfaces that the lowering lowers: each
-/// interface that is not shut down, not down in `show interfaces` and has
-/// an address.
-fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
+/// The XR network stack enables each family independently. A current
+/// connected or local row can establish processing when a configuration
+/// omits the address. It cannot describe a replacement attachment.
+fn observed_families(st: &state::State) -> BTreeMap<(&str, &str, bool), &SourceSpan> {
+    let mut families = BTreeMap::new();
+    if let Some(Ok(rib)) = &st.rib {
+        for route in &rib.paths {
+            if !route.backup
+                && route.gateway.is_none()
+                && route.other_vrf.is_none()
+                && matches!(code(&route.protocol), CONNECTED_CODE | LOCAL_CODE)
+                && let Some(iface) = route.interface.as_deref()
+            {
+                families
+                    .entry((iface, route.vrf.as_str(), route.prefix.is_ipv4()))
+                    .or_insert(&route.span);
+            }
+        }
+    }
+    families
+}
+
+pub(crate) fn channels(
+    cfg: &Config,
+    st: &state::State,
+    down: &std::collections::BTreeSet<String>,
+) -> crate::bundles::Selection {
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
-    let mut active: Vec<Port> = Vec::new();
     let channel = cfg
         .interfaces
         .iter()
@@ -486,17 +510,25 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
             ))
         })
         .collect();
-    l.channels =
-        crate::bundles::select(&channel, st.bundles.as_ref(), &st.bundle_coverage, |name| {
-            let observed = states.and_then(|m| m.get(name));
-            let config = cfg.interfaces.iter().find(|i| i.name == name);
-            crate::bundles::Port {
-                shut: config.is_some_and(|i| i.shutdown) || observed.is_some_and(|s| s.admin_down),
-                oper: observed.and_then(|s| s.oper_up),
-                span: observed.map(|s| s.span.clone()),
-                minimum: config.and_then(|i| i.min_links),
-            }
-        });
+    crate::bundles::select(&channel, st.bundles.as_ref(), &st.bundle_coverage, |name| {
+        let mut port = crate::bundles::Port::router(states.and_then(|m| m.get(name)));
+        let config = cfg.interfaces.iter().find(|i| i.name == name);
+        if let Some(i) = config {
+            port.shut |= i.shutdown || crate::scenario::is_down(down, name);
+            port.minimum = i.min_links;
+            port.maximum = i.max_links;
+        }
+        port
+    })
+}
+
+/// The active routed interfaces, including interfaces with only a
+/// link-local address and IPv6 interfaces without a route table.
+fn active_ports(l: &mut L, cfg: &Config, st: &state::State, file: SourceFile<'_>) -> Vec<Port> {
+    let families = observed_families(st);
+    let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
+    let mut active: Vec<Port> = Vec::new();
+    l.channels = channels(cfg, st, &Default::default());
     for i in &cfg.interfaces {
         let s = states.and_then(|m| m.get(&i.name));
         let admin = if i.shutdown {
@@ -509,6 +541,12 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         if admin == Some(false) || crate::scenario::is_down(&l.channels.down, &i.name) {
             continue;
         }
+        if let Some(row) = s
+            && i.bundle.is_none()
+            && row.oper_up != Some(false)
+        {
+            l.channels.observe_port(&i.name, &row.evidence, &row.span);
+        }
         if s.is_some_and(|s| s.admin_down) {
             l.note(format!(
                 "{}: administratively down in show interfaces, no shutdown line in the config",
@@ -519,10 +557,45 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         // operationally down.
         let down = s.and_then(|s| s.oper_up) == Some(false)
             && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none();
-        let ipv6 = !st.ipv6_vrfs.is_empty() && i.ipv6.iter().any(|a| global_ipv6(&a.0).is_some());
-        if down || (i.addresses.is_empty() && !ipv6) {
+        let vrf = i.vrf.as_ref().map_or(DEFAULT_VRF, |v| v.0.as_str());
+        let observed = |ipv4: bool| {
+            if file.addressing_changed(i.lines.first, ipv4) {
+                return None;
+            }
+            families
+                .get(&(i.name.as_str(), vrf, ipv4))
+                .copied()
+                .or_else(|| {
+                    s.filter(|state| ipv4 && state.ipv4.is_some())
+                        .map(|state| &state.span)
+                })
+        };
+        let v4 = !i.addresses.is_empty();
+        let v6 = i.ipv6_enable.is_some() || !i.ipv6.is_empty();
+        if down || (!v4 && !v6 && observed(true).is_none() && observed(false).is_none()) {
             continue;
         }
+        let processing = |ipv4: bool, enabled: bool| {
+            if enabled {
+                return IpProcessing::Enabled;
+            }
+            if let Some(row) = observed(ipv4) {
+                return IpProcessing::Observed(vec![row.clone()]);
+            }
+            let family = if ipv4 { "ipv4" } else { "ipv6" };
+            let unsupported = i.unhandled.iter().any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some(family)
+                    && matches!(words.next(), Some("unnumbered" | "address"))
+            });
+            let spans = vec![l.span(i.lines)];
+            if unsupported {
+                IpProcessing::Unsupported(spans)
+            } else {
+                IpProcessing::Disabled(spans)
+            }
+        };
+        let processing = (processing(true, v4), processing(false, v6));
         let mut p = port(i);
         p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
         if admin.is_none() {
@@ -541,7 +614,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         active.push(Port {
             i: p,
-            processing: None,
+            processing: Some(processing),
             peer: None,
             state: s.map(|s| s.span.clone()),
             oper_up: s.and_then(|s| s.oper_up),
@@ -584,7 +657,7 @@ pub fn igp_tables(
     } else {
         st
     };
-    let active = active_ports(&mut l, cfg, st);
+    let active = active_ports(&mut l, cfg, st, file);
     let mut groups = fhrp(
         &mut l,
         cfg,
@@ -708,7 +781,7 @@ pub fn lower_state(
             "section lldp partially read: entry starting at line {offset} not read"
         ));
     }
-    let active = active_ports(&mut l, cfg, &st);
+    let active = active_ports(&mut l, cfg, &st, file);
     cross_check(&mut l, cfg, &st);
     let mut groups = fhrp(
         &mut l,
@@ -816,7 +889,7 @@ pub fn lower_state(
         tables.insert(VrfId::new(v), t);
     }
     if st.ipv6_vrfs.is_empty() {
-        l.note("IPv6 not lowered".into());
+        l.note("IPv6 route table not collected".into());
     }
     // The next-hop resolution and the egress exist when a route has a next
     // hop.
@@ -832,7 +905,12 @@ pub fn lower_state(
         fallback: None,
         local: Some(l.id("local")),
     });
-    l.local_input(&cfg.gates, None);
+    let management = cfg.management.rules(&l, &active, &names);
+    l.local_input_with(
+        &cfg.gates,
+        None::<rsim_functions::PolicerNotEvaluated>,
+        management,
+    );
 
     if forwards {
         next_hops(&mut l, &active, &st, ext, &BTreeMap::new(), None);
@@ -1054,11 +1132,11 @@ fn summary(
     sum
 }
 
-/// Removes from the channel map of `sum` each member that the section
-/// `bundle_members` does not hold as bundled, and gives the notes.
+/// Keep possible members and negotiated spares in the channel map,
+/// including their physical neighbours for subsequent failure scenarios.
 pub(crate) fn keep_bundled(sum: &mut Summary, st: &state::State) -> Vec<String> {
     match &st.bundles {
-        Some(m) => crate::bundles::keep_bundled(&mut sum.channel, m),
+        Some(m) => sum.apply_members(m),
         None => Vec::new(),
     }
 }
@@ -2400,12 +2478,7 @@ pub(crate) fn fib(
                 local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
-        for (ip, len) in p
-            .ipv6
-            .iter()
-            .filter_map(|a| global_ipv6(a))
-            .filter(|_| v6 || hops.platform == Platform::Iosxe)
-        {
+        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)) {
             owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(p.i.lines)));
             local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }
@@ -2442,11 +2515,12 @@ pub(crate) fn fib(
         };
         t.insert(all, gap);
     }
+    l.channels.attach_svis(hops.pass);
     let withdrawals = if (ipv4_read || ipv6_read)
         && let Some(rib) = rib
     {
         guard(
-            l, &mut t, locals, vrf, active, rib, hops, ipv4_read, ipv6_read,
+            l, &mut t, locals, &owners, vrf, active, rib, hops, ipv4_read, ipv6_read,
         )
     } else {
         for (p, r) in locals {
@@ -2454,7 +2528,6 @@ pub(crate) fn fib(
         }
         Default::default()
     };
-    l.channels.attach_svis(hops.pass);
     l.channels.apply(&mut t, hops.pass, &owners, &withdrawals);
     t
 }
@@ -2472,6 +2545,7 @@ fn guard(
     l: &mut L,
     t: &mut Fib,
     locals: Vec<(Prefix, Route)>,
+    owners: &[(Prefix, &str, SourceSpan)],
     vrf: &str,
     active: &[Port],
     rib: &Rib,
@@ -2635,9 +2709,14 @@ fn guard(
     l.out.igp.push((vrf.to_string(), input));
     let outside = crate::guard::outside(&routes, t, hops.platform, &cands);
     cands.extend(outside);
-    let withdrawals =
-        l.channels
-            .withdrawals(hops.pass, vrf, &cands, (hops.rules)(vrf), hops.platform);
+    let withdrawals = l.channels.withdrawals(
+        hops.pass,
+        vrf,
+        &cands,
+        (hops.rules)(vrf),
+        hops.platform,
+        owners,
+    );
     let (computed, sides) = crate::guard::install_for_guard(
         cands,
         (hops.rules)(vrf),

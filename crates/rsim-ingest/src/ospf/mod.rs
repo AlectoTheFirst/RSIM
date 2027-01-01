@@ -338,9 +338,46 @@ impl Build {
             Ok(lsa) => {
                 self.lsas += 1;
                 let db = self.db(version, &raw.vrf, &raw.process);
-                if raw.metric_type == ExternalType::Conflict
-                    && matches!(lsa.body, Body::External { .. })
-                {
+                if !matches!(lsa.body, Body::External { .. }) {
+                    db.insert(lsa);
+                    return;
+                }
+                if raw.unread_tag {
+                    db.notes.push(rsim_routing::ospf::Note::new(
+                        "unread-external-tag",
+                        lsa.lsid.to_string(),
+                        format!(
+                            "{} at {} has an unreadable external tag",
+                            lsa.describe(version),
+                            raw.span
+                        ),
+                    ));
+                }
+                if raw.tags.len() > 1 {
+                    db.notes.push(rsim_routing::ospf::Note::new(
+                        "conflicting-external-tag",
+                        lsa.lsid.to_string(),
+                        format!(
+                            "{} at {} reports conflicting external tags",
+                            lsa.describe(version),
+                            raw.span
+                        ),
+                    ));
+                }
+                let insert = |db: &mut Database, report: Lsa| {
+                    if raw.tags.len() < 2 {
+                        db.insert(report);
+                        return;
+                    }
+                    for &value in &raw.tags {
+                        let mut copy = report.clone();
+                        if let Body::External { tag, .. } = &mut copy.body {
+                            *tag = Some(value);
+                        }
+                        db.insert(copy);
+                    }
+                };
+                if raw.metric_type == ExternalType::Conflict {
                     db.notes.push(rsim_routing::ospf::Note::new(
                         "conflicting-metric-type",
                         lsa.lsid.to_string(),
@@ -357,11 +394,11 @@ impl Build {
                         let mut report = lsa.clone();
                         if let Body::External { metric_type, .. } = &mut report.body {
                             *metric_type = Some(kind);
-                            db.insert(report);
+                            insert(db, report);
                         }
                     }
                 } else {
-                    db.insert(lsa);
+                    insert(db, lsa);
                 }
             }
             Err(e) => self.missed(
@@ -493,7 +530,8 @@ pub(crate) struct RawLsa {
     pub metric: Option<String>,
     metric_type: ExternalType,
     pub forwarding: Option<String>,
-    pub tag: Option<String>,
+    tags: BTreeSet<u32>,
+    unread_tag: bool,
     pub p_bit: bool,
     pub virtual_link_endpoint: bool,
     pub router: Option<String>,
@@ -525,7 +563,8 @@ impl RawLsa {
             metric: None,
             metric_type: ExternalType::Absent,
             forwarding: None,
-            tag: None,
+            tags: BTreeSet::new(),
+            unread_tag: false,
             p_bit: false,
             virtual_link_endpoint: false,
             router: None,
@@ -536,6 +575,13 @@ impl RawLsa {
             reference_id: None,
             reference_adv: None,
             span,
+        }
+    }
+    fn observe_tag(&mut self, value: &str) {
+        if let Some(tag) = num(value) {
+            self.tags.insert(tag);
+        } else {
+            self.unread_tag = true;
         }
     }
 }
@@ -820,10 +866,7 @@ pub(crate) fn to_lsa(version: Version, lsa_type: LsaType, raw: &RawLsa) -> Resul
                 ),
                 None => None,
             },
-            tag: match &raw.tag {
-                Some(t) => Some(num(t).ok_or_else(|| format!("route tag {t} not a number"))?),
-                None => None,
-            },
+            tag: raw.tags.first().copied(),
             p_bit: lsa_type == LsaType::NssaExternal && raw.p_bit,
         },
         LsaType::Link => Body::Link {

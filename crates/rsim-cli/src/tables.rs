@@ -295,6 +295,7 @@ fn build(t: &Loaded, def: &'static TableDef) -> Built {
                 ]);
             }
         }
+        "fib" if !t.alternatives().is_empty() => fib::conditional(t, &mut b),
         "fib" => {
             let mut prefix = String::new();
             for f in t.functions() {
@@ -1256,7 +1257,7 @@ pub fn export_bounded(
         ));
     }
     let mut buffer = crate::service::Buffer::new(limit);
-    let output = if name == "fib" {
+    let output = if name == "fib" && t.alternatives().is_empty() {
         fib::write(t, d, sel, format, &mut buffer)?
     } else {
         let f = &*select(t, d, sel)?;
@@ -1287,7 +1288,7 @@ pub fn show(
     sel: &Selection,
 ) -> Result<TableOut, QueryError> {
     let d = def(name)?;
-    if d.name == "fib" {
+    if d.name == "fib" && t.alternatives().is_empty() {
         let p = fib::page(t, d, sel).map_err(invalid)?;
         return Ok(rows_out(topology, t, d, p));
     }

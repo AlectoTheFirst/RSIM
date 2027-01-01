@@ -193,8 +193,31 @@ impl std::error::Error for BuildError {}
 /// The functions of a twin by their identifier.
 pub type Functions = BTreeMap<FunctionId, Arc<dyn NetFunction>>;
 
+/// A feasible selection of local links at one observation, including
+/// the sources constraining it. A selected local interface does not by
+/// itself imply two-way adjacency.
+#[derive(Clone, Debug)]
+pub struct LinkAssignment {
+    pub links: Vec<(DeviceId, InterfaceId, bool)>,
+    pub spans: Vec<SourceSpan>,
+    pub reason: String,
+}
+
+impl LinkAssignment {
+    /// Local line protocol decisions for this simultaneous assignment.
+    pub fn description(&self) -> String {
+        self.links
+            .iter()
+            .map(|(d, i, up)| format!("{d}:{i} {}", if *up { "up" } else { "down" }))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TwinBuilder {
+    selection: Option<LinkAssignment>,
+    alternatives: Vec<(LinkAssignment, TwinBuilder)>,
     origin: Option<Arc<dyn std::any::Any + Send + Sync>>,
     functions: Vec<Arc<dyn NetFunction>>,
     endpoints: Vec<Endpoint>,
@@ -313,6 +336,18 @@ impl TwinBuilder {
         self.routing_limit = Some(reason.into());
     }
 
+    /// Each pass has independently resolved ingress, adjacencies, routes,
+    /// endpoints and policy. Do not mix the graphs at a next-hop lookup.
+    pub fn select_links(
+        &mut self,
+        first: LinkAssignment,
+        others: Vec<(LinkAssignment, TwinBuilder)>,
+    ) {
+        self.origin = None;
+        self.selection = Some(first);
+        self.alternatives = others;
+    }
+
     /// Builds the twin. Reject missing routing results before allocating a
     /// packet set base. Report validation errors in a fixed order.
     pub fn build(self) -> Result<Twin, Vec<BuildError>> {
@@ -419,7 +454,9 @@ impl TwinBuilder {
             edges.dedup();
             edges.shrink_to_fit();
             let ingress_table = ingress_table(&attachments, &edges, &ingress);
-            Ok(Twin {
+            let mut twin = Twin {
+                selection: self.selection,
+                alternatives: Vec::new(),
                 origin: self.origin,
                 ingress_table,
                 functions: Arc::new(functions),
@@ -430,7 +467,15 @@ impl TwinBuilder {
                 attachments,
                 edges,
                 base,
-            })
+            };
+            for (selection, mut builder) in self.alternatives {
+                rsim_core::work::tick();
+                builder.share_twin(&twin);
+                let mut other = builder.build()?;
+                other.selection = Some(selection);
+                twin.alternatives.push(other);
+            }
+            Ok(twin)
         } else {
             errors.sort();
             errors.dedup();
@@ -561,6 +606,8 @@ fn validate_composition(
 /// The compiled twin of one version. It is immutable, so queries can run in
 /// parallel on many threads.
 pub struct Twin {
+    pub(crate) selection: Option<LinkAssignment>,
+    alternatives: Vec<Twin>,
     origin: Option<Arc<dyn std::any::Any + Send + Sync>>,
     pub(crate) successors: BTreeMap<FunctionId, Vec<FunctionId>>,
     functions: Arc<Functions>,
@@ -677,6 +724,16 @@ fn ingress_table(
 }
 
 impl Twin {
+    /// Other mutually exclusive forwarding graphs. Functions and the
+    /// frozen predicate base are shared where the inputs agree.
+    pub fn alternatives(&self) -> &[Twin] {
+        &self.alternatives
+    }
+
+    pub fn link_assignment(&self) -> Option<&LinkAssignment> {
+        self.selection.as_ref()
+    }
+
     /// The generation bound by the producer, if the model was left intact.
     pub fn origin<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.origin.as_ref()?.clone().downcast::<T>().ok()

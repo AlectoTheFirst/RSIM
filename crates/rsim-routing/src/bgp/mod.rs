@@ -731,6 +731,7 @@ pub struct BgpPath {
     /// A tag is local to this process. A missing redistribution tag can
     /// be unread even though tags are absent on the wire.
     pub tag_evidence: AttributeEvidence,
+    tag_choices: Option<Arc<[u32]>>,
     /// False for a seed path whose attributes other than the prefix, the
     /// next hop and the peer are not collected.
     pub attributes_collected: bool,
@@ -772,6 +773,12 @@ impl DerefMut for BgpPath {
 }
 
 impl BgpPath {
+    /// Exhaustive possibilities for a disputed local redistribution tag.
+    /// A tag write, a VRF leak or a wire transfer clears this state.
+    pub fn tag_choices(&self) -> Option<&[u32]> {
+        self.tag_choices.as_deref()
+    }
+
     /// Record membership only after checking every accepted path against
     /// the complete installed gateway set in this VRF and prefix.
     pub fn record_accepted_ecmp(&mut self, width: u32, best: bool) {
@@ -936,6 +943,7 @@ impl BgpPath {
             tag: None,
             redistributed_distance: None,
             tag_evidence: AttributeEvidence::Known,
+            tag_choices: None,
             attributes_collected: true,
             scalar_evidence: None,
             reflection_evidence: None,

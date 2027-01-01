@@ -280,6 +280,102 @@ impl NetFunction for AclMatch {
     }
 }
 
+/// A rule can be limited to a set of receiving interfaces. None selects
+/// all arrivals, including an arrival whose interface is unknown.
+pub type IngressRule = (Option<BTreeSet<InterfaceId>>, Rule<RuleAction>);
+
+/// A stateless input filter after the route lookup has selected local
+/// reception. The ingress is the logical interface that received the packet,
+/// independent of which interface owns the destination address.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IngressAcl {
+    filter: AclMatch,
+    ingress: Vec<Option<BTreeSet<InterfaceId>>>,
+}
+
+impl IngressAcl {
+    /// Local packets outside the filtered services continue to delivery.
+    pub fn new(meta: Meta, acl: ObjectId, scoped: Vec<IngressRule>, next: FunctionId) -> Self {
+        let (ingress, rules) = scoped.into_iter().unzip();
+        Self {
+            filter: AclMatch {
+                meta,
+                acl,
+                rules,
+                default: RuleAction::Permit,
+                next,
+                skips_local: false,
+            },
+            ingress,
+        }
+    }
+}
+
+impl NetFunction for IngressAcl {
+    fn same(&self, other: &dyn NetFunction) -> bool {
+        rsim_core::same(self, other)
+    }
+    fn id(&self) -> &FunctionId {
+        self.filter.id()
+    }
+    fn kind(&self) -> FunctionKind {
+        self.filter.kind()
+    }
+    fn device(&self) -> Option<&rsim_core::DeviceId> {
+        self.filter.device()
+    }
+    fn provenance(&self) -> &[SourceSpan] {
+        self.filter.provenance()
+    }
+    fn each_span(&self, f: &mut dyn FnMut(&SourceSpan)) {
+        self.filter.each_span(f);
+    }
+    fn qos_reads(&self) -> Vec<HeaderField> {
+        self.filter.qos_reads()
+    }
+    fn qos_writes(&self) -> Vec<HeaderField> {
+        self.filter.qos_writes()
+    }
+    fn requires(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn optional_reads(&self) -> Vec<ContextAttr> {
+        vec![ContextAttr::IngressInterface]
+    }
+    fn provides(&self) -> Vec<ContextAttr> {
+        Vec::new()
+    }
+    fn reads(&self) -> Vec<Dependency> {
+        self.filter.reads()
+    }
+    fn successors(&self) -> Vec<FunctionId> {
+        self.filter.successors()
+    }
+    fn predicates(&self) -> Vec<&RulePredicate> {
+        self.filter.predicates()
+    }
+    fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
+        let filter = &self.filter;
+        let scope = |i: usize| match (&ctx.ingress_interface, &self.ingress[i]) {
+            // Locally generated packets have no arrival interface.
+            (Attr::Unset, _) => Tri::False,
+            (_, None) => Tri::True,
+            (Attr::Known(interface), Some(allowed)) => Tri::from(allowed.contains(interface)),
+            (Attr::Unknown, Some(_)) => Tri::Unknown,
+        };
+        let parts = evaluate_flow(state, &filter.rules, &filter.default, input, &scope);
+        branches_of(
+            &filter.meta,
+            &filter.rules,
+            &format!("ACL {}", filter.acl),
+            parts,
+            &filter.next,
+            ctx,
+            state,
+        )
+    }
+}
+
 /// An independent operational filter for the same interface and direction.
 /// The bindings and rule spans refer to the current snapshot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -451,8 +547,22 @@ impl NetFunction for InterfaceAcl {
     }
     fn apply(&self, input: &PacketSet, ctx: &Context, state: &FlowState) -> Vec<Branch> {
         if let Some(link) = &self.pending_link
-            && !state.selected_link(&self.filter.meta.device, &link.interface)
+            && state.link_state(&self.filter.meta.device, &link.interface) != Some(true)
         {
+            if state.link_state(&self.filter.meta.device, &link.interface) == Some(false) {
+                return vec![
+                    self.filter
+                        .meta
+                        .drop(
+                            input.clone(),
+                            ReasonCode::NoRoute,
+                            format!("{} inactive, {}", link.interface, link.reason),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(link.spans.clone()),
+                ];
+            }
             return vec![
                 self.filter
                     .meta

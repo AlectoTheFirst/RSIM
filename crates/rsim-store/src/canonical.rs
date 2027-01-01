@@ -5,6 +5,8 @@
 //! text section has `\n` line ends. The parsers and the line ranges of the
 //! provenance use the canonical form.
 
+use std::io::{BufWriter, Write};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,14 +57,7 @@ pub fn strip_volatile(
     volatile: &[&str],
 ) -> Result<Vec<u8>, StoreError> {
     match format {
-        Format::Json => {
-            let mut v: Value = serde_json::from_slice(bytes)?;
-            for p in volatile {
-                let segs: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
-                remove(&mut v, &segs);
-            }
-            Ok(json_text(&v).into_bytes())
-        }
+        Format::Json => Ok(json_text(&stripped_json(bytes, volatile)?).into_bytes()),
         Format::Text => {
             let t = text(bytes);
             let s = String::from_utf8_lossy(&t);
@@ -131,7 +126,66 @@ pub fn change_hash(
     bytes: &[u8],
     volatile: &[&str],
 ) -> Result<Hash, StoreError> {
-    Ok(keys.hash(&strip_volatile(format, bytes, volatile)?))
+    change_hash_kept(keys, format, bytes, volatile, &[])
+}
+
+fn stripped_json(bytes: &[u8], volatile: &[&str]) -> Result<Value, StoreError> {
+    let mut value = serde_json::from_slice(bytes)?;
+    for path in volatile {
+        let segments: Vec<_> = path.split('/').filter(|s| !s.is_empty()).collect();
+        remove(&mut value, &segments);
+    }
+    Ok(value)
+}
+
+// The keep path historically decoded the canonical bytes a second time.
+// Preserve rounding at that boundary, even for an entire kept subtree.
+// A reserved object key can also acquire special meaning after sorting
+// when serde_json's raw_value feature is enabled by another crate.
+fn second_decode(value: &mut Value) -> Result<(), serde_json::Error> {
+    match value {
+        Value::Number(n) if n.is_f64() => *value = serde_json::from_str(&n.to_string())?,
+        Value::Object(m)
+            if m.keys()
+                .next()
+                .is_some_and(|k| k.starts_with("$serde_json::")) =>
+        {
+            let bytes = json_text(value);
+            *value = Value::Null;
+            *value = serde_json::from_str(&bytes)?;
+        }
+        Value::Object(m) => m.values_mut().try_for_each(second_decode)?,
+        Value::Array(a) => a.iter_mut().try_for_each(second_decode)?,
+        _ => {}
+    }
+    Ok(())
+}
+
+const HASH_BUFFER: usize = 8 * 1024;
+
+// Use a single owned tree. Write the sorted, two-space representation
+// directly into the sink, including the final newline used by json_text.
+fn write_change_json(
+    bytes: &[u8],
+    volatile: &[&str],
+    keep: &[&str],
+    out: impl Write,
+) -> Result<(), StoreError> {
+    let mut value = stripped_json(bytes, volatile)?;
+    value.sort_all_objects();
+    if !keep.is_empty() {
+        second_decode(&mut value)?;
+        let paths = keep_paths(keep);
+        let refs: Vec<_> = paths.iter().map(Vec::as_slice).collect();
+        if !retain_matches(&mut value, &refs) {
+            value = Value::Null;
+        }
+    }
+    let mut out = BufWriter::with_capacity(bytes.len().clamp(128, HASH_BUFFER), out);
+    serde_json::to_writer_pretty(&mut out, &value)?;
+    out.write_all(b"\n").map_err(serde_json::Error::io)?;
+    out.flush().map_err(serde_json::Error::io)?;
+    Ok(())
 }
 
 /// The hash of the change detection over the kept members of a JSON
@@ -144,12 +198,57 @@ pub fn change_hash_kept(
     volatile: &[&str],
     keep: &[&str],
 ) -> Result<Hash, StoreError> {
-    if keep.is_empty() || format != Format::Json {
-        return change_hash(keys, format, bytes, volatile);
+    if format != Format::Json {
+        return Ok(keys.hash(&strip_volatile(format, bytes, volatile)?));
     }
-    let stripped = strip_volatile(format, bytes, volatile)?;
-    let v: Value = serde_json::from_slice(&stripped)?;
-    Ok(keys.hash(json_text(&keep_only(&v, keep)).as_bytes()))
+    let mut hash = blake3::Hasher::new_keyed(keys.naming_key());
+    write_change_json(bytes, volatile, keep, &mut hash)?;
+    Ok(Hash(*hash.finalize().as_bytes()))
+}
+
+fn keep_paths<'a>(keep: &[&'a str]) -> Vec<Vec<&'a str>> {
+    keep.iter()
+        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
+        .collect()
+}
+
+/// In-place counterpart of `keep_walk` for the tree owned by the classifier.
+/// Array subscripts refer to the original rows, even after an earlier removal.
+fn retain_matches(value: &mut Value, paths: &[&[&str]]) -> bool {
+    if paths.iter().any(|p| p.is_empty()) {
+        return true;
+    }
+    match value {
+        Value::Object(map) => map.retain(|key, child| {
+            let rest: Vec<_> = paths
+                .iter()
+                .filter(|p| glob(p[0], key))
+                .map(|p| &p[1..])
+                .collect();
+            !rest.is_empty() && retain_matches(child, &rest)
+        }),
+        Value::Array(items) => {
+            let mut index = 0usize;
+            items.retain_mut(|child| {
+                let at = index.to_string();
+                index += 1;
+                let rest: Vec<_> = paths
+                    .iter()
+                    .filter(|p| p[0] == "*" || p[0] == at)
+                    .map(|p| &p[1..])
+                    .collect();
+                if rest.is_empty() {
+                    return false;
+                }
+                if !retain_matches(child, &rest) {
+                    *child = Value::Null;
+                }
+                true
+            });
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The members of a JSON value that a keep pattern names, with the objects
@@ -159,10 +258,7 @@ pub fn change_hash_kept(
 /// path. A matched array slot with a scalar in place of a container keeps
 /// its position as null. Each other member goes.
 pub fn keep_only(v: &Value, keep: &[&str]) -> Value {
-    let pats: Vec<Vec<&str>> = keep
-        .iter()
-        .map(|p| p.split('/').filter(|s| !s.is_empty()).collect())
-        .collect();
+    let pats = keep_paths(keep);
     let refs: Vec<&[&str]> = pats.iter().map(Vec::as_slice).collect();
     keep_walk(v, &refs).unwrap_or(Value::Null)
 }
@@ -251,10 +347,10 @@ fn starts_with_shape(shape: &[u8], text: &[u8]) -> bool {
 
 /// True if `key` matches `pattern`, in which `*` matches any text.
 fn glob(pattern: &str, key: &str) -> bool {
-    let parts: Vec<&str> = pattern.split('*').collect();
-    if parts.len() == 1 {
+    if !pattern.contains('*') {
         return pattern == key;
     }
+    let parts: Vec<&str> = pattern.split('*').collect();
     let (first, last) = (parts[0], parts[parts.len() - 1]);
     if key.len() < first.len() + last.len() || !key.starts_with(first) || !key.ends_with(last) {
         return false;
@@ -337,6 +433,116 @@ fn write_json(v: &Value, depth: usize, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Historical path. Keep the byte materialization, extra decoding and
+    // borrowed projection independent of the classifier's in-place walk.
+    fn historical(bytes: &[u8], volatile: &[&str], keep: &[&str]) -> Result<Vec<u8>, StoreError> {
+        let stripped = strip_volatile(Format::Json, bytes, volatile)?;
+        if keep.is_empty() {
+            return Ok(stripped);
+        }
+        let value = serde_json::from_slice(&stripped)?;
+        Ok(json_text(&keep_only(&value, keep)).into_bytes())
+    }
+
+    #[test]
+    fn streamed_json_preserves_historical_bytes_and_keyed_hashes() {
+        let inputs: &[&[u8]] = &[
+            br#"{"z":{},"a":[],"x":[null,{"k":"old","k":0,"other":2},1,{"k":"x"}]}"#,
+            br#"{"x":[1,{"k":["a",0,true]},{"k":null,"keep-me":42}],"other":"a\"b\\c\n\t"}"#,
+            br#"{"x":[{"k":1.2345678901234567},{"k":1e-300},{"k":18446744073709551615},{"k":-0}]}"#,
+            br#"[{"k":1e-30,"age":1},null,{"k":"\u0000\u00e9","age":2},false]"#,
+            br#"{"z":2,"$serde_json::private::RawValue":"1"}"#,
+            br#"{"x":[{"k":"\ud800\udf48"}],"0":{"k":true}}"#,
+            // The default decimal decoder can round this a second time.
+            br#"{"x":[{"k":0.94764423902526299}]}"#,
+            b"0.000000000000000000002",
+            b"\"text\"",
+            b"null",
+            br#"{"x":[{"k":7}"#,
+        ];
+        let masks: &[(&[&str], &[&str])] = &[
+            (&[], &[]),
+            (&[], &["/"]),
+            (&["/*/age", "/x/1/other"], &["/*/k", "/x/*/k", "/x/*/keep*"]),
+            (&["/x/1/k"], &["/x/1", "/x/2/k", "/x/3/k", "/0/k"]),
+            (&["/x/*"], &["/x", "/other"]),
+            (&[], &["2/k", "3/k", "/x/*/k", "/x/*/k/*", "/y"]),
+        ];
+        for &input in inputs {
+            for &(volatile, keep) in masks {
+                let expected = historical(input, volatile, keep);
+                let mut out = Vec::new();
+                let written = write_change_json(input, volatile, keep, &mut out);
+                assert_eq!(written.is_ok(), expected.is_ok());
+                if let Ok(bytes) = &expected {
+                    assert_eq!(&out, bytes, "{volatile:?} {keep:?}");
+                }
+                for key in [1, 3] {
+                    let keys = Keys::new([key; 32], [2; 32]);
+                    let hash = change_hash_kept(&keys, Format::Json, input, volatile, keep);
+                    match &expected {
+                        Ok(bytes) => assert_eq!(hash.unwrap(), keys.hash(bytes)),
+                        Err(_) => assert!(hash.is_err()),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_route_projection_reaches_the_sink_in_bounded_writes() {
+        use serde_json::json;
+        struct Check<'a> {
+            remaining: &'a [u8],
+            writes: usize,
+        }
+        impl Write for Check<'_> {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                assert!(bytes.len() <= HASH_BUFFER);
+                let (expected, rest) = self.remaining.split_at(bytes.len());
+                assert_eq!(bytes, expected);
+                self.remaining = rest;
+                self.writes += 1;
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let input = |age, last: &str| {
+            let rows: Vec<_> = (0..1024).map(|i| json!({
+                "ipprefix": format!("10.0.{}.{}/32", i / 256, i % 256),
+                "TABLE_path": {"ROW_path": [
+                    {"ipnexthop":"192.0.2.1","uptime":age,"metric":10},
+                    {"ipnexthop":if i == 1023 {last} else {"192.0.2.2"},"uptime":age,"metric":10},
+                ]}
+            })).collect();
+            serde_json::to_vec(&json!({"TABLE_prefix":{"ROW_prefix":rows}})).unwrap()
+        };
+        let keep = [
+            "/TABLE_prefix/ROW_prefix/*/ipprefix",
+            "/TABLE_prefix/ROW_prefix/*/TABLE_path/ROW_path/*/ipnexthop",
+            "/TABLE_prefix/ROW_prefix/*/TABLE_path/ROW_path/*/metric",
+        ];
+        let initial = input(0, "192.0.2.2");
+        let bytes = historical(&initial, &[], &keep).unwrap();
+        let mut check = Check {
+            remaining: &bytes,
+            writes: 0,
+        };
+        write_change_json(&initial, &[], &keep, &mut check).unwrap();
+        assert!(check.remaining.is_empty());
+        assert!(check.writes >= bytes.len().div_ceil(HASH_BUFFER));
+        assert!(check.writes > 16);
+        let keys = Keys::new([1; 32], [2; 32]);
+        let hash = |input: &[u8]| change_hash_kept(&keys, Format::Json, input, &[], &keep).unwrap();
+        let expected = keys.hash(&bytes);
+        assert_eq!(hash(&initial), expected);
+        assert_eq!(hash(&input(1, "192.0.2.2")), expected);
+        assert_ne!(hash(&input(1, "192.0.2.3")), expected);
+        assert_eq!(hash(&input(1, "192.0.2.2")), expected);
+    }
 
     #[test]
     fn kept_array_positions_survive_missing_descendants() {

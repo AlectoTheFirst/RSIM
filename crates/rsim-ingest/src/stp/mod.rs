@@ -4,6 +4,8 @@ mod cisco;
 mod mst;
 pub use mst::Mst;
 mod solver;
+mod vpc;
+pub(crate) use vpc::refresh_members;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -79,6 +81,7 @@ fn bridge_vectors(obs: &Observation) -> impl Iterator<Item = (&str, u16, u32, Ro
 
 #[derive(Default)]
 struct Node {
+    proxies: BTreeMap<String, vpc::Proxy>,
     links: BTreeMap<String, (SwitchPort, Vec<SourceSpan>)>,
     routed: BTreeMap<String, Vec<SourceSpan>>,
     gap: Option<Issue>,
@@ -86,7 +89,7 @@ struct Node {
 
 #[derive(Default)]
 pub(crate) struct Network {
-    pub(crate) reduced_rates: BTreeMap<SwitchPort, crate::nxos::state::ChannelRate>,
+    pub(crate) reduced_rates: BTreeMap<SwitchPort, crate::bundles::ChannelChange>,
     observations: BTreeMap<String, Arc<Evidence>>,
     nodes: BTreeMap<Key, Node>,
     islands: BTreeMap<Key, String>,
@@ -229,60 +232,46 @@ impl Network {
                     if local.edge && peers.is_empty() {
                         continue;
                     }
-                    // A dual-homed vPC port-channel on a downstream switch has
-                    // 2 peers belonging to the same vPC domain and vPC id; pick
-                    // the deterministic logical vPC peer end so STP sees one
-                    // logical bundle link.
+                    // Both physical reports belong to one logical
+                    // downstream port. Preserve the secondary observation
+                    // to check and apply the primary's decision there too.
+                    let primary = |peers, receiving| {
+                        vpc::primary(peers, summaries, &self.observations, vlan, receiving)
+                    };
                     let peer = match peers {
                         [one] => one,
                         [] => {
                             node.gap = Some(gap(Kind::Missing, "bridge peer not established", &[]));
                             break;
                         }
-                        many => {
-                            let vpc_key = |p: &crate::links::Peer| {
-                                let vpc = summaries.get(&p.far.0)?.vpc.as_ref()?;
-                                if !vpc.ok {
-                                    return None;
-                                }
-                                let id = *vpc.members.get(&p.far.1)?;
-                                Some((vpc.domain, id))
-                            };
-                            let first_key = vpc_key(&many[0]);
-                            if first_key.is_some() && many.iter().all(|p| vpc_key(p) == first_key) {
-                                many.iter().min_by(|a, b| a.far.cmp(&b.far)).unwrap()
-                            } else {
-                                node.gap =
-                                    Some(gap(Kind::Unsupported, "shared bridge segment", &[]));
+                        many => match primary(many, (device.as_str(), port.as_str())) {
+                            Ok(p) => p,
+                            Err(issue) => {
+                                node.gap = Some(issue);
                                 break;
                             }
-                        }
+                        },
                     };
-                    // On the secondary peer of a dual-homed vPC member port,
-                    // skip adding the redundant second leg back to the
-                    // downstream switch so the logical bundle link is 1:1.
-                    if let Some(vpc) = summary.vpc.as_ref().filter(|v| v.ok)
-                        && let Some(&vpc_id) = vpc.members.get(port)
-                        && let Some(far_peers) = joined
+                    let mut proxy = None;
+                    if summary
+                        .vpc
+                        .as_ref()
+                        .is_some_and(|v| v.ok && v.members.contains_key(port))
+                        && let Some(back) = joined
                             .devices
                             .get(&peer.far.0)
                             .and_then(|e| e.peers.get(&peer.far.1))
-                        && far_peers.len() > 1
+                        && back.len() > 1
                     {
-                        let same_vpc = |p: &crate::links::Peer| {
-                            summaries
-                                .get(&p.far.0)
-                                .and_then(|s| s.vpc.as_ref())
-                                .is_some_and(|v| {
-                                    v.ok && v.domain == vpc.domain
-                                        && v.members.get(&p.far.1) == Some(&vpc_id)
-                                })
-                        };
-                        if far_peers.iter().all(same_vpc)
-                            && let Some(primary) = far_peers.iter().min_by(|a, b| a.far.cmp(&b.far))
-                            && (primary.far.0 != *device || primary.far.1 != *port)
-                        {
-                            continue;
+                        match primary(back, (peer.far.0.as_str(), peer.far.1.as_str())) {
+                            Ok(p) if p.far.0 != *device || p.far.1 != *port => {
+                                proxy = Some(p.far.clone())
+                            }
+                            Ok(_) => {}
+                            Err(issue) => {
+                                node.gap = Some(issue);
+                                break;
+                            }
                         }
                     }
                     let (far, remote) = &peer.far;
@@ -357,7 +346,29 @@ impl Network {
                             break;
                         }
                     }
-                    node.links.insert(port.clone(), (peer.far.clone(), spans));
+                    if let Some((_, span)) = &evidence.vpc_role {
+                        spans.push(span.clone());
+                    }
+                    if let Some(primary) = proxy {
+                        let Some(peer_link) =
+                            summary.vpc.as_ref().and_then(|v| v.peer_link.clone())
+                        else {
+                            node.gap =
+                                Some(gap(Kind::Missing, "vPC peer link not established", &spans));
+                            break;
+                        };
+                        node.proxies.insert(
+                            port.clone(),
+                            vpc::Proxy {
+                                primary,
+                                peer_link,
+                                spans,
+                                redirected: false,
+                            },
+                        );
+                    } else {
+                        node.links.insert(port.clone(), (peer.far.clone(), spans));
+                    }
                 }
             }
         }
@@ -413,6 +424,21 @@ impl Network {
             .and_then(|row| row.as_ref().ok())
             .and_then(|obs| obs.ports.get(port))
             .is_some_and(|p| p.configured_cost)
+    }
+
+    /// Keep a collected role when every feasible surviving count gives
+    /// the observed cost. A missing rate cannot prove this equality.
+    pub(crate) fn preserves_cost(&self, end: &SwitchPort, vlan: u16) -> bool {
+        let Some(evidence) = self.observations.get(&end.0) else {
+            return false;
+        };
+        let Ok(port) = evidence.port(vlan, &end.1) else {
+            return false;
+        };
+        port.observed
+            && self.reduced_rates.get(end).is_some_and(|rate| {
+                rate.cost.resolve(evidence.long_cost, port.cost) == Some(port.cost)
+            })
     }
 
     fn observation(&self, key: &Key) -> Result<&Observation, Issue> {
@@ -474,6 +500,7 @@ impl Network {
     ) -> Result<Tree, Issue> {
         let mut bridges = BTreeMap::new();
         let mut ends = BTreeMap::new();
+        let mut unknown_costs = BTreeSet::new();
         let mut mode = None;
         for key @ (vlan, device) in keys {
             let obs = self.observation(key)?;
@@ -500,8 +527,11 @@ impl Network {
             }
             if scenario.is_none()
                 && let Some(row) = obs.ports.iter().find_map(|(name, row)| {
-                    (!row.edge && !node.links.contains_key(name) && !node.routed.contains_key(name))
-                        .then_some(row)
+                    (!row.edge
+                        && !node.links.contains_key(name)
+                        && !node.routed.contains_key(name)
+                        && !node.proxies.contains_key(name))
+                    .then_some(row)
                 })
             {
                 return Err(gap(
@@ -524,19 +554,25 @@ impl Network {
                     && change.stp.reduced(name)
                     && !row.configured_cost
                 {
-                    let measured = self.reduced_rates.get(&(device.clone(), name.clone()));
-                    let Some((rate, cost)) = measured.and_then(|rate| {
-                        let cost = rate.path_cost(self.observations[device].long_cost)?;
-                        (obs.mode == Mode::RapidPvst).then_some((rate, cost))
-                    }) else {
+                    let key = (device.clone(), name.clone());
+                    let Some(rate) = self.reduced_rates.get(&key) else {
                         return Err(gap(
                             Kind::Missing,
                             "port channel eligibility or cost is unknown",
                             &row.spans,
                         ));
                     };
-                    row.cost = cost;
                     row.spans.extend_from_slice(&rate.spans);
+                    if let Some(cost) = rate
+                        .cost
+                        .resolve(self.observations[device].long_cost, row.cost)
+                    {
+                        row.cost = cost;
+                    } else {
+                        // Only the receiving cost is missing. Eligibility
+                        // has already been established independently.
+                        unknown_costs.insert(key);
+                    }
                 }
                 let mut spans = obs.spans.clone();
                 spans.extend(row.spans);
@@ -583,7 +619,48 @@ impl Network {
             ),
             Failure::Limit => gap(Kind::Limit, "spanning tree work limit reached", &[]),
         })?;
+        // A decision on a downstream port reports the cost to the root.
+        // Its own link evidence alone cannot explain a changed uplink cost.
+        if !self.reduced_rates.is_empty() {
+            for key in ends.keys() {
+                if let Some(rate) = self.reduced_rates.get(key) {
+                    tree.channel_spans.extend_from_slice(&rate.spans);
+                }
+            }
+            tree.channel_spans.sort();
+            tree.channel_spans.dedup();
+        }
+        if !unknown_costs.is_empty() && !tree.retain_independent_costs(&links, &unknown_costs) {
+            let spans = unknown_costs
+                .iter()
+                .flat_map(|key| tree.ports[key].spans.iter().cloned())
+                .collect::<Vec<_>>();
+            return Err(gap(
+                Kind::Missing,
+                "a competing spanning tree path depends on an unmeasured channel cost",
+                &spans,
+            ));
+        }
         for key @ (vlan, device) in keys {
+            for (port, proxy) in &self.nodes[key].proxies {
+                let mut shared = if proxy.redirected {
+                    tree.ports.remove(&proxy.primary)
+                } else {
+                    tree.ports.get(&proxy.primary).cloned()
+                }
+                .ok_or_else(|| {
+                    gap(
+                        Kind::Missing,
+                        "vPC primary has no decision for this VLAN",
+                        &proxy.spans,
+                    )
+                })?;
+                shared.spans.extend_from_slice(&proxy.spans);
+                if let Some(row) = self.observation(key)?.ports.get(port) {
+                    shared.spans.extend_from_slice(&row.spans);
+                }
+                tree.ports.insert((device.clone(), port.clone()), shared);
+            }
             for (name, evidence) in &self.nodes[key].routed {
                 let mut spans = evidence.clone();
                 if let Some(change) = scenario.and_then(|d| d.get(device)) {
@@ -617,7 +694,9 @@ impl Network {
                     let Some(result) = tree.ports.get(&(device.clone(), port.clone())) else {
                         return Err(gap(Kind::Missing, "missing port decision", &row.spans));
                     };
-                    if result.role != row.role || result.forwarding != row.forwarding {
+                    if result.forwarding != row.forwarding
+                        || !self.nodes[key].proxies.contains_key(port) && result.role != row.role
+                    {
                         return Err(gap(
                             Kind::Contradiction,
                             "observed port role disagrees with election",
@@ -666,12 +745,13 @@ impl Network {
     /// Validate each old component once. A split inherits its parent's
     /// validation. A join requires successful validation on both sides.
     pub(crate) fn resolve(
-        &self,
+        &mut self,
         base: &Self,
         devices: &mut BTreeMap<String, DeviceScenario>,
         opaque: &BTreeSet<usize>,
         counts: &mut Counts,
     ) {
+        self.proxy_survivors(base, devices);
         let affected = |(v, d): &Key| devices.get(d).is_some_and(|s| s.stp.has(*v));
         let mut old = BTreeMap::new();
         let mut seen = BTreeSet::new();
@@ -680,7 +760,7 @@ impl Network {
                 continue;
             }
             let keys = base.component(seed.clone(), &mut seen);
-            let validated = base.calculate(&keys, None).map(|_| ()).map_err(Arc::new);
+            let validated = base.calculate(&keys, None).map(Arc::new).map_err(Arc::new);
             counts.validated += 1;
             for k in keys {
                 old.insert(k, validated.clone());
@@ -743,12 +823,38 @@ impl Network {
                 }
                 Err(_) => counts.unresolved += 1,
             }
-            resolved.push((keys, result));
+            // A cost change is not a transition into forwarding. Compare
+            // the entire validated component, including blocked ports and
+            // both ends of each segment, before retaining learned MACs.
+            let retained = result.as_ref().is_ok_and(|after| {
+                keys.iter().all(|key @ (v, d)| {
+                    let before = &base.nodes[key];
+                    let current = &self.nodes[key];
+                    devices[d].stp.cost_only(*v)
+                        && before
+                            .links
+                            .iter()
+                            .map(|(p, (far, _))| (p, far))
+                            .eq(current.links.iter().map(|(p, (far, _))| (p, far)))
+                        && before.routed.keys().eq(current.routed.keys())
+                        && before
+                            .proxies
+                            .iter()
+                            .map(|(p, proxy)| (p, &proxy.primary))
+                            .eq(current.proxies.iter().map(|(p, proxy)| (p, &proxy.primary)))
+                }) && old[seed]
+                    .as_ref()
+                    .is_ok_and(|before| before.same_roles(after))
+            });
+            resolved.push((keys, result, retained));
         }
-        for (keys, result) in resolved {
+        for (keys, result, retained) in resolved {
             for (v, d) in keys {
                 if let Some(change) = devices.get_mut(&d) {
                     let ports = change.stp.ports_mut();
+                    if retained {
+                        ports.retained.insert(v);
+                    }
                     // A validated cut invalidates transit rows even on the
                     // failed port. Never infer this for a missing host port.
                     if result.is_ok()
@@ -823,16 +929,24 @@ impl Tree {
             "spanning tree {action} on {port} in VLAN {vlan} ({role} port, root {}.{:012x}, cost {}, designated by {})",
             self.root.priority,
             self.root.mac,
-            self.costs[device],
+            self.costs
+                .get(device)
+                .map_or_else(|| "undetermined".into(), u32::to_string),
             field(result.designated_by)
         );
         if let Some(lost) = result.lost_by {
             reason.push_str(&format!(", lost root port election on {}", field(lost)));
         }
+        let mut spans = result.spans.clone();
+        if !self.channel_spans.is_empty() {
+            spans.extend_from_slice(&self.channel_spans);
+            spans.sort();
+            spans.dedup();
+        }
         Some(rsim_functions::layer2::BridgePortDecision {
             forwarding: Some(result.forwarding),
             reason,
-            spans: result.spans.clone(),
+            spans,
         })
     }
 }

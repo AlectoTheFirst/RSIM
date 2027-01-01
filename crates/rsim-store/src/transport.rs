@@ -7,6 +7,66 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// Agreement of nonempty reports of one field in one observation. Missing
+/// evidence cannot erase a known value. A third report cannot break a tie.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Observation<T> {
+    #[default]
+    Missing,
+    Known(T),
+    Conflict,
+}
+
+impl<T: Eq> Observation<T> {
+    pub fn record_if_present(&mut self, value: Option<T>) {
+        if let Some(value) = value {
+            self.record(value);
+        }
+    }
+
+    pub fn record(&mut self, value: T) {
+        match self {
+            Self::Missing => *self = Self::Known(value),
+            Self::Known(old) if *old != value => *self = Self::Conflict,
+            _ => {}
+        }
+    }
+
+    pub fn value(self) -> Option<T> {
+        match self {
+            Self::Known(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+/// NX-OS reports administrative intent and line protocol independently.
+/// The collector and raw snapshot reader must agree even on a row with
+/// both spellings or with an unrecognised state word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NxosLink {
+    pub admin: Observation<bool>,
+    pub oper: Observation<bool>,
+}
+
+impl NxosLink {
+    pub fn observe(&mut self, row: &Value) {
+        for (field, keys) in [
+            (&mut self.admin, ["admin_state", "svi_admin_state"]),
+            (&mut self.oper, ["state", "svi_line_proto"]),
+        ] {
+            for word in keys.into_iter().filter_map(|k| row.get(k)?.as_str()) {
+                let word = word.trim();
+                if word.eq_ignore_ascii_case("up") {
+                    field.record(true);
+                } else if word.eq_ignore_ascii_case("down") {
+                    field.record(false);
+                }
+            }
+        }
+    }
+}
+
 /// Rows from a successful UniFi controller response. A failed request can
 /// still carry a populated data array. Older snapshots may contain such
 /// replies even if their manifest marked the section fresh.

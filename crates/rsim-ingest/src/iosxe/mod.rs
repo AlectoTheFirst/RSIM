@@ -81,6 +81,64 @@ pub fn unread(doc: &Document, table: &Table, read: &BTreeSet<u32>) -> Vec<String
 mod tests {
     use super::*;
 
+    #[test]
+    fn surviving_rate_separates_measured_speed_from_the_bandwidth_setting() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let config = "interface Port-channel1\n switchport mode trunk\n!\ninterface TenGigabitEthernet1/0/1\n channel-group 1 mode active\n!\ninterface TenGigabitEthernet1/0/2\n channel-group 1 mode active\n!\n";
+        let cfg = read(
+            &read_text(config.as_bytes()),
+            &table(&crate::route_tables::RouteTables::uniform(
+                true,
+                Default::default(),
+            )),
+        );
+        let make = |other: &str, role: &str| {
+            let group = format!(
+                "Group Port-channel Protocol Ports\n------+-------------+-----------+---------------------\n1 Po1(SU) LACP Te1/0/1(P) Te1/0/2({role})\n"
+            );
+            let mut rows = String::new();
+            for (p, speed) in [(1, "10Gb/s"), (2, other)] {
+                rows.push_str(&format!("TenGigabitEthernet1/0/{p} is up, line protocol is up (connected)\n  Hardware is Ten Gigabit Ethernet, address is 0000.5e00.530{p} (bia 0000.5e00.530{p})\n  MTU 1500 bytes, BW 12345 Kbit/sec, DLY 10 usec,\n  Encapsulation ARPA, loopback not set\n  Full-duplex, {speed}, media type is SFP\n"));
+            }
+            lower::state_of(
+                &cfg,
+                &BTreeMap::from([
+                    (
+                        "interfaces".into(),
+                        (rows.into_bytes(), "xe/interfaces".into()),
+                    ),
+                    (
+                        "bundle_members".into(),
+                        (group.into_bytes(), "xe/bundle_members".into()),
+                    ),
+                ]),
+            )
+        };
+        let lost = BTreeSet::from(["TenGigabitEthernet1/0/1".into()]);
+        let change = |state: &state::State, down: &BTreeSet<String>, bw| {
+            lower::channel_change(&cfg, state, "Port-channel1", down, bw)
+        };
+        let both = make("10000Mb/s", "P");
+        let cut = change(&both, &lost, Some(20_000_000)).unwrap();
+        assert_eq!(cut.bandwidth, Some(10_000_000));
+        assert_eq!(cut.cost.resolve(false, 1), Some(2));
+        assert_eq!(cut.cost.resolve(true, 1000), Some(2000));
+        let mismatch = change(&both, &lost, Some(12345)).unwrap();
+        assert_eq!(mismatch.bandwidth, None);
+        assert_eq!(mismatch.cost.resolve(false, 1), Some(2));
+        let unpaired = change(&both, &BTreeSet::new(), Some(20_000_000)).unwrap();
+        assert_eq!(unpaired.bandwidth, None);
+        assert_eq!(unpaired.cost.resolve(false, 2), Some(2));
+        assert_eq!(unpaired.cost.resolve(true, 1000), None);
+        let spare = change(&make("10Gb/s", "H"), &lost, Some(10_000_000)).unwrap();
+        assert_eq!(spare.bandwidth, Some(10_000_000));
+        assert_eq!(spare.cost.resolve(false, 2), Some(2));
+        assert!(change(&make("10Gb/s", "D"), &lost, None).is_none());
+        let conflict = change(&make("1Gb/s", "P"), &lost, None).unwrap();
+        assert_eq!(conflict.bandwidth, None);
+        assert_eq!(conflict.cost.resolve(false, 2), None);
+    }
+
     fn top(text: &str) -> Vec<String> {
         read_text(text.as_bytes())
             .root

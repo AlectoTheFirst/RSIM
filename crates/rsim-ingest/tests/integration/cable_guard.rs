@@ -189,8 +189,11 @@ fn sections(
         .map(|i| (i, "up"))
         .chain(down.iter().map(|i| (i, "down")))
         .map(|(i, st)| {
-            json!({"interface": i, "admin_state": "up", "state": st,
-                "svi_admin_state": "up", "svi_line_proto": "up"})
+            if i.starts_with("Vlan") {
+                json!({"interface": i, "svi_admin_state": "up", "svi_line_proto": st})
+            } else {
+                json!({"interface": i, "admin_state": "up", "state": st})
+            }
         })
         .collect();
     let mut m = BTreeMap::from([

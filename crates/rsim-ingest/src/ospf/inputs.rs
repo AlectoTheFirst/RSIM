@@ -322,8 +322,10 @@ pub(crate) fn link_locals(input: &mut RouterInput, observations: &super::DeviceO
 /// At least one key must always supply the router's own default.
 /// Every possible source must agree on cost and type and have no
 /// forwarding address. Only redistribution needs agreement on the tag.
-pub(crate) fn collected_default(
+fn default_from_reports(
     d: &rsim_routing::ospf::Database,
+    spans: &mut BTreeSet<rsim_core::SourceSpan>,
+    tags: &mut BTreeSet<Option<u32>>,
 ) -> Option<(u32, rsim_routing::ospf::build::ExternalType, Option<u32>)> {
     use rsim_routing::ospf::{Body, LS_INFINITY, LsaType, build::ExternalType};
     let rid = d.router_id?;
@@ -359,6 +361,9 @@ pub(crate) fn collected_default(
                 return None;
             }
             let kind = ExternalType::of(metric_type?)?;
+            spans.insert(report.span.clone());
+            spans.extend(d.companion_spans(report));
+            tags.insert(tag);
             let (cost, ty, agreed_tag) = known.get_or_insert((metric, kind, tag));
             if (*cost, *ty) != (metric, kind) {
                 return None;
@@ -370,6 +375,31 @@ pub(crate) fn collected_default(
         present |= required;
     }
     known.filter(|_| present)
+}
+
+pub(crate) fn supply_default(
+    d: &rsim_routing::ospf::Database,
+    c: &mut rsim_routing::ospf::build::CollectedProcess,
+) {
+    let mut spans = BTreeSet::new();
+    let mut tags = BTreeSet::new();
+    let result = default_from_reports(d, &mut spans, &mut tags);
+    c.default_tag_choices = (result.is_some() && tags.len() > 1 && !tags.contains(&None))
+        .then(|| tags.into_iter().flatten().collect());
+    c.default_originate = result.map(|(cost, kind, _)| (cost, kind));
+    c.default_originate_tag = result.and_then(|(_, _, tag)| tag);
+    c.default_originate_spans = if result.is_some() {
+        spans.into_iter().collect()
+    } else {
+        Vec::new()
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn collected_default(
+    d: &rsim_routing::ospf::Database,
+) -> Option<(u32, rsim_routing::ospf::build::ExternalType, Option<u32>)> {
+    default_from_reports(d, &mut BTreeSet::new(), &mut BTreeSet::new())
 }
 
 #[cfg(test)]

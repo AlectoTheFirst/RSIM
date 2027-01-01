@@ -201,7 +201,7 @@ A `reachable` claim needs delivery on every path. An exit at a known boundary le
 
 The `stateful-symmetry` claim checks that each reply reaches the sender through the same stateful devices. A reply that exits the twin leaves the return unverified. A reply that reaches a different known endpoint refutes the claim.
 
-When a path listing could exceed 4,096 branches, the claim reports abbreviated evidence. An unknown terminal on any forward or reply path refutes `no-unknown`, even if another flood copy delivers the packet. A dropped reply or a return to a different known endpoint still refutes `stateful-symmetry`. Without a decisive counterexample, these abbreviated checks report `unknown`.
+When a path listing could exceed 4,096 branches, the claim reports abbreviated evidence. An unknown terminal on any forward or reply path refutes `no-unknown`, even if another flood copy delivers the packet. A dropped reply or a return to a different known endpoint still refutes `stateful-symmetry`. A complete terminal and summary check can confirm `no-unknown`. When every delivered terminal explicitly records that a TCP reset requires no response, `stateful-symmetry` reports `no reply expected` even if the listing is abbreviated. Other returns that still require an unperformed path comparison leave symmetry unresolved.
 
 A delivered TCP reset requires no automatic reply. Both `stateful-symmetry` and `no-unknown` treat that absence as expected. For a mix of SYN and reset requests the engine checks the SYN-ACK reply. An explicit `reply_tcp_flags` value asks for a hypothetical response even to a reset. If a required reply could not be calculated, both claims retain the uncertainty in suite and impact results.
 
@@ -310,7 +310,9 @@ A VLAN number shared by two disconnected networks does not join them. Adding a l
 
 The same port decision applies to incoming frames, known destinations and flood copies. A trace of a calculated decision gives the root, path cost, port role and election evidence. If the evidence leaves a port in doubt, traffic that depends on that port gives `Unknown`. This includes mixed protocols, non-vPC shared segments and half-duplex ports.
 
-Switches flush learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
+A port channel can lose a member and keep forwarding. If the remaining members prove the same spanning tree cost, rsim keeps the observed port roles. If the cost can change, rsim recalculates the tree. When only the channel cost changes and all logical links and port roles stay the same, the switches keep their learned MAC entries. See [Cisco’s description of RSTP topology changes](https://www.cisco.com/c/en/us/support/docs/lan-switching/spanning-tree-protocol/24062-146.html).
+
+After a topology change, rsim flushes learned MAC entries on surviving bridge links in the affected VLANs. A verified cut also clears entries on the failed bridge link. A lookup that misses floods to the eligible ports. A host keeps its attachment while its access port stays up and unlinked. A remaining entry on a failed port gives `Unknown` when it has no egress. The calculation does not predict recovery time or which MAC addresses the switches learn after the change.
 
 ## Uncertain results
 
