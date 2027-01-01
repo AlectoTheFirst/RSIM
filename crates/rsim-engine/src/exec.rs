@@ -1087,10 +1087,6 @@ impl<'t> Executor<'t> {
     }
 
     /// Applies one function and opens a frame for its branches.
-    #[allow(
-        clippy::mutable_key_type,
-        reason = "the order of a packet set uses its edge and its arena address, which do not change"
-    )]
     #[allow(clippy::too_many_arguments)]
     fn open(
         &self,
@@ -1099,7 +1095,7 @@ impl<'t> Executor<'t> {
         ctx: Arc<Context>,
         state: Arc<FlowState>,
         nodes: &mut Vec<ExecNode>,
-        visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>,
+        visited: &mut BTreeMap<FunctionId, Vec<(LoopKey, PacketSet)>>,
         room: usize,
     ) -> Result<Frame, Stop> {
         let f = self
@@ -1178,9 +1174,9 @@ impl<'t> Executor<'t> {
         };
         if !selecting {
             visited
-                .entry(key.clone())
+                .entry(id.clone())
                 .or_default()
-                .push(packets.clone());
+                .push((key.clone(), packets.clone()));
         }
         nodes.push(ExecNode {
             function: node_id,
@@ -1265,7 +1261,7 @@ impl<'t> Executor<'t> {
         }
         let arena = Arc::clone(packets.arena());
         let mut nodes = Vec::new();
-        let mut visited: BTreeMap<LoopKey, Vec<PacketSet>> = BTreeMap::new();
+        let mut visited: BTreeMap<FunctionId, Vec<(LoopKey, PacketSet)>> = BTreeMap::new();
         let mut memo: BTreeMap<MemoKey, MemoEntry> = BTreeMap::new();
         let start_branches = *branches;
         *branches += 1;
@@ -1301,9 +1297,11 @@ impl<'t> Executor<'t> {
                         f(s);
                     }
                     nodes.each_set(f);
-                    for (k, sets) in &visited {
-                        k.each_set(f);
-                        sets.each_set(f);
+                    for entries in visited.values() {
+                        for (k, s) in entries {
+                            k.each_set(f);
+                            f(s);
+                        }
                     }
                     for (k, m) in &memo {
                         k.each_set(f);
@@ -1415,24 +1413,34 @@ impl<'t> Executor<'t> {
             let state = share(&top.key.state, std::mem::take(&mut b.state));
             match &b.outcome {
                 Outcome::Forward(next) => {
-                    let next_key = LoopKey {
-                        function: next.clone(),
-                        ctx: Arc::clone(&ctx),
-                        state: Arc::clone(&state),
-                    };
-                    let seen = visited
-                        .get(&next_key)
-                        .map(|list| list.iter().fold(b.packets.empty(), |acc, s| acc.union(s)));
-                    let (looped, fresh) = match seen {
-                        Some(s) => {
-                            // A member loops when an earlier visit held the
-                            // same original request with the same current
-                            // header.
-                            let l = b.packets.intersect(&s);
-                            let r = b.packets.difference(&s);
-                            (l, r)
+                    let mut seen = b.packets.empty();
+                    if let Some(entries) = visited.get(next) {
+                        for (anc, anc_packets) in entries {
+                            if anc.ctx == ctx && anc.state == state {
+                                seen = seen.union(anc_packets);
+                            } else {
+                                let overlap = b.packets.intersect(anc_packets);
+                                if !overlap.is_empty() {
+                                    let same_ctx = anc.ctx.same_for_branch(&ctx, &overlap);
+                                    if !same_ctx.is_empty() {
+                                        let same = anc.state.same_for_branch(&state, &same_ctx);
+                                        if !same.is_empty() {
+                                            seen = seen.union(&same);
+                                        }
+                                    }
+                                }
+                            }
                         }
-                        None => (b.packets.empty(), b.packets.clone()),
+                    }
+                    let (looped, fresh) = if seen.is_empty() {
+                        (b.packets.empty(), b.packets.clone())
+                    } else {
+                        // A member loops when an earlier visit held the same
+                        // original request with the same current header and
+                        // equivalent per-packet context and flow state.
+                        let l = b.packets.intersect(&seen);
+                        let r = b.packets.difference(&seen);
+                        (l, r)
                     };
                     fault_of(&b.packets)?;
                     let (looped, fresh, mixed) = if !looped.is_empty() && !fresh.is_empty() {
@@ -1530,7 +1538,13 @@ impl<'t> Executor<'t> {
                         };
                         if let Some(m) = memo.get(&mkey)
                             && depth + m.max_depth < self.opts.max_steps
-                            && !m.keys.iter().any(|k| visited.contains_key(k))
+                            && !m.keys.iter().any(|k| {
+                                visited.get(&k.function).is_some_and(|entries| {
+                                    entries.iter().any(|(anc, _)| {
+                                        anc.ctx.same_shape(&k.ctx) && anc.state.same_shape(&k.state)
+                                    })
+                                })
+                            })
                         {
                             top.max_depth = top.max_depth.max(m.max_depth + 1);
                             if top.clean {
@@ -1612,17 +1626,13 @@ struct Frame {
 }
 
 impl Frame {
-    #[allow(
-        clippy::mutable_key_type,
-        reason = "the order of a packet set uses its edge and its arena address, which do not change"
-    )]
-    fn leave(&self, visited: &mut BTreeMap<LoopKey, Vec<PacketSet>>) {
+    fn leave(&self, visited: &mut BTreeMap<FunctionId, Vec<(LoopKey, PacketSet)>>) {
         if !self.selecting
-            && let Some(list) = visited.get_mut(&self.key)
+            && let Some(list) = visited.get_mut(&self.key.function)
         {
             list.pop();
             if list.is_empty() {
-                visited.remove(&self.key);
+                visited.remove(&self.key.function);
             }
         }
     }

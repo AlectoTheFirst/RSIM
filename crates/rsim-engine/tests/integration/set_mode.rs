@@ -3211,3 +3211,12 @@ fn dns_terminal_sessions_own_only_their_original_source_ports() {
         }
     }
 }
+
+#[test]
+fn a_split_session_loop_detects_the_same_loop_point_as_concrete_mode() {
+    let mut h = Header::request(ip("192.0.2.1"), ip("192.0.2.1"), PROTO_TCP);
+    h.src_port = FieldValue::Known(53);
+    h.dst_port = FieldValue::Unstated;
+    h.dscp = FieldValue::Known(0);
+    modes_agree(2, &h, 0).unwrap();
+}
