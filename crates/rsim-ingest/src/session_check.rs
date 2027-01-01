@@ -25,7 +25,8 @@
 //! The result of a class is `Deliver` if each packet arrives at the device
 //! of the other end, `Drop` if a function drops each packet, and not known
 //! in each other case. A packet of a session or an adjacency of the base
-//! that ends at the function [`crate::nxos::lower::LOCAL_GATE`] or
+//! that ends at the function [`crate::nxos::lower::LOCAL_GATE`],
+//! [`crate::nxos::lower::LOCAL_RESIDUAL`] or
 //! [`crate::nxos::lower::LOCAL_POLICER`] of the device of the other end
 //! arrives at that device. A packet of a session
 //! that the base does not have and that ends there is not known. A layer
@@ -334,6 +335,7 @@ impl Check<'_> {
             };
             let gates = [
                 format!("{to}/{}", crate::nxos::lower::LOCAL_GATE),
+                format!("{to}/{}", crate::nxos::lower::LOCAL_RESIDUAL),
                 format!("{to}/{}", crate::nxos::lower::LOCAL_POLICER),
             ];
             for run in &a.runs {

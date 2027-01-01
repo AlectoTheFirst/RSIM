@@ -27,6 +27,14 @@ Check `match-local-traffic` independently for IPv4 and IPv6. Test a locally gene
 
 When the observations disagree, run both policies on the packets at the interface. Check that the trace identifies a differing action before translation and that a reachable claim cannot confirm a path denied by the observed ACL. Include a packet on which the actions agree.
 
+For a DHCP interface, compare the operational address and mask with the
+[local host and connected network](https://www.cisco.com/c/en/us/support/docs/ip/ip-routing/116264-technote-ios-00.html)
+on the same interface in the same VRF. When the interface reports omit the
+address, the pair can identify a single assignment. A local host alone
+does not identify the primary address for source NAT. Check independent
+traffic even if two reports disagree about that address. An edit that moves
+the interface to another VRF or VLAN cannot reuse the original lease.
+
 An empty `show ip access-lists` reply needs independent evidence. Check that `show interfaces` includes the configured interfaces and that `show ip interface` covers the same inventory. Every interface must report IPv4 processing disabled or explicitly report no inbound and no outgoing filter. Keep missing configured lists visible in validation. Test a missing direction, a conflicting row, the same interface missing from both reports, a failed read and recovery.
 
 Check the scope of unsupported lines against `GATE` in the profile. A control-plane input policy leaves local delivery `Unknown` at the policer. Transit traffic bypasses it. Test device-wide effects such as `crypto map` separately from IPv6-only local policy and VLAN-specific settings.

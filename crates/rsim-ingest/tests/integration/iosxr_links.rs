@@ -743,7 +743,7 @@ fn a_path_crosses_from_the_switch_to_the_router() {
         false,
     );
     let (verdict, steps) = only(&a);
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
     for f in [
         "core1/out/port-channel10",
@@ -811,7 +811,7 @@ fn a_sub_interface_sends_its_dot1q_vlan_to_the_active_router_of_the_group() {
         false,
     );
     let (verdict, steps) = only(&a);
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
     for f in [
         "pe2/out/Bundle-Ether20.100",
@@ -913,7 +913,7 @@ fn a_group_with_no_row_in_show_hsrp_gives_unknown_for_its_address_and_mac() {
         "192.0.2.3",
         false,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
 }
 
@@ -1011,7 +1011,7 @@ fn an_active_version_1_group_above_255_with_no_mac_address_line_makes_the_port_u
         "192.0.2.3",
         false,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
 }
 
@@ -1109,7 +1109,18 @@ fn a_vlan_of_a_sub_interface_that_is_not_lowered_gives_unknown() {
             dst,
             false,
         ));
-        assert_eq!(verdict, VerdictKind::Unknown, "{stanza}{dst}: {steps:#?}");
+        if stanza == ipv6 {
+            // The ARP row selects the physical MAC of pe1. VLAN 300
+            // identifies the subinterface even without an IPv6 RIB.
+            assert_eq!(verdict, VerdictKind::Drop, "{stanza}{dst}: {steps:#?}");
+            assert!(
+                steps.iter().any(|s| s
+                    == "pe1/in/Bundle-Ether20.300 IPv4 processing disabled on Bundle-Ether20.300"),
+                "{steps:#?}"
+            );
+        } else {
+            assert_eq!(verdict, VerdictKind::Unknown, "{stanza}{dst}: {steps:#?}");
+        }
         assert!(has(&steps, "pe1/handoff/Bundle-Ether20"), "{steps:#?}");
         // A frame of a VLAN of a lowered sub-interface is not affected.
         let (verdict, steps) = only(&query(
@@ -1120,7 +1131,7 @@ fn a_vlan_of_a_sub_interface_that_is_not_lowered_gives_unknown() {
             "192.0.2.3",
             false,
         ));
-        assert_eq!(verdict, VerdictKind::Unknown, "{stanza}: {steps:#?}");
+        assert_eq!(verdict, VerdictKind::Drop, "{stanza}: {steps:#?}");
         assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
     }
     // A routed sub-interface whose VLAN is not read leaves a frame to a MAC
@@ -1277,7 +1288,7 @@ fn a_sub_interface_with_2_tags_sends_and_takes_the_frames_of_both_tags() {
         "192.0.2.193",
         false,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
     assert!(
         steps.contains(
@@ -1387,7 +1398,7 @@ fn vrrp_run(pe1: Input, dst: &str) -> (VerdictKind, Vec<String>) {
 #[test]
 fn a_frame_to_the_virtual_mac_of_a_master_vrrp_group_gives_a_route_lookup() {
     let (verdict, steps) = vrrp_run(pe1_with(&format!("{SUB_300}{VRRP_300}")), "192.0.2.250");
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
     for f in [
         "pe1/handoff/Bundle-Ether20",
@@ -1413,10 +1424,13 @@ fn a_frame_to_the_virtual_mac_of_a_master_vrrp_group_gives_a_route_lookup() {
 fn a_vrrp_group_whose_state_is_not_collected_is_unknown() {
     let mut sections = sections();
     sections.remove("vrrp");
+    // An indented OSPF attachment also names Loopback0. Only insert
+    // the subinterface and VRRP process before the top-level stanza.
     let config = String::from_utf8_lossy(CONFIG).replace(
-        "interface Loopback0\n",
-        &format!("{SUB_300}{VRRP_300}interface Loopback0\n"),
+        "\ninterface Loopback0\n",
+        &format!("\n{SUB_300}{VRRP_300}interface Loopback0\n"),
     );
+    assert_eq!(config.matches(SUB_300).count(), 1);
     let pe1 = Input::Iosxr {
         name: "pe1".into(),
         config: config.into_bytes(),
@@ -1603,7 +1617,16 @@ const LPTS: &str = "lpts pifib hardware police\n flow ssh known rate 300\n!\n";
 
 #[test]
 fn an_lpts_policy_makes_only_the_packets_to_the_router_unknown() {
-    let t = twin_of(assemble(vec![core1(), pe1_with(LPTS), pe2()]));
+    // Exercise LPTS on its own. The out-of-band policy otherwise
+    // rejects in-band SSH before it can reach the policer.
+    let mut device = pe1(sections());
+    let Input::Iosxr { config, .. } = &mut device else {
+        unreachable!()
+    };
+    let text = std::str::from_utf8(config).unwrap();
+    assert_eq!(text.matches(FIXTURE_MPP).count(), 1);
+    *config = text.replace(FIXTURE_MPP, LPTS).into_bytes();
+    let t = twin_of(assemble(vec![core1(), device, pe2()]));
     let (verdict, steps) = only(&query(
         &t,
         "core1",
@@ -1632,7 +1655,7 @@ const FIXTURE_MPP: &str = "control-plane\n management-plane\n  out-of-band\n   v
 const INBAND_MPP: &str = "control-plane\n management-plane\n  inband\n   interface all\n    allow SSH\n   !\n  !\n !\n!\n";
 
 #[test]
-fn a_management_plane_policy_makes_only_the_packets_to_the_router_unknown() {
+fn management_plane_protection_admits_ssh_only_on_designated_interfaces() {
     let config = String::from_utf8_lossy(CONFIG).into_owned();
     assert!(config.contains(FIXTURE_MPP));
     let to_loopback = |control_plane: &str| {
@@ -1658,12 +1681,21 @@ fn a_management_plane_policy_makes_only_the_packets_to_the_router_unknown() {
         let transit = only(&run(&t, &h, "pe1", "GigabitEthernet0/0/0/3", false));
         (local, transit)
     };
-    for mpp in [FIXTURE_MPP, INBAND_MPP] {
+    for (mpp, expected) in [
+        (FIXTURE_MPP, VerdictKind::Drop),
+        (INBAND_MPP, VerdictKind::Deliver),
+        (FIXTURE_MPP, VerdictKind::Drop),
+    ] {
         let ((verdict, steps), (transit, transit_steps)) = to_loopback(mpp);
-        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert_eq!(verdict, expected, "{steps:#?}");
         assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
-        assert!(!has(&steps, "pe1/deliver"), "{steps:#?}");
+        assert_eq!(
+            has(&steps, "pe1/deliver"),
+            expected == VerdictKind::Deliver,
+            "{steps:#?}"
+        );
         assert_eq!(transit, VerdictKind::Deliver, "{transit_steps:#?}");
+        assert!(!has(&transit_steps, "pe1/local/gate"), "{transit_steps:#?}");
     }
     let ((verdict, steps), (transit, transit_steps)) = to_loopback("control-plane\n!\n");
     assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");

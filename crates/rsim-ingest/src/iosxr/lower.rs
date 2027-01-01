@@ -457,6 +457,7 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
         map.insert(
             i.name.clone(),
             state::IfState {
+                ipv4: None,
                 oper_up: Some(true),
                 admin_down: false,
                 mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
@@ -470,10 +471,32 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
     map
 }
 
-/// The ports of the layer 3 interfaces that the lowering lowers: each
-/// interface that is not shut down, not down in `show interfaces` and has
-/// an address.
-fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
+/// The XR network stack enables each family independently. A current
+/// connected or local row can establish processing when a configuration
+/// omits the address. It cannot describe a replacement attachment.
+fn observed_families(st: &state::State) -> BTreeMap<(&str, &str, bool), &SourceSpan> {
+    let mut families = BTreeMap::new();
+    if let Some(Ok(rib)) = &st.rib {
+        for route in &rib.paths {
+            if !route.backup
+                && route.gateway.is_none()
+                && route.other_vrf.is_none()
+                && matches!(code(&route.protocol), CONNECTED_CODE | LOCAL_CODE)
+                && let Some(iface) = route.interface.as_deref()
+            {
+                families
+                    .entry((iface, route.vrf.as_str(), route.prefix.is_ipv4()))
+                    .or_insert(&route.span);
+            }
+        }
+    }
+    families
+}
+
+/// The active routed interfaces, including interfaces with only a
+/// link-local address and IPv6 interfaces without a route table.
+fn active_ports(l: &mut L, cfg: &Config, st: &state::State, file: SourceFile<'_>) -> Vec<Port> {
+    let families = observed_families(st);
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
     let mut active: Vec<Port> = Vec::new();
     let channel = cfg
@@ -519,10 +542,45 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         // operationally down.
         let down = s.and_then(|s| s.oper_up) == Some(false)
             && crate::bundles::reason(&l.channels.uncertain, &i.name).is_none();
-        let ipv6 = !st.ipv6_vrfs.is_empty() && i.ipv6.iter().any(|a| global_ipv6(&a.0).is_some());
-        if down || (i.addresses.is_empty() && !ipv6) {
+        let vrf = i.vrf.as_ref().map_or(DEFAULT_VRF, |v| v.0.as_str());
+        let observed = |ipv4: bool| {
+            if file.addressing_changed(i.lines.first, ipv4) {
+                return None;
+            }
+            families
+                .get(&(i.name.as_str(), vrf, ipv4))
+                .copied()
+                .or_else(|| {
+                    s.filter(|state| ipv4 && state.ipv4.is_some())
+                        .map(|state| &state.span)
+                })
+        };
+        let v4 = !i.addresses.is_empty();
+        let v6 = i.ipv6_enable.is_some() || !i.ipv6.is_empty();
+        if down || (!v4 && !v6 && observed(true).is_none() && observed(false).is_none()) {
             continue;
         }
+        let processing = |ipv4: bool, enabled: bool| {
+            if enabled {
+                return IpProcessing::Enabled;
+            }
+            if let Some(row) = observed(ipv4) {
+                return IpProcessing::Observed(vec![row.clone()]);
+            }
+            let family = if ipv4 { "ipv4" } else { "ipv6" };
+            let unsupported = i.unhandled.iter().any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some(family)
+                    && matches!(words.next(), Some("unnumbered" | "address"))
+            });
+            let spans = vec![l.span(i.lines)];
+            if unsupported {
+                IpProcessing::Unsupported(spans)
+            } else {
+                IpProcessing::Disabled(spans)
+            }
+        };
+        let processing = (processing(true, v4), processing(false, v6));
         let mut p = port(i);
         p.gates = crate::gate::of(&cfg.gates, &p, DEFAULT_VRF);
         if admin.is_none() {
@@ -541,7 +599,7 @@ fn active_ports(l: &mut L, cfg: &Config, st: &state::State) -> Vec<Port> {
         }
         active.push(Port {
             i: p,
-            processing: None,
+            processing: Some(processing),
             peer: None,
             state: s.map(|s| s.span.clone()),
             oper_up: s.and_then(|s| s.oper_up),
@@ -584,7 +642,7 @@ pub fn igp_tables(
     } else {
         st
     };
-    let active = active_ports(&mut l, cfg, st);
+    let active = active_ports(&mut l, cfg, st, file);
     let mut groups = fhrp(
         &mut l,
         cfg,
@@ -708,7 +766,7 @@ pub fn lower_state(
             "section lldp partially read: entry starting at line {offset} not read"
         ));
     }
-    let active = active_ports(&mut l, cfg, &st);
+    let active = active_ports(&mut l, cfg, &st, file);
     cross_check(&mut l, cfg, &st);
     let mut groups = fhrp(
         &mut l,
@@ -816,7 +874,7 @@ pub fn lower_state(
         tables.insert(VrfId::new(v), t);
     }
     if st.ipv6_vrfs.is_empty() {
-        l.note("IPv6 not lowered".into());
+        l.note("IPv6 route table not collected".into());
     }
     // The next-hop resolution and the egress exist when a route has a next
     // hop.
@@ -832,7 +890,12 @@ pub fn lower_state(
         fallback: None,
         local: Some(l.id("local")),
     });
-    l.local_input(&cfg.gates, None);
+    let management = cfg.management.rules(&l, &active, &names);
+    l.local_input_with(
+        &cfg.gates,
+        None::<rsim_functions::PolicerNotEvaluated>,
+        management,
+    );
 
     if forwards {
         next_hops(&mut l, &active, &st, ext, &BTreeMap::new(), None);
@@ -2400,12 +2463,7 @@ pub(crate) fn fib(
                 local(Prefix::host(ip), local_route(ip, len, a.lines));
             }
         }
-        for (ip, len) in p
-            .ipv6
-            .iter()
-            .filter_map(|a| global_ipv6(a))
-            .filter(|_| v6 || hops.platform == Platform::Iosxe)
-        {
+        for (ip, len) in p.ipv6.iter().filter_map(|a| global_ipv6(a)) {
             owners.push((Prefix::host(ip), p.i.name.as_str(), l.span(p.i.lines)));
             local(Prefix::host(ip), local_route(ip, len, p.i.lines));
         }

@@ -352,6 +352,9 @@ pub const MERGE: MergeRules = MergeRules {
         ("interface */ip address * secondary", LineRule::Add),
         ("interface */ip address ..", LineRule::Replace(2)),
         ("interface */ipv6 address ..", LineRule::Add),
+        ("interface */ipv6 forward", LineRule::Same),
+        ("interface */ip forward", LineRule::Same),
+        ("interface */ipv6 link-local ..", LineRule::Replace(2)),
         ("interface */vrf member ..", LineRule::Replace(2)),
         ("interface */ip router ospf ..", LineRule::Replace(3)),
         ("interface */ip ospf cost ..", LineRule::Replace(3)),
@@ -476,6 +479,12 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */bandwidth ..", &[LinkAttributes]),
     ("interface */ip address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv6 forward", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ip forward", &[ForwardingOnly, Igp, Bgp]),
+    (
+        "interface */ipv6 link-local ..",
+        &[ForwardingOnly, Igp, Bgp],
+    ),
     ("interface */vrf member ..", &[ForwardingOnly, Igp, Bgp]),
     (
         "interface */autostate",

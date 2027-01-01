@@ -60,16 +60,17 @@ fn the_coverage_shares_of_the_fixture() {
         &doc,
         &iosxr::table(&RouteTables::uniform(true, Default::default())),
     );
-    assert_eq!(cov.lines[&State::Handled], 144);
-    assert_eq!(cov.lines[&State::Irrelevant], 93);
-    assert_eq!(cov.lines[&State::Unhandled], 10);
+    // Five MPP lines and the SSH transport of the NETCONF agent
+    // determine the ingress policy for local requests.
+    assert_eq!(cov.lines[&State::Handled], 150);
+    assert_eq!(cov.lines[&State::Irrelevant], 92);
+    assert_eq!(cov.lines[&State::Unhandled], 5);
     assert!(cov.share(State::Unhandled) < 0.05);
 }
 
 #[test]
 fn the_coverage_lists_the_unhandled_lines() {
     let want = [
-        ("control-plane/management-plane", 1, 5),
         ("mpls ldp", 1, 3),
         ("ftp client password <secret>", 1, 1),
         (

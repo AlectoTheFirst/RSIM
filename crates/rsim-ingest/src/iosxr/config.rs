@@ -35,6 +35,8 @@ pub struct Interface {
     pub addresses: Vec<Address>,
     /// The IPv6 addresses with their prefix lengths, as written.
     pub ipv6: Vec<(String, Lines)>,
+    /// Enables IPv6 without a global address.
+    pub ipv6_enable: Option<Lines>,
     /// The IPv4 ACLs of the `ingress` and the `egress` direction.
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
@@ -166,6 +168,8 @@ pub struct Config {
     /// The OSPFv2 and OSPFv3 processes of `router ospf` and `router
     /// ospfv3`.
     pub ospf: Vec<super::ospf_config::OspfProcess>,
+    /// Management Plane Protection for requests to the router.
+    pub management: super::management::Protection,
     /// The unhandled top-level and VRF stanzas with a scope
     /// ([`crate::gate::find`]).
     pub gates: Vec<crate::gate::Gate>,
@@ -273,6 +277,7 @@ pub fn read(doc: &Document, table: &Table) -> Config {
         &|k| table.report_key(k),
         &mut r.read,
     );
+    cfg.management = super::management::read(doc, &mut r.read);
     cfg.read = r.read;
     cfg.dynamic_vrfs = super::table::dynamic_vrfs(doc);
     cfg.gates = crate::gate::find(doc, table, super::profile::GATE, |k| {
@@ -503,7 +508,10 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 i.ipv6.push(((*a).to_string(), lines));
                 true
             }
-            ["ipv6", "address", _, "link-local"] => true,
+            ["ipv6", "address", _, "link-local"] | ["ipv6", "enable"] => {
+                i.ipv6_enable = Some(lines);
+                true
+            }
             ["ipv6", "address", ..] => {
                 unreadable = true;
                 true

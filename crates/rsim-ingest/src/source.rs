@@ -24,6 +24,9 @@ pub struct LineMap {
     /// The position in `layers` of the last layer that changed a line. A
     /// line of `lines` has no entry.
     pub owner: BTreeMap<u32, usize>,
+    /// Interface headers whose address or attachment commands changed,
+    /// including deletions. The two flags cover IPv4 and IPv6 respectively.
+    pub addressing: BTreeMap<u32, [bool; 2]>,
 }
 
 /// The file of a config. With a line map, the file is a candidate config.
@@ -45,6 +48,17 @@ impl<'a> SourceFile<'a> {
 
     pub fn file(&self) -> &'a str {
         self.file
+    }
+
+    /// A surviving line can have the same span even after its interface
+    /// leaves a VRF. Use the complete command group for observation reuse.
+    pub(crate) fn addressing_changed(&self, header: u32, ipv4: bool) -> bool {
+        self.base.is_some_and(|m| {
+            (!m.lines.contains_key(&header) && !m.keys.contains_key(&header))
+                || m.addressing
+                    .get(&header)
+                    .is_some_and(|changed| changed[usize::from(!ipv4)])
+        })
     }
 
     /// The span of line 1 of the config, in the base config for a candidate
@@ -124,6 +138,37 @@ impl<'a> From<&'a String> for SourceFile<'a> {
     }
 }
 
+/// Compare Cisco attachment and address commands in an interface of a
+/// source layer. A configuration can remove a VRF or change the VLAN
+/// without changing the address line. Retain the observation across
+/// unrelated edits such as a description or an ACL change.
+fn addressing_changes(base: &Stanza, candidate: &Stanza) -> [bool; 2] {
+    fn commands(stanza: &Stanza, ipv4: bool) -> impl Iterator<Item = &str> {
+        stanza
+            .children()
+            .iter()
+            .map(|line| line.key.as_str())
+            .filter(move |key| {
+                let mut words = key.split_whitespace();
+                match (words.next(), words.next(), words.next()) {
+                    (Some("vrf" | "encapsulation" | "shutdown" | "channel-group"), _, _)
+                    | (Some("ip"), Some("vrf"), Some("forwarding"))
+                    | (Some("switchport"), None, _)
+                    | (Some("bundle"), Some("id"), _) => true,
+                    (Some("ip" | "ipv4"), Some("address" | "unnumbered" | "forward"), _)
+                    | (Some("no"), Some("ip"), Some("address")) => ipv4,
+                    (
+                        Some("ipv6"),
+                        Some("address" | "enable" | "unnumbered" | "forward" | "link-local"),
+                        _,
+                    ) => !ipv4,
+                    _ => false,
+                }
+            })
+    }
+    [true, false].map(|ipv4| commands(base, ipv4).ne(commands(candidate, ipv4)))
+}
+
 /// A stanza with the hash of its key and its body.
 pub(crate) struct Hashed<'a> {
     pub(crate) stanza: &'a Stanza,
@@ -199,6 +244,12 @@ fn pair(c: &Hashed<'_>, b: &Hashed<'_>, out: &mut LineMap) {
         || matches!(cs.body, Body::Scalar(_))
     {
         return;
+    }
+    if cs.key.starts_with("interface ") {
+        let changed = addressing_changes(bs, cs);
+        if changed != [false, false] {
+            out.addressing.insert(cs.first_line, changed);
+        }
     }
     let head = |x: &Hashed<'_>| {
         x.children
@@ -292,6 +343,32 @@ mod tests {
     }
 
     const LAYER: &str = "layer 1: replace-section r1/config";
+
+    #[test]
+    fn address_observations_follow_the_attachment_and_the_edited_family() {
+        let config = |lines: &str| {
+            format!("interface Ethernet1/2\n description edge\n{lines} ip address dhcp\n")
+        };
+        let base = config(" vrf member RED\n ipv6 forward\n");
+        for (next, expected) in [
+            (base.replace("edge", "other"), [false, false]),
+            (base.replace(" ipv6 forward\n", ""), [false, true]),
+            (
+                base.replace(" ip address dhcp\n", " ip forward\n"),
+                [true, false],
+            ),
+            (base.replace(" vrf member RED\n", ""), [true, true]),
+            (base.clone(), [false, false]),
+        ] {
+            let map = text_map(&base, &next);
+            let source = SourceFile::patched(LAYER, Some(&map));
+            assert_eq!(
+                [true, false].map(|v4| source.addressing_changed(1, v4)),
+                expected,
+                "{next}"
+            );
+        }
+    }
 
     #[test]
     fn a_line_at_the_top_moves_each_stanza_and_a_changed_child_keeps_its_siblings() {

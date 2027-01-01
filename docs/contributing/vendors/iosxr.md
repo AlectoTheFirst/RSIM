@@ -6,13 +6,25 @@ Follow the [ingestion rules](../components/ingestion.md) when changing the [IOS-
 
 Update the [classification table](../../../crates/rsim-ingest/src/iosxr/table.rs) and the [configuration reader](../../../crates/rsim-ingest/src/iosxr/config.rs) together. Keep banner text under its `banner` stanza, even when a line looks like a command. Classify `end-policy` and `end-set` with the object they close. Check routing coverage with and without collected routes in each VRF. Use the [IOS-XR mask](../../../crates/rsim-ingest/src/iosxr/mask.rs) for reported lines.
 
-Keep interface abbreviations, state words, ACL options and gate scopes in the [profile](../../../crates/rsim-ingest/src/iosxr/profile.rs). An empty `control-plane` is known-irrelevant. Unhandled children of `control-plane` and the `lpts` policy affect only traffic to the router. Test that `local/gate` returns `Unknown` for local delivery and leaves transit traffic decidable. A policy definition alone does not gate the router.
+Keep interface abbreviations, state words, ACL options and gate scopes in the [profile](../../../crates/rsim-ingest/src/iosxr/profile.rs). An empty control plane has no local restriction. Keep residual control-plane children and LPTS local. A transit packet bypasses both.
 
 The [lowerer](../../../crates/rsim-ingest/src/iosxr/lower.rs) shares [ACL and QoS functions](../../../crates/rsim-ingest/src/nxos/lower.rs) with NX-OS. Keep an unreadable numbered `permit` or `deny` at its sequence position. Test a later, wider permit and an earlier match. An unsupported action such as `nexthop1` affects only packets that reach and match the entry. After explicit IPv6 ACL entries, permit ICMPv6 types 135 and 136 before the implicit deny.
+
+## Management Plane Protection
+
+Use the [NCS 5500 7.11.x MPP guide](https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/security/711x/configuration/guide/b-system-security-cg-ncs5500-711x/implementing-management-plane-protection.html), especially inband step 6 and tables 2 and 3. Selecting any management interface enables the inband default deny for the protected management protocols. Use the interface of arrival even for a request addressed to a loopback. Peer permits form a union within their interface and service. An unread peer affects only the remaining possible sources. Check the [ASR 9000 restrictions](https://www.cisco.com/c/en/us/td/docs/routers/asr9000/software/711x/system-security/configuration/guide/b-system-security-cg-asr9000-711x/implementing-management-plane-protection.html) for the inband interface all selector across VRFs.
+
+The [reader](../../../crates/rsim-ingest/src/iosxr/management.rs) processes both spellings of the management Ethernet parity command in the guide. Parity is opt-in. Combine an explicit SSH permit with an HTTPS request on the same management interface to distinguish the two defaults. Check explicit ports against the [SSH server and NETCONF commands](https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/security/b-system-security-cr-ncs5500/secure-shell-commands.html). The local ACL reports IP admission. Service activation and the survival of a pre-existing management session require separate evidence.
 
 ## Collected state and routing
 
 The [state reader](../../../crates/rsim-ingest/src/iosxr/state.rs) uses traced TextFSM records. Preserve the original line ranges when removing timestamps or retrying individual LLDP records. Keep readable neighbours from a partial response. Distinguish a disabled LLDP service from an explicit empty table. Report differences between `show vrf all detail` and the configured VRFs in a note.
+
+Check the [IOS-XR network stack commands](https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/ip-addresses/b-ip-addresses-cr-ncs5500/b-ncs5500-ip-addresses-cli-reference_chapter_0110.html)
+for each family on the receiving interface. Both an explicit IPv6 address
+and the IPv6 enable command permit IPv6 processing. A remote route alone
+cannot enable a family. Test a direct query and a tagged handoff, including
+an IPv6-only interface with no IPv6 route table.
 
 Read `rib` and [`rib_ipv6`](../../../crates/rsim-ingest/src/iosxr/ipv6.rs) independently. Routes before the first `VRF: <name>` belong to the default VRF. Check the [route comparison](../components/route-comparison.md) and the packet outcome for each case.
 
@@ -20,7 +32,7 @@ Read `rib` and [`rib_ipv6`](../../../crates/rsim-ingest/src/iosxr/ipv6.rs) indep
 |---|---|
 | A VRF header with no routes | The guard compares an empty table for that family. A lookup with no matching route drops. |
 | A missing IPv4 table | IPv4 lookups without other evidence return `Unknown` with `NotCollected`. The VRF can still have IPv6 guard rows and forward IPv6 packets. |
-| A missing IPv6 table | An unknown `::/0` covers IPv6 traffic in that VRF. IPv4 remains independent. |
+| A missing IPv6 table | An unknown `::/0` covers IPv6 transit in that VRF. An active interface can still own a global IPv6 address. IPv4 remains independent. |
 | An empty IPv6 table | A complete empty response such as `% No matching routes found` proves absence. A timestamp or VRF heading alone leaves the table unresolved. |
 | An unreadable route or continuation with a known prefix | Only that prefix becomes unknown. Preserve the route prefix across continuation lines. |
 | An unreadable line without a prefix | Scope the uncertainty to the affected family and VRF. If the VRF is unknown, it can affect all VRFs of that family. |

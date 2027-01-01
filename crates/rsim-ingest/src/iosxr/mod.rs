@@ -6,6 +6,7 @@ pub mod bgp_config;
 pub mod config;
 pub mod ipv6;
 pub mod lower;
+pub mod management;
 mod mask;
 pub mod ospf_config;
 pub(crate) mod profile;

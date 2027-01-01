@@ -2448,7 +2448,9 @@ fn dual_stack_leaves(advertise_v6: bool, target: &str) -> Vec<Input> {
         } else {b"{}".to_vec()};
         state.insert("rib_ipv6".into(),(rib6,format!("{local}/rib_ipv6")));
         let rt=if n==1 {target} else {"65000:60001"};
+        // A routed VNI needs both families on the receiving transit SVI.
         let mut cfg=config(n,&opts)
+            .replace("  ip forward\n", "  ip forward\n  ipv6 address use-link-local-only\n")
             .replace("interface nve1",&format!("  address-family ipv6 unicast\n    route-target both {rt} evpn\ninterface nve1"))
             .replace(&format!("interface {svi}\n  no shutdown\n  vrf member RED\n"),&format!("interface {svi}\n  no shutdown\n  vrf member RED\n  ipv6 address 2001:db8:{vlan}::1/64\n"));
         // Only Type 5 can provide the remote prefix in this routed fabric.
@@ -2462,6 +2464,57 @@ fn dual_stack_leaves(advertise_v6: bool, target: &str) -> Vec<Input> {
         cfg.push_str(&format!("ip route 192.0.2.{}/32 172.16.0.{}\n",3-n,2-n));
         Input::Nxos{name:local.clone(),config:cfg.into_bytes(),file:format!("{local}/config"),collected:c,sections:state}
     }).collect()
+}
+
+#[test]
+fn the_receiving_transit_svi_needs_ipv6_for_each_direction_of_a_routed_vni() {
+    let packet = Header::request(ip("2001:db8:10::11"), ip("2001:db8:20::11"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    for disabled in [None, Some("leaf2"), Some("leaf1"), None] {
+        let mut inputs = dual_stack_leaves(true, "65000:60001");
+        if let Some(leaf) = disabled {
+            for input in &mut inputs {
+                let Input::Nxos { name, config, .. } = input else {
+                    unreachable!()
+                };
+                if name == leaf {
+                    let text = std::str::from_utf8(config).unwrap();
+                    let command = "  ipv6 address use-link-local-only\n";
+                    assert_eq!(text.matches(command).count(), 1);
+                    *config = text.replace(command, "").into_bytes();
+                }
+            }
+        }
+        for state in attachment_scenarios(inputs, None) {
+            let twin = state.builder.build().unwrap();
+            let a = Executor::new(&twin)
+                .run(&Query::path(&twin, &packet))
+                .unwrap();
+            let request = show(&a);
+            assert_eq!(request.len(), 1, "{request:?}");
+            let check = |paths: &[(VerdictKind, Vec<String>)], leaf: &str| {
+                assert_eq!(paths.len(), 1, "{paths:?}");
+                let (kind, steps) = &paths[0];
+                assert!(has(steps, &format!("{leaf}/in/Vlan3001")), "{steps:?}");
+                if disabled == Some(leaf) {
+                    assert_eq!(*kind, VerdictKind::Drop, "{steps:?}");
+                    assert!(
+                        has(steps, "IPv6 processing disabled on Vlan3001"),
+                        "{steps:?}"
+                    );
+                } else {
+                    assert_eq!(*kind, VerdictKind::Deliver, "{steps:?}");
+                }
+            };
+            check(&request, "leaf2");
+            if disabled == Some("leaf2") {
+                assert!(a.replies.is_empty());
+            } else {
+                check(&show(a.reply_of(0).unwrap()), "leaf1");
+            }
+        }
+    }
 }
 
 #[test]

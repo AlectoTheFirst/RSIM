@@ -1650,6 +1650,30 @@ fn a_port_with_a_layer_3_line_that_is_not_lowered_makes_the_untagged_frames_unkn
 }
 
 #[test]
+fn enabling_only_link_local_ipv6_keeps_the_native_handoff_routed() {
+    let base = " description LAN trunk\n no ip address\n";
+    for command in ["ipv6 enable", "ipv6 address fe80::9 link-local"] {
+        let t = twin_of(routers_with_config(
+            base,
+            &format!("{base} {command}\n"),
+            pe3_untagged(),
+        ));
+        let (kind, steps) = only(&query(
+            &t,
+            "pe3",
+            "GigabitEthernet0/0/0/0",
+            "192.0.2.20",
+            "192.0.2.2",
+        ));
+        assert_eq!(kind, VerdictKind::Drop, "{command} {steps:?}");
+        assert!(
+            says(&steps, "IPv4 processing disabled on GigabitEthernet0/0/1"),
+            "{steps:?}"
+        );
+    }
+}
+
+#[test]
 fn an_ipv6_only_parent_rejects_untagged_ipv4_and_keeps_the_tagged_child() {
     let base = " description LAN trunk\n no ip address\n";
     let v6 = format!("{base} ipv6 address 2001:db8::2/64\n");

@@ -65,6 +65,7 @@ const ENTRIES: &[Entry] = &[
     e("interface */vrf *", Handled, Subtree),
     e("interface */ipv4 address ..", Handled, Subtree),
     e("interface */ipv6 address ..", Handled, Subtree),
+    e("interface */ipv6 enable", Handled, Subtree),
     e("interface */ipv4 access-group * ingress", Handled, Subtree),
     e("interface */ipv4 access-group * egress", Handled, Subtree),
     e("interface */ipv6 access-group * ingress", Handled, Subtree),
@@ -210,6 +211,7 @@ const PROCESSES: &[&str] = &[
 pub fn table(tables: &RouteTables) -> Table {
     let mut t = Table::new(ENTRIES).with_mask(super::mask);
     push_groups(&mut t);
+    super::management::push_entries(&mut t);
     let default = tables.routing(DEFAULT_VRF);
     super::bgp_config::push_entries(&mut t);
     super::bgp::push_entries(&mut t, tables);

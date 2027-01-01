@@ -34,6 +34,8 @@ pub const SECTIONS: &[(&str, &str)] = &[
 /// The state of an interface from `show interfaces`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IfState {
+    /// Operational IPv4 address and prefix length, when printed.
+    pub ipv4: Option<(std::net::Ipv4Addr, u8)>,
     /// True if the interface and its line protocol are up, false if either
     /// is down, and `None` for another word.
     pub oper_up: Option<bool>,
@@ -714,6 +716,13 @@ fn vrf_headers(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
+pub(crate) fn interface_ipv4(ip: &str, len: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+    let ip = ip.parse::<std::net::Ipv4Addr>().ok()?;
+    let len = len.parse::<u8>().ok()?;
+    (len <= 32 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast())
+        .then_some((ip, len))
+}
+
 fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
     let mut out = BTreeMap::new();
     for (r, span) in p.records() {
@@ -727,6 +736,11 @@ fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
         out.insert(
             names.resolve(p.text(r, "INTERFACE")),
             IfState {
+                ipv4: p
+                    .text(r, "IP_ADDRESS")
+                    .trim()
+                    .split_once('/')
+                    .and_then(|(ip, len)| interface_ipv4(ip, len)),
                 oper_up,
                 admin_down: link == STATE_ADMIN_DOWN,
                 mac: mac(p.text(r, "MAC_ADDRESS")),

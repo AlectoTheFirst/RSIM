@@ -1590,6 +1590,16 @@ async fn ordinary_capture_tracks_control_plane_attachments_across_changes() {
 async fn an_empty_ipv6_response_has_to_match_the_requested_family() {
     use rsim_core::ReasonCode;
     let mut e = env();
+    // The device fixture only enables IPv4 on this SVI. Exercise an
+    // IPv6 lookup without contributing a global connected prefix.
+    let config = fixture("config.txt");
+    let svi = "interface Vlan10\n";
+    assert_eq!(config.matches(svi).count(), 1);
+    set(
+        &e.t,
+        "config",
+        &config.replace(svi, &format!("{svi}  ipv6 address use-link-local-only\n")),
+    );
     assert_eq!(command("rib_ipv6"), "show ipv6 route vrf all | json");
     let empty = r#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_addrf":{"ROW_addrf":[{"addrf":"ipv6","TABLE_prefix":{"ROW_prefix":[]}}]}}]}}"#;
     let ask = |e: &Env| route_lookup(e, "Vlan10", "2001:db8:bb::2");

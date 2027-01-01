@@ -64,6 +64,8 @@ pub struct Interface {
     /// length, for example `2001:db8::1/64`. An address that the config
     /// does not state in full, as with `eui64`, is not listed.
     pub ipv6: Vec<(String, Lines)>,
+    /// Enables IPv6 on an attachment without supplying a global host address.
+    pub ipv6_enable: Option<Lines>,
     pub acl_in: Option<(String, Lines)>,
     pub acl_out: Option<(String, Lines)>,
     /// The IPv6 access list of each direction.
@@ -1222,9 +1224,34 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                 }
                 true
             }
+            ["ipv6", "forward"] if super::layer2::svi_vlan(&i.name).is_some() => {
+                i.ipv6_enable = Some(lines);
+                true
+            }
+            [
+                "ipv6",
+                "address",
+                "use-link-local-only" | "autoconfig" | "dhcp",
+                ..,
+            ] => {
+                i.ipv6_enable = Some(lines);
+                true
+            }
+            ["ipv6", "link-local", address]
+                if address
+                    .parse::<std::net::Ipv6Addr>()
+                    .is_ok_and(|a| a.is_unicast_link_local()) =>
+            {
+                i.ipv6_enable = Some(lines);
+                true
+            }
             ["ipv6", "address", a, rest @ ..] => {
-                if a.contains(':') && !rest.contains(&"eui64") {
-                    i.ipv6.push(((*a).to_string(), lines));
+                if a.contains(':') {
+                    if rest.contains(&"eui64") {
+                        i.ipv6_enable = Some(lines);
+                    } else {
+                        i.ipv6.push(((*a).to_string(), lines));
+                    }
                 }
                 true
             }

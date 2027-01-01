@@ -112,25 +112,89 @@ pub struct VlanRow {
 /// command failed gives an error.
 pub type VrfArp = BTreeMap<String, Result<Vec<ArpRow>, String>>;
 
+/// A connected network supplies the mask and a local host supplies the
+/// address. Keep the two kinds apart, including repeated source rows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectedV4 {
+    pub networks: BTreeMap<Prefix, Vec<SourceSpan>>,
+    pub hosts: BTreeMap<Prefix, Vec<SourceSpan>>,
+}
+
 /// Positive and negative evidence of IP processing, independent of
 /// whether the same reply covered both ACL directions.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Processing {
     pub ipv4: BTreeMap<(std::net::Ipv4Addr, u8), Vec<SourceSpan>>,
     pub disabled: Option<SourceSpan>,
+    pub ipv4_routes: BTreeMap<String, ConnectedV4>,
     /// Connected or local route evidence by VRF and family.
     pub connected: BTreeMap<(String, bool), SourceSpan>,
 }
 
 impl Processing {
+    /// Reconcile the reports of a single dynamic client. Never turn
+    /// the first local route into the primary address. A second host,
+    /// another network or a disagreement with either interface report
+    /// leaves the assignment unproved.
+    pub(super) fn assignment(&self, vrf: &str) -> Option<(std::net::Ipv4Addr, u8)> {
+        if self.disabled.is_some()
+            || self.connected.keys().any(|(v, ipv4)| *ipv4 && v != vrf)
+            || self.ipv4.len() > 1
+        {
+            return None;
+        }
+        let address = self.ipv4.keys().next().copied();
+        let Some(routes) = self.ipv4_routes.get(vrf) else {
+            return address;
+        };
+        if routes.hosts.len() > 1 || routes.networks.len() > 1 {
+            return None;
+        }
+        let host = routes.hosts.keys().next();
+        let network = routes.networks.keys().next();
+        let (ip, len) = match address {
+            Some(pair) => pair,
+            None => {
+                let IpAddr::V4(ip) = host?.addr() else {
+                    return None;
+                };
+                if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+                    return None;
+                }
+                (ip, network?.len())
+            }
+        };
+        let addr = IpAddr::V4(ip);
+        if host.is_some_and(|p| *p != Prefix::host(addr))
+            || network.is_some_and(|p| *p != Prefix::new(addr, len))
+        {
+            return None;
+        }
+        Some((ip, len))
+    }
+
+    pub(super) fn ipv4_spans(&self, vrf: &str) -> Vec<SourceSpan> {
+        let mut spans: Vec<_> = self.ipv4.values().flatten().cloned().collect();
+        if let Some(routes) = self.ipv4_routes.get(vrf) {
+            spans.extend(
+                routes
+                    .hosts
+                    .values()
+                    .chain(routes.networks.values())
+                    .flatten()
+                    .cloned(),
+            );
+        }
+        spans.sort();
+        spans.dedup();
+        spans
+    }
+
     /// Only a complete host address and mask can supply a dynamic
     /// assignment. Preserve differing observations in either order.
     pub(super) fn address(&mut self, ip: &str, len: &str, span: SourceSpan) {
-        let (Ok(ip), Ok(len)) = (ip.parse::<std::net::Ipv4Addr>(), len.parse::<u8>()) else {
-            return;
-        };
-        if len <= 32 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() {
-            self.ipv4.entry((ip, len)).or_default().push(span);
+        if let Some(address) = crate::iosxr::state::interface_ipv4(ip, len) {
+            self.ipv4.entry(address).or_default().push(span);
         }
     }
 }
@@ -219,9 +283,26 @@ pub(crate) fn read_with_routes(
                 && !route.backup
                 && let Some(iface) = &route.interface
             {
-                processing
-                    .entry(iface.clone())
-                    .or_default()
+                let observed = processing.entry(iface.clone()).or_default();
+                if route.prefix.is_ipv4() {
+                    if route.gateway.is_some()
+                        || route.other_vrf.is_some()
+                        || route.protocol == "L" && route.prefix.len() != 32
+                    {
+                        continue;
+                    }
+                    let routes = observed.ipv4_routes.entry(route.vrf.clone()).or_default();
+                    let paths = if route.protocol == "L" {
+                        &mut routes.hosts
+                    } else {
+                        &mut routes.networks
+                    };
+                    paths
+                        .entry(route.prefix)
+                        .or_default()
+                        .push(route.span.clone());
+                }
+                observed
                     .connected
                     .entry((route.vrf.clone(), route.prefix.is_ipv4()))
                     .or_insert_with(|| route.span.clone());
@@ -595,6 +676,7 @@ fn interfaces(
         out.insert(
             interface,
             IfState {
+                ipv4: crate::iosxr::state::interface_ipv4(address, p.text(r, "PREFIX_LENGTH")),
                 oper_up,
                 admin_down: link == STATE_ADMIN_DOWN,
                 mac: mac(p.text(r, "MAC_ADDRESS")),

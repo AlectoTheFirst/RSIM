@@ -17,6 +17,28 @@ use crate::session_check::FilterRules;
 /// global table in `show route vrf all ipv4`.
 pub const DEFAULT_VRF: &str = "default";
 
+/// MPP protects new inbound management requests, irrespective of the
+/// addressed local interface. Selecting any management interface enables
+/// the inband default deny for the entire protected protocol list. The
+/// route processor Ethernet default remains permit until explicit parity.
+/// Cisco NCS 5500 System Security Configuration Guide 7.11.x, "Implementing
+/// Management Plane Protection", restrictions, inband step 6 and tables 2–3:
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/security/711x/configuration/guide/b-system-security-cg-ncs5500-711x/implementing-management-plane-protection.html
+/// Cisco NCS 5500 Secure Shell Commands, "ssh server port" (7.7.1+) and
+/// "ssh server netconf" give the configurable listeners and default ports:
+/// https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5500/security/b-system-security-cr-ncs5500/secure-shell-commands.html
+pub const MPP_SERVICES: &[(&str, u8, u16)] = &[
+    ("SSH", 6, 22),
+    ("TELNET", 6, 23),
+    ("HTTP", 6, 80),
+    ("HTTPS", 6, 443),
+    ("NETCONF", 6, 830),
+    ("SNMP", 17, 161),
+    ("TFTP", 17, 69),
+];
+
+pub const SSH_PORTS: std::ops::RangeInclusive<u16> = 5520..=5529;
+
 /// The start of the line that starts the table of a VRF in
 /// `show route vrf all ipv4`.
 pub const RIB_VRF_HEADER: &str = "VRF: ";
@@ -277,6 +299,16 @@ pub const MERGE: MergeRules = MergeRules {
     indent: 1,
     last_line: Some("end"),
     lines: &[
+        ("ssh server port *", LineRule::Replace(3)),
+        ("ssh server netconf port *", LineRule::Replace(4)),
+        (
+            "control-plane/management-plane/*/interface */allow *",
+            LineRule::Replace(2),
+        ),
+        (
+            "control-plane/management-plane/*/interface */allow * peer/address * *",
+            LineRule::Add,
+        ),
         (
             "router hsrp/interface */address-family ipv4/hsrp */priority *",
             LineRule::Replace(1),
@@ -311,6 +343,7 @@ pub const MERGE: MergeRules = MergeRules {
         ("interface */ipv4 address * * secondary", LineRule::Add),
         ("interface */ipv4 address ..", LineRule::Replace(2)),
         ("interface */ipv6 address ..", LineRule::Add),
+        ("interface */ipv6 enable", LineRule::Same),
         ("interface */vrf ..", LineRule::Replace(1)),
         ("interface */ipv4 access-group * ingress", LineRule::Same),
         ("interface */ipv4 access-group * egress", LineRule::Same),
@@ -343,6 +376,10 @@ pub const MERGE: MergeRules = MergeRules {
 
 /// The impact domains of the stanzas of IOS-XR.
 pub const IMPACT: &ImpactTable = &[
+    ("control-plane/management-plane", &[ForwardingOnly]),
+    ("ssh server port ..", &[ForwardingOnly]),
+    ("ssh server netconf ..", &[ForwardingOnly]),
+    ("netconf-yang agent ..", &[ForwardingOnly]),
     (
         "router vrrp/interface */address-family ipv4/vrrp */preempt ..",
         &[ForwardingOnly],
@@ -385,6 +422,7 @@ pub const IMPACT: &ImpactTable = &[
     ("interface */bandwidth ..", &[LinkAttributes]),
     ("interface */ipv4 address ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */ipv6 address ..", &[ForwardingOnly, Igp, Bgp]),
+    ("interface */ipv6 enable", &[ForwardingOnly, Igp, Bgp]),
     ("interface */vrf ..", &[ForwardingOnly, Igp, Bgp]),
     ("interface */shutdown", &[ForwardingOnly, Igp, Bgp]),
     ("vrf ..", &[ForwardingOnly, Igp, Bgp]),
@@ -444,7 +482,7 @@ pub const BUNDLE: crate::bundles::Rules = crate::bundles::Rules {
 /// the router (IP Addresses and Services Command Reference for Cisco 8000
 /// Series Routers, `lpts pifib hardware police`,
 /// https://www.cisco.com/c/en/us/td/docs/iosxr/cisco8000/ip-addresses/b-ip-addresses-cr-8k.pdf).
-/// `control-plane` with a child has the scope `LocalInput`. Its Management
+/// Remaining unhandled children of `control-plane` are local only. Management
 /// Plane Protection limits the interfaces and the peers of the management
 /// packets to the router (System Security Configuration Guide for Cisco
 /// 8000 Series Routers, "Implementing Management Plane Protection",

@@ -2,6 +2,8 @@
 //! synthetic text sections: the interface state, the VRF members, the route
 //! table and ARP.
 
+mod management;
+
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
@@ -352,8 +354,9 @@ fn an_unread_line_with_no_prefix_makes_the_vrf_unknown() {
         "192.0.2.250",
         22,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
     assert!(has(&steps, "pe1/local/gate"), "{steps:#?}");
+    assert!(has(&steps, "MPP SSH allow"), "{steps:#?}");
 }
 
 #[test]
@@ -577,7 +580,7 @@ fn what_is_not_lowered_gives_unknown() {
     for n in [
         "route 198.51.100.96/27 in VRF RED, next hop in VRF default through a label switched path, not lowered",
         "GigabitEthernet0/0/0/4: VRF BLUE in show vrf all detail, the default VRF in the config, config used",
-        "IPv6 not lowered",
+        "IPv6 route table not collected",
     ] {
         assert!(notes.iter().any(|x| x == n), "{n} is not in {notes:#?}");
     }
@@ -1100,10 +1103,165 @@ fn ipv6_sections() -> BTreeMap<String, (Vec<u8>, String)> {
     s
 }
 
+/// The raw fixture has IPv4 only on the customer ports. Enable IPv6
+/// where a test exercises the route table behind that ingress.
+fn enabled_config() -> String {
+    let mut config = std::str::from_utf8(CONFIG).unwrap().to_string();
+    for port in [
+        "GigabitEthernet0/0/0/3",
+        "Bundle-Ether20.100",
+        "Bundle-Ether20.200",
+    ] {
+        let header = format!("\ninterface {port}\n");
+        assert!(config.contains(&header));
+        config = config.replacen(&header, &format!("{header} ipv6 enable\n"), 1);
+    }
+    config
+}
+
+fn enabled_estate(sections: BTreeMap<String, (Vec<u8>, String)>) -> Estate {
+    assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        config: enabled_config().into_bytes(),
+        file: "pe1/config".into(),
+        collected: Collected::default(),
+        sections,
+    }])
+}
+
+#[test]
+fn an_xr_port_needs_its_own_family_enabled_even_with_a_complete_remote_route() {
+    let ingress = "GigabitEthernet0/0/0/3";
+    for enabled in [false, true, false] {
+        let e = if enabled {
+            enabled_estate(ipv6_sections())
+        } else {
+            estate_with(ipv6_sections())
+        };
+        let t = e.builder.build().unwrap();
+        let packet = Header::request(ip("2001:db8:99::9"), ip("2001:db8::1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443);
+        let answer = Executor::new(&t)
+            .run(&Query::path(&t, &packet).with_ingress("pe1", ingress))
+            .unwrap();
+        let (kind, steps) = only(&answer);
+        assert_eq!(kind, VerdictKind::Drop, "{steps:?}");
+        assert!(answer.replies.is_empty());
+        if enabled {
+            assert!(has(&steps, "2001:db8::1/128, address of pe1"));
+            assert!(has(&steps, "MPP HTTPS default deny"), "{steps:?}");
+        } else {
+            assert!(
+                has(&steps, "IPv6 processing disabled on GigabitEthernet0/0/0/3"),
+                "{steps:?}"
+            );
+            assert!(!has(&steps, "pe1/route"));
+        }
+        let data = run(&t, ingress, "2001:db8:99::9", "2001:db8::1", 9443);
+        assert_eq!(
+            only(&data).0,
+            if enabled {
+                VerdictKind::Deliver
+            } else {
+                VerdictKind::Drop
+            }
+        );
+        let v4 = run(&t, "Bundle-Ether10", "198.51.100.2", "198.51.100.1", 443);
+        assert_eq!(only(&v4).0, VerdictKind::Drop, "{:?}", only(&v4).1);
+        assert!(has(&only(&v4).1, "MPP HTTPS default deny"));
+        let data4 = run(&t, "Bundle-Ether10", "198.51.100.2", "198.51.100.1", 9443);
+        assert_eq!(only(&data4).0, VerdictKind::Deliver, "{:?}", only(&data4).1);
+    }
+}
+
+#[test]
+fn an_xr_family_can_be_proved_by_either_operational_source() {
+    // The configuration lacks the address of the receiving interface.
+    // The independent destination is a loopback of this router.
+    let config = std::str::from_utf8(CONFIG)
+        .unwrap()
+        .replace(" ipv4 address 198.51.100.1 255.255.255.252\n", "");
+    for (iface, rib, expected) in [
+        (false, false, VerdictKind::Drop),
+        (true, false, VerdictKind::Deliver),
+        (false, true, VerdictKind::Deliver),
+        (true, true, VerdictKind::Deliver),
+        (false, false, VerdictKind::Drop),
+    ] {
+        let mut sections = ipv6_sections();
+        if !iface {
+            let text = include_str!("../fixtures/iosxr/interfaces.txt")
+                .replace("  Internet address is 198.51.100.1/30\n", "");
+            sections.get_mut("interfaces").unwrap().0 = text.into_bytes();
+        }
+        if !rib {
+            let text = RIB
+                .lines()
+                .filter(|row| !row.contains("directly connected, 3d04h, Bundle-Ether10"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            sections.get_mut("rib").unwrap().0 = text.into_bytes();
+        }
+        let t = assemble(vec![Input::Iosxr {
+            name: "pe1".into(),
+            config: config.as_bytes().to_vec(),
+            file: "pe1/config".into(),
+            collected: Collected::default(),
+            sections,
+        }])
+        .builder
+        .build()
+        .unwrap();
+        let https = run(&t, "Bundle-Ether10", "198.51.100.2", "203.0.113.1", 443);
+        assert_eq!(only(&https).0, VerdictKind::Drop);
+        assert_eq!(has(&only(&https).1, "MPP HTTPS default deny"), iface || rib);
+        let a = run(&t, "Bundle-Ether10", "198.51.100.2", "203.0.113.1", 9443);
+        let (kind, steps) = only(&a);
+        assert_eq!(kind, expected, "{iface} {rib} {steps:?}");
+        if rib {
+            assert!(
+                spans_of(&a, "pe1/in/Bundle-Ether10")
+                    .iter()
+                    .any(|span| span.starts_with("pe1/rib:"))
+            );
+        } else if iface {
+            assert!(
+                spans_of(&a, "pe1/in/Bundle-Ether10")
+                    .iter()
+                    .any(|span| span.starts_with("pe1/interfaces:"))
+            );
+        } else {
+            assert!(has(&steps, "IPv4 processing disabled"));
+        }
+        let v6 = run(
+            &t,
+            "Bundle-Ether10",
+            "2001:db8:10::9",
+            "2001:db8:10::1",
+            443,
+        );
+        assert_eq!(only(&v6).0, VerdictKind::Drop);
+        assert!(has(&only(&v6).1, "MPP HTTPS default deny"));
+        let data6 = run(
+            &t,
+            "Bundle-Ether10",
+            "2001:db8:10::9",
+            "2001:db8:10::1",
+            9443,
+        );
+        assert_eq!(only(&data6).0, VerdictKind::Deliver);
+    }
+}
+
 #[test]
 fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
-    let e = estate_with(ipv6_sections());
-    assert!(!e.notes["pe1"].iter().any(|n| n == "IPv6 not lowered"));
+    let e = enabled_estate(ipv6_sections());
+    assert!(
+        !e.notes["pe1"]
+            .iter()
+            .any(|n| n == "IPv6 route table not collected")
+    );
     let t = e.builder.build().expect("the twin builds");
     let local = Header::request(ip("2001:db8:10::9"), ip("2001:db8:10::1"), PROTO_TCP)
         .with_src_port(40000)
@@ -1111,7 +1269,9 @@ fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
     let inferred = Executor::new(&t)
         .run(&Query::path(&t, &local).without_reply())
         .unwrap();
-    let (_, steps) = only(&inferred);
+    let (kind, steps) = only(&inferred);
+    assert_eq!(kind, VerdictKind::Drop);
+    assert!(has(&steps, "MPP HTTPS default deny"));
     assert!(has(&steps, "pe1/in/Bundle-Ether10"), "{steps:#?}");
     assert!(
         has(&steps, "pe1/route 2001:db8:10::1/128, address of pe1"),
@@ -1185,10 +1345,32 @@ fn with_the_ipv6_route_table_an_ipv6_packet_follows_the_collected_routes() {
 }
 
 #[test]
-fn with_no_ipv6_route_table_each_ipv6_packet_is_unknown() {
-    let e = estate();
-    assert!(e.notes["pe1"].iter().any(|n| n == "IPv6 not lowered"));
+fn missing_ipv6_routes_preserve_local_addresses_and_leave_transit_unknown() {
+    let e = enabled_estate(sections());
+    assert!(
+        e.notes["pe1"]
+            .iter()
+            .any(|n| n == "IPv6 route table not collected")
+    );
     let t = e.builder.build().expect("the twin builds");
+    let local = run(
+        &t,
+        "GigabitEthernet0/0/0/3",
+        "2001:db8:99::9",
+        "2001:db8::1",
+        443,
+    );
+    assert_eq!(only(&local).0, VerdictKind::Drop, "{:?}", only(&local).1);
+    assert!(has(&only(&local).1, "2001:db8::1/128, address of pe1"));
+    assert!(has(&only(&local).1, "MPP HTTPS default deny"));
+    let data = run(
+        &t,
+        "GigabitEthernet0/0/0/3",
+        "2001:db8:99::9",
+        "2001:db8::1",
+        9443,
+    );
+    assert_eq!(only(&data).0, VerdictKind::Deliver, "{:?}", only(&data).1);
     let a = run(
         &t,
         "GigabitEthernet0/0/0/3",
@@ -1210,7 +1392,7 @@ fn with_no_ipv6_route_table_each_ipv6_packet_is_unknown() {
 /// The twin of the config with `from` replaced by `to`, with the IPv6
 /// sections.
 fn ipv6_twin_with(from: &str, to: &str) -> Twin {
-    let text = String::from_utf8(CONFIG.to_vec()).unwrap();
+    let text = enabled_config();
     assert!(text.contains(from), "{from}");
     assemble(vec![Input::Iosxr {
         name: "pe1".into(),
@@ -1236,8 +1418,7 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
     assert!(has(&steps, "rule ipv6 EDGE6-IN/10"), "{steps:#?}");
     assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");
 
-    let text = String::from_utf8(CONFIG.to_vec())
-        .unwrap()
+    let text = enabled_config()
         .replacen(
             "ipv6 access-list EDGE6-IN\n 10 permit ipv6 any any\n",
             "ipv6 access-list EDGE6-IN\n 10 permit tcp 2001:db8:99::/48 any eq 443\n 20 deny tcp any host 2001:db8:100::5\n 30 permit icmpv6 any any echo-request\n",
@@ -1322,7 +1503,7 @@ fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table()
     s.insert("rib".into(), (head.as_bytes().to_vec(), "pe1/rib".into()));
     let v6 = format!("{RIB_IPV6}\nVRF: RED\n\nGateway of last resort is not set\n\n");
     s.insert("rib_ipv6".into(), (v6.into_bytes(), "pe1/rib_ipv6".into()));
-    let e = estate_with(s);
+    let e = enabled_estate(s);
     assert_eq!(
         e.unguarded["pe1"].get("RED").map(String::as_str),
         Some(TABLE_NOT_COLLECTED)
@@ -1458,7 +1639,7 @@ fn an_unread_ipv6_line_preserves_the_ipv4_output_acl() {
         let mut sections = ipv6_sections();
         sections.get_mut("rib_ipv6").unwrap().0 =
             format!("{before}{RIB_IPV6}\n{after}").into_bytes();
-        let t = estate_with(sections).builder.build().unwrap();
+        let t = enabled_estate(sections).builder.build().unwrap();
         let red = "Bundle-Ether20.100";
         let (verdict, steps) = only(&run(&t, red, "192.0.2.20", "192.0.2.70", 23));
         assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
@@ -1497,7 +1678,7 @@ fn an_unread_ipv6_path_affects_only_its_prefix() {
     let mut sections = ipv6_sections();
     sections.get_mut("rib_ipv6").unwrap().0 =
         format!("{RIB_IPV6}S    2001:db8:300::/48\n      unread path\n").into_bytes();
-    let t = estate_with(sections).builder.build().unwrap();
+    let t = enabled_estate(sections).builder.build().unwrap();
     let send = |dst| {
         only(&run(
             &t,
@@ -1866,7 +2047,7 @@ fn a_port_with_a_peer_and_no_link_gives_no_exit() {
 fn the_xr_ipv6_routes_survive_a_missing_ipv4_section() {
     let mut s = ipv6_sections();
     assert!(s.remove("rib").is_some());
-    let t = estate_with(s).builder.build().unwrap();
+    let t = enabled_estate(s).builder.build().unwrap();
     let from = "GigabitEthernet0/0/0/3";
     let (_, steps) = only(&run(&t, from, "2001:db8:99::9", "2001:db8:100::1", 443));
     assert!(has(&steps, "pe1/out/Bundle-Ether10"), "{steps:#?}");

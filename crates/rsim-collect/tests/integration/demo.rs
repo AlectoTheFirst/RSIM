@@ -279,16 +279,24 @@ async fn the_demo_store_seeds_builds_and_answers_the_planned_queries() {
     }
     assert_eq!(policers, 18);
 
-    // This IOS XE interface has IPv6 processing disabled. The IOS XR
-    // router and Nexus switch report empty IPv6 tables. None can forward this flow.
+    // All three routed interfaces are IPv4-only. Even a complete
+    // empty IPv6 table is downstream of the receiving family check.
     for (device, interface, expected_reason) in [
         (
             "fra-inet1",
             "TenGigabitEthernet0/1/0",
             "IPv6 processing disabled on TenGigabitEthernet0/1/0",
         ),
-        ("fra-wan1", "TenGigE0/0/0/0", "no route in VRF default"),
-        ("fra-dc-spine1", "Ethernet1/1", "no route in VRF default"),
+        (
+            "fra-wan1",
+            "TenGigE0/0/0/0",
+            "IPv6 processing disabled on TenGigE0/0/0/0",
+        ),
+        (
+            "fra-dc-spine1",
+            "Ethernet1/1",
+            "IPv6 processing disabled on Ethernet1/1",
+        ),
     ] {
         let header = Header::request(ip("2001:db8:aa::1"), ip("2001:db8:bb::2"), PROTO_TCP)
             .with_src_port(40000)

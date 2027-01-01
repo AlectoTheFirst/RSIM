@@ -229,6 +229,7 @@ const ENTRIES: &[Entry] = &[
     e("interface */advertise virtual-rmac", Handled, Subtree),
     e("interface */member vni * associate-vrf", Handled, Subtree),
     e("interface */ip forward", Handled, Subtree),
+    e("interface */ipv6 forward", Handled, Subtree),
     e("interface */ip unnumbered *", Handled, Subtree),
     e("interface */medium p2p", Handled, Subtree),
     e("interface */medium broadcast", Handled, Subtree),
