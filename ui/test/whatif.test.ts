@@ -835,7 +835,11 @@ describe("blast radius summary grouping and filters", () => {
       recovered: 0,
       changed: 0,
     });
-    expect(isSymmetryIrrelevant({ before: "not delivered", after: "unknown", regressions: [], regressions_total: 0 })).toBe(true);
+    const denied = { before: "not delivered", after: "not delivered", regressions: [], regressions_total: 0 };
+    expect(isSymmetryIrrelevant(denied)).toBe(true);
+    expect(isSymmetryIrrelevant({ ...denied, after: "unknown" })).toBe(false);
+    expect(isSymmetryIrrelevant({ ...denied, after: "symmetric" })).toBe(false);
+    expect(isSymmetryIrrelevant({ ...denied, incomplete: ["before symmetry"] })).toBe(false);
     expect(isSymmetryIrrelevant({ before: "symmetric", after: "asymmetric", regressions: [], regressions_total: 0 })).toBe(false);
     expect(isSymmetryIrrelevant({ before: "not delivered", after: "asymmetric", regressions: [], regressions_total: 1 })).toBe(false);
   });
