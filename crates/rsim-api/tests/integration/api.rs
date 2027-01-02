@@ -1261,35 +1261,33 @@ fn a_real_server_answers_on_a_loopback_port() {
     let r = ask(format!(
         "GET /v1/twins/builtin.ecmp/tables/devices/rows?columns=device HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    assert!(r.contains("\"columns\":[\"device\"]"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains("\"columns\":[\"device\"]"));
     let body = "x".repeat(2048);
     let r = ask(format!(
         "POST /v1/twins/builtin.ecmp/queries HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     ));
-    assert!(r.starts_with("HTTP/1.1 413"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 413"));
     // A raw character of more than one byte after a percent sign.
     let r = ask(format!(
         "GET /v1/twins/builtin.ecmp/tables/devices/rows?columns=%1\u{e9} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(r.starts_with("HTTP/1.1 422"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 422"));
     let problem: Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(problem["code"], "invalid_filter");
     assert_eq!(problem["detail"], "%1\u{e9} is not a column of devices");
     let r = ask(format!(
         "GET /v1/twins/builtin.ecmp/tables/devices/rows?columns=%64evice HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(
-        r.starts_with("HTTP/1.1 200") && r.contains(r#""columns":["device"]"#),
-        "{r}"
-    );
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains(r#""columns":["device"]"#));
     let q = r#"{"source.ip":"10.1.0.10","destination.ip":"10.4.0.10","network.transport":"tcp","source.port":40000,"destination.port":22}"#;
     let r = ask(format!(
         "POST /v1/twins/builtin.ecmp/queries HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{q}",
         q.len()
     ));
-    assert!(r.starts_with("HTTP/1.1 303"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 303"));
     let location = r
         .lines()
         .find_map(|l| l.strip_prefix("location: "))
@@ -1298,14 +1296,14 @@ fn a_real_server_answers_on_a_loopback_port() {
     let r = ask(format!(
         "GET {location} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    assert!(r.contains("server-timing: engine;dur="), "{r}");
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains("server-timing: engine;dur="));
     for probe in ["/healthz", "/readyz"] {
         let r = ask(format!(
             "GET {probe} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         ));
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.ends_with("ok\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 200"));
+        assert!(r.ends_with("ok\n"));
     }
     rt.shutdown_background();
 }
@@ -1348,10 +1346,8 @@ fn a_real_server_closes_a_connection_with_an_incomplete_request_head() {
         write!(c, "Host: {addr}\r\nConnection: close\r\n\r\n").unwrap();
         let mut text = String::new();
         c.read_to_string(&mut text).unwrap();
-        assert!(
-            text.starts_with("HTTP/1.1 200") && text.ends_with("ok\n"),
-            "{text}"
-        );
+        assert!(text.starts_with("HTTP/1.1 200"));
+        assert!(text.ends_with("ok\n"));
     };
     complete(Duration::ZERO);
     let mut c = std::net::TcpStream::connect(addr).unwrap();
@@ -1367,7 +1363,11 @@ fn a_real_server_closes_a_connection_with_an_incomplete_request_head() {
             && elapsed < timeout + Duration::from_secs(2),
         "{elapsed:?}"
     );
-    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    assert!(
+        out.is_empty(),
+        "incomplete request received {} bytes",
+        out.len()
+    );
     rt.shutdown_background();
 }
 

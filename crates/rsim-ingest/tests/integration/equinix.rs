@@ -906,8 +906,7 @@ fn qinq_circuits_cannot_share_a_service_tag_by_selecting_customer_tags() {
     for id in ["a", "b", "c"] {
         assert!(
             l.notes.contains(&format!("{id}: {reason}")),
-            "{:?}",
-            l.notes
+            "missing VLAN 310 conflict for circuit {id} on q1"
         );
     }
 }
@@ -1075,8 +1074,7 @@ fn an_ended_equinix_status_is_distinct_from_an_ended_connection_state() {
                     .iter()
                     .any(|n| n
                         == &format!("{id}: 2 circuits use VLAN 30 on the Fabric port lab-{port}")),
-                "{:?}",
-                l.notes
+                "missing VLAN 30 conflict for circuit {id} on {port}"
             );
         }
     }
