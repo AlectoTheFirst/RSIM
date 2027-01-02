@@ -1079,11 +1079,14 @@ async fn sign_in_wait(
     name: &str,
     client_addr: &str,
 ) -> Result<Option<u64>> {
+    // A transaction may start before another caller records its attempt
+    // and releases the lock. Use the same post-lock statement time for
+    // both the window cutoff and the remaining duration.
     let sql = format!(
-        "SELECT ceil(extract(epoch FROM (at + interval '{SIGN_IN_WINDOW}' - now())))::bigint
+        "SELECT ceil(extract(epoch FROM (at + interval '{SIGN_IN_WINDOW}' - statement_timestamp())))::bigint
          FROM login_failures
          WHERE ($1::text IS NULL OR name = $1) AND ($2::text IS NULL OR client = $2)
-           AND at > now() - interval '{SIGN_IN_WINDOW}'
+           AND at > statement_timestamp() - interval '{SIGN_IN_WINDOW}'
          ORDER BY at DESC OFFSET $3 LIMIT 1"
     );
     let name = valid_user_name(name).then_some(name);
@@ -1260,13 +1263,14 @@ impl Db {
         let stored = if valid_user_name(name) { name } else { "" };
         let id: i64 = tx
             .query_one(
-                "INSERT INTO login_failures (name, client) VALUES ($1, $2) RETURNING id",
+                "INSERT INTO login_failures (name, client, at)
+                 VALUES ($1, $2, statement_timestamp()) RETURNING id",
                 &[&stored, &client_addr],
             )
             .await?
             .get(0);
         tx.execute(
-            "DELETE FROM login_failures WHERE at < now() - interval '1 day'",
+            "DELETE FROM login_failures WHERE at < statement_timestamp() - interval '1 day'",
             &[],
         )
         .await?;
@@ -3133,6 +3137,46 @@ mod tests {
             .unwrap();
         let stored: String = users.get(0);
         assert!(stored.starts_with("$argon2id$") && !stored.contains(&password));
+    }
+
+    #[tokio::test]
+    async fn the_retry_window_starts_after_waiting_for_other_transactions() {
+        let Some(db) = crate::test_database("auth_retry_clock").await else {
+            return;
+        };
+        let other = db.reopen();
+        let mut slot = db.client.lock().await;
+        let c = db.client(&mut slot).await.unwrap();
+        let tx = c.transaction().await.unwrap();
+
+        // Start first, then let the other connection fill the window
+        // before this transaction obtains the sign-in lock.
+        check_schema(&tx).await.unwrap();
+        let addr = "198.51.100.9";
+        for _ in 0..5 {
+            assert!(matches!(
+                other.begin_sign_in("admin", addr).await.unwrap(),
+                Attempt::Go(_)
+            ));
+        }
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SIGN_IN_LOCK])
+            .await
+            .unwrap();
+        let row = tx
+            .query_one(
+                "SELECT count(*) FROM login_failures WHERE at > transaction_timestamp()",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 5);
+        let wait = sign_in_wait(&tx, "admin", addr).await.unwrap();
+        assert!(matches!(wait, Some(1..=900)), "{wait:?}");
+        assert_eq!(
+            sign_in_wait(&tx, "admin", "198.51.100.10").await.unwrap(),
+            None
+        );
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]
