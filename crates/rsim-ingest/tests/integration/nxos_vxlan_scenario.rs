@@ -369,6 +369,34 @@ fn the_underlay_route_with_2_uplinks_matches_its_computed_route_in_the_base() {
             .any(|(_, s)| has(s, "leaf1/vxlan/route 192.0.2.2/32")),
         "{branches:#?}"
     );
+    assert_eq!(branches.len(), 2, "{branches:?}");
+    for (hop, port) in [
+        ("172.16.0.1", "Ethernet1/49"),
+        ("172.16.0.3", "Ethernet1/50"),
+    ] {
+        let matches = branches
+            .iter()
+            .filter(|(_, path)| {
+                has(
+                    path,
+                    &format!(
+                        "leaf1/vxlan/route 192.0.2.2/32 (ospf) in VRF default via {hop} on {port}"
+                    ),
+                )
+            })
+            .collect::<Vec<_>>();
+        let [(verdict, steps)] = matches.as_slice() else {
+            panic!("{port}: {branches:?}")
+        };
+        assert_eq!(*verdict, VerdictKind::Deliver, "{steps:?}");
+        assert!(
+            has(
+                steps,
+                "leaf2/mac-tunnel 00:00:5e:00:53:12 on port Ethernet1/5"
+            ),
+            "{steps:?}"
+        );
+    }
 }
 
 /// The abbreviated configuration imports the remote FDB and peer table.

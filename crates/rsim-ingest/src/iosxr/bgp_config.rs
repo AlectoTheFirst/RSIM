@@ -1821,9 +1821,24 @@ end-policy
                     &[64501],
                     &[]
                 ),
-                PolicyResult::Unknown(_)
+                PolicyResult::Unknown(ref u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && !u.details.is_empty()
             ));
         }
+        let config = CONFIG.replace(
+            "route-policy PASS\n  pass",
+            "route-policy PASS\n  prepend as-path 64502 2\n  pass",
+        );
+        let (d, _) = lowered_from(&config);
+        let PolicyResult::Permit(path) = run(
+            &d.processes[0].policy,
+            "PASS",
+            "203.0.113.0/24",
+            &[64501],
+            &[],
+        ) else {
+            panic!("bounded prepend")
+        };
+        assert_eq!(path.as_path, AsPath::sequence(&[64502, 64502, 64501]));
     }
 
     #[test]
@@ -2063,6 +2078,9 @@ router bgp 64500
             "{:?}",
             d.gaps
         );
+        assert_eq!(d.gaps.len(), 1);
+        let blue = d.processes.iter().find(|p| p.vrf == "BLUE").unwrap();
+        assert_eq!(blue.targets.rd, None);
     }
 
     #[test]
@@ -2287,10 +2305,35 @@ router bgp 64502
             crate::iosxr::unread(&doc, &table, &cfg.read),
             Vec::<String>::new()
         );
+        crate::consumed(
+            &doc,
+            &table,
+            &cfg.read,
+            &[
+                &[
+                    "router bgp 64502",
+                    "neighbor-group CLIENTS",
+                    "remote-as 64502",
+                ],
+                &["route-policy PASS"],
+                &[
+                    "router bgp 64502",
+                    "address-family ipv4 unicast",
+                    "network 192.0.2.64/27",
+                ],
+            ],
+        );
     }
 
     #[test]
     fn negotiated_capability_suppression_cannot_prove_four_octet_as_support() {
+        crate::cases::check!(
+            negotiated_capability_suppression_cannot_prove_four_octet_as_support_case,
+            negotiated_capability_orf_keeps_the_xr_neighbor_family,
+        );
+    }
+
+    fn negotiated_capability_suppression_cannot_prove_four_octet_as_support_case() {
         let config = "router bgp 64500
  neighbor 192.0.2.2
   remote-as 64501
@@ -2309,7 +2352,6 @@ router bgp 64502
         assert_eq!(gap.spans, [span("x1/config".into(), (4, 4))]);
     }
 
-    #[test]
     fn negotiated_capability_orf_keeps_the_xr_neighbor_family() {
         let config = "router bgp 64500
  neighbor 192.0.2.2

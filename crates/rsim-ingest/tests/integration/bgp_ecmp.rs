@@ -173,6 +173,7 @@ fn packet(e: Estate, best: &str, eligible: &[&str], unknown_limit: bool) -> Answ
     };
     assert_eq!(s.best.next_hop, Some(ip(best)));
     assert_eq!(s.capacity_unknown, unknown_limit);
+    assert_eq!(s.multipath().count(), eligible.len());
     assert_eq!(
         s.multipath()
             .map(|p| p.next_hop.unwrap())
@@ -180,14 +181,21 @@ fn packet(e: Estate, best: &str, eligible: &[&str], unknown_limit: bool) -> Answ
         eligible.iter().map(|h| ip(h)).collect()
     );
     let t = e.builder.build().unwrap();
+    gateway_packets(&t, eligible, unknown_limit)
+}
+
+fn gateway_packets(t: &rsim_engine::Twin, eligible: &[&str], unknown_limit: bool) -> Answer {
     let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
         .with_src_port(40000)
         .with_dst_port(443)
         .with_tcp_flags(0x02);
-    let q = Query::path(&t, &h).with_ingress("edge", "eth2");
-    let answer = Executor::new(&t).run(&q).unwrap();
+    let q = Query::path(t, &h).with_ingress("edge", "eth2");
+    let answer = Executor::new(t).run(&q).unwrap();
     let mut gateways = BTreeSet::new();
-    assert!(answer.branch_count() > 0);
+    assert_eq!(
+        answer.branch_count(),
+        if unknown_limit { 1 } else { eligible.len() }
+    );
     for (index, branch) in answer.branches().enumerate() {
         let route = branch
             .steps
@@ -218,7 +226,7 @@ fn packet(e: Estate, best: &str, eligible: &[&str], unknown_limit: bool) -> Answ
                 "{:?}",
                 branch.verdict
             );
-            gateways.insert(hop);
+            assert!(gateways.insert(hop));
         }
         assert!(answer.reply_of(index).is_none());
     }
@@ -340,6 +348,20 @@ fn vyos_maximum_paths_outside_cli_range_cannot_select_a_gateway() {
             if limit == 2 || limit == 256 {
                 return packet(e, A, &[A, B], false);
             }
+            let b = e.bgp_routing.as_ref().unwrap();
+            let gap = format!("address-family ipv4-unicast maximum-paths ebgp {limit}");
+            assert!(
+                b.gaps["edge"].iter().any(|g| g.contains(&gap)),
+                "{:?}",
+                b.gaps
+            );
+            assert!(
+                b.installed
+                    .get(&("edge".into(), "default".into()))
+                    .is_none_or(|r| !r.next_hops.contains_key(&PREFIX.parse().unwrap())),
+                "{:?}",
+                b.installed
+            );
             let t = e.builder.build().unwrap();
             let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
                 .with_src_port(40000)

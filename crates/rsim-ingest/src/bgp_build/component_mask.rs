@@ -116,6 +116,37 @@ mod tests {
                 let mut expected = IgpTable::new(vec![candidate], true, 20);
                 let actual = masks.install(expected.clone(), &local, None);
                 expected.install_component(&shared, &local, None);
+                for remote in ["198.51.100.1", "2001:db9::1"] {
+                    assert!(actual.lookup(remote.parse().unwrap()).is_none());
+                }
+                let destination = "192.0.2.1".parse().unwrap();
+                let (matched, route) = actual.lookup(destination).unwrap();
+                assert_eq!(matched, p);
+                if distance <= 20 && !recursive {
+                    assert_eq!(route.kind, RouteKind::Null);
+                    assert_eq!(route.spans, [SourceSpan::line("edge", 3)]);
+                    assert_eq!(
+                        actual.resolve(destination),
+                        Resolution::Resolved { cost: 0 }
+                    );
+                } else {
+                    assert!(route.unknown_reason().is_some(), "{route:?}");
+                }
+                for (address, network) in [
+                    ("192.0.3.1", "192.0.0.0/16"),
+                    ("2001:db8::3", "2001:db8::/32"),
+                ] {
+                    let addr = address.parse().unwrap();
+                    let (match_prefix, r) = actual.lookup(addr).unwrap();
+                    assert_eq!(match_prefix, network.parse().unwrap());
+                    assert_eq!(r.kind, BGP);
+                    assert_eq!(
+                        actual.resolve(addr),
+                        Resolution::Unknown(format!(
+                            "route {network} unknown: bgp route {network}"
+                        ))
+                    );
+                }
                 for addr in [
                     "192.0.2.1",
                     "192.0.3.1",

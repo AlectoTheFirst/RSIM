@@ -146,7 +146,12 @@ fn three_speakers_preserve_the_wire_path_and_install_the_resolved_gateway() {
                                     matches!(state(&full,"sink",PREFIX),Some(RouteState::Unknown(u)) if u.to_string().contains("subnet")),
                                     "{trace}"
                                 );
-                                assert!(rows[0].route.unknown_reason().is_some(), "{trace}");
+                                assert_eq!(rows.len(), 1, "{trace}");
+                                assert_eq!(rows[0].prefix, pfx(PREFIX));
+                                assert!(
+                                    rows[0].route.unknown_reason().unwrap().contains("subnet"),
+                                    "{trace}"
+                                );
                                 continue;
                             }
                             Hop::Own => {
@@ -289,4 +294,26 @@ fn an_unread_return_path_can_change_the_middle_router_but_an_unread_exit_alone_c
         state(&unknown, "sink", PREFIX),
         Some(RouteState::Unknown(_))
     ));
+    let Some(RouteState::Unknown(reason)) = state(&unavailable, "sink", PREFIX) else {
+        unreachable!()
+    };
+    assert!(
+        reason
+            .details
+            .iter()
+            .any(|d| d.contains("subnet") && d.contains(far)),
+        "{reason}"
+    );
+    for d in ["transit", "sink"] {
+        let Some(RouteState::Unknown(reason)) = state(&unknown, d, PREFIX) else {
+            unreachable!()
+        };
+        assert!(
+            reason
+                .details
+                .iter()
+                .any(|r| r.contains("as path of the path from 192.0.2.254 at sink")),
+            "{d} {reason}"
+        );
+    }
 }

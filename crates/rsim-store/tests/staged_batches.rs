@@ -1,7 +1,7 @@
 //! Streamed contributors use section-relative row indices and the ordinary
 //! snapshot format, including after an aborted replacement.
 
-use arrow_array::UInt64Array;
+use arrow_array::{StringArray, UInt64Array};
 use rsim_store::*;
 use std::collections::BTreeMap;
 
@@ -61,11 +61,14 @@ fn failed_late_batch_preserves_the_prior_update_and_reopens() {
         .unwrap();
     assert!(batches.next().is_none());
     let mut invalid = [Some(vec![row("f")]), Some(vec![vec![Cell::Bool(false)]])].into_iter();
+    let error = cycle
+        .add_with_bgp_batches(update, None, || Ok(invalid.next().unwrap()))
+        .unwrap_err();
     assert!(
-        cycle
-            .add_with_bgp_batches(update, None, || Ok(invalid.next().unwrap()))
-            .is_err()
+        matches!(error,StoreError::Invalid(ref cause) if cause=="row 0 of link_speeds has 1 cells, the table has 3 columns"),
+        "{error}"
     );
+    assert!(invalid.next().is_none());
     assert_eq!(store.head().unwrap(), None);
     cycle.prepare().unwrap().unwrap().publish().unwrap();
     drop(store);
@@ -73,6 +76,20 @@ fn failed_late_batch_preserves_the_prior_update_and_reopens() {
     assert_eq!(reopened.read_blob(&large).unwrap(), plain);
     let snapshot = reopened.latest().unwrap().unwrap();
     let rows = reopened.read_table(&snapshot, &LINK_SPEEDS).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].0, "router");
+    assert_eq!(rows[0].1.num_rows(), 5);
+    let names = rows[0]
+        .1
+        .column_by_name("interface")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .unwrap();
+    assert_eq!(
+        names.iter().collect::<Vec<_>>(),
+        ["a", "b", "c", "d", "e"].map(Some)
+    );
     let index = rows[0]
         .1
         .column_by_name("index")

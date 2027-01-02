@@ -36,3 +36,7 @@ pub use error::{ErrorCode, QueryError};
 pub use query::{IcmpType, Protocol, QueryInput, TcpFlag};
 pub use rsim_engine::Twin;
 pub use set_query::SetInput;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

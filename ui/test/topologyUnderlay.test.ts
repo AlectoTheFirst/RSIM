@@ -1,9 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { panelSessions } from "../src/topology/draw";
 import { type TopoEdge, type TopologyOut, buildGraph, filterUnderlay, pairState, underlayMark } from "../src/topology/graph";
 import { layoutMap } from "../src/topology/layout";
 import { type MapPath, pathMarks } from "../src/topology/paths";
-import { MAP_LAYERS, resolveScope, type ScopeApi } from "../src/topology/scope";
+import { MAP_LAYERS, resolveScope, routingLayers, scopeApi, type ScopeApi } from "../src/topology/scope";
 import { sameCards } from "../src/topology/view";
 import { fabric } from "./topologyEstates";
 
@@ -137,6 +137,11 @@ describe("the layer underlay of the map", () => {
     const phys = layoutMap(g, new Set(), "physical");
     const under = layoutMap(g, new Set(), "underlay");
     expect(sameCards(phys, under)).toBe(true);
+    const positions = (cards: typeof phys.cards) => cards.map(({ id, x, y, w, h }) => [id, x, y, w, h]);
+    expect(positions(under.cards)).toEqual(positions(phys.cards));
+    expect(under.lines.filter((l) => l.layer === "underlay").map((l) => l.key).sort()).toEqual([
+      key("leaf-001", "spine-01"), key("leaf-002", "spine-01"), key("leaf-003", "spine-01"), key("leaf-004", "spine-02"),
+    ].sort());
     expect(phys.lines.some((l) => l.layer === "underlay")).toBe(false);
     expect(under.lines.filter((l) => l.layer === "underlay")).toHaveLength(4);
     expect(layoutMap(g, new Set(), "overlay").lines.some((l) => l.layer === "underlay")).toBe(false);
@@ -176,5 +181,25 @@ describe("the layer underlay of the map", () => {
     await resolveScope({ kind: "twin" }, api, null, null);
     expect(calls).toEqual([{ layer: MAP_LAYERS }]);
     expect(MAP_LAYERS.split(",")).toContain("underlay");
+    const served = "snapshot-2026-12-30-010000";
+    const snapshot = { ...t, twin: { ...t.twin, id: served } };
+    const request = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ ...snapshot, layers: ["physical"], edges: t.edges.filter((e) => e.layer === "physical") }))
+      .mockResolvedValueOnce(Response.json({ ...snapshot, layers: ["overlay", "underlay"], edges: t.edges.filter((e) => e.layer !== "physical") }));
+    vi.stubGlobal("fetch", request);
+    try {
+      const signal = new AbortController().signal;
+      const draw = await resolveScope({ kind: "twin" }, scopeApi("store", signal, true), null, null, false);
+      if (draw.state !== "draw") throw new Error("Missing topology");
+      const merged = await routingLayers(draw.topology, draw.devices, signal);
+      expect(merged.nodes).toEqual(t.nodes);
+      expect(merged.layers).toEqual(["physical", "overlay", "underlay"]);
+      expect(request.mock.calls.map(([url]) => String(url))).toEqual([
+        "/v1/twins/store/topology?layer=physical",
+        "/v1/twins/" + served + "/topology?device=" + encodeURIComponent(draw.devices.join(",")) + "&layer=overlay%2Cunderlay",
+      ]);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

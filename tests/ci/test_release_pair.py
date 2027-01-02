@@ -94,6 +94,9 @@ class ReleasePair(unittest.TestCase):
                 path = registry.root / bad
                 path.write_text(registry.digests[1 - i])
                 self.assertEqual(registry.publish(success=False), [])
+                receipt = (registry.root / "outputs").read_text()
+                with self.assertRaisesRegex(ValueError, "receipt"):
+                    pair.record(SOURCE, self.chart, API, COLLECTOR, receipt)
                 self.assertEqual(self.selected.read_bytes(), self.previous)
                 path.unlink()
 
@@ -110,6 +113,7 @@ if [ "$1" = api ]; then
 elif [ "$1 $2" = "release download" ]; then
   cp "$RUNNER_TEMP/original/"* "$5/"
 else
+  echo "$*" >> "$RUNNER_TEMP/unexpected"
   exit 2
 fi
 """)
@@ -120,15 +124,18 @@ fi
                        VERSION=TAG[1:], GITHUB_REPOSITORY=SOURCE["repository"],
                        RUNNER_TEMP=str(self.root), STATUS=str(status))
             return subprocess.run(["bash", ".github/ci/existing-release.sh"], cwd=ROOT, env=env,
-                                  capture_output=True).returncode
+                                  capture_output=True, text=True)
 
-        self.assertEqual(existing(404), 3)
-        self.assertEqual(existing(403), 1)
-        self.assertEqual(existing(500), 1)
-        self.assertEqual(existing(), 0)
-        self.assertEqual(existing(), 0)
+        self.assertEqual(existing(404).returncode, 3)
+        self.assertEqual(existing(403).returncode, 1)
+        self.assertEqual(existing(500).returncode, 1)
+        self.assertEqual(existing().returncode, 0)
+        self.assertEqual(existing().returncode, 0)
         (previous / "release.json").write_bytes(b"conflict")
-        self.assertNotIn(existing(), (0, 3))
+        result = existing()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release.json", result.stdout + result.stderr)
+        self.assertFalse((self.root / "unexpected").exists())
         self.assertEqual((previous / "release.json").read_bytes(), b"conflict")
 
     @unittest.skipUnless(shutil.which("helm"), "Helm is required for chart rendering")
@@ -151,7 +158,12 @@ fi
             self.assertIn('rsim.dev/revision: "' + SOURCE["source"] + '"', manifest)
             self.assertIn("image: ghcr.io/example/rsim@" + API, manifest)
             self.assertIn("image: ghcr.io/example/rsim-collect@" + COLLECTOR, manifest)
-            self.assertIn("name: seed" if instance == "rsim-demo" else "name: collector", manifest)
+            roles = {"api": "ghcr.io/example/rsim@" + API,
+                     "seed" if instance == "rsim-demo" else "collector": "ghcr.io/example/rsim-collect@" + COLLECTOR}
+            lines = [line.strip() for line in manifest.splitlines()]
+            for role, image in roles.items():
+                self.assertEqual([lines[i + 1] for i, line in enumerate(lines) if line == f"- name: {role}"],
+                                 ["image: " + image], (instance, role))
             for changed in ("collector.image.digest=", "image.digest=" + COLLECTOR, "verifiedRelease.source=bad",
                             "verifiedRelease.tag=v0.0.1", "verifiedRelease.receipt=missing", "image.tag=latest"):
                 with self.subTest(instance=instance, changed=changed):

@@ -139,6 +139,17 @@ router bgp 64501
         let check = |e: Estate| {
             let evidence = &e.bgp_coverage["edge"];
             assert_eq!(evidence.commands.len(), 2);
+            for (address, family) in [(v4, "ipv4-unicast"), (v6, "ipv6-unicast")] {
+                let cmd = evidence
+                    .commands
+                    .iter()
+                    .find(|c| c.peer == ip(address))
+                    .unwrap();
+                assert_eq!(cmd.vrf, "default");
+                assert_eq!(cmd.direction, rsim_ingest::bgp_routes::Direction::Received);
+                assert_eq!(cmd.family_name(), family);
+                assert_eq!(cmd.paths, 1);
+            }
             assert!(
                 evidence
                     .commands
@@ -162,7 +173,7 @@ router bgp 64501
                     .with_dst_port(443);
                 let q = Query::path(&t, &h).with_ingress("edge", "Ethernet1/2");
                 let a = Executor::new(&t).run(&q).unwrap();
-                assert!(a.branch_count() > 0);
+                assert_eq!(a.branch_count(),1);
                 for (i, b) in a.branches().enumerate() {
                     let route = b
                         .steps
@@ -183,7 +194,7 @@ router bgp 64501
                                 .contains(&format!("via {hop} on Ethernet1/1")),
                             "{af} {route:?}"
                         );
-                        assert!(matches!(b.verdict, Verdict::Unknown(_)));
+                        assert!(matches!(b.verdict, Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable && r.detail.contains(hop)),"{b:?}");
                     }
                     assert!(a.reply_of(i).is_none());
                 }

@@ -721,7 +721,22 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
     // another bridge, so its layer changes functions of each switch.
     let cases: [(Vec<Layer>, &[&str]); 2] = [
         (vec![acl.clone()], &["fra-dc-bl1/acl-in/Ethernet1/1"]),
-        (vec![acl, shop, uplink, line], &[""]),
+        (
+            vec![acl, shop, uplink, line],
+            &[
+                "fra-acc",
+                "fra-core",
+                "fra-dc-bl1/acl-in/",
+                "fra-dc-leaf1/",
+                "fra-dc-leaf2/host/",
+                "par-acc1/host/",
+                "par-acc2/host/",
+                "par-acc3/host/",
+                "par-core1/handoff/",
+                "par-core1/route",
+                "par-acc4/",
+            ],
+        ),
     ];
     for (layers, starts) in cases {
         let labels: Vec<String> = (1..=layers.len()).map(|n| n.to_string()).collect();
@@ -736,6 +751,73 @@ async fn a_scenario_on_a_held_base_is_the_scenario_of_the_full_build() {
         assert!(!new.is_empty());
         for id in &new {
             assert!(starts.iter().any(|s| id.starts_with(s)), "{id} of {new:?}");
+        }
+        assert!(
+            new.iter()
+                .any(|id| id.starts_with("fra-dc-bl1/acl-in/Ethernet1/1"))
+        );
+        if layers.len() == 4 {
+            for prefix in ["fra-acc5/", "fra-dc-leaf1/acl-in/Vlan10"] {
+                assert!(
+                    new.iter().any(|id| id.starts_with(prefix)),
+                    "{prefix}: {new:?}"
+                );
+            }
+            let devices: std::collections::BTreeSet<_> =
+                new.iter().map(|f| f.split_once('/').unwrap().0).collect();
+            assert_eq!(
+                devices,
+                [
+                    "fra-acc1",
+                    "fra-acc2",
+                    "fra-acc3",
+                    "fra-acc4",
+                    "fra-acc5",
+                    "fra-acc6",
+                    "fra-acc7",
+                    "fra-acc8",
+                    "fra-core1",
+                    "fra-core2",
+                    "fra-dc-bl1",
+                    "fra-dc-leaf1",
+                    "fra-dc-leaf2",
+                    "par-core1",
+                    "par-acc1",
+                    "par-acc2",
+                    "par-acc3",
+                    "par-acc4"
+                ]
+                .into()
+            );
+            let answer = run(&again, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443);
+            assert!(answer.branch_count() > 0);
+            for b in answer.branches() {
+                assert_eq!(
+                    b.verdict,
+                    &Verdict::Deliver(Destination::Endpoint(owner(&again, "10.11.10.11")))
+                );
+                let Some(ReplyResult::Ran(reply)) = answer.reply_for(&b) else {
+                    panic!("no shop reply")
+                };
+                assert!(reply.branch_count() > 0);
+                for r in reply.branches() {
+                    let Verdict::Drop(reason) = r.verdict else {
+                        panic!("{:?}", r.verdict)
+                    };
+                    assert_eq!(reason.code, rsim_core::ReasonCode::Denied);
+                    assert!(reason.detail.contains("SHOP-OUT"), "{reason:?}");
+                }
+            }
+            for stable in ["par-acc1/mac", "par-core1/mac"] {
+                let id = rsim_core::FunctionId::new(stable);
+                assert!(
+                    std::sync::Arc::ptr_eq(
+                        twin.function(&id).unwrap(),
+                        again.function(&id).unwrap()
+                    ),
+                    "{stable}"
+                );
+            }
         }
     }
 }
@@ -798,94 +880,202 @@ async fn an_added_trunk_between_2_switches_builds_on_the_held_base() {
         .iter()
         .map(ToString::to_string)
         .collect();
-    // The 2 new ports have no collected spanning tree state.
     for port in [
         "par-acc4/port/TenGigabitEthernet1/1/3",
         "par-core1/port/TenGigabitEthernet1/0/14",
     ] {
-        for function in ["in", "out", "stp"] {
+        for function in ["in", "out"] {
             let id = format!("{port}/{function}");
             assert!(new.contains(&id), "{id} of {new:?}");
         }
     }
-    // A port that does not forward in a VLAN of the new link has a
-    // function of the rule for a changed spanning tree.
-    assert!(
-        new.contains(&"par-acc1/port/TenGigabitEthernet1/1/2/stp-topology-change".to_string()),
-        "{new:?}"
-    );
-    // The base delivers the request and its reply. The new trunk changes
-    // the tree in VLAN 110, so par-acc1 loses its learned uplink.
-    let shop = ("10.22.110.21", "10.11.10.11", PROTO_TCP, 443);
-    expect(&twin, shop, VerdictKind::Deliver, "fra-dc-leaf1/vlan10/");
-    let flow = |t: &Twin| run(t, shop.0, shop.1, shop.2, shop.3);
-    let answer = flow(&t);
-    delta::same_path(&flow(&full.builder.build().unwrap()), &answer);
-    let mut copies = std::collections::BTreeSet::new();
-    for (i, branch) in answer.branches().enumerate() {
-        assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
-        assert!(answer.reply_of(i).is_none());
-        assert!(
-            branch
+
+    let fresh = full.builder.build().unwrap();
+    let dst = "10.11.10.11";
+    for (src, switch, ingress) in [
+        ("10.22.110.21", "par-acc1", 2),
+        ("10.22.110.32", "par-acc4", 1),
+        ("10.22.110.33", "par-acc4", 2),
+    ] {
+        expect(
+            &twin,
+            (src, dst, PROTO_TCP, 443),
+            VerdictKind::Deliver,
+            "fra-dc-leaf1/vlan10/",
+        );
+        let flow = |t: &Twin| run(t, src, dst, PROTO_TCP, 443);
+        let answer = flow(&t);
+        delta::same_path(&flow(&fresh), &answer);
+        let request = Header::request(ip(src), ip(dst), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let response = Header::request(ip(dst), ip(src), PROTO_TCP)
+            .with_src_port(443)
+            .with_dst_port(40000)
+            .with_tcp_flags(18);
+        let mut copies = Vec::new();
+        let mut delivered = 0;
+        for branch in answer.branches() {
+            assert!(tuple(&branch.packets.project_original(), &request), "{src}");
+            let copy = branch
                 .steps
                 .iter()
-                .any(|s| s.function.as_str() == "par-acc1/mac"
-                    && s.reason.detail.contains("broadcast or unknown MAC"))
-        );
-        let copy = branch
-            .steps
-            .iter()
-            .find_map(|s| s.flood_copy.as_ref())
-            .unwrap();
-        assert_eq!(copy.flood.as_str(), "par-acc1/flood");
-        copies.insert(copy.port.to_string());
-        if copy.port.as_str().starts_with("TenGigabitEthernet") {
-            let last = branch.steps.last().unwrap();
-            assert_eq!(
-                last.function.as_str(),
-                format!("par-acc1/port/{}/stp-topology-change", copy.port)
-            );
-            assert!(
-                last.reason
-                    .detail
-                    .contains(rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE)
-            );
+                .find_map(|s| s.flood_copy.as_ref())
+                .expect("unlearned MAC");
+            assert_eq!(copy.flood.as_str(), format!("{switch}/flood"));
+            copies.push(copy.port.to_string());
+            if copy.port.as_str().starts_with("GigabitEthernet") {
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::NoLink),
+                    "{:?}",
+                    branch.verdict
+                );
+                assert!(answer.reply_for(&branch).is_none());
+            } else if switch == "par-acc1" {
+                assert_eq!(copy.port.as_str(), "TenGigabitEthernet1/1/1");
+                assert!(branch.steps.iter().any(|s| {
+                    s.function
+                        .as_str()
+                        .starts_with("par-core1/port/TenGigabitEthernet1/0/10/")
+                }));
+                assert_eq!(
+                    branch.verdict,
+                    &Verdict::Deliver(Destination::Endpoint(owner(&t, dst)))
+                );
+                assert!(tuple(branch.packets, &request));
+                delivered += 1;
+                let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
+                    panic!("no return for {src}")
+                };
+                assert!(tuple(&reply.input, &response));
+                let mut returns = 0;
+                let mut outcomes = std::collections::BTreeMap::new();
+                for r in reply.branches() {
+                    let end = r.steps.last().unwrap();
+                    *outcomes
+                        .entry((end.function.to_string(), format!("{:?}", r.verdict.kind())))
+                        .or_insert(0) += 1;
+                    match r.verdict {
+                        Verdict::Deliver(endpoint) => {
+                            assert_eq!(endpoint, &Destination::Endpoint(owner(&t, src)));
+                            assert_eq!(
+                                reply.runs[r.run].return_target(r.end),
+                                ReturnTarget::Sender
+                            );
+                            assert!(tuple(r.packets, &response));
+                            returns += 1;
+                        }
+                        Verdict::Unknown(why) => match why.code {
+                            rsim_core::ReasonCode::NoLink => {
+                                assert!(end.function.as_str().contains("/port/"), "{end:?}")
+                            }
+                            rsim_core::ReasonCode::IncompleteTable
+                            | rsim_core::ReasonCode::UnhandledStanza => assert!(
+                                why.detail.contains("spanning tree") && why.detail.contains("110"),
+                                "{why:?}"
+                            ),
+                            _ => panic!("{why:?}"),
+                        },
+                        Verdict::Drop(why) => {
+                            assert_eq!(why.code, rsim_core::ReasonCode::Denied);
+                            assert!(
+                                why.detail.contains(
+                                    "spanning tree blocks on TenGigabitEthernet1/1/2 in VLAN 110"
+                                ) || why.detail == "destination MAC not a MAC of the router",
+                                "{why:?}"
+                            );
+                        }
+                        other => panic!("unexpected return copy {other:?}"),
+                    }
+                }
+                assert_eq!(returns, 4);
+                // Each of four reverse paths floods once into each access
+                // tree. Only A1's sender port accepts the returning frame.
+                let mut expected = std::collections::BTreeMap::new();
+                let mut expect = |name: String, kind: &str, n| {
+                    assert!(expected.insert((name, kind.to_string()), n).is_none());
+                };
+                expect(
+                    "par-acc1/port/GigabitEthernet1/0/2/out".into(),
+                    "Deliver",
+                    4,
+                );
+                for access in 1..=3 {
+                    expect(
+                        format!("par-acc{access}/port/TenGigabitEthernet1/1/2/stp-in"),
+                        "Drop",
+                        4,
+                    );
+                }
+                for (access, ports) in [(2, 4), (3, 3)] {
+                    for port in 1..=ports {
+                        expect(
+                            format!("par-acc{access}/port/GigabitEthernet1/0/{port}/out"),
+                            "Unknown",
+                            4,
+                        );
+                    }
+                }
+                for port in [1, 3] {
+                    expect(
+                        format!("par-acc4/port/TenGigabitEthernet1/1/{port}/stp-in"),
+                        "Unknown",
+                        4,
+                    );
+                }
+                for core in [1, 2] {
+                    expect(format!("par-core{core}/handoff/Vlan110"), "Drop", 2);
+                }
+                expect(
+                    "par-core2/port/TenGigabitEthernet1/0/13/stp-out".into(),
+                    "Unknown",
+                    4,
+                );
+                assert_eq!(outcomes, expected);
+            } else {
+                // Both cost and port number of the new trunk are absent.
+                let last = branch.steps.last().unwrap();
+                assert!(
+                    last.function
+                        .as_str()
+                        .starts_with(&format!("{switch}/port/{}/", copy.port))
+                );
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable),
+                    "{:?}",
+                    branch.verdict
+                );
+                assert!(
+                    last.reason
+                        .detail
+                        .contains("missing path cost and sender port ID"),
+                    "{:?}",
+                    last.reason
+                );
+                assert!(last.reason.detail.contains("VLAN 110"));
+                assert!(
+                    last.provenance.contains(&layers[2].span(3)),
+                    "{:?}",
+                    last.provenance
+                );
+                assert!(answer.reply_for(&branch).is_none());
+            }
         }
+        let mut wanted: Vec<_> = (1..=3)
+            .filter(|n| *n != ingress)
+            .map(|p| format!("GigabitEthernet1/0/{p}"))
+            .collect();
+        if switch == "par-acc1" {
+            assert_eq!(delivered, 4);
+            wanted.extend(vec!["TenGigabitEthernet1/1/1".into(); 4]);
+        } else {
+            assert_eq!(delivered, 0);
+            wanted.extend((1..=3).map(|p| format!("TenGigabitEthernet1/1/{p}")));
+        }
+        copies.sort();
+        assert_eq!(copies, wanted, "{src}");
     }
-    assert_eq!(
-        copies,
-        [
-            "GigabitEthernet1/0/1",
-            "GigabitEthernet1/0/3",
-            "TenGigabitEthernet1/1/1",
-            "TenGigabitEthernet1/1/2",
-        ]
-        .map(String::from)
-        .into()
-    );
-}
-
-#[tokio::test]
-#[ignore = "slow-e2e"]
-async fn a_wan_link_down_on_the_demo_store_converges_fast_and_agrees_with_full_build() {
-    use rsim_ingest::scenario::Layer;
-    let tmp = tempfile::tempdir().unwrap();
-    rsim_collect::demo::seed(new_store(tmp.path()), &committed())
-        .await
-        .unwrap();
-    let store = new_store(tmp.path());
-    let snap = store.latest().unwrap().expect("a snapshot");
-    let twin = estate::build(&store, &snap)
-        .unwrap()
-        .builder
-        .build()
-        .expect("the twin of the snapshot");
-    let base = estate::base(&store, &snap, &twin).unwrap();
-    let layers = vec![Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
-    let labels = vec!["1".to_string()];
-    let on = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
-    let full = estate::build_scenario_as(&store, &snap, &layers, &labels).unwrap();
-    delta::same(&full, &on, &twin);
 }
 
 /// The committed folder of the global estate.
@@ -1067,18 +1257,22 @@ fn underlay(
 
 #[tokio::test]
 #[ignore = "slow-e2e"]
-async fn the_global_store_seeds_builds_and_answers_the_planned_queries() {
-    replay_global(&committed_global()).await;
-}
-
-#[tokio::test]
-#[ignore = "slow-e2e"]
 async fn generated_global_preserves_endpoint_ownership_and_the_provider_history() {
-    let source = tempfile::tempdir().unwrap();
-    demo_enterprise::generate_global(source.path()).unwrap();
-    let new = replay_global(source.path()).await;
-    let old = replay_global(&committed_global()).await;
-    compare_guards(&old, &new);
+    let old = tokio::spawn(async { replay_global(&committed_global()).await }).await;
+    let new = tokio::spawn(async {
+        let source = tempfile::tempdir().unwrap();
+        demo_enterprise::generate_global(source.path()).unwrap();
+        replay_global(source.path()).await
+    })
+    .await;
+    match (old, new) {
+        (Ok(previous), Ok(generated)) => compare_guards(&previous, &generated),
+        (previous, generated) => panic!(
+            "committed replay: {:?}, generated replay: {:?}",
+            previous.err(),
+            generated.err()
+        ),
+    }
 }
 
 async fn replay_global(source: &Path) -> Vec<GuardRows> {
@@ -1336,6 +1530,15 @@ fn check_global_cycle(store: &Store, snap: &Snapshot, cycle: usize) -> GuardRows
 #[tokio::test]
 #[ignore = "slow-e2e"]
 async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
+    let cold = tokio::spawn(check_wan_withdrawal(false)).await;
+    let warm = tokio::spawn(check_wan_withdrawal(true)).await;
+    assert!(
+        cold.is_ok() && warm.is_ok(),
+        "cold: {cold:?}, warm: {warm:?}"
+    );
+}
+
+async fn check_wan_withdrawal(warm: bool) {
     use rsim_ingest::scenario::Layer;
     use rsim_routing::bgp::ConvergenceKind;
 
@@ -1364,21 +1567,62 @@ async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
     );
     let twin = initial.builder.build().unwrap();
     let shop = |t: &Twin| run(t, "10.22.110.21", "10.11.10.11", PROTO_TCP, 443);
-    let delivered = |t: &Twin| {
+    let delivered = |t: &Twin, withdrawn: bool| {
         let a = shop(t);
-        let forward = verdicts(&a);
-        assert!(!forward.is_empty());
-        for (i, (kind, reason)) in forward.iter().enumerate() {
-            assert_eq!(*kind, VerdictKind::Deliver, "{reason}");
-            assert!(reason.contains("fra-dc-leaf1/vlan10/"), "{reason}");
-            let reply = verdicts(a.reply_of(i).expect("shop reply must run"));
-            assert!(!reply.is_empty());
-            for (kind, reason) in reply {
-                assert_eq!(kind, VerdictKind::Deliver, "{reason}");
+        let sender = owner(t, "10.22.110.21");
+        let shop = owner(t, "10.11.10.11");
+        assert!(shop.as_str().starts_with("fra-dc-leaf1/vlan10/"));
+        let response = Header::request(ip("10.11.10.11"), ip("10.22.110.21"), PROTO_TCP)
+            .with_src_port(443)
+            .with_dst_port(40000)
+            .with_tcp_flags(18);
+        let live = |a: &Answer| {
+            assert!(a.branch_count() > 0);
+            if withdrawn {
+                for b in a.branches() {
+                    for s in &b.steps {
+                        assert!(
+                            !["fra-wan2", "par-wan2"].iter().any(|d| s
+                                .function
+                                .as_str()
+                                .starts_with(&format!("{d}/port/TenGigE0/0/0/0/"))),
+                            "stale forwarding at {}",
+                            s.function
+                        );
+                    }
+                }
+            }
+        };
+        live(&a);
+        for b in a.branches() {
+            assert_eq!(
+                b.verdict,
+                &Verdict::Deliver(Destination::Endpoint(shop.clone()))
+            );
+            assert_eq!(
+                b.packets.witness().unwrap().current.dst_mac,
+                FieldValue::Known(rsim_core::Mac([2, 94, 10, 11, 10, 11]))
+            );
+            let Some(ReplyResult::Ran(reply)) = a.reply_for(&b) else {
+                panic!("no shop reply for branch {}", b.index)
+            };
+            assert!(
+                return_to(reply, &sender, &response),
+                "{:?}",
+                verdicts(reply)
+            );
+            live(reply);
+            for r in reply.branches() {
+                assert_eq!(
+                    r.packets.witness().unwrap().current.dst_mac,
+                    FieldValue::Known(rsim_core::Mac([2, 94, 10, 22, 110, 21]))
+                );
             }
         }
     };
-    delivered(&twin);
+    if warm {
+        delivered(&twin, false);
+    }
     let base = estate::base(&store, &snap, &twin).unwrap();
     let layers = [Layer::parse("link-down fra-wan2:TenGigE0/0/0/0").unwrap()];
     let held = estate::build_scenario_on(&base, &twin, &store, &snap, &layers, None).unwrap();
@@ -1418,6 +1662,20 @@ async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
             (&first, prefix, surviving),
             (&paris, shop_prefix, ip("10.250.0.0")),
         ] {
+            let groups: Vec<_> = result
+                .groups
+                .iter()
+                .filter(|g| {
+                    g.keys
+                        .contains(&rsim_routing::bgp::RouteKey::unicast(network))
+                })
+                .collect();
+            assert_eq!(groups.len(), 1, "{router:?} {network}");
+            assert_eq!(
+                groups[0].convergence.kind(),
+                ConvergenceKind::Converged,
+                "{router:?} {network}"
+            );
             let installed = &b.installed[router];
             assert!(
                 !installed.unknown.contains(&network),
@@ -1425,8 +1683,9 @@ async fn wan_withdrawal_checks_the_other_exit_and_the_shop_reply() {
             );
             assert_eq!(installed.next_hops[&network], [peer].into());
         }
-        delivered(t);
+        delivered(t, true);
     }
 }
 
+mod paris;
 mod scale;

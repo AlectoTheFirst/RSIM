@@ -1061,11 +1061,46 @@ mod tests {
         let ps = predicates();
         let uses = uses(&ps);
         let one = SetBase::build_with(&uses, 1).unwrap();
-        for workers in [2, 3, 8] {
+        for workers in [1, 2, 3, 8] {
             let many = SetBase::build_with(&uses, workers).unwrap();
             assert_eq!(many.frozen.node_count(), one.frozen.node_count());
             assert_eq!(many.compiled, one.compiled);
             many.validate().unwrap();
+            let arena = SetArena::new(&many, None);
+            for i in [3u16, 4, 126, 299] {
+                for port in [i - 1, i, 2 * i + 7, 2 * i + 8] {
+                    for dscp in [0, 1, 2] {
+                        let h = crate::Header::request(
+                            format!("198.51.100.{}", i % 250).parse().unwrap(),
+                            "203.0.113.1".parse().unwrap(),
+                            6,
+                        )
+                        .with_dst_port(port)
+                        .with_dscp(dscp);
+                        let one = crate::PacketSet::single(&arena, &h);
+                        let parts = one.split(&ps[i as usize]);
+                        let hit = (i..=2 * i + 7).contains(&port);
+                        let uncertain = hit && i % 3 == 0 && dscp != 1;
+                        assert_eq!(
+                            parts.matched,
+                            if hit && !uncertain {
+                                one.clone()
+                            } else {
+                                one.empty()
+                            }
+                        );
+                        assert_eq!(
+                            parts.uncertain,
+                            if uncertain { one.clone() } else { one.empty() }
+                        );
+                        assert_eq!(
+                            parts.unmatched,
+                            if !hit { one.clone() } else { one.empty() }
+                        );
+                    }
+                }
+            }
+            assert_eq!(arena.fault(), None);
         }
     }
 

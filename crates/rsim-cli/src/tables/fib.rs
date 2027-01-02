@@ -561,7 +561,11 @@ fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {
             .map(|vrf| {
                 let mut fib = Fib::new();
                 for (i, p) in [
-                    "2001:db8::/32",
+                    if vrf == "red" {
+                        "2001:db8:1::/48"
+                    } else {
+                        "2001:db8:2::/48"
+                    },
                     "192.0.2.0/25",
                     "::/0",
                     "192.0.2.0/24",
@@ -598,6 +602,39 @@ fn direct_pages_match_the_frame_across_devices_vrfs_functions_and_cursors() {
     let inventory = t.tables.fib.get(&t);
     assert_eq!(inventory.groups.len(), 4);
     assert_eq!(inventory.count, 30);
+    // The ninth offset is the last blue route before the red default.
+    for (offset, vrf, prefix) in [
+        (9, "blue", "2001:db8:2::/48"),
+        (19, "red", "2001:db8:1::/48"),
+    ] {
+        let mut selection = Selection {
+            columns: Some(
+                ["device", "vrf", "prefix", "function", "kind"]
+                    .map(String::from)
+                    .into(),
+            ),
+            cursor: Some(format!("o{offset}")),
+            limit: Some(1),
+            ..Default::default()
+        };
+        let row = page(&t, def, &selection).unwrap();
+        assert_eq!(
+            json!(row.rows),
+            json!([["r1", vrf, prefix, "r1/policy", "unknown"]])
+        );
+        assert_eq!(row.next, Some(format!("o{}", offset + 1)));
+        selection.cursor = row.next;
+        let next = page(&t, def, &selection).unwrap();
+        let (device, vrf, function) = if offset == 9 {
+            ("r1", "red", "r1/main")
+        } else {
+            ("r2", "blue", "r2/main")
+        };
+        assert_eq!(
+            json!(next.rows),
+            json!([[device, vrf, "0.0.0.0/0", function, "null"]])
+        );
+    }
     for (offset, expected) in [(0, 2), (9, 4), (19, 3), (20, 1), (29, 1), (30, 0)] {
         let selection = Selection {
             cursor: Some(format!("o{offset}")),

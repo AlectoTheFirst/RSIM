@@ -406,7 +406,7 @@ fn stored(file: &str, o: &ClaimOut) {
         .join("tests/golden")
         .join(file);
     let text = to_text(o, false) + "\n";
-    if std::env::var_os("RSIM_BLESS").is_some() {
+    if std::env::var("RSIM_BLESS").as_deref() == Ok("1") {
         write(&path, &text);
     }
     let want = std::fs::read_to_string(&path).unwrap_or_default();
@@ -662,9 +662,68 @@ fn a_far_side_that_is_not_known_is_unknown_and_never_refuted() {
     );
     let bgp = join(&d, &BTreeSet::new(), &BTreeSet::new()).bgp;
     let (rows, _) = claims::bgp_peers_agree(&bgp, &|_| true);
-    assert_eq!(rows.len(), 4, "{rows:?}");
-    for r in &rows {
+    let missing = [
+        (
+            "a1 vrf default neighbour 198.51.100.2",
+            "b1 has no neighbour and no listen range for 198.51.100.1 in VRF default, and its BGP config is not read in full",
+        ),
+        (
+            "a2 vrf default neighbour 198.51.100.6",
+            "b2 has a session with 198.51.100.5, no neighbour or listen range for it",
+        ),
+        (
+            "a3 vrf default neighbour 198.51.100.10",
+            "the peer address is an address of the device itself or of more than one device: b3 vrf default, c3 vrf default",
+        ),
+        (
+            "a4 vrf default neighbour 198.51.100.18",
+            "source address 198.51.100.17 in more than one listen range of b4",
+        ),
+    ];
+    assert_eq!(rows.len(), missing.len(), "{rows:?}");
+    for (r, (subject, detail)) in rows.iter().zip(missing) {
         assert_eq!(r.result, ClaimResult::Unknown, "{r:?}");
+        assert_eq!(r.subject, subject);
+        assert_eq!(r.reason, "unknown", "{subject}");
+        assert_eq!(r.detail, detail, "{subject}");
+    }
+    for (near, far, local, peer) in [
+        ("a1", "b1", 1, 2),
+        ("a2", "b2", 5, 6),
+        ("a3", "b3", 9, 10),
+        ("a4", "b4", 17, 18),
+    ] {
+        let local = format!("198.51.100.{local}");
+        let peer = format!("198.51.100.{peer}");
+        let subject = format!("{near} vrf default neighbour {peer}");
+        for (asn, expected) in [
+            (64497, ClaimResult::Confirmed),
+            (64500, ClaimResult::Refuted),
+        ] {
+            let pair = BTreeMap::from([
+                (
+                    near.to_string(),
+                    device(
+                        &[&local],
+                        vec![neighbour(near, 10, &peer, 64496, 64497, &local)],
+                    ),
+                ),
+                (
+                    far.to_string(),
+                    device(
+                        &[&peer],
+                        vec![neighbour(far, 10, &local, asn, 64496, &peer)],
+                    ),
+                ),
+            ]);
+            let joined = join(&pair, &BTreeSet::new(), &BTreeSet::new());
+            let (rows, _) = claims::bgp_peers_agree(&joined.bgp, &|_| true);
+            let row = rows.iter().find(|r| r.subject == subject).unwrap();
+            assert_eq!(row.result, expected, "{subject} far AS {asn}: {row:?}");
+            if expected == ClaimResult::Refuted {
+                assert!(row.detail.starts_with("asn mismatch"), "{row:?}");
+            }
+        }
     }
 }
 

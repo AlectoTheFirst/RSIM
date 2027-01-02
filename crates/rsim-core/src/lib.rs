@@ -60,3 +60,7 @@ pub use set::{SetArena, SetBase};
 pub use spec::SetSpec;
 pub use sweep::HoldsSets;
 pub use trace::{QosView, RibGuardFlag, TraceStep};
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

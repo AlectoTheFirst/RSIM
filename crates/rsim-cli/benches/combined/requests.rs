@@ -27,7 +27,12 @@ pub enum Response {
 impl Response {
     pub fn compare(&self, other: &Self) {
         match (self, other) {
-            (Self::Trace(a), Self::Trace(b)) => rsim_test_support::delta::same_answer(a, b),
+            (Self::Trace(a), Self::Trace(b)) => match a.mode {
+                rsim_engine::Mode::Set => {
+                    rsim_test_support::delta::same_answer_without_replies(a, b)
+                }
+                rsim_engine::Mode::Path => rsim_test_support::delta::same_path(a, b),
+            },
             (Self::Page(a), Self::Page(b)) => assert_eq!(a, b),
             _ => panic!("request class changed"),
         }
@@ -117,6 +122,40 @@ impl Work {
                     assert!(keys.insert((row[0].as_str().unwrap(), row[2].as_str().unwrap())));
                 }
                 assert_eq!(keys.len(), 100);
+                let mut expected = Vec::new();
+                // Each site has ten LANs and nine connected hub links.
+                for site in 0..2 {
+                    for node in 0..10 {
+                        for owner in 0..10 {
+                            if owner == node || !model.event.withdrawn(site, owner) {
+                                expected.push((
+                                    device(site, node),
+                                    format!("10.0.{}.0/24", 10 * site + owner),
+                                ));
+                            }
+                        }
+                        for spoke in 1..10 {
+                            if node == 0 || node == spoke {
+                                expected.push((
+                                    device(site, node),
+                                    format!("172.16.0.{}/31", 32 * site + 2 * spoke),
+                                ));
+                            }
+                        }
+                    }
+                }
+                expected.truncate(100);
+                let actual = page
+                    .rows
+                    .iter()
+                    .map(|r| {
+                        (
+                            r[0].as_str().unwrap().to_owned(),
+                            r[2].as_str().unwrap().to_owned(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(actual, expected, "{:?}", model.event);
                 assert!(keys.contains(&("s0000-r0", "10.0.0.0/24")));
                 assert_eq!(
                     keys.contains(&("s0000-r1", "10.0.0.0/24")),

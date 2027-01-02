@@ -618,6 +618,15 @@ pub fn read(
                 let p = u32::try_from(n(u, "uplink_remote_port")?).ok()?;
                 Some((mac.to_lowercase(), p))
             });
+            // An explicit switch port cannot prove a working wire when the
+            // uplink itself reports a loss. Keep a confirmed down port for
+            // the normal down-port handling, but never join conflicting rows.
+            let uplink_port = uplink_port.filter(|&port| {
+                kind != DeviceKind::Switch
+                    || uplink_peer.is_none()
+                    || up.and_then(|u| u.get("up")).and_then(Value::as_bool) != Some(false)
+                    || ports.iter().any(|p| p.idx == port && p.up_known && !p.up)
+            });
             let lldp = x
                 .get("lldp_table")
                 .and_then(Value::as_array)

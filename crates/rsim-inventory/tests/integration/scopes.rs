@@ -130,8 +130,17 @@ async fn a_token_gives_the_scope_config_only_when_its_scopes_hold_it() {
 
     let assessor = user(&db, "assessor", TIER_CHANGE_ASSESSOR).await;
     assert!(!assessor.has(SCOPE_TWIN_CONFIG));
+    let narrow = token(&db, &assessor, "sources", &[SCOPE_TWIN_SOURCES])
+        .await
+        .unwrap();
+    let p = db.api_token(&narrow).await.unwrap().unwrap();
+    assert_eq!(p.user_id, assessor.user_id);
+    assert_eq!(p.scopes, [SCOPE_TWIN_SOURCES]);
     let refused = token(&db, &assessor, "config", &[SCOPE_TWIN_CONFIG]).await;
-    assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    assert_eq!(
+        refused.unwrap_err(),
+        Error::Invalid("the user does not have the scope rsim.twin.config".into())
+    );
 }
 
 #[tokio::test]

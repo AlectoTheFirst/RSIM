@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use rsim_textfsm::{Library, Template};
+use rsim_textfsm::{Field, Item, Library, Template};
 
 #[allow(unsafe_code)]
 #[path = "../../rsim-test-support/benches/support/capped.rs"]
@@ -85,6 +85,31 @@ fn traced_lists(c: &mut Criterion) {
             count
         };
         assert_eq!(warm.unread.len(), unread);
+        if complete {
+            let entries = (0..count)
+                .map(|i| Item::Text(format!("198.51.100.{}", i % 256)))
+                .collect();
+            assert_eq!(
+                warm.table.records[0],
+                [
+                    Field::Text("red".into()),
+                    Field::Text("192.0.2.0/24".into()),
+                    Field::List(entries)
+                ]
+            );
+        }
+        for (i, gap) in warm.unread.iter().enumerate() {
+            assert_eq!(gap.line, if partial { 4 + 5 * i } else { 2 + i });
+            assert_eq!(gap.unmatched, partial);
+            assert_eq!(
+                gap.text,
+                if partial {
+                    "unread continuation".into()
+                } else {
+                    format!("via 198.51.100.{}", i % 256)
+                }
+            );
+        }
         drop(warm);
         if std::env::var_os("RSIM_TEXTFSM_HEAP").is_some() {
             capped::COUNT.store(true, Ordering::Relaxed);
@@ -115,6 +140,26 @@ fn bench(c: &mut Criterion) {
     let text = route_table();
     let table = template.parse_text(&text).expect("the route table parses");
     assert_eq!(table.records.len(), ROUTES + ROUTES / 4);
+    let mut records = table.records.iter();
+    for route in 0..ROUTES {
+        let network = ["192.0.2", "198.51.100", "203.0.113"][route / 256 % 3];
+        let host = format!("{network}.{}", route % 256);
+        for path in 0..=usize::from(route % 4 == 0) {
+            let row = records.next().unwrap();
+            assert_eq!(row[0], Field::Text(format!("TENANT{:04}", route / 768 + 1)));
+            assert_eq!(row[2], Field::Text(host.clone()));
+            assert_eq!(row[3], Field::Text("32".into()));
+            assert_eq!(
+                row[7],
+                Field::Text(["198.51.100.1", "198.51.100.5"][path].into())
+            );
+            assert_eq!(
+                row[8],
+                Field::Text(format!("GigabitEthernet0/0/0/{}", path + 1))
+            );
+        }
+    }
+    assert!(records.next().is_none());
 
     let mut group = c.benchmark_group("textfsm");
     group

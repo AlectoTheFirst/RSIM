@@ -64,6 +64,8 @@ Build writes from the [stored record](../../../ui/src/inventory/model.ts) and ch
 
 ## Build and test
 
+After `npm ci --prefix ui`, install the headless Chromium shell with `ui/node_modules/.bin/playwright-core install --only-shell chromium`. The [browser tests](../../../ui/test/browser.ts) can also use an installed Google Chrome. They serve the UI bundle and API fixtures locally. CI installs Chromium and its Linux dependencies before running Vitest.
+
 Run the relevant test first, for example `npm --prefix ui test -- test/configText.test.ts`. Run `npm --prefix ui test` for the suite and `npm --prefix ui run build` for the type check and Vite build.
 
 After an [OpenAPI](../../../crates/rsim-api/openapi.json) change, regenerate the TypeScript schema and query fields with `npm --prefix ui run api`. Verify both with `npm --prefix ui run api:check`.

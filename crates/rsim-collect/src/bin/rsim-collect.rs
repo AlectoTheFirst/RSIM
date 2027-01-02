@@ -2974,6 +2974,11 @@ mod tests {
     #[test]
     fn the_defaults_of_the_inventory_are_the_limits_of_the_collector() {
         let d = Limits::default();
+        assert_eq!(d.device_timeout, Duration::from_secs(45));
+        assert_eq!(d.section_timeout, Duration::from_secs(20));
+        assert_eq!(velocloud::DEFAULT_CONCURRENCY, 4);
+        assert_eq!(velocloud::MAX_CONCURRENCY, 16);
+        assert_eq!(velocloud::DEFAULT_REFRESH, Duration::from_secs(1800));
         assert_eq!(
             d.device_timeout,
             Duration::from_secs(rsim_inventory::DEFAULT_TIMEOUT_SECONDS.into())
@@ -3167,6 +3172,13 @@ mod tests {
 
     #[test]
     fn the_device_key_of_a_time_limit_wins_over_the_vendor_key() {
+        crate::cases::check!(
+            the_device_key_of_a_time_limit_wins_over_the_vendor_key_case,
+            a_time_limit_that_is_not_a_positive_number_is_an_error,
+        );
+    }
+
+    fn the_device_key_of_a_time_limit_wins_over_the_vendor_key_case() {
         let env = parse_env(
             "VYOS_R1_IP=192.0.2.1\nVYOS_R2_IP=192.0.2.2\nVYOS_R3_IP=192.0.2.3\n\
              VYOS_SECTION_TIMEOUT=30\nVYOS_R1_TIMEOUT=90\nVYOS_R2_SECTION_TIMEOUT=5\n\
@@ -3192,7 +3204,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_time_limit_that_is_not_a_positive_number_is_an_error() {
         let base = "VYOS_R1_IP=192.0.2.1\nVYOS_USER=u\nVYOS_PASS=p\n";
         for (line, key) in [
@@ -3231,6 +3242,13 @@ mod tests {
 
     #[test]
     fn the_device_key_of_the_bgp_setting_wins_over_the_vendor_key() {
+        crate::cases::check!(
+            the_device_key_of_the_bgp_setting_wins_over_the_vendor_key_case,
+            a_bgp_setting_that_is_not_a_word_of_the_list_is_an_error,
+        );
+    }
+
+    fn the_device_key_of_the_bgp_setting_wins_over_the_vendor_key_case() {
         let env = parse_env(
             "VYOS_R1_IP=192.0.2.1\nVYOS_R2_IP=192.0.2.2\nVYOS_CAPTURE_BGP=all\n\
              VYOS_R2_CAPTURE_BGP=sessions\nVYOS_USER=u\nVYOS_PASS=p\n\
@@ -3254,7 +3272,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_bgp_setting_that_is_not_a_word_of_the_list_is_an_error() {
         let base = "VYOS_R1_IP=192.0.2.1\nVYOS_USER=u\nVYOS_PASS=p\n";
         for (line, key) in [
@@ -3348,3 +3365,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "../../../../tests/cases.rs"]
+mod cases;

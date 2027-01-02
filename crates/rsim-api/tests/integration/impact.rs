@@ -168,12 +168,50 @@ fn the_suite_routes_run_a_suite_of_the_suite_folder_on_a_twin() {
     );
     assert_eq!(v["twin"]["id"], twin.as_str());
 
+    let original = v;
+    let claims = original["assertions"].as_array().unwrap();
+    assert_eq!(claims.len(), 2);
+    for (row, (name, claim)) in claims
+        .iter()
+        .zip([("to-r2", "reachable"), ("bgp-net", "isolated")])
+    {
+        assert_eq!(row["name"], name);
+        assert_eq!(row["claim"], claim);
+        assert_eq!(row["claim_result"], "confirmed");
+        assert_eq!(row["result"], "pass");
+        assert_eq!(
+            row["counts"],
+            json!({"confirmed":1,"refuted":0,"unknown":0})
+        );
+    }
+    let bgp = query("192.0.2.130");
+    let before = trace(&s, &twin, &bgp);
+    assert_eq!(before["branches"][0]["verdict"]["kind"], "drop");
+    let peer = trace(&s, &twin, &query("203.0.113.65"));
+    assert_eq!(peer["branches"][0]["verdict"]["kind"], "deliver");
+
     // The route to the BGP network is unknown with a link down.
     let path = format!("/v1/twins/{twin}/suites/guardrails?down=r1:Ethernet1/1");
     let v = expect(get(&s, &path), 200);
     assert_eq!(v["result"], "unknown");
     assert_eq!(v["twin"]["layers"], json!(["link-down r1:Ethernet1/1"]));
     assert_eq!(v["assertions"][1]["result"], "unknown");
+
+    assert_eq!(v["assertions"].as_array().unwrap().len(), 2);
+    assert_eq!(v["assertions"][0], claims[0]);
+    let gap = &v["assertions"][1];
+    assert_eq!(gap["name"], "bgp-net");
+    assert_eq!(
+        gap["counts"],
+        json!({"confirmed":0,"refuted":0,"unknown":1})
+    );
+    assert_eq!(
+        gap["evidence"][0]["detail"],
+        "IncompleteTable: route 192.0.2.128/25 (bgp) in VRF default, bgp route not computed: no bgp process of the vrf"
+    );
+    let restored = expect(get(&s, &format!("/v1/twins/{twin}/suites/guardrails")), 200);
+    assert_eq!(restored, original);
+    assert_eq!(trace(&s, &twin, &bgp), before);
 
     // The tools give the same suites.
     let r = mcp_call(&s, "list_suites", json!({}));
@@ -269,6 +307,44 @@ fn a_missing_member_blocks_expected_unknown_in_http_and_mcp_approvals() {
         json!({"topology":"store","down":["r1:Ethernet1/1"]}),
     );
     assert_eq!(mcp["structuredContent"], impact);
+    for present in [false, true] {
+        let dir = self::root(if present {
+            "restored-peer"
+        } else {
+            "mixed-peers"
+        });
+        fixture_store::write_peer_scope(&dir.join("data"), present);
+        suite(
+            &dir,
+            "required",
+            json!([{"name":"required-peer","claim":"bgp-peers-up","devices":["r1","r4","r4"]}]),
+        );
+        let server = state(&dir, true);
+        let id = snapshot(&server);
+        let check = expect(
+            get(&server, &format!("/v1/twins/{id}/suites/required")),
+            200,
+        );
+        let row = &check["assertions"][0];
+        let counts = if present {
+            json!({"confirmed":2,"unknown":0,"refuted":0})
+        } else {
+            json!({"confirmed":1,"unknown":1,"refuted":0})
+        };
+        assert_eq!(row["counts"], counts, "{check}");
+        assert_eq!(row["result"], if present { "pass" } else { "unknown" });
+        assert_eq!(check["result"], row["result"]);
+        if !present {
+            assert_eq!(row["evidence"][0]["subject"], "r4");
+            assert_eq!(row["evidence"][0]["reason"], "not_in_twin");
+        }
+        let tool = mcp_call(
+            &server,
+            "run_suite",
+            json!({"topology":"store","suite":"required"}),
+        );
+        assert_eq!(tool["structuredContent"], check);
+    }
 }
 
 #[test]
@@ -289,6 +365,62 @@ fn the_impact_route_compares_a_twin_with_layers_to_its_base() {
     assert_eq!(v["confirmed"]["sessions"].as_array().unwrap().len(), 2);
     assert_eq!(v["uncertain"][0]["cause"], "U16");
     assert_eq!(v["uncertain"][0]["assertions"][0]["assertion"], "bgp-net");
+    let routes = v["confirmed"]["routes"].as_array().unwrap();
+    let h1 = "198.51.100.2@Ethernet1/1";
+    let h2 = "198.51.100.1@Ethernet1/1";
+    let a = "198.51.100.6@Ethernet1/2";
+    let b = "198.51.100.10@Ethernet1/2";
+    assert_eq!(routes.len(), 9);
+    for (row, (device, prefix, old, new)) in routes.iter().zip([
+        ("r1", "198.51.100.0/30", vec!["Ethernet1/1"], None),
+        ("r1", "198.51.100.1/32", vec![], None),
+        ("r1", "198.51.100.8/30", vec![h1, a], Some(a)),
+        ("r1", "203.0.113.64/26", vec![h1], Some(a)),
+        ("r2", "198.51.100.0/30", vec!["Ethernet1/1"], None),
+        ("r2", "198.51.100.2/32", vec![], None),
+        ("r2", "198.51.100.4/30", vec![h2, b], Some(b)),
+        ("r2", "203.0.113.0/26", vec![h2], Some(b)),
+        (
+            "r3",
+            "198.51.100.0/30",
+            vec!["198.51.100.5@Ethernet1/1", "198.51.100.9@Ethernet1/2"],
+            None,
+        ),
+    ]) {
+        assert_eq!(row["device"], device);
+        assert_eq!(row["function"], format!("{device}/route"));
+        assert_eq!(row["vrf"], "default");
+        assert_eq!(row["prefix"], prefix);
+        assert_eq!(row["before"]["next_hops"], json!(old));
+        match new {
+            None => assert!(row["after"].is_null()),
+            Some(hop) => assert_eq!(row["after"]["next_hops"], json!([hop])),
+        }
+    }
+    for (row, (device, peer)) in v["confirmed"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip([("r1", "192.0.2.2"), ("r2", "192.0.2.1")])
+    {
+        assert_eq!(row["device"], device);
+        assert_eq!(row["protocol"], "ospf");
+        assert_eq!(row["peer"], peer);
+        assert_eq!(row["interface"], "Ethernet1/1");
+        assert_eq!(row["before"]["state"], "FULL");
+        assert_eq!(row["change"], "removed");
+        assert!(row["after"].is_null());
+    }
+    assert_eq!(v["uncertain"].as_array().unwrap().len(), 1);
+    let u = &v["uncertain"][0];
+    assert_eq!(u["routes_total"], 1);
+    assert_eq!(u["routes"][0]["device"], "r1");
+    assert_eq!(u["routes"][0]["prefix"], "192.0.2.128/25");
+    assert_eq!(u["routes"][0]["before"]["next_hops"], json!([h1]));
+    assert_eq!(
+        u["routes"][0]["after"]["unknown"],
+        "bgp route not computed: no bgp process of the vrf"
+    );
     // The same request gives the same bytes.
     let first = get(&s, &path).body;
     assert_eq!(get(&s, &path).body, first);
@@ -297,6 +429,7 @@ fn the_impact_route_compares_a_twin_with_layers_to_its_base() {
     assert_eq!(v["confirmed"]["routes"].as_array().unwrap().len(), 2);
     assert_eq!(v["confirmed"]["routes_total"], 9);
 
+    assert_eq!(v["confirmed"]["routes"], json!(&routes[..2]));
     // The tool gives the report of the route.
     let whole = expect(get(&s, &path), 200);
     let r = mcp_call(
@@ -423,6 +556,53 @@ fn demo_with_acls(
     (s, base, twin)
 }
 
+fn trace(s: &State, twin: &str, body: &Value) -> Value {
+    let response = send(
+        s,
+        "POST",
+        &format!("/v1/twins/{twin}/queries"),
+        Some(body),
+        &[],
+    );
+    assert_eq!(
+        response.status,
+        303,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let location = response.header("location").unwrap();
+    let mut v = expect(get(s, &format!("{location}?form=full")), 200);
+    let answer = v["answer"].take();
+    assert!(!answer["branches"].as_array().unwrap().is_empty());
+    answer
+}
+
+fn assert_office(answer: &Value, group: &str, layer: bool) {
+    let branches = answer["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1);
+    let b = &branches[0];
+    assert_eq!(b["verdict"]["kind"], "unknown");
+    let step = b["steps"].as_array().unwrap().last().unwrap();
+    assert_eq!(step["function"], "r1/acl-in/Ethernet1/3");
+    assert_eq!(step["reason"]["code"], "match_unknown");
+    assert_eq!(
+        step["reason"]["detail"],
+        format!(
+            "rule members not known: address group {group}, ACL r1:acl:CLIENT-IN rule CLIENT-IN/10, line 27"
+        )
+    );
+    assert_eq!(step["reason"], b["verdict"]["reason"]);
+    let rule = &step["provenance"][1];
+    let file = rule["file"].as_str().unwrap();
+    if layer {
+        assert_eq!(file, "layer 1: merge-snippet r1/config");
+    } else {
+        assert!(file.starts_with("r1/config@"));
+    }
+    assert_eq!(rule["first_line"], 27);
+    assert_eq!(rule["last_line"], 27);
+}
+
 fn shop_symmetry(s: &State, twin: &str) -> Value {
     let body = flow("10.22.110.21", "10.11.10.11", "tcp", 443);
     let r = send(
@@ -461,6 +641,12 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
         ]}),
         json!({"title": "line with no handler", "edits": [snippet("par-acc4", "rsim test-stanza 1\n")]}),
     ];
+    let (control, baseline, inert) =
+        demo_with_acls("demo-control", "change-control", [extra[0].clone()]);
+    let reference = expect(get(&control, &format!("/v1/twins/{inert}/impact")), 200);
+    assert_eq!(reference["against"]["id"], baseline);
+    assert_eq!(reference["uncertain"], json!([]));
+    assert_eq!(shop_symmetry(&control, &inert)["result"], "refuted");
     let (s, base, twin) = demo_with_acls("demo", "change-43", extra);
 
     let path = format!("/v1/twins/{twin}/impact");
@@ -476,67 +662,39 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     assert_eq!(confirmed["routes_total"], 0);
     assert_eq!(confirmed["sessions"], json!([]));
     assert_eq!(confirmed["convergence"], json!([]));
+    assert_eq!(changes(confirmed), changes(&reference["confirmed"]));
     assert_eq!(
         changes(confirmed),
-        [("database-port-closed", "pass", "fail")]
+        [
+            ("paris-to-shop-reply", "pass", "fail"),
+            ("database-port-closed", "pass", "fail"),
+        ]
     );
     let symmetry = confirmed["symmetry"].as_array().unwrap();
-    assert_eq!(symmetry.len(), 1);
+    assert_eq!(symmetry.len(), 2);
     let open = symmetry
         .iter()
-        .find(|s| s["assertion"] == "database-port-closed")
+        .find(|row| row["assertion"] == "database-port-closed")
         .unwrap();
     assert_eq!(
         (&open["before"], &open["after"], &open["regression"]),
         (&json!("not delivered"), &json!("symmetric"), &json!(false))
     );
-
-    // The uncertain impact by cause.
-    let uncertain = v["uncertain"].as_array().unwrap();
-    let causes: Vec<&str> = uncertain
+    let shop = symmetry
         .iter()
-        .map(|u| u["cause"].as_str().unwrap())
-        .collect();
-    assert_eq!(causes, ["S4", "unhandled-stanza"]);
-    // The shop request stops at the Paris topology change before a reply
-    // could reach SHOP-OUT. The Frankfurt link loss has a known alternate.
-    let tree = &uncertain[0];
-    let reason = "spanning tree state not known after topology change";
-    assert_eq!(tree["reason"], reason);
-    assert_eq!(
-        changes(tree),
-        [
-            ("paris-to-shop", "pass", "unknown"),
-            ("paris-to-shop-reply", "pass", "unknown")
-        ]
-    );
-    assert_eq!(tree["symmetry"].as_array().unwrap().len(), 1);
-    let shop = &tree["symmetry"][0];
-    assert_eq!(shop["assertion"], "paris-to-shop");
+        .find(|row| row["assertion"] == "paris-to-shop")
+        .unwrap();
     assert_eq!(
         (&shop["before"], &shop["after"], &shop["regression"]),
-        (&json!("symmetric"), &json!("unknown"), &json!(false))
+        (&json!("symmetric"), &json!("reply fails"), &json!(true))
     );
-    assert!(
-        shop["detail"]
-            .as_str()
-            .unwrap()
-            .contains("unhandled topology edit")
-    );
-    let ports = tree["ports"].as_array().unwrap();
-    assert_eq!(ports.len(), 16);
-    assert!(
-        ports
-            .iter()
-            .all(|p| p.as_str().unwrap().starts_with("par-"))
-    );
-    for port in [1, 2] {
-        assert!(ports.contains(&json!(format!(
-            "par-acc1/port/TenGigabitEthernet1/1/{port}"
-        ))));
-    }
+    assert!(shop["detail"].as_str().unwrap().contains("SHOP-OUT"));
+
+    let uncertain = v["uncertain"].as_array().unwrap();
+    assert_eq!(uncertain.len(), 1);
+    assert_eq!(uncertain[0]["cause"], "unhandled-stanza");
     assert_eq!(
-        uncertain[1]["unhandled"],
+        uncertain[0]["unhandled"],
         json!([{"device": "par-acc4", "path": "rsim test-stanza 1", "stanzas": 1, "lines": 1}])
     );
 
@@ -555,9 +713,14 @@ fn one_impact_request_on_the_demo_store_reports_each_bucket_of_a_change() {
     // The stateful symmetry of a queried flow, on the base and on the twin.
     assert_eq!(shop_symmetry(&s, &base)["result"], "confirmed");
     let queried = shop_symmetry(&s, &twin);
-    assert_eq!(queried["result"], "unknown");
-    assert_eq!(queried["evidence"], json!([]));
-    assert!(queried["detail"].as_str().unwrap().contains(reason));
+    assert_eq!(queried["result"], "refuted");
+    assert_eq!(queried["evidence"][0]["reason"], "reply_fails");
+    assert!(
+        queried["evidence"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("SHOP-OUT")
+    );
 
     // The same request gives the same bytes, and the tool gives the report.
     assert_eq!(get(&s, &path).body, bytes);
@@ -633,6 +796,83 @@ fn two_acls_on_the_demo_store_open_the_database_and_deny_the_shop_reply() {
     let evidence = &queried["evidence"][0];
     assert_eq!(evidence["reason"], "reply_fails");
     assert!(evidence["detail"].as_str().unwrap().contains("SHOP-OUT"));
+    let mut request = flow("10.22.110.21", "10.11.10.11", "tcp", 443);
+    request["source.port"] = json!(40000);
+    let shop = trace(&s, &twin, &request);
+    let replies = shop["replies"].as_array().unwrap();
+    assert_eq!(replies.len(), 4);
+    assert_eq!(shop["branches"].as_array().unwrap().len(), replies.len());
+    for (i, r) in replies.iter().enumerate() {
+        assert_eq!(r["ran"], true);
+        assert_eq!(r["forward_branch"], i);
+        let forward = &shop["branches"][i];
+        assert_eq!(forward["index"], i);
+        assert_eq!(forward["verdict"]["kind"], "deliver");
+        let back = r["answer"]["branches"].as_array().unwrap();
+        assert_eq!(back.len(), 1);
+        let step = back[0]["steps"].as_array().unwrap().last().unwrap();
+        assert_eq!(step["function"], "fra-dc-leaf1/acl-in/Vlan10");
+        assert_eq!(step["reason"]["code"], "denied");
+        assert_eq!(
+            step["reason"]["detail"],
+            "denied, ACL fra-dc-leaf1:acl:SHOP-OUT rule SHOP-OUT/10, line 211"
+        );
+        assert_eq!(
+            step["provenance"][1],
+            json!({"file":"layer 2: merge-snippet fra-dc-leaf1/config","first_line":211,"last_line":211})
+        );
+        for (branch, src, dst, sport, dport) in [
+            (forward, "10.22.110.21", "10.11.10.11", 40000, 443),
+            (&back[0], "10.11.10.11", "10.22.110.21", 443, 40000),
+        ] {
+            let packets = branch["packets"]["members"].as_array().unwrap();
+            assert!(!packets.is_empty());
+            for packet in packets {
+                let h = &packet["original"];
+                assert_eq!(h["source.ip"]["known"], src);
+                assert_eq!(h["destination.ip"]["known"], dst);
+                assert_eq!(h["source.port"]["known"], sport);
+                assert_eq!(h["destination.port"]["known"], dport);
+                assert_eq!(h["network.iana_number"]["known"], 6);
+            }
+        }
+    }
+    let db = trace(&s, &twin, &flow("10.12.110.20", "10.11.30.11", "tcp", 1433));
+    let mut allowed = 0;
+    for b in db["branches"].as_array().unwrap() {
+        if b["verdict"]["kind"] == "deliver" {
+            let rule = b["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| {
+                    step["reason"]["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("DC-IN/5,")
+                })
+                .unwrap();
+            assert_eq!(rule["reason"]["code"], "permitted");
+            assert_eq!(
+                rule["provenance"][1],
+                json!({"file":"layer 1: merge-snippet fra-dc-bl1/config","first_line":31,"last_line":31})
+            );
+            allowed += 1;
+        } else {
+            assert_eq!(b["verdict"]["reason"]["code"], "no_link");
+        }
+    }
+    assert!(allowed > 0);
+    let dns = flow("10.12.110.20", "10.11.40.53", "udp", 53);
+    let original = trace(&s, &base, &dns);
+    assert!(
+        original["branches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["verdict"]["kind"] == "deliver")
+    );
+    assert_eq!(trace(&s, &twin, &dns)["summary"], original["summary"]);
 }
 
 #[test]
@@ -671,6 +911,44 @@ fn candidate_and_regression_are_independent_over_http_and_mcp() {
         let v = post("/v1/scenarios/edit/layers", json!({"edits":[edit]}));
         let name = v["twin"]["id"].as_str().unwrap();
         let http = expect(get(&s, &format!("/v1/twins/{name}/impact")), 200);
+        let original = trace(
+            &s,
+            http["against"]["id"].as_str().unwrap(),
+            &query("203.0.113.65"),
+        );
+        let after = trace(&s, name, &query("203.0.113.65"));
+        if unknown {
+            assert_office(&original, "OFFICE", false);
+            let b = &after["branches"][0];
+            assert_eq!(b["verdict"]["reason"]["code"], "denied");
+            assert_eq!(
+                b["verdict"]["reason"]["detail"],
+                "denied, ACL r1:acl:CLIENT-IN rule CLIENT-IN/5, line 27"
+            );
+            let rule = b["steps"].as_array().unwrap().last().unwrap();
+            assert_eq!(
+                rule["provenance"][1]["file"],
+                "layer 1: merge-snippet r1/config"
+            );
+        } else {
+            for (answer, via) in [
+                (&original, "198.51.100.2 on Ethernet1/1"),
+                (&after, "198.51.100.6 on Ethernet1/2"),
+            ] {
+                let b = &answer["branches"][0];
+                assert_eq!(b["verdict"]["kind"], "deliver");
+                let r = b["steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["function"] == "r1/route")
+                    .unwrap();
+                assert_eq!(
+                    r["reason"]["detail"],
+                    format!("203.0.113.64/26 (ospf) in VRF default via {via}")
+                );
+            }
+        }
         let mcp = mcp_call(
             &s,
             "impact_report",
@@ -745,6 +1023,28 @@ fn an_acl_group_edit_changes_the_unknown_reason_in_blast_and_impact() {
         let control = post(&path, udp, 200);
         assert_eq!(control["changed_total"], 0);
     }
+    for (name, group, layer) in [(base.as_str(), "OFFICE", false), (changed, "SALES", true)] {
+        assert_office(&trace(&s, name, &tcp), group, layer);
+        let mut udp = tcp.clone();
+        udp["network.transport"] = json!("udp");
+        let seen = trace(&s, name, &udp);
+        for b in seen["branches"].as_array().unwrap() {
+            assert_eq!(b["verdict"]["kind"], "deliver");
+            let step = b["steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|step| step["function"] == "r1/acl-in/Ethernet1/3")
+                .unwrap();
+            assert_eq!(step["reason"]["code"], "permitted");
+            assert!(
+                step["reason"]["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("CLIENT-IN/20, line 28")
+            );
+        }
+    }
 }
 
 #[test]
@@ -787,6 +1087,8 @@ fn narrowing_an_ace_changes_only_evidence_for_an_unknown_matching_flow() {
         assert_eq!(cause["after"], "unknown");
         assert_eq!(cause["before_detail"], cause["after_detail"]);
         assert!(cause["before_detail"].as_str().unwrap().contains("OFFICE"));
+        assert!(cause["before_step"].is_object());
+        assert_eq!(cause["before_step"]["function"], "r1/acl-in/Ethernet1/3");
         assert_eq!(cause["before_step"], cause["after_step"]);
         let other = post(&path, query("203.0.113.129"), 200);
         let difference = &other["causes"][0];
@@ -798,6 +1100,25 @@ fn narrowing_an_ace_changes_only_evidence_for_an_unknown_matching_flow() {
         assert_eq!(difference["before"], old, "{other}");
         assert_eq!(difference["after"], new, "{other}");
     }
+    assert_office(&trace(&s, &base, &tcp), "OFFICE", false);
+    assert_office(&trace(&s, changed, &tcp), "OFFICE", true);
+    let resolved = snippet(
+        "r1",
+        "object-group ip address OFFICE\n  10 host 203.0.113.10\n",
+    );
+    let restored = post(
+        "/v1/scenarios/edit/layers",
+        json!({"edits":[resolved]}),
+        201,
+    );
+    let name = restored["twin"]["id"].as_str().unwrap();
+    let answer = trace(&s, name, &tcp);
+    assert_eq!(
+        answer["branches"][0]["verdict"]["reason"]["code"], "denied",
+        "{answer}"
+    );
+    let other = trace(&s, name, &query("203.0.113.129"));
+    assert_eq!(other["branches"][0]["verdict"]["kind"], "deliver");
 }
 
 #[test]

@@ -49,7 +49,7 @@ Keep the `TempDir` returned by [`fixture_store::temporary`](../../../crates/rsim
 
 ## Compare full and incremental builds
 
-Use [`delta::assemble_scenario`](../../../crates/rsim-test-support/src/delta.rs) to compare builds with identical inputs, sessions, hashes and ordered layers. On success, `held_scenario` returns the full estate and a reuse report from the build on a held base, even when no object was reused. Test an expected snapshot failure directly with the snapshot builder.
+Use [`delta::assemble_scenario`](../../../crates/rsim-test-support/src/delta.rs) to compare builds with identical inputs, sessions, hashes and ordered layers. On success, `held_scenario` returns the estate built on the held base and its reuse report, even when no object was reused. Test an expected snapshot failure directly with the snapshot builder.
 
 Check matching errors or equivalent estates. A full build reuses nothing. The incremental build reuses parsed inputs for unchanged VyOS, NX-OS, IOS-XR and IOS-XE configurations. Exclude devices with a `config not JSON` diagnostic. An inverse edit that restores the source restores eligibility. Reusing a summary or lowered device requires reusing its parsed input.
 
@@ -61,7 +61,7 @@ For [source edits](../../../crates/rsim-ingest/tests/integration/scenario/source
 
 ## Check stored answers
 
-Leave `RSIM_BLESS` unset during verification. Any value enables writes in the [BGP claim tests](../../../crates/rsim-cli/tests/integration/bgp_claims.rs), [blast radius and sweep tests](../../../crates/rsim-cli/tests/integration/blast.rs) and [terminal frame tests](../../../crates/rsim-tui/tests/integration/common/mod.rs). Only the stored blast radius and sweep comparisons clear provenance to account for hashes that depend on the store keys.
+Leave `RSIM_BLESS` unset during verification. Only `RSIM_BLESS=1` enables writes in the [BGP claim tests](../../../crates/rsim-cli/tests/integration/bgp_claims.rs), [blast radius and sweep tests](../../../crates/rsim-cli/tests/integration/blast.rs) and [terminal frame tests](../../../crates/rsim-tui/tests/integration/common/mod.rs). The blast radius and sweep tests check route spans against the snapshot's section hashes before comparing the complete output bytes.
 
 Regenerate [stored answers](../../../crates/rsim-cli/tests/golden/) only with approval for the expected output change. For path and set answers, match the [CLI flags](../../../crates/rsim-cli/tests/integration/cli.rs) in `QUERIES`, `FABRIC_QUERIES`, `EQUINIX_QUERIES` or `SET_QUERY`. Enable `--features test-fixtures`. Use `--format json` and the matching `--form` for summary and steps files. Check the exact bytes, [schema round trip](../../../crates/rsim-cli/tests/integration/schema.rs), [MCP responses](../../../crates/rsim-mcp/tests/stdio.rs), [terminal queries](../../../crates/rsim-tui/tests/integration/query/mod.rs) and [browser layouts](../../../ui/test/layout.test.ts).
 

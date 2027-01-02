@@ -906,6 +906,16 @@ mod tests {
     /// NAT to `addr` with an allocated port and the session commit of
     /// `device`.
     fn through(device: &str, addr: &str, input: &PacketSet, state: &FlowState) -> Branch {
+        translated(device, addr, input, state, PortTranslation::Allocate)
+    }
+
+    fn translated(
+        device: &str,
+        addr: &str,
+        input: &PacketSet,
+        state: &FlowState,
+        port: PortTranslation,
+    ) -> Branch {
         let nat = SourceNat::new(
             meta(device, "nat"),
             ObjectId::new("snat"),
@@ -916,7 +926,7 @@ mod tests {
                     RulePredicate::exact(MatchFields::any()),
                     NatAction::Translate {
                         addr: addr.parse().unwrap(),
-                        port: PortTranslation::Allocate,
+                        port,
                     },
                 ),
             )],
@@ -1020,6 +1030,10 @@ mod tests {
                     port: PortTranslation::To(port),
                 },
             )
+            .with_span(rsim_core::SourceSpan::line(
+                "two/nat",
+                if name == "first" { 10 } else { 20 },
+            ))
         };
         let nat = DestinationNat {
             meta: meta("two", "dnat"),
@@ -1041,7 +1055,37 @@ mod tests {
         };
         let parts = nat.apply(&new.packets, &new.ctx, &new.state);
         assert_eq!(parts.len(), 2);
-        for (b, (ip, port)) in parts.iter().zip([("192.0.2.1", 53), ("192.0.2.2", 5353)]) {
+        for (i, (b, (ip, port))) in parts
+            .iter()
+            .zip([("192.0.2.1", 53), ("192.0.2.2", 5353)])
+            .enumerate()
+        {
+            let alternative = b.alternative.as_ref().unwrap();
+            assert_eq!((alternative.index, alternative.count), (i as u32, 2));
+            assert_eq!(b.outcome, Outcome::Forward(FunctionId::new("two/out")));
+            assert_eq!(
+                b.spans,
+                [rsim_core::SourceSpan::line(
+                    "two/nat",
+                    if i == 0 { 10 } else { 20 }
+                )]
+            );
+            assert_eq!(b.state, new.state);
+            let image = Rewrite {
+                dst_ip: Some(FieldValue::Known(ip.parse().unwrap())),
+                dst_port: Some(FieldValue::Known(port)),
+                ..Default::default()
+            };
+            assert_eq!(b.packets, new.packets.rewrite(&image));
+            let fixed = new.packets.rewrite(&Rewrite {
+                src_port: Some(FieldValue::Known(40000 + i as u16)),
+                ..Default::default()
+            });
+            let exact = nat.apply(&fixed, &new.ctx, &new.state);
+            assert_eq!(exact.len(), 1);
+            assert!(exact[0].alternative.is_none());
+            assert_eq!(exact[0].packets, fixed.rewrite(&image));
+            assert_eq!(exact[0].spans, b.spans);
             assert_eq!(
                 b.alternative.as_ref().unwrap().kind,
                 AlternativeKind::Candidate
@@ -1067,7 +1111,38 @@ mod tests {
         let two = through("fw2", "198.51.100.1", &one.packets, &one.state);
         let reply = two.packets.reply();
         let out = lookup("fw1").apply(&reply, &ctx("fw1"), &two.state);
-        assert!(!out.is_empty());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].reason.code, ReasonCode::MatchUnknown);
+        assert_eq!(out[0].packets, reply);
+        let first = translated(
+            "fw1",
+            "198.51.100.1",
+            &input,
+            &FlowState::new(),
+            PortTranslation::To(41000),
+        );
+        for (sport, hit) in [(41000, true), (41001, false)] {
+            let second = translated(
+                "fw2",
+                "198.51.100.1",
+                &first.packets,
+                &first.state,
+                PortTranslation::To(sport),
+            );
+            let reverse = second.packets.reply();
+            let branch = lookup("fw1").apply(&reverse, &ctx("fw1"), &second.state);
+            assert_eq!(branch.len(), 1);
+            assert_eq!(branch[0].reason.code == ReasonCode::SessionMatched, hit);
+            if hit {
+                assert_eq!(branch[0].packets, input.reply());
+            } else {
+                assert_eq!(branch[0].packets, reverse);
+                assert!(matches!(
+                    branch[0].ctx.session,
+                    Attr::Known(SessionMatch::New { .. })
+                ));
+            }
+        }
         for b in &out {
             assert_ne!(
                 b.reason.code,
@@ -1132,7 +1207,11 @@ mod tests {
             entry: request.clone(),
         });
         let uncertain = destination.apply(&request, &untracked, &FlowState::new());
+        assert_eq!(uncertain.len(), 1);
         assert_eq!(uncertain[0].outcome, Outcome::Unknown);
+        assert_eq!(uncertain[0].reason.code, ReasonCode::UnknownAttribute);
+        assert_eq!(uncertain[0].ctx, untracked);
+        assert_eq!(uncertain[0].packets, request);
         let new = lookup
             .apply(&request, &ctx("fw"), &FlowState::new())
             .remove(0);
@@ -1142,7 +1221,27 @@ mod tests {
         let matched = lookup.apply(&reply, &ctx("fw"), &sent.state).remove(0);
         assert_eq!(matched.reason.code, ReasonCode::SessionMatched);
         assert_eq!(matched.packets, reply);
+        assert_eq!(
+            matched.ctx,
+            Context {
+                session: Attr::Known(SessionMatch::Reply {
+                    device: "fw".into(),
+                    index: 0
+                }),
+                ..ctx("fw")
+            }
+        );
         let routed = apply(&destination, &matched);
+        assert_eq!(
+            routed.packets,
+            reply.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known("192.0.2.10".parse().unwrap())),
+                dst_port: Some(FieldValue::Known(42000)),
+                ..Default::default()
+            })
+        );
+        assert_eq!(routed.ctx, matched.ctx);
+        assert_eq!(routed.state.session_count(), 1);
         let h = routed.packets.witness().unwrap().current;
         assert_eq!(h.src_ip, FieldValue::Known("198.51.100.8".parse().unwrap()));
         assert_eq!(h.src_port, FieldValue::Unknown);
@@ -1328,6 +1427,12 @@ mod tests {
         c.session = Attr::Known(SessionMatch::Untracked { entry: all.clone() });
         let out = nat.apply(&all, &c, &FlowState::new());
         assert_eq!(out.len(), 2);
+        assert!(out.iter().any(|b| b.packets == one
+            && b.outcome == Outcome::Forward("fw/after".into())
+            && b.reason.code == ReasonCode::Translated));
+        assert!(out.iter().any(|b| b.packets == other.union(&changed)
+            && b.outcome == Outcome::Unknown
+            && b.reason.code == ReasonCode::UnknownAttribute));
         for b in out {
             assert_eq!(b.spans, [rsim_core::SourceSpan::line("fw", 8)]);
             match b.reason.code {
@@ -1348,6 +1453,18 @@ mod tests {
             one.union(&other).forget_original()
         );
         assert_ne!(swapped, one.union(&other));
+        let to_first = NatAction::Translate {
+            addr,
+            port: PortTranslation::Preserve,
+        };
+        assert_eq!(
+            changed_by(&swapped, Side::Destination, to_first),
+            fixed(&one, "192.0.2.11".parse().unwrap())
+        );
+        assert_eq!(
+            changed_by(&one.union(&other), Side::Destination, to_first),
+            other
+        );
         let all = one.union(&other);
         let pool = all.forget_original().filter_original(&all);
         let action = NatAction::TranslatePool {
@@ -1360,6 +1477,14 @@ mod tests {
 
     #[test]
     fn a_device_reply_that_a_rule_translates_is_unknown() {
+        crate::cases::check!(
+            a_device_reply_that_a_rule_translates_is_unknown_case,
+            a_device_reply_that_no_rule_translates_passes_untranslated,
+            a_nat_of_the_first_packet_only_does_not_translate_a_device_reply,
+        );
+    }
+
+    fn a_device_reply_that_a_rule_translates_is_unknown_case() {
         let (input, ctx) = device_reply("192.0.2.10");
         let out = snat_of_192_0_2_10().apply(&input, &ctx, &FlowState::new());
         assert_eq!(out.len(), 1);
@@ -1368,9 +1493,11 @@ mod tests {
             out[0].reason.detail,
             "reply of the device, translation not known, source NAT snat"
         );
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].ctx, ctx);
     }
 
-    #[test]
     fn a_device_reply_that_no_rule_translates_passes_untranslated() {
         let (input, ctx) = device_reply("192.0.2.20");
         let out = snat_of_192_0_2_10().apply(&input, &ctx, &FlowState::new());
@@ -1379,7 +1506,6 @@ mod tests {
         assert_eq!(out[0].packets, input);
     }
 
-    #[test]
     fn a_nat_of_the_first_packet_only_does_not_translate_a_device_reply() {
         let (input, ctx) = device_reply("192.0.2.10");
         let nat = snat_of_192_0_2_10().first_packet_only();
@@ -1443,7 +1569,17 @@ mod tests {
             src_ip: AddrCond::In(vec![Prefix::host(end)]),
             ..MatchFields::any()
         });
+        let allocated = |a| {
+            input.rewrite(&Rewrite {
+                src_ip: Some(FieldValue::Known(a)),
+                src_port: Some(FieldValue::Unknown),
+                ..Default::default()
+            })
+        };
+        assert_eq!(out[0].packets, allocated(start).union(&allocated(end)));
+        assert_eq!(out[0].packets.project_original(), input);
         let s1 = out[0].packets.split(&p1);
+        assert!(s1.uncertain.is_empty());
         assert!(!s1.matched.is_empty());
         let s2 = s1.unmatched.split(&p2);
         assert!(!s2.matched.is_empty());

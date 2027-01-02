@@ -156,9 +156,14 @@ impl SecretKey {
     /// The key of the env key `RSIM_SECRET_KEY` of the environment, else of
     /// the env file, or none when neither has it.
     pub fn from_env(env_file: &BTreeMap<String, String>) -> Result<Option<SecretKey>, String> {
-        let text = std::env::var(KEY_VAR)
-            .ok()
-            .or_else(|| env_file.get(KEY_VAR).cloned());
+        Self::from_sources(std::env::var(KEY_VAR).ok(), env_file)
+    }
+
+    fn from_sources(
+        inherited: Option<String>,
+        env_file: &BTreeMap<String, String>,
+    ) -> Result<Option<Self>, String> {
+        let text = inherited.or_else(|| env_file.get(KEY_VAR).cloned());
         text.map(|t| SecretKey::parse(&t).map_err(|e| format!("{KEY_VAR}: {e}")))
             .transpose()
     }
@@ -310,6 +315,13 @@ mod tests {
 
     #[test]
     fn a_sealed_secret_opens_only_with_its_key_name_and_kind() {
+        crate::cases::check!(
+            a_sealed_secret_opens_only_with_its_key_name_and_kind_case,
+            two_seals_of_one_secret_differ,
+        );
+    }
+
+    fn a_sealed_secret_opens_only_with_its_key_name_and_kind_case() {
         let k = key();
         let s = k
             .seal("lab", CredentialKind::Password, &password("hunter2"))
@@ -396,7 +408,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn two_seals_of_one_secret_differ() {
         let k = key();
         let a = k
@@ -421,17 +432,28 @@ mod tests {
 
     #[test]
     fn the_key_of_the_env_file_is_the_line_rsim_secret_key() {
-        if std::env::var(KEY_VAR).is_ok() {
-            return;
-        }
+        assert_eq!(KEY_VAR, "RSIM_SECRET_KEY");
         let text = "ab".repeat(32);
         let env = BTreeMap::from([(KEY_VAR.to_string(), text.clone())]);
-        let k = SecretKey::from_env(&env).unwrap().unwrap();
-        assert_eq!(k.id(), SecretKey::parse(&text).unwrap().id());
-        assert!(SecretKey::from_env(&BTreeMap::new()).unwrap().is_none());
+        let key = SecretKey::from_sources(None, &env).unwrap().unwrap();
+        assert_eq!(key.id(), SecretKey::parse(&text).unwrap().id());
+        assert!(
+            SecretKey::from_sources(None, &BTreeMap::new())
+                .unwrap()
+                .is_none()
+        );
         let bad = BTreeMap::from([(KEY_VAR.to_string(), "hunter2".to_string())]);
-        let e = SecretKey::from_env(&bad).unwrap_err();
-        assert!(e.starts_with(KEY_VAR) && !e.contains("hunter2"), "{e}");
+        for error in [
+            SecretKey::from_sources(None, &bad),
+            SecretKey::from_sources(Some("hunter2".into()), &env),
+        ] {
+            assert_eq!(
+                error.unwrap_err(),
+                "RSIM_SECRET_KEY: a secret key is 64 hex digits"
+            );
+        }
+        let inherited = SecretKey::from_sources(Some(text), &bad).unwrap().unwrap();
+        assert_eq!(inherited.id(), key.id());
     }
 
     #[test]

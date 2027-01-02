@@ -280,7 +280,17 @@ async fn a_login_that_fails_fails_each_section_and_sends_nothing_more() {
         ..Account::default()
     };
     let out = fetch(&source(&t, account)).await;
-    assert_eq!(out.len(), 6);
+    assert_eq!(
+        out.iter().map(|s| s.spec.name).collect::<Vec<_>>(),
+        [
+            "ports",
+            "connections",
+            "bindings",
+            "edge_devices",
+            "edge_links",
+            "edge_connections"
+        ]
+    );
     assert!(
         out.iter()
             .filter(|s| s.spec.name != "bindings")
@@ -610,7 +620,13 @@ async fn an_interface_read_with_an_item_with_no_id_fails_the_edge_devices() {
     let Err(TransportError::Command(e)) = by_name(&out, "edge_devices") else {
         panic!("the edge devices are read: {out:?}");
     };
-    assert!(e.contains("has no id"), "{e}");
+    assert_eq!(
+        e,
+        &format!("{}: interface 1 has no id", edge_interfaces("d1"))
+    );
+    for sibling in ["ports", "edge_links"] {
+        assert_eq!(json_of(by_name(&out, sibling)), json!([]), "{sibling}");
+    }
 }
 
 #[tokio::test]

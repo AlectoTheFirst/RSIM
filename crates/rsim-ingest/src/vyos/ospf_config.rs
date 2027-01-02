@@ -836,6 +836,11 @@ fn process(
                         let differ = (old.kind, old.no_summary, old.default_cost)
                             != (area.kind, area.no_summary, area.default_cost);
                         if differ {
+                            // Conflicting aliases leave this process unhandled.
+                            // Neither declaration can supply an effective type.
+                            old.kind = AreaType::Normal;
+                            old.no_summary = false;
+                            old.default_cost = None;
                             r.bad(format!("area {key} area-type"), prev);
                             r.bad(format!("area {} area-type", a.key), at);
                         }
@@ -1146,7 +1151,10 @@ mod tests {
         assert!(read_lines.is_subset(&cfg.read));
         let procs = read(&d, FILE.into()).processes;
         let tables = [process_table(Version::V2), process_table(Version::V3)];
-        for ((version, _, s), p) in processes(&d.root).into_iter().zip(&procs) {
+        let declared = processes(&d.root);
+        assert_eq!(declared.len(), procs.len());
+        for ((version, vrf, s), p) in declared.into_iter().zip(&procs) {
+            assert_eq!((version, vrf.as_str()), (p.version, p.vrf.as_str()));
             let t = &tables[usize::from(version == Version::V3)];
             let mut tops = BTreeSet::new();
             unread_tops(t, s, &mut Vec::new(), &cfg.read, &mut tops);
@@ -1218,6 +1226,16 @@ mod tests {
 
     #[test]
     fn the_process_settings_come_from_the_config() {
+        crate::cases::check!(
+            the_process_settings_come_from_the_config_case,
+            the_area_type_comes_from_the_area_lines,
+            the_interface_lines_set_the_interface,
+            the_redistribute_and_default_lines_are_read,
+            a_network_line_puts_each_covered_interface_in_its_area,
+        );
+    }
+
+    fn the_process_settings_come_from_the_config_case() {
         let p = one(V2);
         assert_eq!(p.version, Version::V2);
         assert_eq!(p.vrf, "default");
@@ -1226,6 +1244,7 @@ mod tests {
         assert_eq!(p.reference_bandwidth_mbps, Some(10_000));
         assert!(p.passive_default);
         assert_eq!(unhandled(&p), Vec::<&str>::new());
+        assert_eq!((p.span.first_line, p.span.last_line), (36, 101));
         let d = doc(V2);
         let s = d.root.at(&["protocols", "ospf"]).unwrap();
         assert_eq!(
@@ -1235,7 +1254,6 @@ mod tests {
         assert_eq!(&*p.span.file, FILE);
     }
 
-    #[test]
     fn the_area_type_comes_from_the_area_lines() {
         let p = one(V2);
         let a0 = &p.areas[&area("0")];
@@ -1255,25 +1273,23 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_network_line_puts_each_covered_interface_in_its_area() {
         let p = one(V2);
         let eth0 = iface(&p, "eth0");
-        assert_eq!(eth0.area, area("0"));
-        assert_eq!(eth0.address, ip("192.0.2.1/24"));
+        assert_eq!(eth0.area, std::net::Ipv4Addr::UNSPECIFIED);
+        assert_eq!(eth0.address, Some((IpAddr::from([192, 0, 2, 1]), 24)));
         let lo = iface(&p, "lo");
         assert_eq!(lo.area, area("0"));
         assert_eq!(lo.network, NetworkType::Loopback);
         let wg = iface(&p, "wg0");
         assert_eq!(wg.network, NetworkType::PointToPoint);
         let eth2 = iface(&p, "eth2");
-        assert_eq!(eth2.area, area("2"));
+        assert_eq!(eth2.area, std::net::Ipv4Addr::new(0, 0, 0, 2));
         assert!(!eth2.up);
         assert_eq!(iface(&p, "eth1.10").area, area("2"));
         assert_eq!(p.interfaces.iter().filter(|i| i.name == "eth1").count(), 1);
     }
 
-    #[test]
     fn the_interface_lines_set_the_interface() {
         let p = one(V2);
         let eth0 = iface(&p, "eth0");
@@ -1299,7 +1315,6 @@ mod tests {
         assert_eq!(eth1.span.first_line, s.first_line);
     }
 
-    #[test]
     fn the_redistribute_and_default_lines_are_read() {
         let p = one(V2);
         let r: Vec<_> = p
@@ -1362,10 +1377,31 @@ mod tests {
 
     #[test]
     fn each_read_line_is_handled() {
-        check_coverage(V2);
-        check_coverage(V3);
-        check_coverage(UNREAD);
-        check_coverage(REJECTED);
+        for (json, version, handled, rejected) in [
+            (V2, Version::V2, Some(89), None),
+            (V3, Version::V3, Some(48), None),
+            (UNREAD, Version::V2, Some(13), Some(14)),
+            (REJECTED, Version::V2, None, Some(37)),
+        ] {
+            check_coverage(json);
+            let p = one(json);
+            assert_eq!(
+                (p.version, p.vrf.as_str(), p.process.as_str()),
+                (version, "default", "")
+            );
+            if let Some(line) = handled {
+                assert!(
+                    super::super::read(&doc(json)).read.contains(&line),
+                    "{line}"
+                );
+            }
+            if let Some(line) = rejected {
+                assert!(
+                    p.unhandled.iter().any(|(_, span)| span.first_line == line),
+                    "{line}"
+                );
+            }
+        }
     }
 
     const REJECTED: &str = r#"{
@@ -1493,6 +1529,13 @@ mod tests {
 
     #[test]
     fn network_lines_of_2_areas_that_cover_one_address_are_unhandled() {
+        crate::cases::check!(
+            network_lines_of_2_areas_that_cover_one_address_are_unhandled_case,
+            a_network_line_longer_than_the_address_prefix_does_not_cover_it,
+        );
+    }
+
+    fn network_lines_of_2_areas_that_cover_one_address_are_unhandled_case() {
         let p = one(r#"{
               "interfaces": {"ethernet": {"eth0": {"address": "192.0.2.1/24"}}},
               "protocols": {"ospf": {"area": {
@@ -1507,13 +1550,18 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_network_line_longer_than_the_address_prefix_does_not_cover_it() {
         let p = one(r#"{
               "interfaces": {"ethernet": {"eth0": {"address": "192.0.2.1/24"}}},
               "protocols": {"ospf": {"area": {"0": {"network": "192.0.2.0/25"}}}}
             }"#);
         assert!(p.interfaces.is_empty());
+        for prefix in ["192.0.2.0/24", "192.0.2.0/23"] {
+            let config = serde_json::json!({"interfaces":{"ethernet":{"eth0":{"address":"192.0.2.1/24"}}},"protocols":{"ospf":{"area":{"0":{"network":prefix}}}}});
+            let p = one(&config.to_string());
+            assert_eq!(p.interfaces.len(), 1);
+            assert_eq!(iface(&p, "eth0").area, std::net::Ipv4Addr::UNSPECIFIED);
+        }
     }
 
     #[test]
@@ -1527,6 +1575,13 @@ mod tests {
 
     #[test]
     fn the_network_type_of_an_interface_kind_is_the_default() {
+        crate::cases::check!(
+            the_network_type_of_an_interface_kind_is_the_default_case,
+            a_vti_interface_is_broadcast,
+        );
+    }
+
+    fn the_network_type_of_an_interface_kind_is_the_default_case() {
         let p = one(r#"{
               "interfaces": {
                 "dummy": {"dum0": {"address": "192.0.2.1/32"}},
@@ -1580,6 +1635,13 @@ mod tests {
 
     #[test]
     fn a_dhcp_address_that_a_network_line_can_cover_is_unhandled() {
+        crate::cases::check!(
+            a_dhcp_address_that_a_network_line_can_cover_is_unhandled_case,
+            a_dhcp_address_with_no_network_line_is_not_unhandled,
+        );
+    }
+
+    fn a_dhcp_address_that_a_network_line_can_cover_is_unhandled_case() {
         let p = one(r#"{
               "interfaces": {"ethernet": {
                 "eth0": {"address": "192.0.2.1/24"},
@@ -1600,17 +1662,32 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_dhcp_address_with_no_network_line_is_not_unhandled() {
         let p = one(r#"{
               "interfaces": {"ethernet": {"eth1": {"address": "dhcp"}}},
               "protocols": {"ospf": {"parameters": {"router-id": "192.0.2.1"}}}
             }"#);
         assert_eq!(unhandled(&p), Vec::<&str>::new());
+        assert!(p.interfaces.is_empty());
+        let with_network = one(
+            r#"{"interfaces":{"ethernet":{"eth1":{"address":"dhcp"}}},"protocols":{"ospf":{"parameters":{"router-id":"192.0.2.1"},"area":{"0":{"network":"192.0.2.0/24"}}}}}"#,
+        );
+        assert_eq!(
+            unhandled(&with_network),
+            ["interfaces ethernet eth1 address dhcp"]
+        );
+        assert!(with_network.interfaces.is_empty());
     }
 
     #[test]
     fn a_named_interface_with_a_dhcp_address_has_no_address_and_is_unhandled() {
+        crate::cases::check!(
+            a_named_interface_with_a_dhcp_address_has_no_address_and_is_unhandled_case,
+            a_disabled_named_interface_with_a_dhcp_address_is_not_unhandled,
+        );
+    }
+
+    fn a_named_interface_with_a_dhcp_address_has_no_address_and_is_unhandled_case() {
         let json = r#"{
               "interfaces": {"ethernet": {"eth1": {"address": ["dhcp", "dhcpv6"]}}},
               "protocols": {
@@ -1619,6 +1696,10 @@ mod tests {
               }
             }"#;
         let cfg = read(&doc(json), FILE.into());
+        assert_eq!(
+            cfg.processes.iter().map(|p| p.version).collect::<Vec<_>>(),
+            [Version::V2, Version::V3]
+        );
         for (p, words) in cfg.processes.iter().zip([
             "interfaces ethernet eth1 address dhcp",
             "interfaces ethernet eth1 address dhcpv6",
@@ -1696,6 +1777,13 @@ mod tests {
 
     #[test]
     fn an_ospfv3_process_is_read() {
+        crate::cases::check!(
+            an_ospfv3_process_is_read_case,
+            an_ospfv3_area_has_no_default_cost_line,
+        );
+    }
+
+    fn an_ospfv3_process_is_read_case() {
         let p = one(V3);
         assert_eq!(p.version, Version::V3);
         assert_eq!(p.router_id, Some(Ipv4Addr::new(192, 0, 2, 1)));
@@ -1758,11 +1846,18 @@ mod tests {
                 "{proto}"
             );
             assert_eq!(iface(&p, "eth0").cost, None, "{proto}");
+            assert_eq!(iface(&p, "eth1").cost, None, "{proto}");
             assert_eq!(iface(&p, "eth2").cost, Some(65_535), "{proto}");
+            let valid = one(&json
+                .replace("\"65536\"", "\"1\"")
+                .replace("\"cost\": \"0\"", "\"cost\": \"1\""));
+            assert!(unhandled(&valid).is_empty());
+            for name in ["eth0", "eth1"] {
+                assert_eq!(iface(&valid, name).cost, Some(1));
+            }
         }
     }
 
-    #[test]
     fn an_ospfv3_area_has_no_default_cost_line() {
         let p = one(
             r#"{"protocols": {"ospfv3": {"area": {"0": {"area-type": {"stub": {"default-cost": "5"}}}}}}}"#,
@@ -1919,7 +2014,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_disabled_named_interface_with_a_dhcp_address_is_not_unhandled() {
         let p = one(r#"{
               "interfaces": {"ethernet": {"eth1": {"address": "dhcp", "disable": {}}}},
@@ -1931,6 +2025,13 @@ mod tests {
 
     #[test]
     fn area_0_and_area_0_0_0_0_are_one_area() {
+        crate::cases::check!(
+            area_0_and_area_0_0_0_0_are_one_area_case,
+            the_area_types_of_2_stanzas_of_one_area_that_differ_are_unhandled,
+        );
+    }
+
+    fn area_0_and_area_0_0_0_0_are_one_area_case() {
         let json = r#"{
               "interfaces": {"ethernet": {"eth0": {"address": "192.0.2.1/24"}}},
               "protocols": {"ospf": {"area": {
@@ -1954,7 +2055,6 @@ mod tests {
         check_coverage(json);
     }
 
-    #[test]
     fn the_area_types_of_2_stanzas_of_one_area_that_differ_are_unhandled() {
         let json = r#"{
               "interfaces": {"ethernet": {"eth0": {"address": "192.0.2.1/24"}}},
@@ -1975,6 +2075,11 @@ mod tests {
         );
         assert_eq!(p.areas.len(), 1);
         check_coverage(json);
+        let disputed = &p.areas[&std::net::Ipv4Addr::UNSPECIFIED];
+        assert_eq!(
+            (disputed.kind, disputed.no_summary, disputed.default_cost),
+            (AreaType::Normal, false, None)
+        );
     }
 
     #[test]
@@ -1996,7 +2101,6 @@ mod tests {
         check_coverage(json);
     }
 
-    #[test]
     fn a_vti_interface_is_broadcast() {
         let p = one(r#"{
               "interfaces": {"vti": {"vti0": {"address": "192.0.2.1/30"}}},

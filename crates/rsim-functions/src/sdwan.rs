@@ -184,7 +184,18 @@ impl OverlaySelect {
             out.push(attach(branch.with_spans(spans)));
             return;
         }
-        if kept.iter().any(|t| t.state == TunnelState::NotCollected) {
+        // With a confirmed usable tunnel, absence of an optional tunnel
+        // adds no outcome beyond selecting one of the confirmed paths.
+        let can_compare = self.inventory_complete
+            && kept.iter().any(|t| t.state == TunnelState::Up)
+            && kept.iter().all(|t| {
+                t.state != TunnelState::NotCollected
+                    || matches!(
+                        t.state_reason,
+                        None | Some(StateReason::NotCollected | StateReason::LinkStateNotKnown)
+                    )
+            });
+        if !can_compare && kept.iter().any(|t| t.state == TunnelState::NotCollected) {
             let evidence = kept
                 .iter()
                 .filter(|t| t.state == TunnelState::NotCollected)
@@ -213,7 +224,7 @@ impl OverlaySelect {
         let up: Vec<_> = kept
             .iter()
             .copied()
-            .filter(|t| t.state == TunnelState::Up)
+            .filter(|t| t.state != TunnelState::Down)
             .collect();
         match up.as_slice() {
             [] if pinned && mandatory => out.push(attach(self.meta.drop(
@@ -240,7 +251,9 @@ impl OverlaySelect {
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect();
-                let result = if self.inventory_complete && !kept.is_empty() {
+                // Producers mark missing peer or link data incomplete.
+                // A confirmed empty inventory has no possible tunnel.
+                let result = if self.inventory_complete {
                     self.meta.drop(
                         set,
                         ReasonCode::NoNeighbour,
@@ -297,10 +310,28 @@ impl OverlaySelect {
                                 count,
                                 label: t.label(),
                             })
-                            .with_assumption(format!(
-                                "{} sends the flow on one or more of its {count} tunnels to {}",
-                                self.meta.device, self.far
-                            )),
+                            .with_assumption(if t.state == TunnelState::NotCollected {
+                                format!(
+                                    "tunnel state to {} not collected, assuming {} is up",
+                                    self.far,
+                                    t.label()
+                                )
+                            } else if many
+                                .iter()
+                                .any(|other| other.state == TunnelState::NotCollected)
+                            {
+                                format!(
+                                    "{} selects the confirmed tunnel {} to {}",
+                                    self.meta.device,
+                                    t.label(),
+                                    self.far
+                                )
+                            } else {
+                                format!(
+                                    "{} sends the flow on one or more of its {count} tunnels to {}",
+                                    self.meta.device, self.far
+                                )
+                            }),
                     ));
                 }
             }
@@ -942,5 +973,27 @@ mod tests {
             out[0].reason.detail,
             "segment 16777216 of VRF global above 16777215"
         );
+        assert_eq!(out[0].reason.code, ReasonCode::IncompleteTable);
+        assert_eq!(out[0].packets, input);
+        let mut valid = e;
+        valid.segments.insert(VrfId::new("global"), 16_777_215);
+        let out = valid.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("edge1/nexthop/wan"))
+        );
+        assert_eq!(
+            out[0].ctx.egress_interface,
+            Attr::Known(InterfaceId::new("GE3"))
+        );
+        assert_eq!(
+            out[0].ctx.next_hop,
+            Attr::Known(NextHop::Gateway("192.0.2.254".parse().unwrap()))
+        );
+        assert_eq!(out[0].ctx.vrf, Attr::Known(VrfId::new("default")));
+        assert_eq!(out[0].packets.vcmp_segment(16_777_215), out[0].packets);
+        assert_eq!(out[0].packets.decapsulate().done, input);
+        assert_eq!(input.arena().fault(), None);
     }
 }

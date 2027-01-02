@@ -2805,7 +2805,18 @@ fn solve_group_recording(
                     && matches!(routes.get(&at),Some(RouteState::Selected(s)) if s.others.is_empty()
                         && !s.capacity_unknown && g.mac_paths(g.vars[v].1).is_some_and(|paths|
                             matches!(paths.get(&v),Some((Offer::Path(p),false)) if p==s.best.as_ref())));
+                // A failed replay clears speculative fixes before the
+                // exhaustive retry. A selected external seed can still
+                // prove its own row if no other path can compete.
+                let replayed_seed = retried.contains(&pi)
+                    && exhaustive
+                    && g.vars[v].1.family != Family::EvpnIpPrefix
+                    && matches!((&picks[v],routes.get(&at)),(BestPath::Path(p),Some(RouteState::Selected(s)))
+                        if s.best.as_ref()==p && s.others.is_empty() && !s.capacity_unknown
+                        && dom[v].iter().all(|b|*b==BestPath::None || *b==picks[v])
+                        && g.seeds[v].iter().any(|(_,offer)|matches!(offer,Offer::Path(seed) if seed==p)));
                 if fixed_source
+                    || replayed_seed
                     || independent_mac
                     || (outcomes == 1
                         && !limited
@@ -4728,7 +4739,6 @@ mod tests {
         assert_eq!(Routes::default().iter().count(), 0);
     }
 
-    #[test]
     fn a_broken_shared_key_cannot_look_like_a_withdrawal() {
         let input = chain(&[("192.0.2.0/24", vec![]), ("203.0.113.0/24", vec![])]);
         let mut routes = compute(&input, &FlatIgp).unwrap().routes;
@@ -4740,8 +4750,17 @@ mod tests {
 
     #[test]
     fn raw_route_metadata_checks_both_indices_and_the_owning_table() {
+        crate::cases::check!(
+            raw_route_metadata_checks_both_indices_and_the_owning_table_case,
+            a_broken_shared_key_cannot_look_like_a_withdrawal,
+        );
+    }
+
+    fn raw_route_metadata_checks_both_indices_and_the_owning_table_case() {
         let mut result = compute(&chain(&[("203.0.113.0/24", vec![])]), &FlatIgp).unwrap();
         let routes = &mut result.routes;
+        assert_eq!(routes.iter().count(), routes.len());
+        assert_eq!(routes.iter_resolved().count(), routes.len());
         for ((at, state), (position, bound)) in routes.iter().zip(routes.iter_resolved()) {
             assert_eq!(position.indices(), at);
             assert_eq!(routes.device(at), Ok(position.device()));
@@ -5377,6 +5396,13 @@ mod tests {
 
     #[test]
     fn a_class_shares_the_rows_and_each_group_takes_the_spans_of_its_prefix() {
+        crate::cases::check!(
+            a_class_shares_the_rows_and_each_group_takes_the_spans_of_its_prefix_case,
+            routes_with_shared_rows_equal_the_routes_of_each_group_alone,
+        );
+    }
+
+    fn a_class_shares_the_rows_and_each_group_takes_the_spans_of_its_prefix_case() {
         let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
         let input = chain(&[
             ("198.51.100.0/24", vec![span(10)]),
@@ -5400,7 +5426,6 @@ mod tests {
         assert_eq!(s.best.spans, vec![span(11)]);
     }
 
-    #[test]
     fn routes_with_shared_rows_equal_the_routes_of_each_group_alone() {
         let span = |l: u32| SourceSpan::new("r1.cfg", l, l);
         let input = chain(&[
@@ -5815,7 +5840,33 @@ mod tests {
         assert_eq!(shared.events, individual.events);
         assert_eq!(shared.routes, individual.routes);
         for s in &input.seeds {
-            assert!(shared.routes.route("r1", DEFAULT_VRF, &s.key).is_some());
+            assert!(matches!(
+                shared.routes.route("r1", DEFAULT_VRF, &s.key).as_deref(),
+                Some(RouteState::Unknown(_))
+            ));
+        }
+        for (i, s) in input.seeds.iter_mut().enumerate() {
+            s.path.mac_vni = Some(10042 + i as u32);
+            s.path.spans.push(SourceSpan::line("hosts", i as u32 + 1));
+        }
+        let (shared, individual) = with_and_without_classes(&input);
+        assert_eq!(shared, individual);
+        let remote = remote_macs(&shared, &input.processes);
+        assert_eq!(remote["r1"].len(), 2);
+        for s in &input.seeds {
+            let state = shared.routes.route("r1", DEFAULT_VRF, &s.key).unwrap();
+            let RouteState::Selected(sel) = state.as_ref() else {
+                panic!("{state:?}")
+            };
+            assert_eq!(sel.best.mac_vni, s.path.mac_vni);
+            assert_eq!(sel.best.next_hop, Some(a));
+            let m = remote["r1"]
+                .iter()
+                .find(|r| r.mac == s.key.binding.unwrap().1)
+                .unwrap();
+            assert_eq!(m.tunnel_end, Ok(a));
+            assert_eq!(Some(m.vni), s.path.mac_vni);
+            assert_eq!(m.spans, s.path.spans);
         }
     }
 
@@ -6021,6 +6072,42 @@ mod tests {
             )
         });
         assert!(has_alt, "expected outcome with alt next hop: {outcomes:?}");
+        let r2_at = res.routes.at("r2", DEFAULT_VRF, &key).unwrap();
+        let pairs = outcomes
+            .iter()
+            .map(|o| {
+                let RouteState::Selected(up) = &o.routes[&r2_at] else {
+                    panic!("{o:?}")
+                };
+                let RouteState::Selected(down) = &o.routes[&r1_at] else {
+                    panic!("{o:?}")
+                };
+                let peer = down.best.peer.address.unwrap();
+                assert_eq!(
+                    down.best.next_hop,
+                    Some(if peer == ip4(192, 0, 2, 2) {
+                        alt_nh
+                    } else {
+                        shared_nh
+                    })
+                );
+                (up.best.peer.address.unwrap(), peer)
+            })
+            .collect::<BTreeSet<_>>();
+        // The untagged choice at .11 removes .3's advertisement.
+        // The observation now uniquely identifies .1, excluding .2.
+        let addr = |n| ip4(192, 0, 2, n);
+        assert_eq!(
+            pairs,
+            [
+                (addr(10), addr(1)),
+                (addr(10), addr(2)),
+                (addr(10), addr(3)),
+                (addr(11), addr(1))
+            ]
+            .into()
+        );
+        assert_eq!(outcomes.len(), pairs.len());
     }
 
     #[test]
@@ -6046,6 +6133,8 @@ mod tests {
             Neighbor::new(ip4(192, 0, 2, 10), Asn(65001)),
         );
 
+        r1.neighbors.get_mut(&ip4(192, 0, 2, 10)).unwrap().subnet =
+            crate::bgp::PeerSubnet::Connected("192.0.2.0/24".parse().unwrap());
         let mut r2 = BgpProcess::new(
             "r2",
             DEFAULT_VRF,
@@ -6121,6 +6210,27 @@ mod tests {
         let v2 = g.index[&(p2, key)];
         assert!(dom[v1].iter().any(|b| matches!(b, BestPath::Unknown(_))));
         assert!(dom[v2].iter().any(|b| matches!(b, BestPath::Unknown(_))));
+        for v in [v1, v2] {
+            assert!(
+                dom[v].iter().any(
+                    |b| matches!(b, BestPath::Unknown(u) if u.reason==Reason::RouterIdNotKnown)
+                ),
+                "{:?}",
+                dom[v]
+            );
+        }
+        for (id, hop) in [(1, 1), (3, 2)] {
+            let mut complete = input.clone();
+            complete.seeds[0].path.peer.router_id = Some(v4(192, 0, 2, id));
+            let r = compute(&complete, &igp).unwrap();
+            for (device, expected) in [("r1", ip4(198, 51, 100, hop)), ("r2", ip4(192, 0, 2, 9))] {
+                let state = r.routes.route(device, DEFAULT_VRF, &key).unwrap();
+                assert!(
+                    matches!(state.as_ref(),RouteState::Selected(s) if s.best.next_hop==Some(expected)),
+                    "{device} {id} {state:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -6234,6 +6344,11 @@ mod tests {
             BgpProcess::new("r1", "B", Some(Platform::Nxos), Asn(65100), v4(10, 0, 0, 1));
         vrf_b.targets.evpn_import = BTreeSet::from([rt_b]);
         vrf_b.targets.evpn_next_hop = Some(ip4(10, 0, 0, 1));
+        vrf_a.networks.push(crate::bgp::Network {
+            key,
+            policy: None,
+            spans: vec![],
+        });
         let evpn_base = BgpInput {
             processes: vec![def, vrf_a, vrf_b],
             ..BgpInput::default()
@@ -6241,7 +6356,8 @@ mod tests {
         let mut evpn_changed = evpn_base.clone();
         let mut add_rt = Clause::new(10, true);
         add_rt.sets.push(SetAction::RouteTargetAdd(vec![rt_b]));
-        evpn_changed.processes[0].policy.policies.insert(
+        evpn_changed.processes[1].networks[0].policy = Some("ADD_RT".into());
+        evpn_changed.processes[1].policy.policies.insert(
             "ADD_RT".to_string(),
             RoutePolicy {
                 name: "ADD_RT".to_string(),
@@ -6250,6 +6366,25 @@ mod tests {
             },
         );
         let evpn_base_net = Net::new(&evpn_base, &igp).unwrap();
+        let previous = compute(&evpn_base, &igp).unwrap();
+        let base_group = previous
+            .groups
+            .iter()
+            .find(|g| g.keys == evpn_keys)
+            .unwrap();
+        assert!(same_group_inputs(
+            &evpn_base_net,
+            &evpn_keys,
+            &evpn_base_net,
+            base_group
+        ));
+        let base = BaseBgp {
+            input: &evpn_base,
+            igp: &igp,
+            result: &previous,
+        };
+        let fresh = compute(&evpn_changed, &igp).unwrap();
+        assert_eq!(compute_on(&evpn_changed, &igp, &base).unwrap(), fresh);
         let evpn_changed_net = Net::new(&evpn_changed, &igp).unwrap();
         assert!(!same_group_inputs(
             &evpn_changed_net,

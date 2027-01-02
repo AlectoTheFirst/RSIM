@@ -1,5 +1,7 @@
 // The colours of the topology map: the default of each scheme, the colours
 // that a person changed, and their store.
+import { tint } from "./styles";
+import { checkCases } from "./cases";
 import { describe, expect, it, vi } from "vitest";
 import {
   COLOURS,
@@ -45,9 +47,69 @@ const LINES: MapColourId[] = ["link", "link-outside", "tunnel", "session-up", "s
 /** The map colours of text. */
 const TEXT: MapColourId[] = ["card-name", "card-sub", "quiet-text", "label-text", "speed-text", "state-tag", "whatif-tag", "band-label"];
 
+// Fixed roles and palette in light, dark, darcula and mono. No lookup into the theme under test.
+const roles = [
+  ["link", "Physical link", "Lines", "control"],
+  ["link-outside", "Link to a card outside the twin", "Lines", "control"],
+  ["tunnel", "Overlay tunnel", "Lines", "tunnel"],
+  ["session-up", "Underlay up", "Lines", "deliver"],
+  ["session-down", "Underlay down", "Lines", "drop"],
+  ["session-unknown", "Underlay unknown", "Lines", "ink-muted"],
+  ["line-below", "Lines below", "Lines", "rule"],
+  ["line-selected", "Selected lines", "Lines", "action-ink"],
+  ["path", "Query path", "Lines", "forward"],
+  ["whatif-link-down", "What-If link down", "Lines", "parameter"],
+  ["card-border", "Card border", "Cards", "control"],
+  ["card-fill", "Card fill", "Cards", "surface"],
+  ["card-name", "Card name", "Cards", "ink"],
+  ["card-sub", "Card second line", "Cards", "ink-muted"],
+  ["card-hover", "Card under the pointer", "Cards", "selected"],
+  ["quiet-border", "Quiet card border", "Cards", "rule"],
+  ["quiet-text", "Quiet card text", "Cards", "ink-muted"],
+  ["outside-border", "Card outside the twin", "Cards", "ink-muted"],
+  ["hatch", "Hatch", "Cards", "ink-muted"],
+  ["path-card", "Card of the query path", "Cards", "forward"],
+  ["end-deliver", "End of a delivered path", "Cards", "deliver"],
+  ["end-drop", "End of a dropped path", "Cards", "drop"],
+  ["end-exit", "End of a path that exits", "Cards", "ink"],
+  ["end-unknown", "End of a path of an unknown outcome", "Cards", "ink-muted"],
+  ["whatif-edited", "What-If edited device", "Cards", "parameter"],
+  ["whatif-device-down", "What-If device down", "Cards", "drop"],
+  ["ring", "Selection ring", "Cards", "action-ink"],
+  ["focus", "Focus ring", "Cards", "action-ink"],
+  ["label-text", "Label text", "Labels", "ink"],
+  ["label-fill", "Label fill", "Labels", "surface"],
+  ["label-border", "Label border", "Labels", "control"],
+  ["count-fill", "Count label fill", "Labels", "raise"],
+  ["speed-text", "Link speed text", "Labels", "ink-muted"],
+  ["speed-border", "Link speed border", "Labels", "rule"],
+  ["state-tag", "State tag", "Labels", "drop"],
+  ["whatif-tag", "What-If down tag", "Labels", "parameter"],
+  ["ground", "Map ground", "Map", "surface"],
+  ["band-fill", "Band fill", "Map", "raise"],
+  ["band-border", "Band border", "Map", "rule"],
+  ["band-label", "Band label", "Map", "ink-muted"],
+] as const;
+const palette = {
+  "action-ink": ["#2a52d6", "#8fb4ff", "#92bfec", "#111111"],
+  "control": ["#858e9c", "#6e7987", "#8b9095", "#878787"],
+  "deliver": ["#2f6b00", "#b9e36a", "#a9c766", "#111111"],
+  "drop": ["#b3261e", "#ff8d75", "#ff9c97", "#111111"],
+  "forward": ["#006c78", "#5fd0d8", "#8ac0e8", "#111111"],
+  "ink": ["#15191f", "#e8ecf0", "#d5d8dd", "#111111"],
+  "ink-muted": ["#5b6472", "#9aa4b0", "#a9adb2", "#595959"],
+  "parameter": ["#7a5a00", "#f0ce4e", "#ffc66d", "#111111"],
+  "raise": ["#f8f9fb", "#1d242d", "#35373b", "#fafafa"],
+  "rule": ["#e3e6eb", "#2a323d", "#43454a", "#dddddd"],
+  "selected": ["#eef3ff", "#1e2b4a", "#27374f", "#e6e6e6"],
+  "surface": ["#ffffff", "#161b22", "#2b2d30", "#ffffff"],
+  "tunnel": ["#a6246e", "#f28bc8", "#f0a0cf", "#111111"],
+} as const;
+
 describe("the list of the map colours", () => {
   it("has 40 colours, each with an id and a name of its own and a group of the dialog", () => {
     expect(MAP_COLOURS).toHaveLength(40);
+    expect(MAP_COLOURS.map(({ id, name, group, token }) => [id, name, group, token]).sort()).toEqual([...roles].sort());
     expect(new Set(MAP_COLOURS.map((m) => m.id)).size).toBe(40);
     expect(new Set(MAP_COLOURS.map((m) => m.name)).size).toBe(40);
     for (const m of MAP_COLOURS) expect(MAP_COLOUR_GROUPS, m.id).toContain(m.group);
@@ -62,6 +124,11 @@ describe("the list of the map colours", () => {
     expect(token("session-down")).toBe("drop");
     expect(token("session-unknown")).toBe("ink-muted");
   });
+});
+
+it.each(["light", "dark", "darcula"] as const)("in %s the tunnel colour is not the colour of a physical link, of a state or of the selection", (name) => {
+  const others: MapColourId[] = ["link", "session-up", "session-down", "session-unknown", "line-selected", "path", "whatif-link-down"];
+  for (const id of others) expect(mapColourDefault(name, "standard", id), id).not.toBe(mapColourDefault(name, "standard", "tunnel"));
 });
 
 describe.each(SCHEMES)("the default map colours of the scheme %s", (name: Scheme) => {
@@ -82,16 +149,11 @@ describe.each(SCHEMES)("the default map colours of the scheme %s", (name: Scheme
     }
   });
 
-  it("the tunnel colour is not the colour of a physical link, of a state or of the selection", () => {
-    const others: MapColourId[] = ["link", "session-up", "session-down", "session-unknown", "line-selected", "path", "whatif-link-down"];
-    if (name === "mono") return;
-    for (const id of others) expect(mapColourDefault(name, "standard", id), id).not.toBe(mapColourDefault(name, "standard", "tunnel"));
-  });
-
   it("each default is the value of its token in lower case", () => {
-    for (const m of MAP_COLOURS) {
-      expect(mapColourDefault(name, "standard", m.id), m.id).toBe(c[m.token].toLowerCase());
-      expect(mapColourDefault(name, "standard", m.id), m.id).toMatch(/^#[0-9a-f]{6}$/);
+    const index = ["light", "dark", "darcula", "mono"].indexOf(name);
+    for (const [id, , , token] of roles) {
+      expect(mapColourDefault(name, "standard", id), id).toBe(palette[token][index]);
+      expect(mapColourDefault(name, "standard", id), id).toMatch(/^#[0-9a-f]{6}$/);
     }
   });
 
@@ -106,7 +168,7 @@ describe.each(SCHEMES)("the default map colours of the scheme %s", (name: Scheme
 describe("the properties of the map colours", () => {
   it.each(SCHEMES)("sets each map colour to its token in the scheme %s", (name: Scheme) => {
     const p = properties(name, DEFAULT_PREFS);
-    for (const m of MAP_COLOURS) expect(p[mapColourProperty(m.id)], m.id).toBe(`var(--${m.token})`);
+    for (const [id, , , token] of roles) expect(p["--map-colour-" + id], id).toBe("var(--" + token + ")");
     expect(p["--tunnel"]).toBe(COLOURS[name].tunnel);
   });
 
@@ -119,10 +181,10 @@ describe("the properties of the map colours", () => {
 
   it("mixes each tint from its map colour and the map colour of its ground", () => {
     const p = properties("light", DEFAULT_PREFS);
-    expect(p["--map-colour-state-tag-tint"]).toBe("color-mix(in srgb, var(--map-colour-state-tag) 14%, var(--map-colour-label-fill))");
-    expect(p["--map-colour-whatif-tag-tint"]).toBe("color-mix(in srgb, var(--map-colour-whatif-tag) 14%, var(--map-colour-label-fill))");
-    expect(p["--map-colour-end-deliver-tint"]).toBe("color-mix(in srgb, var(--map-colour-end-deliver) 14%, var(--map-colour-card-fill))");
-    expect(p["--map-colour-end-drop-tint"]).toBe("color-mix(in srgb, var(--map-colour-end-drop) 14%, var(--map-colour-card-fill))");
+    for (const id of ["state-tag", "whatif-tag", "end-deliver", "end-drop"]) {
+      const key = "--map-colour-" + id;
+      expect(tint(p[key + "-tint"]), key).toEqual([key, 14, id.endsWith("tag") ? "--map-colour-label-fill" : "--map-colour-card-fill"]);
+    }
   });
 
   it("gives no map colour the name of a colour token or of a size", () => {
@@ -148,15 +210,16 @@ describe("the changed map colours of the preferences", () => {
     expect(b).toEqual({ theme: "dark", colours: "standard", row: 32, map: { dark: { link: "#abcdef" }, mono: { tunnel: "#222222" } } });
   });
 
-  it("sets one colour to its default", () => {
-    const a = withMapColour(withMapColour(DEFAULT_PREFS, "light", "tunnel", "#123456"), "light", "link", "#654321");
-    expect(withMapColour(a, "light", "tunnel", null).map).toEqual({ light: { link: "#654321" } });
-  });
-
-  it("has no key `map` when the last changed colour goes", () => {
-    const a = withMapColour(DEFAULT_PREFS, "light", "tunnel", "#123456");
-    expect(withMapColour(a, "light", "tunnel", null)).toEqual(DEFAULT_PREFS);
-  });
+  it("sets one colour to its default", checkCases([
+    ["sets one colour to its default", () => {
+      const a = withMapColour(withMapColour(DEFAULT_PREFS, "light", "tunnel", "#123456"), "light", "link", "#654321");
+      expect(withMapColour(a, "light", "tunnel", null).map).toEqual({ light: { link: "#654321" } });
+    }],
+    ["has no key `map` when the last changed colour goes", () => {
+      const a = withMapColour(DEFAULT_PREFS, "light", "tunnel", "#123456");
+      expect(withMapColour(a, "light", "tunnel", null)).toEqual(DEFAULT_PREFS);
+    }],
+  ]));
 
   it("sets each colour of a scheme to its default and keeps the other schemes", () => {
     const a = withMapColour(withMapColour(DEFAULT_PREFS, "light", "tunnel", "#123456"), "dark", "link", "#654321");
@@ -187,18 +250,19 @@ describe("the store of the map colours", () => {
     return m;
   }
 
-  it("reads back the saved map colours with the theme", () => {
-    const m = fakeStore({});
-    const p = withMapColour({ ...DEFAULT_PREFS, theme: "darcula" }, "darcula", "session-up", "#00ff88");
-    savePrefs(p);
-    expect(JSON.parse(m.get("rsim.prefs.v2")!)).toEqual({ theme: "darcula", colours: "standard", row: 24, map: { darcula: { "session-up": "#00ff88" } } });
-    expect(loadPrefs()).toEqual(p);
-    vi.unstubAllGlobals();
-  });
-
-  it("has no map colours for a store with none", () => {
-    fakeStore({ "rsim.prefs.v2": JSON.stringify({ theme: "light", colours: "standard", row: 28 }) });
-    expect(loadPrefs()).toEqual({ theme: "light", colours: "standard", row: 28 });
-    vi.unstubAllGlobals();
-  });
+  it("reads back the saved map colours with the theme", checkCases([
+    ["reads back the saved map colours with the theme", () => {
+      const m = fakeStore({});
+      const p = withMapColour({ ...DEFAULT_PREFS, theme: "darcula" }, "darcula", "session-up", "#00ff88");
+      savePrefs(p);
+      expect(JSON.parse(m.get("rsim.prefs.v2")!)).toEqual({ theme: "darcula", colours: "standard", row: 24, map: { darcula: { "session-up": "#00ff88" } } });
+      expect(loadPrefs()).toEqual(p);
+      vi.unstubAllGlobals();
+    }],
+    ["has no map colours for a store with none", () => {
+      fakeStore({ "rsim.prefs.v2": JSON.stringify({ theme: "light", colours: "standard", row: 28 }) });
+      expect(loadPrefs()).toEqual({ theme: "light", colours: "standard", row: 28 });
+      vi.unstubAllGlobals();
+    }],
+  ]));
 });

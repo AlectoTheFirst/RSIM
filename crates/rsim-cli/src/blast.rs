@@ -230,7 +230,12 @@ fn changes_json(
 
 /// Compare failures within the same request and response region. A
 /// listing limit can hide examples without changing the count.
-fn symmetry(before: &Answer, after: &Answer, limit: usize, flags: Option<u8>) -> SymmetryDiff {
+pub(crate) fn symmetry(
+    before: &Answer,
+    after: &Answer,
+    limit: usize,
+    flags: Option<u8>,
+) -> SymmetryDiff {
     use crate::claims::replies::Failures;
     let (rb, before_incomplete, before_stops) = crate::claims::symmetry_report(before);
     let (ra, after_incomplete, after_stops) = crate::claims::symmetry_report(after);
@@ -2693,18 +2698,44 @@ mod tests {
                 cables.insert(to, from);
             }
         }
-        let count = |pairs: &BTreeMap<_, _>| {
-            [SweepUnit::Logical, SweepUnit::Physical, SweepUnit::Both]
-                .map(|unit| targets(&links, &members, pairs, unit).len())
+        let logical = ["a1", "a2", "b1", "b2"]
+            .map(|d| vec![port(d, "po20")])
+            .to_vec();
+        let endpoints = [
+            vec![port("a1", "e0"), port("b1", "e0")],
+            vec![port("a1", "e1"), port("b2", "e0")],
+            vec![port("a2", "e0"), port("b1", "e1")],
+            vec![port("a2", "e1"), port("b2", "e1")],
+        ];
+        let check = |label: &str, pairs: &BTreeMap<_, _>, physical: Vec<Vec<Port>>| {
+            assert_eq!(
+                targets(&links, &members, pairs, SweepUnit::Logical),
+                logical,
+                "{label}"
+            );
+            assert_eq!(
+                targets(&links, &members, pairs, SweepUnit::Physical),
+                physical,
+                "{label}"
+            );
+            assert_eq!(
+                targets(&links, &members, pairs, SweepUnit::Both),
+                [logical.clone(), physical].concat(),
+                "{label}"
+            );
         };
-        assert_eq!(count(&cables), [4, 4, 8]);
+        check("full", &cables, endpoints.to_vec());
         cables.remove(&port("a1", "e0"));
         cables.remove(&port("b1", "e0"));
-        assert_eq!(count(&cables), [4, 5, 9]);
-        let partial = targets(&links, &members, &cables, SweepUnit::Physical);
-        assert!(partial.contains(&vec![port("a1", "e0")]));
-        assert!(partial.contains(&vec![port("b1", "e0")]));
-        assert_eq!(count(&BTreeMap::new()), [4, 8, 12]);
+        let mut partial = endpoints.to_vec();
+        partial[0].truncate(1);
+        partial.push(vec![port("b1", "e0")]);
+        check("partial", &cables, partial);
+        let singles = ["a1", "a2", "b1", "b2"]
+            .into_iter()
+            .flat_map(|d| ["e0", "e1"].map(|e| vec![port(d, e)]))
+            .collect();
+        check("unpaired", &BTreeMap::new(), singles);
     }
 
     #[test]
@@ -2780,31 +2811,26 @@ mod tests {
     }
 
     #[test]
-    fn a_handoff_is_not_a_recovered_delivery_and_a_removed_flow_is_not_broken() {
-        for before in ["drop", "unknown", "none"] {
-            assert_eq!(impact_kind(before, "exit"), ImpactKind::Changed);
-            assert_eq!(impact_kind(before, "deliver"), ImpactKind::Recovered);
-        }
-        for before in ["exit", "deliver"] {
-            assert_eq!(impact_kind(before, "none"), ImpactKind::Changed);
-            assert_eq!(impact_kind(before, "drop"), ImpactKind::Broken);
-        }
-    }
-
-    #[test]
     fn impact_classifies_verdict_transitions() {
-        assert_eq!(impact_kind("deliver", "drop"), ImpactKind::Broken);
-        assert_eq!(impact_kind("exit", "drop"), ImpactKind::Broken);
-        assert_eq!(impact_kind("exit", "unknown"), ImpactKind::Unverified);
-        assert_eq!(impact_kind("deliver", "unknown"), ImpactKind::Unverified);
-        // A kind alone cannot say whether the path, reason or evidence changed.
-        assert_eq!(impact_kind("deliver", "deliver"), ImpactKind::Changed);
-        assert_eq!(impact_kind("unknown", "unknown"), ImpactKind::Changed);
-        assert_eq!(impact_kind("drop", "deliver"), ImpactKind::Recovered);
-        assert_eq!(impact_kind("unknown", "exit"), ImpactKind::Changed);
-        assert_eq!(impact_kind("none", "deliver"), ImpactKind::Recovered);
-        assert_eq!(impact_kind("drop", "unknown"), ImpactKind::Changed);
-        assert_eq!(impact_kind("deliver", "exit"), ImpactKind::Changed);
+        use ImpactKind::{Broken, Changed, Recovered, Unverified};
+        let kinds = ["deliver", "exit", "drop", "unknown", "none"];
+        let expected = [
+            [Changed, Changed, Broken, Unverified, Changed],
+            [Changed, Changed, Broken, Unverified, Changed],
+            [Recovered, Changed, Changed, Changed, Changed],
+            [Recovered, Changed, Changed, Changed, Changed],
+            [Recovered, Changed, Changed, Changed, Changed],
+        ];
+        let mut wrong = Vec::new();
+        for (before, row) in kinds.into_iter().zip(expected) {
+            for (after, want) in kinds.into_iter().zip(row) {
+                let got = impact_kind(before, after);
+                if got != want {
+                    wrong.push((before, after, want, got));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     fn l2_l3_site(vlan_up: bool, link_up: bool) -> rsim_engine::Twin {
@@ -3168,24 +3194,47 @@ mod tests {
 
     #[test]
     fn an_unrepresentable_link_is_refused_per_member() {
-        let mut t = commands::load("ecmp").unwrap();
-        t.links = BTreeMap::from([(port("AP East", "p1"), vec![port("sw", "p2")])]);
-        let args = json!({"topology":"ecmp","source.ip":"192.0.2.1","destination.ip":"198.51.100.1","network.transport":"tcp","destination.port":"80"});
+        let (temp, _) = rsim_test_support::fixture_store::temporary();
+        let data = temp.path().join("triangle");
+        rsim_test_support::fixture_store::write_triangle(&data);
+        let folder = data.to_str().unwrap();
+        let mut t = commands::load_store_at(folder, None, &[]).unwrap();
+        // The quoted layer round-trips. The model cannot apply it to a
+        // device outside the snapshot. A real cable still has to run.
+        t.links = BTreeMap::from([
+            (port("AP East", "p1"), vec![port("sw", "p2")]),
+            (port("r1", "Ethernet1/1"), vec![port("r2", "Ethernet1/1")]),
+            (port("r2", "Ethernet1/1"), vec![port("r1", "Ethernet1/1")]),
+        ]);
+        let args = json!({"topology":format!("store:{folder}"),"ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10","destination.ip":"203.0.113.74,192.0.2.130","network.transport":"tcp","destination.port":"22"});
         let input = crate::args::set_query(args.as_object().unwrap(), &[]).unwrap();
         let result = sweep(
             &input,
             &t,
             &t,
-            "",
+            folder,
             &Layers::default(),
             &Selector::default(),
             None,
             None,
         )
         .unwrap();
-        assert_eq!(result.members.len(), 1);
-        assert_eq!(result.members[0].result, "refused");
-        assert!(result.members[0].detail.is_some());
+        let [bad, good] = result.members.as_slice() else {
+            panic!("two links")
+        };
+        assert_eq!(bad.layer, r#"link-down "AP East":p1"#);
+        assert_eq!(bad.far, ["sw:p2"]);
+        assert_eq!(bad.result, "refused");
+        assert_eq!(
+            bad.detail.as_deref(),
+            Some(r#"invalid_query: link-down "AP East":p1: no device AP East in the twin"#)
+        );
+        assert_eq!(good.layer, "link-down r1:Ethernet1/1");
+        assert_eq!(good.result, "changed");
+        assert_eq!(good.changed_total, 1);
+        assert!(good.detail.is_none());
+        let c = result.completion.unwrap();
+        assert_eq!((c.requested, c.completed, c.refused), (2, 1, 1));
     }
 }
 

@@ -40,10 +40,16 @@ fn the_keys_1_to_5_show_the_tabs() {
 fn each_tab_keeps_its_last_screen() {
     let (mut a, api) = after(false, "fib show");
     assert_eq!(a.screen, Screen::Table);
+    let first = a.view.as_ref().unwrap().grid.clone().unwrap();
+    assert_eq!(first.rows[0][2], "192.0.2.1/32");
     press_run(&mut a, &api, KeyCode::Char('4'));
     assert_eq!(a.screen, Screen::Claims);
     press_run(&mut a, &api, KeyCode::Char('3'));
     assert_eq!(a.screen, Screen::Table);
+    let v = a.view.as_ref().unwrap();
+    assert_eq!(v.table, "fib");
+    assert_eq!(v.grid.as_ref().unwrap().columns, first.columns);
+    assert_eq!(v.grid.as_ref().unwrap().rows, first.rows);
 }
 
 #[test]
@@ -76,10 +82,23 @@ fn the_palette_lists_the_completions() {
 #[test]
 fn each_tab_draws_at_4_sizes() {
     let (mut a, api) = after(false, PATH);
-    for key in ['1', '2', '3', '4', '5'] {
+    for (key, tab, title) in [
+        ('1', "Trace", "Query"),
+        ('2', "Topology", "Topology"),
+        ('3', "Tables", "Tables"),
+        ('4', "Claims", "Claims"),
+        ('5', "Changes", "Changes"),
+    ] {
         press_run(&mut a, &api, KeyCode::Char(key));
         for (w, h) in [(120, 40), (80, 24), (40, 10), (24, 5)] {
-            draw(&mut a, w, h);
+            let buf = draw(&mut a, w, h);
+            let lines = rows(&buf);
+            let start = lines[0]
+                .find(&format!("{key} {tab}"))
+                .unwrap_or_else(|| panic!("{w} {tab}: {}", lines[0]));
+            assert_eq!(buf[(start as u16 + 2, 0)].bg, a.theme.selected, "{w} {tab}");
+            assert!(lines[1].contains(title), "{w} {tab}: {}", lines[1]);
+            assert_eq!(a.focus, Focus::Main);
         }
     }
     press_run(&mut a, &api, KeyCode::Char('1'));
@@ -87,17 +106,41 @@ fn each_tab_draws_at_4_sizes() {
     typed(&mut a, &api, "s");
     press_run(&mut a, &api, KeyCode::Tab);
     for (w, h) in [(120, 40), (80, 24), (40, 10), (24, 5)] {
-        draw(&mut a, w, h);
+        let lines = rows(&draw(&mut a, w, h)).join("\n");
+        assert_eq!(a.focus, Focus::Line);
+        assert!(
+            lines.contains("Command") && lines.contains(":s"),
+            "{w}: {lines}"
+        );
+        if w >= 40 {
+            assert!(lines.contains("sdwan-paths"), "{w}: {lines}");
+        }
+        if w >= 80 {
+            assert!(
+                lines.contains("search") && lines.contains("set"),
+                "{w}: {lines}"
+            );
+        }
     }
 }
 
 #[test]
 fn the_gauge_row_shows_the_progress_of_the_replay() {
-    let (mut a, api) = after(false, PATH);
+    let (mut a, api) = after(true, PATH);
     press_run(&mut a, &api, KeyCode::Char('p'));
-    let buf = draw(&mut a, 120, 30);
-    let last = rows(&buf).pop().unwrap();
-    assert!(last.contains(" of "), "{last}");
+    let n = a.query.as_ref().unwrap().replay_rows().len();
+    assert_eq!(n, 38);
+    for step in [1, 2, n] {
+        let q = a.query.as_ref().unwrap();
+        let delta = step - q.replay.as_ref().unwrap().at - 1;
+        a.tick(std::time::Duration::from_millis(delta as u64 * 300));
+        assert_eq!(
+            a.query.as_ref().unwrap().replay.as_ref().unwrap().at,
+            step - 1
+        );
+        let last = rows(&draw(&mut a, 120, 30)).pop().unwrap();
+        assert!(last.contains(&format!("{step} of 38")), "{last}");
+    }
 }
 
 #[test]

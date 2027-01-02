@@ -1,7 +1,7 @@
 //! Public group fields and all-or-nothing admission at the width boundary.
 use rsim_core::{
-    Attr, BridgeDomainId, Context, FlowState, FunctionId, NetFunction, Outcome, PacketSet, PortId,
-    ReasonCode, SetArena,
+    Attr, BridgeDomainId, Context, FlowState, NetFunction, Outcome, PacketSet, PortId, ReasonCode,
+    SetArena,
 };
 use rsim_functions::{Flood, Meta, RouteKind};
 use rsim_topologies::{Dev, generic_router, udp};
@@ -24,7 +24,14 @@ fn shared_group_keys_preserve_whole_choices_and_independent_decisions() {
     let unrelated = packet("203.0.113.1");
     for width in [16, 128, 1024] {
         let ports: Vec<_> = (0..width).map(|i| format!("port-{i}")).collect();
-        let hops: Vec<_> = ports.iter().map(|p| (p.as_str(), None, "next")).collect();
+        let targets: Vec<_> = (0..width).map(|i| format!("next-{i}")).collect();
+        let hops: Vec<_> = ports
+            .iter()
+            .zip(&targets)
+            .map(|(p, next)| (p.as_str(), None, next.as_str()))
+            .collect();
+        let mut sorted: Vec<_> = ports.iter().zip(&targets).collect();
+        sorted.sort();
         let route = dev.routes(
             "default",
             &[("198.51.100.0/24", RouteKind::Static, &hops)],
@@ -36,7 +43,8 @@ fn shared_group_keys_preserve_whole_choices_and_independent_decisions() {
                 bd.clone(),
                 ports
                     .iter()
-                    .map(|p| (PortId::new(p.clone()), FunctionId::new("edge/out")))
+                    .zip(&targets)
+                    .map(|(p, next)| (PortId::new(p.clone()), dev.id(next)))
                     .collect(),
             )]
             .into(),
@@ -51,8 +59,19 @@ fn shared_group_keys_preserve_whole_choices_and_independent_decisions() {
             let mut first: Option<&Arc<str>> = None;
             for (i, b) in exact.iter().enumerate() {
                 let (index, count, key) = match (&b.alternative, &b.flood_copy) {
-                    (Some(a), None) => (a.index, a.count, &a.key),
-                    (None, Some(c)) => (c.index, c.count, &c.key),
+                    (Some(a), None) => {
+                        assert_eq!(
+                            b.ctx.egress_interface,
+                            Attr::Known(rsim_core::InterfaceId::new(sorted[i].0.as_str()))
+                        );
+                        assert_eq!(b.outcome, Outcome::Forward(dev.id(sorted[i].1)));
+                        (a.index, a.count, &a.key)
+                    }
+                    (None, Some(c)) => {
+                        assert_eq!(c.port, PortId::new(ports[i].as_str()));
+                        assert_eq!(b.outcome, Outcome::Forward(dev.id(&targets[i])));
+                        (c.index, c.count, &c.key)
+                    }
                     _ => panic!("expected a grouped decision"),
                 };
                 assert_eq!((index, count), (i as u32, width as u32));

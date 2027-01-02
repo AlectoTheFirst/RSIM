@@ -230,7 +230,13 @@ fn identities(c: &[BgpPath], set: &[usize]) -> BTreeSet<Option<IpAddr>> {
 fn chosen(d: &Decision) -> Vec<usize> {
     match d {
         Decision::Best { best, .. } => vec![*best],
-        Decision::Tie { tied, .. } => tied.clone(),
+        Decision::Tie { tied, .. } => {
+            assert!(
+                tied.len() > 1 && tied.windows(2).all(|p| p[0] < p[1]),
+                "{tied:?}"
+            );
+            tied.clone()
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -258,6 +264,7 @@ fn the_decision_agrees_with_the_pairwise_oracle_in_each_order_of_the_candidates(
             let c: Vec<BgpPath> = perm.iter().map(|&i| base[i].clone()).collect();
             let got = chosen(&decide(&c, &options, Some(&profile)));
             let want = oracle.select(&c);
+            assert_eq!(got.len(), want.len(), "case {case} {perm:?}");
             assert_eq!(
                 identities(&c, &got),
                 identities(&c, &want),
@@ -295,19 +302,27 @@ fn med_cycle() -> Vec<BgpPath> {
 
 #[test]
 fn with_no_deterministic_med_the_best_path_of_a_med_cycle_depends_on_the_input_order() {
+    crate::cases::check!(
+        with_no_deterministic_med_the_best_path_of_a_med_cycle_depends_on_the_input_order_case,
+        with_deterministic_med_the_best_path_of_a_med_cycle_is_the_same_in_each_order,
+    );
+}
+
+fn with_no_deterministic_med_the_best_path_of_a_med_cycle_depends_on_the_input_order_case() {
     let c = med_cycle();
     let profile = BgpProfile::of(Platform::Iosxe);
     let options = BgpOptions::default();
     let best = |order: [usize; 3]| {
         let ordered: Vec<BgpPath> = order.iter().map(|&i| c[i].clone()).collect();
-        order[chosen(&decide(&ordered, &options, Some(&profile)))[0]]
+        let got = chosen(&decide(&ordered, &options, Some(&profile)));
+        assert_eq!(got.len(), 1);
+        order[got[0]]
     };
     assert_eq!(best([0, 1, 2]), 2);
     assert_eq!(best([2, 0, 1]), 1);
     assert_eq!(best([1, 2, 0]), 0);
 }
 
-#[test]
 fn with_deterministic_med_the_best_path_of_a_med_cycle_is_the_same_in_each_order() {
     let c = med_cycle();
     let options = BgpOptions {
@@ -319,6 +334,7 @@ fn with_deterministic_med_the_best_path_of_a_med_cycle_is_the_same_in_each_order
         for perm in permutations(3) {
             let ordered: Vec<BgpPath> = perm.iter().map(|&i| c[i].clone()).collect();
             let got = chosen(&decide(&ordered, &options, Some(&profile)));
+            assert_eq!(got.len(), 1);
             assert_eq!(perm[got[0]], 1, "{platform:?} {perm:?}");
         }
     }

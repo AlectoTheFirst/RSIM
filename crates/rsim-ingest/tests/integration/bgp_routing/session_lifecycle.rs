@@ -323,17 +323,13 @@ fn a_bfd_filter_applies_to_the_xr_neighbour_inheriting_fast_detect() {
             " neighbor 198.51.100.1\n",
             " neighbor 198.51.100.1\n  use neighbor-group FAST\n",
         );
-    let layer = Layer::Source(SourcePatch::MergeSnippet {
-        device: "x1".into(),
-        section: "config".into(),
-        text: "ipv4 access-list NO-BFD\n 10 deny udp any any eq 3784\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group NO-BFD ingress\n".into(),
-    });
-    let devices = inputs_with(&fixture("n1-config.txt"), &x1);
-    let s = assemble_scenario(devices, &BTreeMap::new(), &BTreeMap::new(), &[layer]).unwrap();
-    assert!(s.notes["x1"].iter().any(|n| {
-        n.contains("neighbor 198.51.100.1: the filters of the scenario take the session down")
-    }));
-    assert!(sessions(&s).contains(&pair("x1", "x2")));
+    let disabled = x1.replace(
+        "  use neighbor-group FAST\n",
+        "  use neighbor-group FAST\n  bfd fast-detect disable\n",
+    );
+    settled_bfd(&fixture("n1-config.txt"), &x1, false);
+    settled_bfd(&nx_with_bfd(), &x1, true);
+    settled_bfd(&nx_with_bfd(), &disabled, false);
 }
 
 fn nxos_ebgp_loopbacks(transport: &str) -> Vec<Input> {
@@ -483,6 +479,13 @@ ip route 192.0.2.2/32 198.51.100.6
 
 #[test]
 fn an_explicit_nxos_override_allows_single_link_ebgp_loopbacks() {
+    crate::cases::check!(
+        an_explicit_nxos_override_allows_single_link_ebgp_loopbacks_case,
+        a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up,
+    );
+}
+
+fn an_explicit_nxos_override_allows_single_link_ebgp_loopbacks_case() {
     for command in ["disable-connected-check", "ebgp-multihop 2"] {
         let inputs = nxos_ebgp_loopbacks(&format!("    {command}\n"));
         let e = assemble(inputs);
@@ -506,7 +509,6 @@ fn an_explicit_nxos_override_allows_single_link_ebgp_loopbacks() {
     }
 }
 
-#[test]
 fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
     let e = assemble(nxos_ebgp_loopbacks(""));
     let b = e.bgp_routing.as_ref().unwrap();
@@ -526,6 +528,13 @@ fn a_new_single_hop_ebgp_session_of_nxos_between_loopbacks_is_not_up() {
 
 #[test]
 fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions() {
+    crate::cases::check!(
+        an_intermediate_router_requires_ttl_two_in_both_bgp_directions_case,
+        an_inherited_nxos_hop_limit_establishes_a_loopback_peer_across_a_router,
+    );
+}
+
+fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions_case() {
     // n1 and n2 peer on their loopbacks via a non-BGP transit router.
     // The connected check override leaves the default eBGP TTL of one.
     let one = "    disable-connected-check\n";
@@ -579,7 +588,6 @@ fn an_intermediate_router_requires_ttl_two_in_both_bgp_directions() {
     }
 }
 
-#[test]
 fn an_inherited_nxos_hop_limit_establishes_a_loopback_peer_across_a_router() {
     let mut inputs = nxos_ebgp_path(["    inherit peer-session UNDERLAY\n"; 2], true);
     for input in &mut inputs[..2] {
@@ -971,6 +979,10 @@ fn settled_bgp_withdrawal_and_recovery_with_two_hold_times_and_bfd() {
                     .all(|c| c.contains(&format!("timers {keepalive} {hold}")))
             );
             let devices = inputs_with(&nx, &xr);
+            let snapshot = assemble(devices.clone());
+            assert!(sessions(&snapshot).contains(&pair("n1", "x1")));
+            let twin = snapshot.builder.build().unwrap();
+            let retained = estate::assemble_base(devices.clone(), &BTreeMap::new(), &twin).unwrap();
             for (filter, live) in [
                 ("", true),
                 ("10 deny udp any any eq 3784", !bfd),
@@ -984,9 +996,40 @@ fn settled_bgp_withdrawal_and_recovery_with_two_hold_times_and_bfd() {
                 let layers:Vec<_> = (!filter.is_empty()).then(|| snippet("x1", &format!(
                     "ipv4 access-list CONTROL\n {filter}\n 20 permit ipv4 any any\ninterface TenGigE0/0/0/0\n ipv4 access-group CONTROL ingress\n"
                 ))).into_iter().collect();
-                let s =
-                    assemble_scenario(devices.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers)
-                        .unwrap();
+                let full = estate::assemble_scenario(
+                    devices.clone(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &layers,
+                )
+                .unwrap();
+                let s = estate::assemble_scenario_on(
+                    &retained,
+                    &twin,
+                    devices.clone(),
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &layers,
+                )
+                .unwrap();
+                delta::same(&full, &s, &twin);
+                if bfd && filter.contains("3784") {
+                    let clean = estate::assemble_scenario_on(
+                        &retained,
+                        &twin,
+                        devices.clone(),
+                        &BTreeMap::new(),
+                        &BTreeMap::new(),
+                        &[],
+                    )
+                    .unwrap();
+                    assert!(sessions(&clean).contains(&pair("n1", "x1")));
+                    assert!(
+                        installed(&clean, "x1")
+                            .iter()
+                            .any(|p| p == "203.0.113.64/26")
+                    );
+                }
                 let links = sessions(&s);
                 assert_eq!(
                     links.contains(&pair("n1", "x1")),

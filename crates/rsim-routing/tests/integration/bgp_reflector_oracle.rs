@@ -107,7 +107,7 @@ enum Src {
 
 /// The result of an enumeration: the count of stable assignments, or
 /// `None` when a decision is a tie or unknown.
-fn enumerate(lab: &Lab, sessions: &[(usize, usize)]) -> Option<usize> {
+fn enumerate(lab: &Lab, sessions: &[(usize, usize)]) -> Option<Vec<Vec<Option<BgpPath>>>> {
     let neighbours: Vec<Vec<usize>> = (0..ROUTERS)
         .map(|i| {
             sessions
@@ -183,7 +183,7 @@ fn enumerate(lab: &Lab, sessions: &[(usize, usize)]) -> Option<usize> {
             ),
         )
     };
-    let mut stable = 0;
+    let mut stable = Vec::new();
     let total: usize = options.iter().map(Vec::len).product();
     for code in 0..total {
         let mut c = code;
@@ -255,7 +255,7 @@ fn enumerate(lab: &Lab, sessions: &[(usize, usize)]) -> Option<usize> {
             }
         }
         if ok {
-            stable += 1;
+            stable.push(paths);
         }
     }
     Some(stable)
@@ -268,9 +268,10 @@ fn the_result_of_each_reflector_instance_agrees_with_the_enumeration() {
     let mut unique = 0;
     for case in 0..120 {
         let (lab, sessions) = instance(&mut rng);
-        let Some(count) = enumerate(&lab, &sessions) else {
+        let Some(stable) = enumerate(&lab, &sessions) else {
             continue;
         };
+        let count = stable.len();
         checked += 1;
         let r = lab.run();
         let kind = r
@@ -291,7 +292,13 @@ fn the_result_of_each_reflector_instance_agrees_with_the_enumeration() {
         );
         if count == 1 {
             unique += 1;
-            for i in 0..ROUTERS {
+            for (i, want) in stable[0].iter().enumerate() {
+                let chosen = best(&r, &name(i), P);
+                assert_eq!(
+                    chosen.as_ref().map(|s| s.best.as_ref()),
+                    want.as_ref(),
+                    "case {case}: r{i}"
+                );
                 assert!(
                     !matches!(state(&r, &name(i), P), Some(RouteState::Unknown(_))),
                     "case {case}: r{i}"
@@ -310,76 +317,94 @@ fn reflection_preserves_the_original_speaker_across_two_clusters() {
     use rsim_routing::bgp::{Reason, RoutingStage, SessionStage};
     let original = v4("192.0.2.90");
     let prior = v4("192.0.2.91");
+    let prior_cluster = v4("192.0.2.80");
     let first = v4("192.0.2.101");
     let second = v4("192.0.2.102");
+    let mut lab = Lab::default();
+    for i in 0..3 {
+        lab.router(&name(i), Platform::Iosxe, 65000, &addr(i));
+    }
+    lab.proc("r0").cluster_id = Some(first);
+    lab.proc("r1").cluster_id = Some(second);
+    for i in 0..2 {
+        lab.peer(&name(i), &addr(i), &name(i + 1), &addr(i + 1));
+        lab.neighbor_mut(&name(i), &addr(i + 1))
+            .route_reflector_client = true;
+    }
+    let transfer = |lab: &Lab, i: usize, path: BgpPath| {
+        SessionStage {
+            sender: lab.get(&name(i)),
+            receiver: lab.get(&name(i + 1)),
+            session: &lab.input.sessions[i],
+        }
+        .run(&(key(P), path))
+    };
     for inherited in [false, true] {
         for known in [false, true] {
-            for receiver in [None, Some(original), Some(v4("192.0.2.9"))] {
-                for cluster in [None, Some(first), Some(second), Some(v4("192.0.2.100"))] {
-                    let mut lab = Lab::default();
-                    for i in 0..3 {
-                        lab.router(&name(i), Platform::Iosxe, 65000, &addr(i));
-                    }
-                    lab.proc("r0").cluster_id = Some(first);
-                    lab.proc("r1").cluster_id = Some(second);
+            let mut path = ibgp("192.0.2.90", &[64501]);
+            path.peer.router_id = known.then_some(original);
+            if inherited {
+                path.originator_id = Some(prior);
+                path.cluster_list = vec![prior_cluster];
+            }
+            let origin = if inherited { prior } else { original };
+            let mut clusters = path.cluster_list.clone();
+            let (sent, received) = transfer(&lab, 0, path);
+            if !known && !inherited {
+                assert!(
+                    matches!(sent, Offer::Unknown(ref u) if u.reason == Reason::RouterIdNotKnown)
+                );
+                assert!(
+                    matches!(received, Offer::Unknown(ref u) if u.reason == Reason::RouterIdNotKnown)
+                );
+                continue;
+            }
+            clusters.insert(0, first);
+            let Offer::Path(first_ad) = sent else {
+                panic!("{sent:?}")
+            };
+            let Offer::Path(at_first) = received else {
+                panic!("{received:?}")
+            };
+            for p in [&first_ad, &at_first] {
+                assert_eq!(p.originator_id, Some(origin));
+                assert_eq!(p.cluster_list, clusters);
+                assert_eq!(p.next_hop, Some(ip("192.0.2.90")));
+            }
+            assert_eq!(at_first.peer.address, Some(ip(&addr(0))));
+
+            clusters.insert(0, second);
+            for receiver in [None, Some(original), Some(prior), Some(v4("192.0.2.9"))] {
+                for cluster in [
+                    None,
+                    Some(first),
+                    Some(second),
+                    Some(prior_cluster),
+                    Some(v4("192.0.2.100")),
+                ] {
                     lab.proc("r2").router_id = receiver;
                     lab.proc("r2").cluster_id = cluster;
-                    for i in 0..2 {
-                        lab.peer(&name(i), &addr(i), &name(i + 1), &addr(i + 1));
-                        lab.neighbor_mut(&name(i), &addr(i + 1))
-                            .route_reflector_client = true;
-                    }
-                    let mut path = ibgp("192.0.2.90", &[64501]);
-                    path.peer.router_id = known.then_some(original);
-                    if inherited {
-                        path.originator_id = Some(prior);
-                        path.cluster_list = vec![v4("192.0.2.80")];
-                    }
-                    let origin = if inherited { prior } else { original };
-                    let mut clusters = path.cluster_list.clone();
-                    for (i, id) in [first, second].into_iter().enumerate() {
-                        let (sent, received) = SessionStage {
-                            sender: lab.get(&name(i)),
-                            receiver: lab.get(&name(i + 1)),
-                            session: &lab.input.sessions[i],
-                        }
-                        .run(&(key(P), path.clone()));
-                        if !known && !inherited {
-                            assert!(
-                                matches!(sent,Offer::Unknown(ref u) if u.reason==Reason::RouterIdNotKnown)
-                            );
-                            assert!(
-                                matches!(received,Offer::Unknown(ref u) if u.reason==Reason::RouterIdNotKnown)
-                            );
-                            break;
-                        }
-                        clusters.insert(0, id);
-                        let Offer::Path(ad) = sent else {
-                            panic!("{sent:?}")
-                        };
-                        assert_eq!(ad.originator_id, Some(origin));
-                        assert_eq!(ad.cluster_list, clusters);
-                        assert_eq!(ad.next_hop, Some(ip("192.0.2.90")));
-                        if i == 1
-                            && (receiver == Some(origin)
-                                || cluster.is_some_and(|c| clusters.contains(&c)))
-                        {
-                            assert_eq!(received, Offer::None);
-                            break;
-                        }
-                        if i == 1 && receiver.is_none() {
-                            assert!(
-                                matches!(received,Offer::Unknown(ref u) if u.reason==Reason::RouterIdNotKnown)
-                            );
-                            break;
-                        }
+                    let (sent, received) = transfer(&lab, 1, at_first.clone());
+                    let Offer::Path(ad) = sent else {
+                        panic!("{sent:?}")
+                    };
+                    assert_eq!(ad.originator_id, Some(origin));
+                    assert_eq!(ad.cluster_list, clusters);
+                    assert_eq!(ad.next_hop, Some(ip("192.0.2.90")));
+                    if receiver == Some(origin) || cluster.is_some_and(|c| clusters.contains(&c)) {
+                        assert_eq!(received, Offer::None);
+                    } else if receiver.is_none() {
+                        assert!(
+                            matches!(received, Offer::Unknown(ref u) if u.reason == Reason::RouterIdNotKnown)
+                        );
+                    } else {
                         let Offer::Path(next) = received else {
                             panic!("{received:?}")
                         };
                         assert_eq!(next.originator_id, Some(origin));
                         assert_eq!(next.cluster_list, clusters);
-                        assert_eq!(next.peer.address, Some(ip(&addr(i))));
-                        path = next;
+                        assert_eq!(next.peer.address, Some(ip(&addr(1))));
+                        assert_eq!(next.next_hop, Some(ip("192.0.2.90")));
                     }
                 }
             }
@@ -543,7 +568,18 @@ fn four_speaker_assignments_match_an_independent_reflection_model() {
                                 s.best.originator_id,
                                 reflected.then(|| v4(&addr(exit + 1)))
                             );
-                            assert_eq!(s.best.cluster_list.len(), usize::from(reflected));
+                            let cluster = reflected.then(|| {
+                                let rr = (0..2)
+                                    .find(|&rr| {
+                                        masks[i - 2] & (1 << rr) != 0 && stable[0][rr] == exit
+                                    })
+                                    .unwrap();
+                                v4(&addr(rr))
+                            });
+                            assert_eq!(
+                                s.best.cluster_list,
+                                cluster.into_iter().collect::<Vec<_>>()
+                            );
                         }
                     }
                     lab.input.sessions.reverse();

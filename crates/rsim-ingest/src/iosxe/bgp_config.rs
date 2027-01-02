@@ -425,8 +425,7 @@ impl Reader<'_> {
                     Line::Gap => e.gaps.push((
                         mask(&s.key),
                         lines(s),
-                        fam.filter(|f| *f != Family::EvpnIpPrefix)
-                            .map_or(UNICAST.to_vec(), |f| vec![f]),
+                        fam.map_or(UNICAST.to_vec(), |f| vec![f]),
                     )),
                     Line::Other | Line::NoEffect => {}
                 }
@@ -896,7 +895,7 @@ pub fn read(
                             }
                             ["no", "neighbor", _, "activate"] | ["exit-address-family"] => {}
                             w if no_effect(w) => {}
-                            _ => gap(&mut out, &vrf, &UNICAST, a),
+                            _ => gap(&mut out, &vrf, &[f], a),
                         }
                     }
                     continue;
@@ -1302,6 +1301,13 @@ vrf definition RED
 
     #[test]
     fn the_processes_take_the_options_the_originations_and_the_inherited_settings() {
+        crate::cases::check!(
+            the_processes_take_the_options_the_originations_and_the_inherited_settings_case,
+            the_lines_that_are_not_lowered_are_gaps,
+        );
+    }
+
+    fn the_processes_take_the_options_the_originations_and_the_inherited_settings_case() {
         let (d, _) = lowered();
         let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
         assert_eq!(p.router_id, Some("192.0.2.1".parse::<Ipv4Addr>().unwrap()));
@@ -1348,10 +1354,23 @@ vrf definition RED
         assert!(red.neighbors.is_empty());
         assert_eq!(red.redistributions[0].source, RedistSource::Connected);
         assert!(!red.targets.import.is_empty());
+        assert_eq!(red.redistributions.len(), 1);
+        assert_eq!(
+            red.targets.import,
+            BTreeSet::from(["64500:1".parse().unwrap()])
+        );
+        assert!(red.targets.export.is_empty());
     }
 
     #[test]
     fn a_vpnv4_gap_reaches_an_ipv4_importer() {
+        crate::cases::check!(
+            a_vpnv4_gap_reaches_an_ipv4_importer_case,
+            a_vpnv4_family_and_a_line_of_the_evpn_family_are_gaps,
+        );
+    }
+
+    fn a_vpnv4_gap_reaches_an_ipv4_importer_case() {
         let cfg = CONFIG.replace(
             " address-family ipv4 vrf RED",
             " address-family vpnv4\n exit-address-family\n address-family ipv4 vrf RED",
@@ -1372,7 +1391,6 @@ vrf definition RED
         );
     }
 
-    #[test]
     fn a_vpnv4_family_and_a_line_of_the_evpn_family_are_gaps() {
         let config = CONFIG.replace(
             "  neighbor 198.51.100.1 route-map IN in\n",
@@ -1385,13 +1403,29 @@ vrf definition RED
             texts.contains(&"bgp default route-target filter"),
             "{texts:?}"
         );
+        let vpn = d
+            .gaps
+            .iter()
+            .filter(|g| g.vrf == "RED" && g.text == "address-family vpnv4")
+            .collect::<Vec<_>>();
+        assert_eq!(vpn.len(), 1);
+        assert_eq!(vpn[0].families, BTreeSet::from([Family::Ipv4Unicast]));
+        let evpn = d
+            .gaps
+            .iter()
+            .find(|g| g.vrf == "default" && g.text == "bgp default route-target filter")
+            .unwrap();
+        assert!(evpn.families.contains(&Family::EvpnIpPrefix), "{evpn:?}");
+        assert!(!d.gaps.iter().any(|g| g.vrf == "default"
+            && g.families.contains(&Family::Ipv4Unicast)
+            && (g.text == "address-family vpnv4" || g.text == "bgp default route-target filter")));
     }
 
     #[test]
     fn a_no_neighbor_line_other_than_activate_is_a_gap() {
         let config = CONFIG.replace(
             "  neighbor 198.51.100.1 route-map IN in\n",
-            "  neighbor 198.51.100.1 route-map IN in\n  no neighbor 198.51.100.9 activate\n  no neighbor 198.51.100.1 send-community\n",
+            "  neighbor 198.51.100.1 route-map IN in\n  neighbor 198.51.100.9 activate\n  no neighbor 198.51.100.9 activate\n  no neighbor 198.51.100.1 send-community\n",
         );
         let (d, _) = lowered_from(&config);
         let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
@@ -1400,9 +1434,12 @@ vrf definition RED
             "{texts:?}"
         );
         assert!(!texts.iter().any(|t| t.ends_with("activate")), "{texts:?}");
+        let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
+        let nb = &p.neighbors[&"198.51.100.9".parse::<IpAddr>().unwrap()];
+        assert!(!nb.activated.contains(&Family::Ipv4Unicast));
+        assert!(nb.deactivated.contains(&Family::Ipv4Unicast));
     }
 
-    #[test]
     fn the_lines_that_are_not_lowered_are_gaps() {
         let (d, _) = lowered();
         let texts: Vec<(&str, &str)> = d
@@ -1498,19 +1535,23 @@ ip vrf BLUE
         ] {
             assert!(texts.contains(&want), "{want:?} not in {texts:?}");
         }
-        let default: Vec<&str> = texts
+        let default: BTreeSet<&str> = texts
             .iter()
             .filter(|(v, _)| *v == "default")
             .map(|(_, t)| *t)
             .collect();
         assert_eq!(
             default,
-            [
+            BTreeSet::from([
                 "export ipv4 unicast map TO-GLOBAL",
                 "route-replicate from vrf RED unicast all"
-            ],
+            ]),
             "{texts:?}"
         );
+        assert!(!d.gaps.iter().any(|g| g.vrf == "BLUE"));
+        for g in d.gaps.iter().filter(|g| g.vrf == "default") {
+            assert_eq!(g.families, BTreeSet::from([Family::Ipv4Unicast]), "{g:?}");
+        }
     }
 
     #[test]
@@ -1660,6 +1701,24 @@ vrf definition RED
             Vec::<String>::new()
         );
         assert_eq!(cfg.bgp_routing.processes.len(), 2);
+        crate::consumed(
+            &doc,
+            &table,
+            &cfg.read,
+            &[
+                &[
+                    "router bgp 64500",
+                    "address-family ipv4",
+                    "neighbor 198.51.100.1 activate",
+                ],
+                &[
+                    "router bgp 64500",
+                    "address-family ipv4 vrf RED",
+                    "neighbor 203.0.113.9 activate",
+                ],
+                &["route-map IN permit 10", "set local-preference 200"],
+            ],
+        );
     }
 
     #[test]

@@ -96,6 +96,10 @@ pub(crate) struct Tree {
     /// Each root port points to its sender by bridge and port ID. The
     /// spans of those decisions give the path without duplicating prefixes.
     pub ports: BTreeMap<(String, String), Decision>,
+    /// Forwarding independent of an unobserved point-to-point port ID and cost.
+    pub fixed: BTreeMap<(String, String), (Role, Vec<SourceSpan>)>,
+    /// Ports whose forwarding state depends on the new link's missing vector.
+    pub uncertain: BTreeMap<(String, String), Vec<SourceSpan>>,
     /// Member evidence behind automatic channel costs in this election.
     pub channel_spans: Vec<SourceSpan>,
     /// Designated ports leading to routed interfaces outside the election.
@@ -105,6 +109,8 @@ pub(crate) struct Tree {
 impl Tree {
     pub(super) fn same_roles(&self, other: &Self) -> bool {
         self.root == other.root
+            && self.fixed.is_empty()
+            && other.fixed.is_empty()
             && self.ports.len() == other.ports.len()
             && self
                 .ports
@@ -224,6 +230,35 @@ impl Budget {
     }
 }
 
+fn validate_ports(
+    bridges: &BTreeMap<String, BridgeId>,
+    links: &[(Endpoint, Endpoint)],
+) -> Result<(), Failure> {
+    let mut port_ids = BTreeSet::new();
+    let mut ports = BTreeSet::new();
+    for (a, b) in links {
+        if a.device == b.device {
+            return Err(Failure::Contradiction);
+        }
+        for port in [a, b] {
+            if !bridges.contains_key(&port.device) {
+                return Err(Failure::Missing);
+            }
+            if port.cost == 0
+                // The adapter validates the platform's 12 or 13 bit port
+                // number. Port 4096 is a valid NX-OS port channel.
+                || port.id & 0x1fff == 0
+                || !ports.insert((&port.device, &port.port))
+                || !port_ids.insert((&port.device, port.id))
+            {
+                return Err(Failure::Contradiction);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub(crate) fn solve(
     bridges: &BTreeMap<String, BridgeId>,
     links: &[(Endpoint, Endpoint)],
@@ -251,27 +286,10 @@ pub(crate) fn solve_with_budget(
         .min_by_key(|(_, id)| *id)
         .ok_or(Failure::Missing)?;
     let mut neighbors = BTreeMap::<&str, Vec<(&Endpoint, &Endpoint)>>::new();
-    let mut port_ids = BTreeSet::new();
-    let mut ports = BTreeSet::new();
+    validate_ports(bridges, links)?;
     for (a, b) in links {
-        if a.device == b.device {
-            return Err(Failure::Contradiction);
-        }
-        for (port, far) in [(a, b), (b, a)] {
-            if !bridges.contains_key(&port.device) {
-                return Err(Failure::Missing);
-            }
-            if port.cost == 0
-                // The adapter validates the platform's 12 or 13 bit port
-                // number. Port 4096 is a valid NX-OS port channel.
-                || port.id & 0x1fff == 0
-                || !ports.insert((&port.device, &port.port))
-                || !port_ids.insert((&port.device, port.id))
-            {
-                return Err(Failure::Contradiction);
-            }
-            neighbors.entry(&port.device).or_default().push((port, far));
-        }
+        neighbors.entry(&a.device).or_default().push((a, b));
+        neighbors.entry(&b.device).or_default().push((b, a));
     }
 
     let origin = Vector {
@@ -361,9 +379,92 @@ pub(crate) fn solve_with_budget(
         root,
         costs,
         ports,
+        fixed: BTreeMap::new(),
+        uncertain: BTreeMap::new(),
         channel_spans: Vec::new(),
         routed: BTreeMap::new(),
     })
+}
+
+/// One new access-to-root segment lacks the two port vectors. Remove the
+/// access bridge from the calculation only when even its best possible
+/// advertisement cannot change any neighbour's root path. Receiving costs
+/// are positive. Equality with the neighbour's own cost is therefore safe.
+pub(super) fn with_unobserved_link(
+    bridges: &BTreeMap<String, BridgeId>,
+    links: &[(Endpoint, Endpoint)],
+    ends: &[(String, String); 2],
+    spans: Vec<SourceSpan>,
+) -> Result<Tree, Failure> {
+    let mut budget = Budget::default();
+    budget.charge(links.len().checked_add(1).ok_or(Failure::Limit)?)?;
+    validate_ports(bridges, links)?;
+    if links
+        .iter()
+        .flat_map(|(a, b)| [a, b])
+        .any(|p| ends.iter().any(|(d, n)| p.device == *d && p.port == *n))
+    {
+        return Err(Failure::Contradiction);
+    }
+    let root = bridges
+        .iter()
+        .min_by_key(|(_, id)| *id)
+        .ok_or(Failure::Missing)?
+        .0;
+    let [a, b] = ends;
+    let (near, far) = if &a.0 == root { (a, b) } else { (b, a) };
+    if &near.0 != root || &far.0 == root {
+        return Err(Failure::Missing);
+    }
+    let mut remaining = bridges.clone();
+    let access = remaining.remove(&far.0).ok_or(Failure::Missing)?;
+    if access.mac >= 1 << 48 || remaining.values().any(|id| id == &access) {
+        return Err(Failure::Contradiction);
+    }
+    let mut adjacent = Vec::new();
+    let mut backbone = Vec::new();
+    for (a, b) in links {
+        if a.device == far.0 {
+            adjacent.push((a, b));
+        } else if b.device == far.0 {
+            adjacent.push((b, a));
+        } else {
+            backbone.push((a.clone(), b.clone()));
+        }
+    }
+    let mut tree = solve(&remaining, &backbone)?;
+    tree.fixed
+        .insert(near.clone(), (Role::Designated, spans.clone()));
+    if adjacent.is_empty() {
+        tree.fixed.insert(far.clone(), (Role::Root, spans.clone()));
+    } else {
+        tree.uncertain.insert(far.clone(), spans.clone());
+    }
+    for (local, peer) in adjacent {
+        if peer.cost == 0
+            || local.cost == 0
+            || tree
+                .costs
+                .get(&peer.device)
+                .is_none_or(|cost| *cost > peer.cost)
+        {
+            return Err(Failure::Missing);
+        }
+        let mut evidence = spans.clone();
+        evidence.extend_from_slice(&peer.spans);
+        evidence.extend_from_slice(&local.spans);
+        evidence.sort();
+        evidence.dedup();
+        tree.uncertain
+            .insert((local.device.clone(), local.port.clone()), evidence.clone());
+        let key = (peer.device.clone(), peer.port.clone());
+        if &peer.device == root {
+            tree.fixed.insert(key, (Role::Designated, evidence));
+        } else {
+            tree.uncertain.insert(key, evidence);
+        }
+    }
+    Ok(tree)
 }
 
 #[cfg(test)]
@@ -385,6 +486,90 @@ mod tests {
             id: 0x8000 | id,
             cost: 4,
             spans: vec![SourceSpan::line(device, u32::from(id))],
+        }
+    }
+
+    #[test]
+    fn parallel_uplink_cost_sender_order_and_cuts_preserve_the_other_access_bridge() {
+        let ids = ["C1", "C2", "A1", "A4"]
+            .into_iter()
+            .zip(1..)
+            .map(|(d, i)| (d.to_owned(), bridge(i)))
+            .collect();
+        let port = |d: &str, n, cost| Endpoint { cost, ..end(d, n) };
+        let base = vec![
+            (port("C1", 1, 1000), port("C2", 1, 1000)),
+            (port("C1", 10, 2000), port("A1", 1, 2000)),
+            (port("C2", 10, 2000), port("A1", 2, 2000)),
+            (port("C1", 13, 2000), port("A4", 1, 2000)),
+            (port("C2", 13, 2000), port("A4", 2, 2000)),
+        ];
+        let ends = [("C1".into(), "p14".into()), ("A4".into(), "p3".into())];
+        let role = |t: &Tree, d: &str, n| t.ports[&(d.into(), format!("p{n}"))].role;
+        let partial = with_unobserved_link(&ids, &base, &ends, vec![]).unwrap();
+        assert_eq!(role(&partial, "A1", 1), Root);
+        assert_eq!(role(&partial, "A1", 2), Alternate);
+        assert!(!partial.ports.keys().any(|(d, _)| d == "A4"));
+        assert!(!partial.costs.contains_key("A4"));
+        assert_eq!(
+            partial.uncertain.keys().cloned().collect::<Vec<_>>(),
+            [("A4", "p1"), ("A4", "p2"), ("A4", "p3"), ("C2", "p13")]
+                .map(|(d, p)| (d.into(), p.into()))
+        );
+        assert_eq!(partial.fixed[&ends[0]].0, Designated);
+        let only = with_unobserved_link(&ids, &base[..3], &ends, vec![]).unwrap();
+        assert_eq!(only.fixed[&ends[1]].0, Root);
+        assert!(only.uncertain.is_empty());
+        let mut duplicate = base.clone();
+        duplicate[4].1.id = duplicate[3].1.id;
+        assert_eq!(
+            with_unobserved_link(&ids, &duplicate, &ends, vec![]),
+            Err(Failure::Contradiction)
+        );
+        let mut competing = base.clone();
+        competing[4].0.cost = 999;
+        assert_eq!(
+            with_unobserved_link(&ids, &competing, &ends, vec![]),
+            Err(Failure::Missing)
+        );
+        for (cuts, cost, id, expected) in [
+            (0, 1999, 14, 3),
+            (0, 2001, 14, 1),
+            (0, 2000, 12, 3),
+            (0, 2000, 14, 1),
+            (2, 1999, 14, 3),
+            (2, 2001, 14, 1),
+            (1, 2999, 14, 3),
+            (1, 3000, 14, 3),
+            (1, 3001, 14, 2),
+            (4, 2000, 14, 1),
+            (3, 2000, 14, 3),
+            (5, 2000, 14, 2),
+            (6, 2000, 14, 1),
+            (0, 999, 14, 3),
+            (0, 1000, 14, 3),
+        ] {
+            let mut links = base.clone();
+            links.push((port("C1", id, 2000), port("A4", 3, cost)));
+            links.retain(|(_, b)| b.device != "A4" || cuts & (1 << ((b.id & 15) - 1)) == 0);
+            let t = solve(&ids, &links).unwrap();
+            assert_eq!(role(&t, "A1", 1), Root);
+            assert_eq!(role(&t, "A1", 2), Alternate);
+            assert_eq!(
+                role(&t, "A4", expected),
+                Root,
+                "cuts {cuts} cost {cost} sender {id}"
+            );
+            if cost <= 1000 {
+                assert_eq!(
+                    role(&t, "C2", 13),
+                    if cost < 1000 { Alternate } else { Designated }
+                );
+                assert_eq!(
+                    role(&t, "A4", 2),
+                    if cost < 1000 { Designated } else { Alternate }
+                );
+            }
         }
     }
 

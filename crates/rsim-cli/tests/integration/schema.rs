@@ -56,8 +56,43 @@ fn round_trip<T: DeserializeOwned + Serialize>(text: &str, name: &str) {
 
 #[test]
 fn each_stored_answer_is_valid_and_keeps_its_bytes() {
+    crate::cases::check!(
+        each_stored_answer_is_valid_and_keeps_its_bytes_case,
+        a_changed_answer_is_not_valid,
+    );
+}
+
+fn each_stored_answer_is_valid_and_keeps_its_bytes_case() {
     let files = golden();
-    assert!(files.len() >= 8, "{files:?}");
+    let names: Vec<_> = files.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "blast-radius-triangle.json",
+            "chain.json",
+            "claim-bgp-peers-agree-confirmed.json",
+            "claim-bgp-peers-agree.json",
+            "claim-bgp-peers-up-no-neighbour.json",
+            "claim-bgp-peers-up.json",
+            "ecmp.json",
+            "edge-dnat.json",
+            "equinix-fabric-no-circuit.json",
+            "equinix-fabric-qinq.json",
+            "equinix-fabric-service-profile.json",
+            "equinix-fabric.json",
+            "hairpin.json",
+            "leaf-spine-acl.json",
+            "leaf-spine-no-route.json",
+            "leaf-spine.json",
+            "leaf-spine.steps.json",
+            "leaf-spine.summary.json",
+            "mini-enterprise.json",
+            "routing-loop.json",
+            "set-mini-enterprise.json",
+            "set-mini-enterprise.summary.json",
+            "sweep-triangle.json",
+        ]
+    );
     for (name, text) in files {
         let v: Value = serde_json::from_str(&text).unwrap();
         match v["kind"].as_str() {
@@ -94,7 +129,6 @@ fn each_stored_answer_is_valid_and_keeps_its_bytes() {
     }
 }
 
-#[test]
 fn a_changed_answer_is_not_valid() {
     let (name, text) = golden()
         .into_iter()

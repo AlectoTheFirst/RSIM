@@ -1231,9 +1231,35 @@ fn process(
     out.processes.push(p);
 }
 
+pub(crate) fn frr_banner(text: &str, file: &str) -> Option<(String, rsim_core::SourceSpan)> {
+    let mut banners = text.lines().enumerate().filter_map(|(i, line)| {
+        let release = line.strip_prefix("FRRouting ")?.split_whitespace().next()?;
+        Some((
+            release.to_owned(),
+            rsim_core::SourceSpan::line(file, u32::try_from(i + 1).ok()?),
+        ))
+    });
+    let first = banners.next()?;
+    banners
+        .all(|(release, _)| release == first.0)
+        .then_some(first)
+}
+
 /// VyOS Sagitta and Circinus build FRR 9.1. A rolling image name alone
 /// cannot identify its FRR branch or the multipath build limit.
 pub(crate) fn apply_release(device: &mut DeviceBgp, col: &crate::collected::Collected) {
+    if let Some((release, span)) = &col.frr_version {
+        for p in &mut device.processes {
+            p.options.frr_release = match release.as_str() {
+                "10.7.1" => Some((10, 7)),
+                "9.1" | "9.1.0" | "9.1.1" | "9.1.2" | "9.1.3" => Some((9, 1)),
+                _ => None,
+            };
+            p.spans.push(span.clone());
+        }
+        // A custom package does not imply the distribution's compile-time cap.
+        return;
+    }
     let Some((release, span)) = &col.vyos_version else {
         return;
     };
@@ -1255,6 +1281,34 @@ pub(crate) fn apply_release(device: &mut DeviceBgp, col: &crate::collected::Coll
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_router_package_takes_precedence_over_the_image() {
+        let span = rsim_core::SourceSpan::line("version", 2);
+        for (banner, release) in [
+            ("10.7.1", Some((10, 7))),
+            ("9.1.2", Some((9, 1))),
+            ("unknown", None),
+        ] {
+            let mut device = lowered_from(
+                r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"}}}}"#,
+            );
+            let col = crate::collected::Collected {
+                vyos_version: Some(("1.4.2".into(), rsim_core::SourceSpan::line("version", 1))),
+                frr_version: frr_banner(
+                    &format!("Version: VyOS 1.4.2\nFRRouting {banner} (router)"),
+                    "version",
+                ),
+                ..Default::default()
+            };
+            apply_release(&mut device, &col);
+            let p = &device.processes[0];
+            assert_eq!(p.options.frr_release, release);
+            assert!(p.spans.contains(&span));
+            assert_eq!(p.options.frr_build_limit, None);
+        }
+        assert!(frr_banner("FRRouting 10.7.1\nFRRouting 9.1", "v").is_none());
+    }
 
     #[test]
     fn a_released_vyos_build_supplies_the_path_limit_when_the_configuration_does_not() {
@@ -1295,10 +1349,15 @@ mod tests {
         use crate::collected::{Collected, RouteRow, row_span};
         let row = |vrf: &str, i: u64| RouteRow {
             vrf: vrf.into(),
-            prefix: "198.51.100.0/24".into(),
+            prefix: if i == 0 {
+                "198.51.100.0/24"
+            } else {
+                "203.0.113.0/24"
+            }
+            .into(),
             protocol: "bgp".into(),
             selected: true,
-            next_hop: Some("192.0.2.1".into()),
+            next_hop: Some(if i == 0 { "192.0.2.1" } else { "192.0.2.2" }.into()),
             interface: None,
             kind: None,
             active: None,
@@ -1312,6 +1371,15 @@ mod tests {
         };
         let vrfs: Vec<String> = collected(&col).into_iter().map(|c| c.vrf).collect();
         assert_eq!(vrfs, ["BLUE", DEFAULT_VRF]);
+        for (row, (prefix, hop, i)) in collected(&col).iter().zip([
+            ("203.0.113.0/24", "192.0.2.2", 1),
+            ("198.51.100.0/24", "192.0.2.1", 0),
+        ]) {
+            assert_eq!(row.prefix.to_string(), prefix);
+            assert_eq!(row.next_hops, [hop.parse::<IpAddr>().unwrap()]);
+            assert_eq!(row.spans, [row_span("r1", "routes", "b1", i)]);
+            assert!(row.next_hops_complete);
+        }
     }
     use rsim_routing::bgp::{
         AsPath, BgpPath, Direction, Peer, PolicyContext, PolicyResult, SessionKind, evaluate,
@@ -1459,6 +1527,13 @@ mod tests {
 
     #[test]
     fn the_process_takes_the_parameters_and_the_neighbour_settings() {
+        crate::cases::check!(
+            the_process_takes_the_parameters_and_the_neighbour_settings_case,
+            the_nodes_that_are_not_lowered_are_gaps,
+        );
+    }
+
+    fn the_process_takes_the_parameters_and_the_neighbour_settings_case() {
         let (d, _) = lowered();
         let p = &d.processes[0];
         assert_eq!(p.platform, Some(Platform::FrrTraditional));
@@ -1481,7 +1556,6 @@ mod tests {
         assert!(ebgp.activated.contains(&Family::Ipv4Unicast));
     }
 
-    #[test]
     fn the_nodes_that_are_not_lowered_are_gaps() {
         let (d, _) = lowered();
         let texts: Vec<&str> = d.gaps.iter().map(|g| g.text.as_str()).collect();
@@ -1495,6 +1569,11 @@ mod tests {
             d.processes[0].redistributions[0].source,
             RedistSource::Connected
         );
+        assert_eq!(d.processes[0].redistributions.len(), 1);
+        let gap = d.gaps.iter().find(|g| g.text == want).unwrap();
+        assert_eq!(gap.vrf, "default");
+        assert_eq!(gap.families, BTreeSet::from([Family::Ipv4Unicast]));
+        assert!(!gap.spans.is_empty());
     }
 
     #[test]
@@ -1556,6 +1635,13 @@ mod tests {
 
     #[test]
     fn a_vyos_evpn_reflector_client_does_not_change_the_ipv4_session() {
+        crate::cases::check!(
+            a_vyos_evpn_reflector_client_does_not_change_the_ipv4_session_case,
+            a_neighbour_setting_of_the_evpn_family_is_lowered_or_a_gap,
+        );
+    }
+
+    fn a_vyos_evpn_reflector_client_does_not_change_the_ipv4_session_case() {
         let cfg = r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"},
             "neighbor":{"192.0.2.11":{"remote-as":"64500","address-family":{
                 "ipv4-unicast":{},"l2vpn-evpn":{"route-reflector-client":{}}}}}}}}"#;
@@ -1567,7 +1653,6 @@ mod tests {
         assert!(peer.client_in(Family::EvpnIpPrefix));
     }
 
-    #[test]
     fn a_neighbour_setting_of_the_evpn_family_is_lowered_or_a_gap() {
         let cfg = r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1"},
             "neighbor":{"192.0.2.11":{"remote-as":"64500","address-family":{
@@ -1576,6 +1661,9 @@ mod tests {
         let peer = &d.processes[0].neighbors[&"192.0.2.11".parse::<IpAddr>().unwrap()];
         assert!(peer.activated.contains(&Family::EvpnIpPrefix));
         assert!(peer.route_reflector_client);
+        assert_eq!(peer.activated, BTreeSet::from([Family::EvpnIpPrefix]));
+        assert!(peer.client_in(Family::EvpnMacIp));
+        assert!(!peer.client_in(Family::Ipv4Unicast));
     }
 
     #[test]
@@ -1615,27 +1703,25 @@ mod tests {
 
     #[test]
     fn a_network_with_no_import_check_is_lowered_with_no_gap() {
-        let d = lowered_from(
-            r#"{"protocols": {"bgp": {"system-as": "64500",
-              "address-family": {"ipv4-unicast": {"network": {"203.0.113.0/26": {}}}}}}}"#,
-        );
-        let p = &d.processes[0];
-        assert_eq!(p.options.network_import_check, Some(false));
-        assert_eq!(p.networks[0].key.prefix.to_string(), "203.0.113.0/26");
-        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
-    }
-
-    #[test]
-    fn a_network_with_the_import_check_is_lowered_with_the_option() {
-        let d = lowered_from(
-            r#"{"protocols": {"bgp": {"system-as": "64500",
-              "parameters": {"network-import-check": {}},
-              "address-family": {"ipv4-unicast": {"network": {"203.0.113.0/26": {}}}}}}}"#,
-        );
-        let p = &d.processes[0];
-        assert_eq!(p.options.network_import_check, Some(true));
-        assert_eq!(p.networks.len(), 1);
-        assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        for enabled in [false, true] {
+            let config = r#"{"protocols": {"bgp": {"system-as": "64500",
+              "address-family": {"ipv4-unicast": {"network": {"203.0.113.0/26": {}}}}}}}"#;
+            let config = if enabled {
+                config.replace(
+                    "\"system-as\"",
+                    "\"parameters\": {\"network-import-check\": {}}, \"system-as\"",
+                )
+            } else {
+                config.to_owned()
+            };
+            let d = lowered_from(&config);
+            assert_eq!(d.processes.len(), 1);
+            let p = &d.processes[0];
+            assert_eq!(p.options.network_import_check, Some(enabled));
+            assert_eq!(p.networks.len(), 1);
+            assert_eq!(p.networks[0].key.prefix.to_string(), "203.0.113.0/26");
+            assert!(d.gaps.is_empty(), "{:?}", d.gaps);
+        }
     }
 
     #[test]
@@ -1705,6 +1791,13 @@ mod tests {
         let bgp = super::super::bgp::read(&doc.root, &mut read);
         let d = super::read(&doc.root, &bgp, "v1/config".into(), &mut read);
         assert_eq!(d.processes[0].options.ebgp_requires_policy, Some(false));
+        let explicit = lowered_from(
+            r#"{"protocols":{"bgp":{"system-as":"64500","parameters":{"router-id":"192.0.2.1","ebgp-requires-policy":{}}}}}"#,
+        );
+        assert_eq!(
+            explicit.processes[0].options.ebgp_requires_policy,
+            Some(true)
+        );
     }
 
     fn received(
@@ -1843,6 +1936,31 @@ mod tests {
             Vec::<String>::new()
         );
         assert_eq!(cfg.bgp_routing.processes.len(), 1);
+        crate::consumed(
+            &doc,
+            &table,
+            &cfg.read,
+            &[
+                &["protocols", "bgp", "neighbor", "198.51.100.2", "remote-as"],
+                &[
+                    "protocols",
+                    "bgp",
+                    "address-family",
+                    "ipv4-unicast",
+                    "maximum-paths",
+                    "ebgp",
+                ],
+                &[
+                    "policy",
+                    "route-map",
+                    "IN",
+                    "rule",
+                    "10",
+                    "set",
+                    "local-preference",
+                ],
+            ],
+        );
     }
 
     #[test]

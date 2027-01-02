@@ -5664,6 +5664,11 @@
           "detail": {
             "type": "string"
           },
+          "node_count": {
+            "description": "Node count of an oversized topology view",
+            "minimum": 0,
+            "type": "integer"
+          },
           "rsim_json": {
             "type": "integer"
           },
@@ -5998,6 +6003,15 @@
           },
           "detail": {
             "type": "string"
+          },
+          "node_count": {
+            "description": "Number of nodes in a topology view rejected for exceeding the limit.",
+            "format": "uint",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [

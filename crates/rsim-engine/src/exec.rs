@@ -3166,14 +3166,26 @@ mod tests {
         check_parts(&parts, &s).unwrap();
         let after = arena.local_nodes();
         assert!(after > before);
+        assert!(matches!(
+            check_run_parts(&parts[..1], &s),
+            Err(Stop::Error(ExecError::Aggregation(_)))
+        ));
+        let mut succeeded = false;
         for budget in before..=after {
             let arena = twin.arena(Some(budget));
             let (s, parts) = input_and_parts(&arena);
             match check_run_parts(&parts, &s) {
-                Ok(()) | Err(Stop::Fault(DdError::NodeBudget { .. })) => {}
+                Ok(()) => {
+                    assert_ne!(budget, before);
+                    succeeded = true;
+                }
+                Err(Stop::Fault(DdError::NodeBudget { .. })) => {
+                    assert!(!succeeded && budget < after, "budget {budget}");
+                }
                 Err(Stop::Fault(e)) => panic!("budget {budget}: {e:?}"),
                 Err(Stop::Error(e)) => panic!("budget {budget}: {e:?}"),
             }
         }
+        assert!(succeeded);
     }
 }

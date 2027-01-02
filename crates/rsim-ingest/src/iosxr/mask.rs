@@ -102,21 +102,39 @@ mod tests {
     use crate::mask::check;
     use rsim_store::Format;
 
+    fn secret_words() -> impl Iterator<Item = &'static str> {
+        check::CISCO
+            .iter()
+            .copied()
+            .chain(["hello-password", "hmac-md5", "lsp-password"])
+    }
+
     #[test]
     fn each_secret_word_masks_the_rest_of_the_line() {
-        for w in SECRET_WORDS {
-            for line in [
-                format!("x {w} FAKESECRET"),
-                format!("x {} 7 FAKESECRET", w.to_uppercase()),
-            ] {
-                let got = mask(&line);
-                assert!(!got.contains("FAKESECRET"), "{w}: {got}");
-            }
+        for w in secret_words() {
+            assert_eq!(
+                mask(&format!("x {w} FAKESECRET")),
+                format!("x {w} <secret>")
+            );
+            let upper = w.to_uppercase();
+            assert_eq!(
+                mask(&format!("x {upper} 7 FAKESECRET")),
+                format!("x {upper} <secret>")
+            );
+            let visible = format!("x {w}-counter 23");
+            assert_eq!(mask(&visible), visible);
         }
     }
 
     #[test]
     fn a_secret_word_masks_the_rest_of_the_line() {
+        crate::cases::check!(
+            a_secret_word_masks_the_rest_of_the_line_case,
+            the_new_secret_words_mask_the_rest_of_the_line,
+        );
+    }
+
+    fn a_secret_word_masks_the_rest_of_the_line_case() {
         let cases = [
             ("secret 10 $6$fakesalt$fakehash", "secret <secret>"),
             (
@@ -168,7 +186,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_new_secret_words_mask_the_rest_of_the_line() {
         let cases = [
             (
@@ -283,10 +300,10 @@ crypto pki token default user-pin 0 FAKEPIN
     #[test]
     fn every_listed_place_of_an_iosxr_config_is_masked() {
         let mut config = CONFIG.to_string();
-        for (i, w) in SECRET_WORDS.iter().enumerate() {
+        for (i, w) in secret_words().enumerate() {
             config.push_str(&format!("x {w} FAKEWORD{i}\n"));
         }
-        check::masked(
+        let got = check::masked(
             "iosxr",
             Format::Text,
             config.as_bytes(),
@@ -299,6 +316,12 @@ crypto pki token default user-pin 0 FAKEPIN
                 "event manager environment _email_pass <secret>",
             ],
         );
+        for (i, word) in secret_words().enumerate() {
+            assert_eq!(
+                got[CONFIG.lines().count() + i],
+                format!("x {word} <secret>")
+            );
+        }
     }
 
     #[test]
@@ -343,8 +366,17 @@ crypto pki token default user-pin 0 FAKEPIN
             "activate type docker source tg docker-run-opts \"-itd --net=host -e PASSWORD=FAKEPW\"",
             "activate type docker source tg docker-run-cmd \"/bin/app --pw FAKECMD\"",
         ] {
-            let got = mask(line);
-            assert!(!got.contains("FAKE"), "{line}: {got}");
+            let key = line
+                .split_whitespace()
+                .find(|word| {
+                    matches!(
+                        *word,
+                        "run-opts" | "prepend-pkg-opts" | "docker-run-opts" | "docker-run-cmd"
+                    )
+                })
+                .unwrap();
+            let prefix = line.split_once(key).unwrap().0;
+            assert_eq!(mask(line), format!("{prefix}{key} <secret>"));
         }
         assert_eq!(mask("run-opts 1 \"-e A=FAKE\""), "run-opts <secret>");
     }

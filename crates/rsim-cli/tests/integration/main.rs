@@ -18,3 +18,6 @@ mod search;
 mod span_index;
 mod table_diff;
 mod velocloud;
+
+#[path = "../../../../tests/cases.rs"]
+mod cases;

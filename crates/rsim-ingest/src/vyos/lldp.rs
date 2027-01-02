@@ -162,12 +162,10 @@ mod tests {
         assert_eq!(n[1].port_mac, mac("00:00:5e:00:53:a1"));
     }
 
-    #[test]
     fn an_answer_with_no_neighbour_has_no_record() {
         assert_eq!(read(br#"{"lldp":[{}]}"#, "f").unwrap(), Vec::new());
     }
 
-    #[test]
     fn an_answer_of_another_shape_is_not_read() {
         // The form `json` gives an object of interfaces by name.
         assert!(read(br#"{"lldp":{"interface":{"eth1":{}}}}"#, "f").is_err());
@@ -178,6 +176,14 @@ mod tests {
 
     #[test]
     fn an_answer_whose_schema_drifted_is_not_read() {
+        crate::cases::check!(
+            an_answer_whose_schema_drifted_is_not_read_case,
+            an_answer_with_no_neighbour_has_no_record,
+            an_answer_of_another_shape_is_not_read,
+        );
+    }
+
+    fn an_answer_whose_schema_drifted_is_not_read_case() {
         for answer in [
             // 2 objects in the list lldp.
             r#"{"lldp":[{},{}]}"#,

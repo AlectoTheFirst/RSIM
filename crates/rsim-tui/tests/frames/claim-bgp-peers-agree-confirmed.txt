@@ -1,6 +1,6 @@
-  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                http://127.0.0.1:8787  snapshot-2026-11-22-140512   
 ╭ bgp-peers-agree ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ claim run bgp-peers-agree                                                                                                                │
+│ claim run bgp-peers-agree --device r6,r7,r8,r9,r10,r11                                                                                   │
 │ confirmed  scope devices  5 confirmed  0 refuted  0 unknown                                                                              │
 │ Subject                                 Result     Expected                                                           Observed           │
 │ r10 vrf default neighbour 192.0.2.11    confirmed  {"local_asn":[64506],"peer_asn":[64506],"source":"192.0.2.10"}     {"device":"r11","l │
@@ -31,7 +31,7 @@
 --
 aabacccccaaabaccccccccaaabaccccccaadedffffffdaabacccccccaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhhhhhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gijjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gikkkkkkkkkiillllllllllllliillllllllllllllllllllllllllllllllliiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gihhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhiiiiihhhhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiihhhhhhhhiiiiiiiiiiig
 gdddddddddddddddddddddddddddddddddddddddddmmmmmmmmmdddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddig

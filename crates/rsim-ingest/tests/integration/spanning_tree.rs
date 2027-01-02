@@ -987,8 +987,35 @@ fn missing_or_disputed_evidence_only_affects_the_changed_tree() {
         assert_eq!(original.matches(before).count(), 1);
         *tree = original.replace(before, after).into_bytes();
         let loss = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
-        let pair = build_on(inputs, false)(&[loss], false);
-        no_delivery(&pair.path(11, 13), VerdictKind::Unknown);
+        let pair = build_on(inputs, false)(std::slice::from_ref(&loss), false);
+        let path = pair.path(11, 13);
+        no_delivery(&path, VerdictKind::Unknown);
+        let (why, row) = if after.is_empty() {
+            ("missing root or local bridge ID", 2)
+        } else {
+            ("observed root or path disagrees with election", 6)
+        };
+        assert!(
+            path.branches()
+                .flat_map(|b| b.steps)
+                .any(|s| s.reason.detail.contains(why)
+                    && s.provenance
+                        .iter()
+                        .any(|span| span.file.as_ref() == "c/spanning_tree"
+                            && span.first_line <= row
+                            && row <= span.last_line)),
+            "{path:?}"
+        );
+        let restored = build_on(snapshot("rapid-pvst"), true);
+        blocked_end(&restored(&[loss], false), "a");
+        // Neither the presence of the trunk nor the endpoint alone
+        // selects its blocking end. Raising C's cost moves the alternate.
+        let cost = Layer::Source(SourcePatch::MergeSnippet {
+            device: "c".into(),
+            section: "config".into(),
+            text: "interface GigabitEthernet1/0/5\n spanning-tree vlan 10 cost 12\n".into(),
+        });
+        blocked_end(&restored(&[cost], false), "c");
         pair.controls(false);
     }
 }
@@ -1108,6 +1135,13 @@ fn losing_a_new_trunk_cites_both_link_layers_only_on_its_vlan() {
 
 #[test]
 fn a_bridge_priority_edit_elects_b_while_r_is_still_connected() {
+    crate::cases::check!(
+        a_bridge_priority_edit_elects_b_while_r_is_still_connected_case,
+        losing_the_root_device_elects_b_and_reversing_the_layer_restores_the_direct_path,
+    );
+}
+
+fn a_bridge_priority_edit_elects_b_while_r_is_still_connected_case() {
     b_is_root(
         Layer::Source(SourcePatch::MergeSnippet {
             device: "b".into(),
@@ -1118,7 +1152,6 @@ fn a_bridge_priority_edit_elects_b_while_r_is_still_connected() {
     );
 }
 
-#[test]
 fn losing_the_root_device_elects_b_and_reversing_the_layer_restores_the_direct_path() {
     b_is_root(Layer::parse("device-down r").unwrap(), 32778);
 }
@@ -1261,7 +1294,9 @@ fn a_contradictory_root_cost_on_one_vlan_invalidates_the_common_tree() {
         let path = pair.path(from, to);
         no_delivery(&path, VerdictKind::Unknown);
         assert!(path.branches().any(|b| b.steps.iter().any(|step| {
-            step.reason.detail.contains("common tree")
+            step.reason
+                .detail
+                .contains("common tree observations disagree")
                 && step
                     .provenance
                     .iter()
@@ -1269,6 +1304,26 @@ fn a_contradictory_root_cost_on_one_vlan_invalidates_the_common_tree() {
         })));
     }
     pair.island();
+    let restored = build_on(snapshot("rstp"), true);
+    let known = restored(
+        &[Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap()],
+        false,
+    );
+    blocked_end(&known, "a");
+    via_b(&known.path(21, 23), 21, 23);
+    let other = restored(
+        &[Layer::parse("link-down c:GigabitEthernet1/0/6").unwrap()],
+        false,
+    );
+    for (src, dst) in [(11, 13), (21, 23)] {
+        round_trip(
+            &other.path(src, dst),
+            src,
+            dst,
+            &["a/mac", "a/flood", "c/mac"],
+            &["c/mac", "c/flood", "a/mac"],
+        );
+    }
 }
 
 // Replace the A-R link with a two-member channel. The port number and
@@ -1469,41 +1524,98 @@ fn channel_alternate(t: &Twin) {
     }
 }
 
-#[test]
-fn omitted_path_cost_method_uses_the_catalyst_9500_long_costs() {
-    for (explicit, alternate) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut inputs = automatic_channel(Some("10Gb/s"), explicit, 1000);
+fn high_speed_channel(explicit: bool, alternate: bool, initial: u32) -> Vec<Input> {
+    let mut inputs = automatic_channel(Some("10Gb/s"), explicit, initial);
+    for input in &mut inputs {
+        if let Input::Iosxe {
+            name,
+            config,
+            sections,
+            ..
+        } = input
+            && matches!(name.as_str(), "a" | "r")
+        {
+            for bytes in
+                std::iter::once(&mut *config).chain(sections.values_mut().map(|(data, _)| data))
+            {
+                *bytes = std::str::from_utf8(bytes)
+                    .unwrap()
+                    .replace("GigabitEthernet1/0/3", "TenGigabitEthernet1/0/3")
+                    .replace("GigabitEthernet1/0/8", "TenGigabitEthernet1/0/8")
+                    .replace("Gi1/0/3", "Te1/0/3")
+                    .replace("Gi1/0/8", "Te1/0/8")
+                    .replace("BW 2000000 Kbit", "BW 20000000 Kbit")
+                    .into_bytes();
+            }
+            let version = "Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4, RELEASE SOFTWARE (fc3)\nCisco C9500-40X (X86) processor with 4096K bytes of memory.\n";
+            sections.insert(
+                "version".into(),
+                (version.as_bytes().to_vec(), format!("{name}/version")),
+            );
+            if alternate {
+                alternate_trunk(name, config, sections);
+            }
+        }
+    }
+
+    inputs
+}
+
+/// Compare both cost scales around the fixed-cost 1500 alternate.
+/// With long costs a single surviving 10 Gb/s member costs 2000.
+pub(super) fn compare_path_cost_after_member_loss(long: bool) {
+    let mut baseline = None;
+    for logging in [false, true] {
+        let mut inputs = high_speed_channel(long, true, if long { 1000 } else { 1 });
         for input in &mut inputs {
-            if let Input::Iosxe {
-                name,
-                config,
-                sections,
-                ..
-            } = input
+            if let Input::Iosxe { name, config, .. } = input
                 && matches!(name.as_str(), "a" | "r")
             {
-                for bytes in
-                    std::iter::once(&mut *config).chain(sections.values_mut().map(|(data, _)| data))
-                {
-                    *bytes = std::str::from_utf8(bytes)
-                        .unwrap()
-                        .replace("GigabitEthernet1/0/3", "TenGigabitEthernet1/0/3")
-                        .replace("GigabitEthernet1/0/8", "TenGigabitEthernet1/0/8")
-                        .replace("Gi1/0/3", "Te1/0/3")
-                        .replace("Gi1/0/8", "Te1/0/8")
-                        .replace("BW 2000000 Kbit", "BW 20000000 Kbit")
-                        .into_bytes();
+                if !long {
+                    config.extend_from_slice(b"spanning-tree pathcost method short\n");
                 }
-                let version = "Cisco IOS Software [Cupertino], Catalyst L3 Switch Software (CAT9K_IOSXE), Version 17.9.4, RELEASE SOFTWARE (fc3)\nCisco C9500-40X (X86) processor with 4096K bytes of memory.\n";
-                sections.insert(
-                    "version".into(),
-                    (version.as_bytes().to_vec(), format!("{name}/version")),
-                );
-                if alternate {
-                    alternate_trunk(name, config, sections);
+                if logging {
+                    config.extend_from_slice(b"spanning-tree logging\n");
                 }
             }
         }
+        let build = build_on(inputs, true);
+        let loss = Layer::parse("link-down a:TenGigabitEthernet1/0/3").unwrap();
+        let after = build(&[loss], false);
+        if long {
+            channel_alternate(&after.full);
+            channel_alternate(&after.held);
+        }
+        let answer = after.path(11, 13);
+        let step = gate(&answer, "a/port/GigabitEthernet1/0/5/stp-out");
+        assert!(
+            step.reason
+                .detail
+                .contains(if long { "cost 1500," } else { "cost 2," }),
+            "{:?}",
+            step.reason
+        );
+        let trace = answer
+            .branches()
+            .map(|b| {
+                (
+                    b.verdict.kind(),
+                    b.steps
+                        .iter()
+                        .map(|s| s.function.clone())
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(!trace.is_empty());
+        assert_eq!(baseline.get_or_insert_with(|| trace.clone()), &trace);
+    }
+}
+
+#[test]
+fn omitted_path_cost_method_uses_the_catalyst_9500_long_costs() {
+    for (explicit, alternate) in [(false, false), (true, false), (false, true), (true, true)] {
+        let inputs = high_speed_channel(explicit, alternate, 1000);
         let build = build_on(inputs, true);
         let before = build(&[], false).path(11, 13);
         for end in ["a:TenGigabitEthernet1/0/3", "r:TenGigabitEthernet1/0/8"] {
@@ -1655,7 +1767,33 @@ fn the_last_member_loss_cuts_one_logical_link() {
             .any(|s| s.file.as_ref() == "a/bundle_members")
     );
     let missing = build_on(channel_inputs(false), false)(std::slice::from_ref(&alternate), false);
-    no_delivery(&missing.path(11, 13), VerdictKind::Unknown);
+    let unknown = missing.path(11, 13);
+    no_delivery(&unknown, VerdictKind::Unknown);
+    assert!(
+        unknown
+            .branches()
+            .flat_map(|b| b.steps)
+            .any(|s| s.reason.detail.contains("channel membership")),
+        "{unknown:?}"
+    );
+    let lost = build(
+        &[members[0].clone(), members[1].clone(), alternate.clone()],
+        false,
+    )
+    .path(11, 13);
+    round_trip(
+        &lost,
+        11,
+        13,
+        &["a/mac", "a/flood", "c/mac"],
+        &["c/mac", "c/flood", "a/mac"],
+    );
+    assert!(
+        !lost
+            .branches()
+            .flat_map(|b| b.steps)
+            .any(|s| s.function.as_str() == "a/port/Port-channel1/stp-out")
+    );
     missing.controls(false);
 
     // One active member meets the default minimum and the channel cost is explicit.
@@ -1845,6 +1983,91 @@ fn pruning_a_vlan_cannot_create_a_new_tree_within_an_mst_instance() {
         assert!(path.branches().flat_map(|b| b.steps).any(|s| s.reason.detail.contains("unsupported") && s.reason.detail.contains("MST")));
     }
     changed.island();
+    // Capture both possible MST1 outcomes after pruning. With C's
+    // alternate on 6, the only forwarding trunk excludes VLAN 20.
+    // Moving its root port to 6 makes B the transit bridge instead.
+    for via_b in [false, true] {
+        let mut inputs = mst_snapshot();
+        for input in &mut inputs {
+            let Input::Iosxe {
+                name,
+                config,
+                sections,
+                ..
+            } = input
+            else {
+                unreachable!()
+            };
+            if name == "a" {
+                let text = std::str::from_utf8(config).unwrap();
+                *config = text
+                    .replace(
+                        "interface GigabitEthernet1/0/5\n switchport trunk allowed vlan 10,20",
+                        "interface GigabitEthernet1/0/5\n switchport trunk allowed vlan 10",
+                    )
+                    .into_bytes();
+            }
+            if !matches!(name.as_str(), "a" | "b" | "c") {
+                continue;
+            }
+            if via_b && name == "c" {
+                let tree = &mut sections.get_mut("spanning_tree").unwrap().0;
+                let (ist, mst) = std::str::from_utf8(tree)
+                    .unwrap()
+                    .split_once("MST1")
+                    .unwrap();
+                let mst = mst
+                    .replace("Cost        8", "Cost        12")
+                    .replace(
+                        "Port        5 (GigabitEthernet1/0/5)",
+                        "Port        6 (GigabitEthernet1/0/6)",
+                    )
+                    .replace(
+                        "Gi1/0/5             Root FWD 4",
+                        "Gi1/0/5             Altn BLK 12",
+                    )
+                    .replace(
+                        "Gi1/0/6             Altn BLK",
+                        "Gi1/0/6             Root FWD",
+                    );
+                *tree = format!("{ist}MST1{mst}").into_bytes();
+            }
+            let table = &mut sections.get_mut("mac_table").unwrap().0;
+            let mut rows = std::str::from_utf8(table)
+                .unwrap()
+                .lines()
+                .filter(|line| !line.starts_with("  20 ") || line.ends_with("Gi1/0/2"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            rows.push('\n');
+            if via_b {
+                for (dev, host, port) in [("a", 23, 4), ("b", 21, 4), ("b", 23, 6), ("c", 21, 6)] {
+                    if name == dev {
+                        writeln!(
+                            rows,
+                            "  20    0000.5e00.53{host:02x}    DYNAMIC     Gi1/0/{port}"
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            *table = rows.into_bytes();
+        }
+        let known = build_on(inputs, false)(&[], false);
+        if via_b {
+            round_trip(
+                &known.path(21, 23),
+                21,
+                23,
+                &["a/mac", "b/mac", "c/mac"],
+                &["c/mac", "b/mac", "a/mac"],
+            );
+        } else {
+            no_delivery(&known.path(21, 23), VerdictKind::Drop);
+        }
+        known.island();
+    }
+    build_on(mst_snapshot(), false)(&[], false).controls(false);
 }
 
 #[test]
@@ -1887,6 +2110,36 @@ fn a_missing_router_attachment_cannot_prove_an_adjacency_on_a_switched_subnet() 
         for peer in &e.control.sessions {
             assert_eq!(peer.state, SessionState::Unknown, "{peer:?}");
             assert!(peer.cause.contains("bridge path"));
+        }
+        let restored =
+            delta::assemble_scenario(routed_peers(), &BTreeMap::new(), &BTreeMap::new(), layers)
+                .unwrap();
+        assert_eq!(restored.links[&("y".into(), port(1))].len(), 1);
+        let split = layers.len() == 2;
+        assert_eq!(
+            restored
+                .control
+                .adjacencies
+                .iter()
+                .filter(|a| matches!(a.device.as_str(), "x" | "y") && a.interface == port(1))
+                .count(),
+            if split { 0 } else { 2 }
+        );
+        assert_eq!(restored.control.sessions.len(), 2);
+        assert_eq!(
+            restored.bgp_routing.as_ref().unwrap().input.sessions.len(),
+            usize::from(!split)
+        );
+        for peer in &restored.control.sessions {
+            if split {
+                assert_eq!(peer.state, SessionState::Down, "{peer:?}");
+                assert!(peer.cause.contains("separate bridge components"));
+            } else {
+                // The recovered bridge proves transport and adjacency.
+                // No operational BGP session rows were supplied.
+                assert_eq!(peer.state, SessionState::Unknown, "{peer:?}");
+                assert_eq!(peer.cause, "session state not collected");
+            }
         }
     }
 }
@@ -2091,6 +2344,28 @@ fn disabling_one_tree_does_not_disable_another_vlan_on_the_same_trunk() {
             *tree = tree.split_off(start);
         }
         let build = build_on(inputs, !disabled);
+        if !disabled {
+            // With the cycle intact, losing R leaves A blocking the direct
+            // trunk. Remove the alternate and that trunk is the sole hop.
+            let root = Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap();
+            let cycle = build(std::slice::from_ref(&root), false);
+            blocked_end(&cycle, "a");
+            let direct = build(
+                &[
+                    root,
+                    Layer::parse("link-down a:GigabitEthernet1/0/4").unwrap(),
+                ],
+                false,
+            );
+            round_trip(
+                &direct.path(11, 13),
+                11,
+                13,
+                &["a/mac", "a/flood", "c/mac"],
+                &["c/mac", "c/flood", "a/mac"],
+            );
+            direct.controls(false);
+        }
         for edits in [
             vec![],
             vec![Layer::parse("link-down a:GigabitEthernet1/0/3").unwrap()],

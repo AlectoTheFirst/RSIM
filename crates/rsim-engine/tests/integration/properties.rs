@@ -9,9 +9,9 @@ use std::sync::OnceLock;
 use proptest::prelude::*;
 use rsim_core::{
     AddrCond, AlternativeKind, Attr, BridgeDomainId, Context, FieldValue, FlowState, Header,
-    InterfaceId, Mac, Match, MatchClass, MatchFields, NeighbourTarget, NetFunction, Outcome,
-    PROTO_ICMP, PROTO_TCP, PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Rewrite,
-    RulePredicate, SetArena, SetBase, SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
+    InterfaceId, Mac, Match, MatchFields, NeighbourTarget, NetFunction, Outcome, PROTO_ICMP,
+    PROTO_TCP, PROTO_UDP, PacketSet, PortCond, PortId, Prefix, PrefixTable, Rewrite, RulePredicate,
+    SetArena, SetBase, SourceSpan, TriePrefixTable, Uniform, ValueCond, VlanTag,
 };
 use rsim_engine::{Executor, Query, Twin, check_partition};
 use rsim_functions::{
@@ -53,7 +53,7 @@ prop_compose! {
         dst in 0..ADDRS.len(),
         proto in prop_oneof![Just(PROTO_TCP), Just(PROTO_UDP), Just(PROTO_ICMP)],
         sport in field(prop_oneof![Just(22u16), Just(53), Just(123), Just(443), Just(40000)]),
-        dport in field(prop_oneof![Just(22u16), Just(23), Just(53), Just(80), Just(443), Just(8443)]),
+        dport in field(prop_oneof![Just(22u16), Just(23), Just(53), Just(80), Just(443), Just(444), Just(8443)]),
         dscp in field(0u8..64),
         later_fragment in prop::bool::weighted(0.1),
     ) -> Header {
@@ -212,8 +212,8 @@ prop_compose! {
         dst in addr_cond(),
         proto in prop_oneof![Just(ValueCond::Any), Just(ValueCond::one(PROTO_TCP)), Just(ValueCond::one(PROTO_UDP))],
         sport in prop_oneof![Just(PortCond::Any), Just(PortCond::In(vec![(0, 1023)]))],
-        dport in prop_oneof![Just(PortCond::Any), Just(PortCond::one(53)), Just(PortCond::In(vec![(20, 80)]))],
-        dscp in prop_oneof![Just(ValueCond::Any), Just(ValueCond::one(46))],
+        dport in prop_oneof![Just(PortCond::Any), Just(PortCond::one(53)), Just(PortCond::one(443)), Just(PortCond::one(444)), Just(PortCond::In(vec![(20, 80)]))],
+        dscp in prop_oneof![Just(ValueCond::Any), Just(ValueCond::one(11)), Just(ValueCond::one(46))],
     ) -> Match {
         MatchFields { src_ip: src, dst_ip: dst, protocol: proto, src_port: sport, dst_port: dport, dscp, ..MatchFields::any() }.into()
     }
@@ -236,6 +236,46 @@ fn a_rule() -> impl Strategy<Value = Rule<RuleAction>> {
     ]
 }
 
+/// Compare the generated fields directly. Unknown and unstated fields may
+/// match a nontrivial condition, but cannot prove it.
+fn satisfies(m: &Match, h: &Header, possible: bool) -> bool {
+    fn field<T>(v: FieldValue<T>, possible: bool, test: impl FnOnce(T) -> bool) -> bool {
+        match v {
+            FieldValue::Known(x) => test(x),
+            FieldValue::Absent => false,
+            FieldValue::Unknown | FieldValue::Unstated => possible,
+        }
+    }
+    let address = |c: &AddrCond, v| match c {
+        AddrCond::Any => true,
+        AddrCond::In(ps) => field(v, possible, |a| {
+            ps.iter().any(|p| {
+                let (std::net::IpAddr::V4(x), std::net::IpAddr::V4(y)) = (p.addr(), a) else {
+                    panic!("the generator uses IPv4")
+                };
+                (u32::from(x) ^ u32::from(y)).leading_zeros() >= u32::from(p.len())
+            })
+        }),
+    };
+    let number = |c: &ValueCond, v| match c {
+        ValueCond::Any => true,
+        ValueCond::In(xs) => field(v, possible, |x| xs.contains(&x)),
+    };
+    let port = |c: &PortCond, v| match c {
+        PortCond::Any => true,
+        PortCond::In(rs) => field(v, possible, |x| {
+            rs.iter().any(|&(lo, hi)| lo <= x && x <= hi)
+        }),
+    };
+    address(m.src_ip(), h.src_ip)
+        && address(m.dst_ip(), h.dst_ip)
+        && number(m.protocol(), h.protocol)
+        && number(m.dscp(), h.dscp)
+        && number(m.ecn(), h.ecn)
+        && port(m.src_port(), h.src_port)
+        && port(m.dst_port(), h.dst_port)
+}
+
 /// The oracle for a fixed marking: the actions of all possible first-match
 /// rules, from the regions `F_i^+ = M_i^+ minus the union of M_k^- for k < i`.
 /// The packet has a definite action if all possible first-match rules agree.
@@ -254,18 +294,18 @@ fn oracle_for_header(
             }
             // An unhandled rule for the packets of its upper bound.
             RuleBody::UnhandledWithin { within } => {
-                if within.classify(h) != MatchClass::NoMatch {
+                if satisfies(within.upper(), h, true) {
                     possible.push(None);
                 }
             }
-            RuleBody::Handled { predicate, action } => match predicate.classify(h) {
-                MatchClass::NoMatch => {}
-                MatchClass::Uncertain => possible.push(Some(*action)),
-                MatchClass::Match => {
+            RuleBody::Handled { predicate, action } => {
+                if satisfies(predicate.upper(), h, true) {
                     possible.push(Some(*action));
-                    return agree(&possible);
+                    if satisfies(predicate.definite(), h, false) {
+                        return agree(&possible);
+                    }
                 }
-            },
+            }
         }
     }
     possible.push(Some(default));
@@ -276,19 +316,32 @@ fn oracle_for_header(
 /// miss on an earlier rule constrains the same field on later rules. The packet
 /// has a definite action if every legal DSCP assignment gives the same action.
 fn oracle(rules: &[Rule<RuleAction>], default: RuleAction, h: &Header) -> Option<RuleAction> {
-    if h.dscp != FieldValue::Unknown {
-        return oracle_for_header(rules, default, h);
-    }
-    let mut candidate = h.clone();
-    candidate.dscp = FieldValue::Known(0);
-    let first = oracle_for_header(rules, default, &candidate)?;
-    for dscp in 1..64u8 {
-        candidate.dscp = FieldValue::Known(dscp);
-        if oracle_for_header(rules, default, &candidate) != Some(first) {
-            return None;
+    fn cases<T: Copy>(v: FieldValue<T>, xs: impl IntoIterator<Item = T>) -> Vec<FieldValue<T>> {
+        match v {
+            FieldValue::Unknown => xs.into_iter().map(FieldValue::Known).collect(),
+            _ => vec![v],
         }
     }
-    Some(first)
+    // One representative from each class defined by the generated ranges.
+    let src = cases(h.src_port, [0, 1024]);
+    let dst = cases(h.dst_port, [0, 20, 53, 54, 81, 443, 444, 445]);
+    let mut candidate = h.clone();
+    let mut first = None;
+    for dscp in cases(h.dscp, 0..64) {
+        candidate.dscp = dscp;
+        for &sport in &src {
+            candidate.src_port = sport;
+            for &dport in &dst {
+                candidate.dst_port = dport;
+                let action = oracle_for_header(rules, default, &candidate)?;
+                if first.is_some_and(|x| x != action) {
+                    return None;
+                }
+                first = Some(action);
+            }
+        }
+    }
+    first
 }
 
 fn agree(v: &[Option<RuleAction>]) -> Option<RuleAction> {
@@ -347,6 +400,83 @@ proptest! {
     }
 }
 
+#[test]
+fn the_first_marking_decision_survives_a_later_write() {
+    let rule = |line, mark, action| {
+        Rule::new(
+            format!("rule-{line}"),
+            RulePredicate::exact(MatchFields {
+                protocol: ValueCond::one(PROTO_TCP),
+                dst_port: PortCond::one(443),
+                dscp: ValueCond::one(mark),
+                ..MatchFields::any()
+            }),
+            action,
+        )
+        .with_span(SourceSpan::line("policy", line))
+    };
+    let acl = AclMatch {
+        meta: Meta::new("dev/acl", "dev", &tippingpoint()),
+        acl: "acl".into(),
+        rules: vec![
+            rule(1, 11, RuleAction::Permit),
+            rule(2, 11, RuleAction::Deny),
+            rule(3, 46, RuleAction::Deny),
+        ],
+        default: RuleAction::Permit,
+        next: fid("dev/next"),
+        skips_local: false,
+    };
+    let arena = SetArena::standalone();
+    let empty = PacketSet::single(&arena, &tcp("192.0.2.1", 40001, "203.0.113.1", 443)).empty();
+    let mut expected = [(); 3].map(|_| empty.clone());
+    for dport in [443, 444] {
+        for dscp in 0..64 {
+            let h = tcp("192.0.2.1", 40001, "203.0.113.1", dport)
+                .with_ecn(3)
+                .with_dscp(dscp);
+            let decision = match (dport, dscp) {
+                (443, 11) => 1,
+                (443, 46) => 2,
+                _ => 0,
+            };
+            expected[decision] = expected[decision].union(&PacketSet::single(&arena, &h));
+        }
+    }
+    let input = expected[0].union(&expected[1]).union(&expected[2]);
+    let apply = |input| acl.apply(input, &Context::default(), &FlowState::new());
+    let out = apply(&input);
+    assert_eq!(out.len(), 3);
+    check_partition(&input, &out).unwrap();
+    for (packets, line, outcome) in [
+        (&expected[0], None, Outcome::Forward(fid("dev/next"))),
+        (&expected[1], Some(1), Outcome::Forward(fid("dev/next"))),
+        (&expected[2], Some(3), Outcome::Drop),
+    ] {
+        let b = out.iter().find(|b| &b.packets == packets).unwrap();
+        assert_eq!(b.outcome, outcome);
+        assert_eq!(
+            b.spans,
+            line.map(|n| SourceSpan::line("policy", n))
+                .into_iter()
+                .collect::<Vec<_>>()
+        );
+    }
+    let second = expected[1].rewrite(&Rewrite {
+        dscp: Some(FieldValue::Known(46)),
+        ..Rewrite::default()
+    });
+    let after = apply(&second);
+    assert_eq!(after.len(), 1);
+    assert_eq!(after[0].outcome, Outcome::Drop);
+    assert_eq!(after[0].spans, [SourceSpan::line("policy", 3)]);
+    assert_eq!(after[0].packets, second);
+    let pair = second.witness().unwrap();
+    assert_eq!(pair.original.dscp, FieldValue::Known(11));
+    assert_eq!(pair.current.dscp, FieldValue::Known(46));
+    assert_eq!(pair.current.ecn, FieldValue::Known(3));
+}
+
 fn port_state() -> impl Strategy<Value = PortState> {
     prop_oneof![
         3 => Just(PortState::Up),
@@ -368,8 +498,8 @@ proptest! {
             h.vlan = FieldValue::Known(10);
             h.inner_vlan = FieldValue::Known(20);
         }
-        let f = HostPort {
-table: Default::default(),
+        let mut f = HostPort {
+            table: Default::default(),
             meta: Meta::new("n1/tap101i0/check", "n1", &tippingpoint()),
             port: "tap101i0".into(),
             state,
@@ -381,6 +511,30 @@ table: Default::default(),
         let out = f.apply(&input, &Context::default(), &FlowState::new());
         prop_assert!(check_partition(&input, &out).is_ok(), "{:?}", check_partition(&input, &out));
         prop_assert_eq!(&out, &f.apply(&input, &Context::default(), &FlowState::new()));
+        f.addresses = vec!["203.0.113.19/32".parse().unwrap()];
+        f.table = Default::default();
+        for (port,plain,tagged) in [
+            (PortState::Up, Outcome::Forward(fid("n1/tap101i0/out")), Outcome::Unknown),
+            (PortState::Down("stopped".into()), Outcome::Drop, Outcome::Drop),
+            (PortState::NotLowered("unsupported".into()), Outcome::Unknown, Outcome::Unknown),
+        ] {
+            f.state = port;
+            let single = udp("192.0.2.1",40001,"203.0.113.19",53).untagged();
+            let mut double = udp("192.0.2.1",40001,"203.0.113.19",53);
+            double.vlan = FieldValue::Known(10);
+            double.inner_vlan = FieldValue::Known(20);
+            double.l2_priority = FieldValue::Known(3);
+            double.inner_l2_priority = FieldValue::Known(1);
+            double.vlan_tpid = FieldValue::Known(0x88a8);
+            double.inner_vlan_tpid = FieldValue::Known(0x8100);
+            for (frame,decision) in [(single,plain),(double,tagged)] {
+                let packets = PacketSet::single(&arena,&frame);
+                let out = f.apply(&packets,&Context::default(),&FlowState::new());
+                prop_assert_eq!(out.len(),1);
+                prop_assert_eq!(&out[0].outcome,&decision);
+                prop_assert_eq!(&out[0].packets,&packets);
+            }
+        }
     }
 }
 
@@ -390,7 +544,7 @@ proptest! {
     /// is deterministic.
     #[test]
     fn an_egress_with_2_or_more_links_partitions_each_alternative(
-        peers in prop::collection::vec(prop::option::weighted(0.8, 0u8..6), 2..5),
+        peers in prop::collection::vec(prop::option::weighted(0.8, 0u8..6), 0..5),
         headers in prop::collection::vec(header(), 1..4),
         routed in prop::bool::ANY,
         tag in prop_oneof![
@@ -430,7 +584,30 @@ proptest! {
         let out = f.apply(&input, &ctx, &FlowState::new());
         prop_assert!(check_partition(&input, &out).is_ok(), "{:?}", check_partition(&input, &out));
         prop_assert_eq!(&out, &f.apply(&input, &ctx, &FlowState::new()));
-        let peered = peers.iter().filter(|p| p.is_some()).count();
+        let mut expected: Vec<_> = peers.iter().flatten().map(|n| fid(&format!("sw{n}/in/po1"))).collect();
+        expected.sort();
+        let peered = expected.len();
+        if peered==0 {
+            prop_assert_eq!(out.len(),1);
+            prop_assert_eq!(&out[0].outcome,&Outcome::Unknown);
+            prop_assert_eq!(out[0].reason.code,rsim_core::ReasonCode::NoLink);
+            prop_assert_eq!(&out[0].packets,&input);
+        } else {
+            let packets = match tag {
+                Tag::Keep => input.clone(),
+                Tag::Untagged => input.set_vlan(None),
+                Tag::Vlan(_) => input.set_vlan(Some(VlanTag::dot1q(10))).clear_inner_vlan(),
+                Tag::Two(..) => unreachable!(),
+            };
+            prop_assert_eq!(out.len(),peered);
+            for (b,target) in out.iter().zip(expected) {
+                if let Some(alt)=&b.alternative {
+                    prop_assert_eq!(&alt.label,&target.to_string());
+                }
+                prop_assert_eq!(&b.outcome,&Outcome::Forward(target));
+                prop_assert_eq!(&b.packets,&packets);
+            }
+        }
         if peered >= 2 {
             prop_assert_eq!(out.len(), peered);
             let mut last: Option<String> = None;
@@ -467,7 +644,7 @@ proptest! {
         for (i, a) in known.iter().enumerate() {
             hosts.insert(Prefix::host(ip(ADDRS[*a])), host(u8::try_from(i).unwrap()));
         }
-        let f = HostResolution {
+        let mut f = HostResolution {
             meta: Meta::new("sw1/host/port/1", "sw1", &generic_router()),
             interface: InterfaceId::new("port/1"),
             hosts,
@@ -491,6 +668,37 @@ proptest! {
                 prop_assert!(b.assumption.is_some());
             }
         }
+        let source = ADDRS[*known.first().unwrap()];
+        let query = |dst| PacketSet::single(&arena,&udp(source,40002,dst,53).untagged());
+        let off_link = query("203.0.113.33");
+        let choices = f.apply(&off_link,&Context::default(),&FlowState::new());
+        prop_assert_eq!(choices.len(),gateways.len());
+        let image = |input:&PacketSet,dst| input.rewrite(&Rewrite {
+            src_mac: Some(FieldValue::Known(host(0).mac)),
+            dst_mac: Some(FieldValue::Known(host(dst).mac)),
+            ..Rewrite::default()
+        });
+        for (i,(b,m)) in choices.iter().zip(&gateways).enumerate() {
+            let alt = b.alternative.as_ref().unwrap();
+            prop_assert_eq!(alt.index as usize,i);
+            prop_assert_eq!(alt.count as usize,gateways.len());
+            prop_assert_eq!(alt.kind,AlternativeKind::Candidate);
+            prop_assert!(b.assumption.is_some());
+            prop_assert_eq!(&b.outcome,&Outcome::Forward(fid("sw1/port/1/in")));
+            prop_assert_eq!(&b.packets,&image(&off_link,*m));
+        }
+        f.local.push("203.0.113.0/24".parse().unwrap());
+        f.hosts.insert(Prefix::host(ip("203.0.113.33")),host(0xee));
+        let local = f.apply(&off_link,&Context::default(),&FlowState::new());
+        prop_assert_eq!(local.len(),1);
+        prop_assert!(local[0].alternative.is_none());
+        prop_assert_eq!(&local[0].outcome,&Outcome::Forward(fid("sw1/port/1/in")));
+        prop_assert_eq!(&local[0].packets,&image(&off_link,0xee));
+        let missing = query("203.0.113.34");
+        let gap = f.apply(&missing,&Context::default(),&FlowState::new());
+        prop_assert_eq!(gap.len(),1);
+        prop_assert_eq!(&gap[0].outcome,&Outcome::Unknown);
+        prop_assert_eq!(&gap[0].packets,&missing);
     }
 }
 
@@ -590,6 +798,57 @@ proptest! {
             ingress_port: Attr::Known(PortId::new("port/1")),
             ..Context::default()
         };
+        let mut sample = udp("192.0.2.1",40001,"203.0.113.5",53).untagged();
+        sample.dst_mac = FieldValue::Known(Mac([2,0,0,0,0,5]));
+        let packet = |v, tpid| {
+            let mut h = sample.clone();
+            if let Some(v) = v {
+                h.vlan = FieldValue::Known(v);
+                h.vlan_tpid = FieldValue::Known(tpid);
+                h.l2_priority = FieldValue::Known(3);
+            }
+            PacketSet::single(&arena,&h)
+        };
+        let apply = |f:&dyn NetFunction,packets:&PacketSet,ctx:&Context| {
+            let mut out = f.apply(packets,ctx,&FlowState::new());
+            assert_eq!(out.len(),1,"{}",f.id());
+            out.pop().unwrap()
+        };
+        for (v,tpid,domain) in [
+            (None,0x8100,Some(1)),(Some(20),0x8100,Some(20)),
+            (Some(21),0x8100,None),(Some(20),0x88a8,None)
+        ] {
+            let packets = packet(v,tpid);
+            let b = apply(&ingress,&packets,&Context::default());
+            prop_assert_eq!(&b.packets,&packets);
+            if let Some(v)=domain {
+                prop_assert_eq!(b.outcome, Outcome::Forward(fid("sw1/mac")));
+                prop_assert_eq!(b.ctx.bridge_domain,Attr::Known(bd(v)));
+            } else {
+                prop_assert_eq!(b.outcome, Outcome::Unknown);
+            }
+        }
+        let customer = packet(Some(20),0x8100);
+        let pushed = apply(&push,&customer,&Context::default());
+        prop_assert_eq!(pushed.outcome,Outcome::Forward(fid("sw1/port/2/tunnel")));
+        let frame = pushed.packets.witness().unwrap().current;
+        prop_assert_eq!(frame.vlan,FieldValue::Known(300));
+        prop_assert_eq!(frame.inner_vlan,FieldValue::Known(20));
+        prop_assert_eq!(frame.inner_l2_priority,FieldValue::Known(3));
+        prop_assert_eq!(frame.inner_vlan_tpid,FieldValue::Known(0x8100));
+        let accepted = apply(&ingress,&pushed.packets,&Context::default());
+        if stacked {
+            prop_assert_eq!(accepted.outcome,Outcome::Forward(fid("sw1/mac")));
+            prop_assert_eq!(&accepted.ctx.bridge_domain,&Attr::Known(bd(300)));
+            let hop = apply(&lookup,&accepted.packets,&accepted.ctx);
+            prop_assert_eq!(hop.outcome,Outcome::Forward(fid("sw1/flood")));
+            prop_assert_eq!(&hop.packets,&pushed.packets);
+            let sent = apply(&egress,&hop.packets,&hop.ctx);
+            prop_assert_eq!(sent.outcome,Outcome::Forward(fid("sw2/port/1/in")));
+            prop_assert_eq!(sent.packets,if native {customer} else {pushed.packets});
+        } else {
+            prop_assert_eq!(accepted.outcome,Outcome::Unknown);
+        }
         for (f, ctx) in [
             (&ingress as &dyn NetFunction, Context::default()),
             (&push, Context::default()),

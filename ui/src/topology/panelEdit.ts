@@ -1,6 +1,6 @@
 // The What-If edit of the device panel: the open layer editor and the write
 // of a layer.
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { problemText } from "../auth/model";
 import type { EditFormKind, EditIn } from "../whatif/model";
 
@@ -34,21 +34,25 @@ export interface PanelEditState {
 export function usePanelEdit(write: ((title: string | null, edits: EditIn[]) => Promise<void>) | undefined, id: string): PanelEditState {
   const [edit, setEdit] = useState<PanelEdit | null>(null);
   const [busy, setBusy] = useState(false);
+  const revision = useRef(0);
   useEffect(() => {
+    revision.current++;
+    setBusy(false);
     setEdit(null);
   }, [id]);
 
   const run = async (title: string | null, edits: EditIn[]): Promise<string | null> => {
     if (!write) return null;
+    const pending = ++revision.current;
     setBusy(true);
     try {
       await write(title, edits);
-      setEdit(null);
+      if (pending === revision.current) setEdit(null);
       return null;
     } catch (e: unknown) {
-      return problemText(e);
+      return pending === revision.current ? problemText(e) : null;
     } finally {
-      setBusy(false);
+      if (pending === revision.current) setBusy(false);
     }
   };
 

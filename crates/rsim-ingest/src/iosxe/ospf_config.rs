@@ -1149,7 +1149,6 @@ end
         }
     }
 
-    #[test]
     fn a_default_metric_line_is_an_unhandled_line_of_the_process() {
         let text = "\
 router ospf 1
@@ -1163,10 +1162,23 @@ router ospf 1
             "{:?}",
             p.unhandled
         );
+        let d = p.default_originate.as_ref().unwrap();
+        assert_eq!(
+            (d.metric, d.metric_type, d.route_map.as_ref(), d.always),
+            (None, None, None, false)
+        );
+        assert!(p.redistribute.is_empty());
     }
 
     #[test]
     fn redistribution_and_the_default_route() {
+        crate::cases::check!(
+            redistribution_and_the_default_route_case,
+            a_default_metric_line_is_an_unhandled_line_of_the_process,
+        );
+    }
+
+    fn redistribution_and_the_default_route_case() {
         let text = "\
 interface GigabitEthernet1
  ip address 192.0.2.1 255.255.255.0
@@ -1313,6 +1325,13 @@ router ospf 2
 
     #[test]
     fn the_processes_and_the_interfaces_of_ospfv3() {
+        crate::cases::check!(
+            the_processes_and_the_interfaces_of_ospfv3_case,
+            an_ospfv3_address_family_of_ipv4_is_unhandled,
+        );
+    }
+
+    fn the_processes_and_the_interfaces_of_ospfv3_case() {
         let text = "\
 interface Loopback0
  ipv6 address 2001:DB8::1/128
@@ -1412,7 +1431,6 @@ ipv6 router ospf 7
         assert_eq!((nssa.kind, nssa.no_summary), (AreaType::Nssa, true));
     }
 
-    #[test]
     fn an_ospfv3_address_family_of_ipv4_is_unhandled() {
         let text = "\
 router ospfv3 1
@@ -1423,5 +1441,9 @@ router ospfv3 1
         let rc = read(text);
         assert_eq!(rc.processes.len(), 1);
         assert_eq!(unhandled(&rc.processes[0]), ["address-family ipv4 unicast"]);
+        assert!(rc.processes[0].redistribute.is_empty());
+        let v6 = read(&text.replace("ipv4 unicast", "ipv6 unicast"));
+        assert_eq!(v6.processes[0].redistribute.len(), 1);
+        assert_eq!(v6.processes[0].redistribute[0].source, Source::Connected);
     }
 }

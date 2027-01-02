@@ -2001,6 +2001,8 @@ mod tests {
     fn a_commit_hash_is_hex() {
         assert!(is_sha("0123abc"));
         assert!(is_sha(&"f".repeat(40)));
+        assert!(is_sha(&"a".repeat(64)));
+        assert!(!is_sha(&"a".repeat(65)));
         assert!(!is_sha("0123ab"));
         assert!(!is_sha("0123abg"));
         assert!(!is_sha("é123abcd"));
@@ -2009,17 +2011,89 @@ mod tests {
     #[test]
     fn a_suite_with_no_assertion_is_valid() {
         let text = r#"{"rsim_suite": 1, "name": "edge", "assertions": []}"#;
-        assert_eq!(
-            rsim_cli::suites::parse(text, "edge.json").unwrap().name,
-            "edge"
+        let suite = rsim_cli::suites::parse(text, "edge.json").unwrap();
+        assert_eq!(suite.name, "edge");
+        assert!(suite.assertions.is_empty());
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let Some(db) = rt.block_on(rsim_inventory::test_database("api_empty_suite")) else {
+            return;
+        };
+        let db = Arc::new(db);
+        let inv = InventoryHandle::new(db.clone(), rt.handle().clone());
+        let state = State::new(crate::handler::Settings {
+            listen: ([127, 0, 0, 1], 8787).into(),
+            store: None,
+            allow_origins: vec![],
+            max_body: 65536,
+            public_origins: vec![],
+            trusted_proxies: vec![],
+        });
+        let input = GithubSourceInput {
+            slug: "infra".into(),
+            repo: "example/network".into(),
+            branch: "main".into(),
+            scenarios_path: "scenarios".into(),
+            suites_path: "suites".into(),
+            include_prs: false,
+            api_base: "https://github.example.test".into(),
+            ca_pem: None,
+            poll_seconds: 0,
+            token: SecretChange::Clear,
+            webhook_secret: SecretChange::Clear,
+        };
+        rt.block_on(db.put_github_source(&input, "admin")).unwrap();
+        let source = rt.block_on(db.get_github_source("infra")).unwrap().unwrap();
+        let reading = Reading {
+            branch: Some(Branch {
+                sha: "0123abc".into(),
+                etag: None,
+                author: "github:alice".into(),
+                scenarios: Some(Folder::default()),
+                suites: Some(Folder {
+                    files: vec![Fetched {
+                        stem: "edge".into(),
+                        path: "suites/edge.json".into(),
+                        text: Ok(text.into()),
+                    }],
+                    stems: vec!["edge".into()],
+                    failed: false,
+                }),
+            }),
+            pulls: None,
+            errors: vec![],
+        };
+        let mut errors = vec![];
+        assert!(
+            apply(
+                &state,
+                &inv,
+                &db,
+                &source,
+                &[],
+                &reading,
+                Some("snapshot-2026-11-22-140512"),
+                &mut errors
+            ),
+            "{errors:?}"
         );
+        assert!(errors.is_empty(), "{errors:?}");
+        let stored = rt.block_on(db.get_suite("edge")).unwrap().unwrap();
+        assert_eq!(stored.source_path.as_deref(), Some("suites/edge.json"));
+        assert_eq!(stored.source_slug.as_deref(), Some("infra"));
+        assert_eq!(stored.body["name"], "edge");
+        assert_eq!(stored.body["assertions"], serde_json::json!([]));
     }
 
     #[test]
     fn an_error_is_cut_at_a_char_boundary() {
-        let long = "é".repeat(MAX_ERROR_BYTES);
-        let c = cut(long);
-        assert!(c.len() <= MAX_ERROR_BYTES);
-        assert!(c.chars().all(|ch| ch == 'é'));
+        let exact = "x".repeat(MAX_ERROR_BYTES);
+        assert_eq!(cut(exact.clone()), exact);
+        let long = format!("a{}", "é".repeat(MAX_ERROR_BYTES));
+        assert!(!long.is_char_boundary(MAX_ERROR_BYTES));
+        assert_eq!(cut(long.clone()), &long[..MAX_ERROR_BYTES - 1]);
     }
 }

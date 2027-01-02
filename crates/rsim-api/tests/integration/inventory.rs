@@ -108,7 +108,6 @@ fn with_db_key(name: &str, key: Option<&str>) -> Option<(State, tokio::runtime::
     Some((s, rt))
 }
 
-#[test]
 fn a_server_with_no_inventory_says_so() {
     let r = call(&state(), "GET", "/v1/inventory/devices", None);
     assert_eq!(r.status, 404);
@@ -117,6 +116,13 @@ fn a_server_with_no_inventory_says_so() {
 
 #[test]
 fn the_vendors_with_a_collector_need_no_database() {
+    crate::cases::check!(
+        the_vendors_with_a_collector_need_no_database_case,
+        a_server_with_no_inventory_says_so,
+    );
+}
+
+fn the_vendors_with_a_collector_need_no_database_case() {
     let r = call(&state(), "GET", "/v1/inventory/vendors", None);
     assert_eq!(r.status, 200);
     let v = json(&r);
@@ -152,7 +158,38 @@ fn the_vendors_with_a_collector_need_no_database() {
 #[test]
 fn the_openapi_document_has_the_inventory_routes() {
     let doc = rsim_api::openapi::document();
+    crate::cases::run(&[
+        ("the_openapi_document_has_the_inventory_routes", &|| {
+            the_openapi_document_has_the_inventory_routes_in(&doc)
+        }),
+        ("the_openapi_document_has_the_site_routes", &|| {
+            the_openapi_document_has_the_site_routes_in(&doc)
+        }),
+        (
+            "the_openapi_document_has_the_ignored_device_routes",
+            &|| the_openapi_document_has_the_ignored_device_routes_in(&doc),
+        ),
+        ("the_openapi_document_has_the_ssh_pin_route", &|| {
+            the_openapi_document_has_the_ssh_pin_route_in(&doc)
+        }),
+        (
+            "the_openapi_document_has_the_pin_replacement_route",
+            &|| the_openapi_document_has_the_pin_replacement_route_in(&doc),
+        ),
+    ]);
+}
+
+fn the_openapi_document_has_the_inventory_routes_in(doc: &Value) {
     let paths = &doc["paths"];
+    let collection = &paths["/v1/inventory/collection"]["put"];
+    assert_eq!(
+        collection["security"][0]["session"][0],
+        "rsim.inventory.write"
+    );
+    assert_eq!(
+        collection["security"][1]["token"][0],
+        "rsim.inventory.write"
+    );
     assert!(paths["/v1/inventory/devices"]["get"].is_object());
     assert!(paths["/v1/inventory/vendors"]["get"].is_object());
     let put = &paths["/v1/inventory/devices/{device}"]["put"];
@@ -167,8 +204,6 @@ fn the_openapi_document_has_the_inventory_routes() {
 
 #[test]
 fn the_history_setting_reads_and_writes_with_its_range() {
-    let put = &rsim_api::openapi::document()["paths"]["/v1/inventory/collection"]["put"];
-    assert_eq!(put["security"][0]["session"][0], "rsim.inventory.write");
     let Some((s, _rt)) = with_db("api_collection") else {
         return;
     };
@@ -268,6 +303,25 @@ fn the_inventory_routes_write_with_an_audit_and_resolve_the_devices() {
         None,
     ));
     assert_eq!(rest["records"].as_array().unwrap().len(), 2);
+    assert_eq!(records[1]["id"], next);
+    assert!(rest.get("next_before").is_none());
+    let mut previous = i64::MAX;
+    let all_records = records.iter().chain(rest["records"].as_array().unwrap());
+    for (record, (version, kind, key)) in all_records.zip([
+        (4, "device", "r1"),
+        (3, "group", "core"),
+        (2, "route", "direct"),
+        (1, "credential", "vyos"),
+    ]) {
+        let id = record["id"].as_i64().unwrap();
+        assert!(id > 0 && id < previous, "{record}");
+        previous = id;
+        assert_eq!(record["version"], version);
+        assert_eq!(record["kind"], kind);
+        assert_eq!(record["key"], key);
+        assert_eq!(record["action"], "create");
+        assert_eq!(record["actor"], "admin");
+    }
 
     let used = call(&s, "DELETE", "/v1/inventory/groups/core", None);
     assert_eq!(used.status, 409);
@@ -309,6 +363,11 @@ fn the_inventory_routes_write_with_an_audit_and_resolve_the_devices() {
         405
     );
 
+    assert_eq!(ok(call(&s, "GET", "/v1/inventory/devices", None)), all);
+    assert_eq!(
+        ok(call(&s, "GET", "/v1/inventory/audit?limit=2", None)),
+        audit
+    );
     let w = ok(call(&s, "DELETE", "/v1/inventory/devices/r1", None));
     assert_eq!(w["version"], 5);
     let inv = ok(call(&s, "GET", "/v1/inventory", None));
@@ -353,7 +412,9 @@ fn the_bindings_routes_take_their_keys_from_the_path() {
         b["bindings"]["fabric_ports"][0],
         json!({"account": "equinix-main", "fabric_port": "port-1", "device": "r1", "port": "eth1"})
     );
-    assert_eq!(b["bindings"]["edge_devices"][0]["edge_device"], "ne-1");
+    let edges = json!([{"account":"equinix-main","edge_device":"ne-1","device":"r1"}]);
+    assert_eq!(b["bindings"]["edge_devices"], edges);
+    assert_eq!(b["bindings"]["fabric_ports"].as_array().unwrap().len(), 1);
     assert_eq!(
         call(
             &s,
@@ -374,6 +435,9 @@ fn the_bindings_routes_take_their_keys_from_the_path() {
         .status,
         404
     );
+    let remaining = json(&call(&s, "GET", "/v1/inventory/bindings", None));
+    assert_eq!(remaining["bindings"]["edge_devices"], edges);
+    assert_eq!(remaining["bindings"]["fabric_ports"], json!([]));
 }
 
 #[test]
@@ -389,6 +453,12 @@ fn a_managed_secret_goes_in_and_no_answer_gives_it_back() {
     assert!(!String::from_utf8_lossy(&r.body).contains(&key));
 
     let plain = "s3cret-value-8841";
+    let safe = |r: &Response| {
+        let text = String::from_utf8_lossy(&r.body);
+        for marker in [plain, "second-secret", key.as_str()] {
+            assert!(!text.contains(marker), "secret in response");
+        }
+    };
     let r = call(
         &s,
         "PUT",
@@ -398,7 +468,9 @@ fn a_managed_secret_goes_in_and_no_answer_gives_it_back() {
                     "secret": {"value": plain}}),
         ),
     );
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    safe(&r);
+    assert_eq!(r.status, 200);
+    assert_eq!(json(&r), json!({"version":1}));
 
     let stored =
         json(&call(&s, "GET", "/v1/inventory/credentials", None))["credentials"][0].clone();
@@ -412,7 +484,9 @@ fn a_managed_secret_goes_in_and_no_answer_gives_it_back() {
     let mut edited = stored.clone();
     edited["description"] = json!("lab routers");
     let r = call(&s, "PUT", "/v1/inventory/credentials/lab", Some(edited));
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    safe(&r);
+    assert_eq!(r.status, 200);
+    assert_eq!(json(&r), json!({"version":2}));
     let c = json(&call(&s, "GET", "/v1/inventory/credentials", None))["credentials"][0].clone();
     assert_eq!(c["secret_revision"], 1);
     assert_eq!(c["description"], "lab routers");
@@ -421,7 +495,9 @@ fn a_managed_secret_goes_in_and_no_answer_gives_it_back() {
     let mut next = c.clone();
     next["secret"] = json!({"value": "second-secret"});
     let r = call(&s, "PUT", "/v1/inventory/credentials/lab", Some(next));
-    assert_eq!(r.status, 200, "{}", String::from_utf8_lossy(&r.body));
+    safe(&r);
+    assert_eq!(r.status, 200);
+    assert_eq!(json(&r), json!({"version":3}));
     let c = json(&call(&s, "GET", "/v1/inventory/credentials", None))["credentials"][0].clone();
     assert_eq!(c["secret_revision"], 2);
 
@@ -443,11 +519,11 @@ fn a_managed_secret_goes_in_and_no_answer_gives_it_back() {
     // A secret of an env credential, a private key that is not one, and a
     // passphrase of a password are refused.
     for body in [
-        json!({"source": "env", "key": "LAB", "secret": {"value": "p"}}),
-        json!({"source": "managed", "kind": "ssh-key", "user": "ro", "secret": {"value": "p"}}),
+        json!({"source": "env", "key": "LAB", "secret": {"value": plain}}),
+        json!({"source": "managed", "kind": "ssh-key", "user": "ro", "secret": {"value": plain}}),
         json!({"source": "managed", "kind": "password", "user": "ro",
-               "secret": {"value": "p", "passphrase": "q"}}),
-        json!({"source": "managed", "kind": "api-key", "user": "ro", "secret": {"value": "p"}}),
+               "secret": {"value": plain, "passphrase": "second-secret"}}),
+        json!({"source": "managed", "kind": "api-key", "user": "ro", "secret": {"value": plain}}),
         json!({"source": "managed", "kind": "api-key"}),
     ] {
         let r = call(
@@ -456,6 +532,7 @@ fn a_managed_secret_goes_in_and_no_answer_gives_it_back() {
             "/v1/inventory/credentials/other",
             Some(body.clone()),
         );
+        safe(&r);
         assert_eq!(
             r.status,
             422,
@@ -491,7 +568,7 @@ fn a_server_with_no_secret_key_refuses_a_secret() {
 
 #[test]
 fn collect_now_requests_a_device_or_the_devices_of_a_group() {
-    let Some((s, _rt)) = with_db("api_collect_now") else {
+    let Some((s, db, rt)) = with_shared_db("api_collect_now") else {
         return;
     };
     let ok = |r: Response| {
@@ -525,8 +602,13 @@ fn collect_now_requests_a_device_or_the_devices_of_a_group() {
     );
     let one = ok(call(&s, "POST", "/v1/inventory/devices/r2/collect", None));
     assert_eq!(one, json!({"devices": ["r2"]}));
+    assert_eq!(rt.block_on(db.take_collection_requests()).unwrap(), ["r2"]);
     let all = ok(call(&s, "POST", "/v1/inventory/groups/core/collect", None));
     assert_eq!(all, json!({"devices": ["r1", "r2"]}));
+    assert_eq!(
+        rt.block_on(db.take_collection_requests()).unwrap(),
+        ["r1", "r2"]
+    );
     assert_eq!(
         call(&s, "POST", "/v1/inventory/devices/r9/collect", None).status,
         404
@@ -534,6 +616,11 @@ fn collect_now_requests_a_device_or_the_devices_of_a_group() {
     assert_eq!(
         call(&s, "GET", "/v1/inventory/devices/r1/collect", None).status,
         405
+    );
+    assert!(
+        rt.block_on(db.take_collection_requests())
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -578,9 +665,7 @@ fn with_shared_db(name: &str) -> Option<(State, Arc<rsim_inventory::Db>, tokio::
     Some((s, db, rt))
 }
 
-#[test]
-fn the_openapi_document_has_the_site_routes() {
-    let doc = rsim_api::openapi::document();
+fn the_openapi_document_has_the_site_routes_in(doc: &Value) {
     let paths = &doc["paths"];
     let scope = |path: &str, method: &str| paths[path][method]["security"][0]["session"][0].clone();
     assert_eq!(scope("/v1/inventory/sites", "get"), "rsim.inventory.read");
@@ -845,9 +930,7 @@ fn a_site_import_is_requested_for_an_infrahub_device() {
     assert!(requests().is_empty());
 }
 
-#[test]
-fn the_openapi_document_has_the_ignored_device_routes() {
-    let doc = rsim_api::openapi::document();
+fn the_openapi_document_has_the_ignored_device_routes_in(doc: &Value) {
     let paths = &doc["paths"];
     let scope = |path: &str, method: &str| paths[path][method]["security"][0]["session"][0].clone();
     assert_eq!(
@@ -1019,4 +1102,26 @@ fn a_group_of_twenty_thousand_devices_fits_the_collection_deadline() {
     let queued = rt.block_on(db.take_collection_requests()).unwrap();
     assert_eq!(queued.len(), 20_000);
     assert_eq!(json(&response)["devices"], json!(queued));
+}
+
+fn the_openapi_document_has_the_ssh_pin_route_in(doc: &Value) {
+    let get = &doc["paths"]["/v1/inventory/ssh-pins"]["get"];
+    assert_eq!(get["operationId"], "listSshPins");
+    assert_eq!(get["security"][0]["session"][0], "rsim.inventory.read");
+    assert_eq!(get["security"][1]["token"][0], "rsim.inventory.read");
+    assert_eq!(
+        doc["components"]["schemas"]["SshPinsOut"]["properties"]["pins"]["items"]["$ref"],
+        "#/components/schemas/SshPin"
+    );
+}
+
+fn the_openapi_document_has_the_pin_replacement_route_in(doc: &Value) {
+    let post = &doc["paths"]["/v1/inventory/devices/{device}/replace-pin"]["post"];
+    assert_eq!(post["operationId"], "replacePin");
+    assert_eq!(post["security"][0]["session"][0], "rsim.inventory.pins");
+    assert_eq!(post["security"][1]["token"][0], "rsim.inventory.pins");
+    assert_eq!(
+        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/PinReplacementOut"
+    );
 }

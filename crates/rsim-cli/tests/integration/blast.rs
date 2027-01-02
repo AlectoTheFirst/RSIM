@@ -1,9 +1,9 @@
 //! The blast radius and the sweep of the link failures on a store twin of
 //! the OSPF triangle of the NX-OS switches r1, r2 and r3, against the
 //! stored answers `blast-radius-triangle.json` and `sweep-triangle.json` in
-//! `tests/golden/`. Each field `provenance` of a stored answer is empty,
-//! because the span of a collected row holds a hash under the keys of the
-//! store. With `RSIM_BLESS=1`, the test writes the stored answers.
+//! `tests/golden/`. The two summaries carry no source spans. Check the
+//! routing evidence on each input trace before comparing stored bytes.
+//! With `RSIM_BLESS=1`, the test writes the stored answers.
 
 use std::path::PathBuf;
 
@@ -58,32 +58,69 @@ fn write(path: &PathBuf, text: &str) {
     std::fs::write(path, text).unwrap();
 }
 
-/// Compares the output, with each field `provenance` empty, with its
-/// stored answer.
-fn stored<T: serde::Serialize + serde::de::DeserializeOwned>(file: &str, o: &T) {
-    fn clear(v: &mut Value) {
-        match v {
-            Value::Object(m) => {
-                for (k, x) in m.iter_mut() {
-                    if k == "provenance" {
-                        *x = json!([]);
-                    } else {
-                        clear(x);
-                    }
-                }
+/// Check the exact route decisions behind both stored summaries, including
+/// the order and multiplicity of the route, config and layer sources.
+fn route_sources(twin: &Loaded, failure: Option<&str>) {
+    let snapshot = &twin.source.as_ref().unwrap().snapshot;
+    let section = |device: &str, key: &str| {
+        snapshot.devices[device]
+            .section(key)
+            .unwrap()
+            .blob
+            .unwrap()
+            .to_string()
+    };
+    let config =
+        |device: &str, b, e| format!("{device}/config@{:.12}:{b}-{e}", section(device, "config"));
+    let route = |device: &str, line| {
+        format!(
+            "{device}/routes@{}#row:{line}-{line}",
+            section(device, "routes")
+        )
+    };
+    let source = |link: &str| format!("layer 1: link-down {link}:1-1");
+    let mut bgp = vec![config("r1", 1, 1), route("r1", 11)];
+    if let Some(link) = failure {
+        bgp.push(source(link));
+    }
+    let mut expected = vec![(0, "r1/route", bgp)];
+    if failure.is_none() {
+        expected.push((0, "r2/route", vec![config("r2", 1, 1)]));
+    }
+    if let Some(link @ "r1:Ethernet1/1") = failure {
+        expected.push((
+            1,
+            "r1/route",
+            vec![config("r1", 1, 1), config("r2", 23, 24), source(link)],
+        ));
+        expected.push((1, "r3/route", vec![config("r3", 1, 1), route("r3", 8)]));
+    } else {
+        expected.push((1, "r1/route", vec![config("r1", 1, 1), route("r1", 7)]));
+    }
+    expected.push((1, "r2/route", vec![config("r2", 1, 1), route("r2", 5)]));
+    let answer = commands::run_set(&input(), twin).unwrap();
+    let mut actual = Vec::new();
+    for branch in answer.branches() {
+        for step in branch.steps {
+            if step.function.as_str().ends_with("/route") {
+                let spans = step
+                    .provenance
+                    .iter()
+                    .map(|s| format!("{}:{}-{}", s.file, s.first_line, s.last_line))
+                    .collect::<Vec<_>>();
+                actual.push((branch.index, step.function.as_str(), spans));
             }
-            Value::Array(a) => a.iter_mut().for_each(clear),
-            _ => {}
         }
     }
+    assert_eq!(actual, expected, "link down {failure:?}");
+}
+
+fn stored<T: serde::Serialize>(file: &str, o: &T) {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/golden")
         .join(file);
-    let mut v = serde_json::to_value(o).unwrap();
-    clear(&mut v);
-    let o: T = serde_json::from_value(v).unwrap();
-    let text = rsim_cli::json::to_text(&o, false) + "\n";
-    if std::env::var_os("RSIM_BLESS").is_some() {
+    let text = rsim_cli::json::to_text(o, false) + "\n";
+    if std::env::var("RSIM_BLESS").as_deref() == Ok("1") {
         write(&path, &text);
     }
     let want = std::fs::read_to_string(&path).unwrap_or_default();
@@ -161,6 +198,8 @@ fn the_blast_radius_has_the_packets_with_a_changed_result_and_the_moved_paths() 
     );
     assert!(moved.first_step.is_some());
     assert_eq!(o.symmetry.regressions_total, 0);
+    route_sources(&base, None);
+    route_sources(&twin, Some("r1:Ethernet1/1"));
     stored("blast-radius-triangle.json", &o);
 
     // A second build of the 2 twins gives the same bytes.
@@ -616,22 +655,39 @@ fn a_depth_two_sweep_previews_and_runs_the_three_pairs() {
     assert!(preview.completion.is_none());
     assert!(preview.scenario_view.is_none());
     assert!(preview.members.is_empty());
-    assert!(run(false, 2).is_err());
+    let refusal = run(false, 2).unwrap_err();
+    assert_eq!(refusal.code.as_str(), "invalid_query");
+    assert_eq!(
+        refusal.detail,
+        "the sweep has 3 combinations, and the limit is 2"
+    );
     let report = run(false, 3).unwrap();
     assert_eq!(report.members.len(), 3);
     let counts = report.completion.unwrap();
     assert_eq!(counts.requested, 3);
     assert_eq!(counts.completed + counts.incomplete, 3);
     assert_eq!(counts.refused, 0);
-    for row in report.members {
-        assert_eq!(row.layers.len(), 2);
-        assert_ne!(row.layers[0], row.layers[1]);
+    let [a, b, c] = [
+        "link-down r1:Ethernet1/1",
+        "link-down r1:Ethernet1/2",
+        "link-down r2:Ethernet1/2",
+    ];
+    for (row, pair) in report.members.into_iter().zip([[a, b], [a, c], [b, c]]) {
+        assert_eq!(row.layer, pair[0]);
+        assert_eq!(row.layers, pair);
         assert_ne!(row.result, "refused", "{:?}", row.detail);
     }
 }
 
 #[test]
 fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin() {
+    crate::cases::check!(
+        the_sweep_has_one_member_for_each_link_in_order_against_the_twin_case,
+        sweep_separates_a_reroute_from_a_verdict_change,
+    );
+}
+
+fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin_case() {
     let (folder, base, _) = twins("sweep", "r1:Ethernet1/1");
     let sweep = |twin: &Loaded, layers: &Layers, select: &Selector, members| {
         blast::sweep(
@@ -701,6 +757,11 @@ fn the_sweep_has_one_member_for_each_link_in_order_against_the_twin() {
             index == 0
         );
         assert!(!member.forwarding.contains(&ImpactKind::ReasonChanged));
+    }
+    route_sources(&base, None);
+    for failure in ["r1:Ethernet1/1", "r1:Ethernet1/2", "r2:Ethernet1/2"] {
+        let twin = commands::load_on(&base, &folder, &down(failure), None).unwrap();
+        route_sources(&twin, Some(failure));
     }
     stored("sweep-triangle.json", &o);
 
@@ -1012,7 +1073,17 @@ fn sweep_previews_and_refuses_before_execution_through_the_binary() {
                     assert_eq!(v["combinations"], count, "{args:?} {v}");
                 } else {
                     assert_eq!(rows.len(), count);
-                    assert_ne!(rows[0]["result"], "refused", "{v}");
+                    assert_eq!(rows[0]["result"], "unknown", "{args:?} {v}");
+                    assert_eq!(
+                        v["completion"],
+                        json!({"requested":1,"completed":1,"incomplete":0,"refused":0})
+                    );
+                    if c.depth.is_none() {
+                        assert_eq!(rows[0]["layer"], "link-down r1:port-channel10");
+                        assert!(rows[0].get("layers").is_none());
+                    } else {
+                        assert_eq!(rows[0]["layer"], "link-down r1:Ethernet1/4");
+                    }
                     if c.depth == Some(2) {
                         assert_eq!(
                             rows[0]["layers"],
@@ -1026,7 +1097,6 @@ fn sweep_previews_and_refuses_before_execution_through_the_binary() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
 fn sweep_separates_a_reroute_from_a_verdict_change() {
     let (folder, base, _) = twins("sweep-reroute", "r1:Ethernet1/1");
     let v = json!({

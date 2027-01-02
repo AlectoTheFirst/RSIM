@@ -47,6 +47,16 @@ pub struct MtuBound {
 }
 
 impl MtuBound {
+    /// Whether a packet of this many bytes fits without fragmentation.
+    /// A known upper bound can rule a packet out but cannot prove it fits.
+    pub fn fits(&self, bytes: u64) -> Option<bool> {
+        match self.bytes {
+            Some(limit) if bytes > limit => Some(false),
+            Some(_) if !self.upper_bound => Some(true),
+            _ => None,
+        }
+    }
+
     fn take(&mut self, bytes: Option<u64>, exact: bool) {
         if let Some(b) = bytes {
             self.bytes = Some(self.bytes.map_or(b, |m| m.min(b)));
@@ -181,6 +191,13 @@ mod tests {
 
     #[test]
     fn the_overhead_of_an_encapsulation_applies_until_the_decapsulation() {
+        crate::cases::check!(
+            the_overhead_of_an_encapsulation_applies_until_the_decapsulation_case,
+            a_vxlan_tunnel_over_a_1500_byte_underlay_is_the_smallest_link,
+        );
+    }
+
+    fn the_overhead_of_an_encapsulation_applies_until_the_decapsulation_case() {
         let p = path(&[
             ("a/egress-access", MtuCondition::Link(Some(1500))),
             ("a/encap", MtuCondition::Encapsulation(Some(50))),
@@ -195,7 +212,6 @@ mod tests {
         assert!(p.missing.is_empty());
     }
 
-    #[test]
     fn a_vxlan_tunnel_over_a_1500_byte_underlay_is_the_smallest_link() {
         let p = path(&[
             ("a/encap", MtuCondition::Encapsulation(Some(50))),
@@ -221,6 +237,9 @@ mod tests {
                 upper_bound: true
             }
         );
+        assert_eq!(p.all().fits(1500), None);
+        assert_eq!(p.all().fits(1501), Some(false));
+        assert_eq!(MtuBound::default().fits(1), None);
         assert_eq!(
             p.missing,
             [MtuGap::Link(id("b/egress"))].into_iter().collect()
@@ -229,6 +248,13 @@ mod tests {
 
     #[test]
     fn an_encapsulation_with_no_overhead_makes_the_value_an_upper_bound() {
+        crate::cases::check!(
+            an_encapsulation_with_no_overhead_makes_the_value_an_upper_bound_case,
+            an_encapsulation_with_no_overhead_and_no_link_inside_is_a_gap,
+        );
+    }
+
+    fn an_encapsulation_with_no_overhead_makes_the_value_an_upper_bound_case() {
         let p = path(&[
             ("a/encap", MtuCondition::Encapsulation(None)),
             ("a/egress", MtuCondition::Link(Some(1500))),
@@ -247,7 +273,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn an_encapsulation_with_no_overhead_and_no_link_inside_is_a_gap() {
         let p = path(&[
             ("a/egress", MtuCondition::Link(Some(1500))),
@@ -270,6 +295,13 @@ mod tests {
 
     #[test]
     fn each_pushed_tag_takes_4_bytes_until_its_pop() {
+        crate::cases::check!(
+            each_pushed_tag_takes_4_bytes_until_its_pop_case,
+            a_link_after_the_pop_of_a_tag_has_no_bytes_of_that_tag,
+        );
+    }
+
+    fn each_pushed_tag_takes_4_bytes_until_its_pop_case() {
         let p = path(&[
             ("a/push", MtuCondition::TagPush),
             ("a/egress", MtuCondition::Link(Some(1500))),
@@ -281,7 +313,6 @@ mod tests {
         assert_eq!(p.outside_tunnel, exact(1500));
     }
 
-    #[test]
     fn a_link_after_the_pop_of_a_tag_has_no_bytes_of_that_tag() {
         let p = path(&[
             ("a/push", MtuCondition::TagPush),

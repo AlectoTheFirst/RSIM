@@ -665,6 +665,23 @@ fn oracle(db: &Database, root: Ipv4Addr, features: &mut Features) -> Table {
 /// The routes of a calculation. The internal distance is kept only for a
 /// type 2 external route.
 fn answers(c: &Calculation) -> Table {
+    assert_eq!(
+        c.routes
+            .iter()
+            .map(|r| r.prefix)
+            .collect::<BTreeSet<_>>()
+            .len(),
+        c.routes.len(),
+        "duplicate prefix for {}",
+        c.router_id
+    );
+    for r in &c.routes {
+        assert_eq!(
+            r.next_hops.iter().collect::<BTreeSet<_>>().len(),
+            r.next_hops.len(),
+            "duplicate gateway for {r:?}"
+        );
+    }
     c.routes
         .iter()
         .map(|r| {
@@ -1053,6 +1070,13 @@ fn figure_2(external: u8) -> Database {
 /// link of RT6 and is not a route.
 #[test]
 fn rfc_2328_figure_2_gives_the_routing_table_of_rt6() {
+    crate::cases::check!(
+        rfc_2328_figure_2_gives_the_routing_table_of_rt6_case,
+        rfc_2328_figure_2_with_type_2_externals_sends_n12_to_rt7,
+    );
+}
+
+fn rfc_2328_figure_2_gives_the_routing_table_of_rt6_case() {
     let c = compute(&figure_2(1), rt(6), &OspfProfile::of(Platform::Nxos));
     let rt3 = "203.0.113.5";
     let rt5 = "203.0.113.13";
@@ -1081,11 +1105,16 @@ fn rfc_2328_figure_2_gives_the_routing_table_of_rt6() {
     );
     assert_eq!(c.router_costs.get(&(BACKBONE, rt(5))), Some(&6));
     assert_eq!(c.router_costs.get(&(BACKBONE, rt(7))), Some(&8));
+
+    assert!(
+        c.routes
+            .iter()
+            .all(|r| r.known_metric() == Some(r.metric) && r.known_type() == Some(r.path_type))
+    );
 }
 
 /// RFC 2328 section 2.3: with type 2 metrics, RT6 sends the traffic for
 /// N12 to RT7, because 2 is less than 8.
-#[test]
 fn rfc_2328_figure_2_with_type_2_externals_sends_n12_to_rt7() {
     let c = compute(&figure_2(2), rt(6), &OspfProfile::of(Platform::Nxos));
     let r = c.route(prefix(ip("203.0.113.128"), MASK_28)).unwrap();

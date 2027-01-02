@@ -249,8 +249,16 @@ async fn ordinary_capture_pairs_the_local_mst_map_with_each_observed_port_state(
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_first_cycle_keeps_each_text_answer() {
+#[test]
+fn the_first_cycle_keeps_each_text_answer() {
+    crate::cases::check!(
+        the_first_cycle_keeps_each_text_answer_case,
+        the_arp_table_of_each_vrf_follows_its_line_in_name_order
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn the_first_cycle_keeps_each_text_answer_case() {
     let mut e = env();
     let r = e.c.run_cycle().await.unwrap();
     assert!(r.snapshot.is_some() && r.failed.is_empty(), "{r:?}");
@@ -326,7 +334,7 @@ async fn the_ipv6_sections_keep_their_answers_and_an_age_makes_no_snapshot() {
     assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn the_arp_table_of_each_vrf_follows_its_line_in_name_order() {
     let mut e = env();
     e.c.run_cycle().await.unwrap().snapshot.unwrap();
@@ -350,8 +358,16 @@ async fn the_arp_table_of_each_vrf_follows_its_line_in_name_order() {
     assert!(!log.iter().any(|c| c.contains('<')), "{log:#?}");
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_failed_vrf_command_gives_its_failed_line_and_the_others_stay() {
+#[test]
+fn a_failed_vrf_command_gives_its_failed_line_and_the_others_stay() {
+    crate::cases::check!(
+        a_failed_vrf_command_gives_its_failed_line_and_the_others_stay_case,
+        a_rejection_in_the_answer_of_a_vrf_fails_that_vrf
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn a_failed_vrf_command_gives_its_failed_line_and_the_others_stay_case() {
     let mut e = env();
     refuse(&e.t, &arp_vrf_command("BLUE"));
     e.c.run_cycle().await.unwrap().snapshot.unwrap();
@@ -362,7 +378,7 @@ async fn a_failed_vrf_command_gives_its_failed_line_and_the_others_stay() {
     assert_eq!(status(&e, ARP_VRFS), SectionStatus::Fresh);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn a_rejection_in_the_answer_of_a_vrf_fails_that_vrf() {
     let mut e = env();
     set_vrf(&e.t, "RED", "% Invalid input detected at '^' marker.\n");
@@ -373,8 +389,16 @@ async fn a_rejection_in_the_answer_of_a_vrf_fails_that_vrf() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn with_no_vrfs_section_the_arp_of_the_vrfs_is_absent() {
+#[test]
+fn with_no_vrfs_section_the_arp_of_the_vrfs_is_absent() {
+    crate::cases::check!(
+        with_no_vrfs_section_the_arp_of_the_vrfs_is_absent_case,
+        a_failed_vrfs_section_makes_the_arp_of_the_vrfs_absent
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn with_no_vrfs_section_the_arp_of_the_vrfs_is_absent_case() {
     let mut e = env();
     refuse(&e.t, "show vrf detail");
     e.c.run_cycle().await.unwrap().snapshot.unwrap();
@@ -387,7 +411,7 @@ async fn with_no_vrfs_section_the_arp_of_the_vrfs_is_absent() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn a_failed_vrfs_section_makes_the_arp_of_the_vrfs_absent() {
     let mut e = env();
     e.t.reply(
@@ -1166,32 +1190,77 @@ async fn etherchannel_detail_is_scheduled_and_recovers_a_partial_summary() {
         "bundle_members",
         "1 Po1(RU) LACP Gi1/0/1(P) Gi1/0/2(\n",
     );
+    let mut previous = None;
     for (state, active) in [
-        ("Up Mstr In-Bndl", true),
-        ("Down", false),
-        ("Up Mstr In-Bndl", true),
+        ("Up Mstr In-Bndl", Some(true)),
+        ("Down", Some(false)),
+        ("Up Mstr In-Bndl", Some(true)),
+        ("", None),
+        ("Up Mstr In-Bndl", Some(true)),
     ] {
         let detail = format!(
             "Port: Gi1/0/2\nPort state    = {state}\nChannel group = 1        Mode = Active\n"
         );
-        set(&e.t, "bundle_detail", &detail);
+        let before = e.t.log().len();
+        if active.is_some() {
+            set(&e.t, "bundle_detail", &detail);
+        } else {
+            e.t.reply(
+                "e1",
+                &command("bundle_detail"),
+                Err(TransportError::Timeout),
+            );
+        }
         tokio::time::advance(Duration::from_secs(60)).await;
         assert!(e.c.run_cycle().await.unwrap().snapshot.is_some());
-        assert_eq!(status(&e, "bundle_detail"), SectionStatus::Fresh);
-        let sections = ["bundle_members", "bundle_detail"]
-            .map(|name| (name.into(), (blob(&e, name).into_bytes(), name.into())))
-            .into_iter()
-            .collect();
-        let state = rsim_ingest::iosxe::state::read(&sections, &Default::default());
+        assert_eq!(
+            e.t.log()[before..]
+                .iter()
+                .filter(|(id, c)| id == "e1" && c == "show etherchannel detail")
+                .count(),
+            1
+        );
+        let snap = latest(&e);
+        let entry = snap.devices["e1"].section("bundle_detail").unwrap();
+        // Use the ordinary consumer so that a retained old blob cannot
+        // supply current membership on the failed refresh.
+        let (inputs, _) = rsim_ingest::estate::inputs(e.c.store(), &snap).unwrap();
+        let sections = inputs
+            .iter()
+            .find_map(|i| match i {
+                rsim_ingest::estate::Input::Iosxe { name, sections, .. } if name == "e1" => {
+                    Some(sections)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let state = rsim_ingest::iosxe::state::read(sections, &Default::default());
         let members = state.l3.bundles.unwrap().unwrap();
-        assert_eq!(members["Gi1/0/2"].bundled, Some(active));
+        assert_eq!(members.get("Gi1/0/2").and_then(|m| m.bundled), active);
+        if active.is_none() {
+            assert!(matches!(entry.status, SectionStatus::Old { .. }));
+            assert_eq!(entry.blob, previous);
+            assert!(!sections.contains_key("bundle_detail"));
+            assert_eq!(members["Gi1/0/1"].bundled, Some(true));
+            assert!(state.l3.bundle_coverage.incomplete);
+            assert!(
+                state.l3.bundle_coverage.groups["Po1"]
+                    .spans
+                    .iter()
+                    .all(|span| !span.file.contains("/bundle_detail@"))
+            );
+            continue;
+        }
+        assert_eq!(entry.status, SectionStatus::Fresh);
+        assert_eq!(sections["bundle_detail"].0, detail.as_bytes());
+        previous = entry.blob;
         assert_eq!(members["Gi1/0/1"].bundled, Some(true));
         assert!(state.l3.bundle_coverage.incomplete);
         assert!(
             state.l3.bundle_coverage.groups["Po1"]
                 .spans
                 .iter()
-                .any(|span| span.file.as_ref() == "bundle_detail"
+                .any(|span| span.file.as_ref() == sections["bundle_detail"].1
                     && span.first_line == 1
                     && span.last_line == 3)
         );

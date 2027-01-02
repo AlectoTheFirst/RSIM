@@ -211,7 +211,11 @@ fn additive_partial_community_matches_agree_with_every_relevant_completion() {
             let actual = match result {
                 PolicyResult::Deny => Some(false),
                 PolicyResult::Permit(_) => Some(true),
-                PolicyResult::Unknown(_) => None,
+                PolicyResult::Unknown(u) => {
+                    assert_eq!(u.reason, Reason::PathAttributesNotCollected);
+                    assert!(!u.details.is_empty());
+                    None
+                }
             };
             // Expanded patterns are not monotone. Even a known partial
             // match leaves the unknown tail relevant.
@@ -269,12 +273,20 @@ fn deleting_an_unread_member_changes_only_output_read_guards() {
             assert_eq!(run(&input), PolicyResult::Deny);
             input.communities.insert(c("65000:1"));
             let changes = delete && reads == MatchReads::Output;
-            assert_eq!(matches!(run(&input), PolicyResult::Permit(_)), changes);
+            let expected = if changes {
+                PolicyResult::Permit(route())
+            } else {
+                PolicyResult::Deny
+            };
+            assert_eq!(run(&input), expected);
             input.communities.clear();
             input.communities_known = false;
             let actual = run(&input);
             if changes {
-                assert!(matches!(actual, PolicyResult::Unknown(_)), "{actual:?}");
+                assert_eq!(
+                    unknown_reason(&actual),
+                    Some(Reason::PathAttributesNotCollected)
+                );
             } else {
                 assert_eq!(actual, PolicyResult::Deny);
             }
@@ -374,6 +386,10 @@ fn an_expanded_line_matches_the_communities_as_one_string_in_ascending_order() {
 #[test]
 fn an_iosxr_community_wildcard_matches_each_half() {
     let cases = [
+        (Half::Range(100, 200), Half::Value(5), "99:5", false),
+        (Half::Range(100, 200), Half::Value(5), "100:5", true),
+        (Half::Range(100, 200), Half::Value(5), "200:5", true),
+        (Half::Range(100, 200), Half::Value(5), "201:5", false),
         (Half::Value(65000), Half::Any, "65000:7", true),
         (Half::Any, Half::Value(100), "65001:100", true),
         (Half::Range(100, 200), Half::Value(5), "150:5", true),
@@ -456,13 +472,6 @@ fn an_unhandled_community_line_decides_only_where_the_result_depends_on_it() {
 }
 
 #[test]
-fn a_prefix_line_with_no_qualifier_matches_the_exact_length() {
-    let l = PrefixList::new(vec![entry(5, true, "192.0.2.0/24", None, None, None)]);
-    assert!(l.permits(pfx("192.0.2.0/24")));
-    assert!(!l.permits(pfx("192.0.2.0/25")));
-}
-
-#[test]
 fn ge_alone_runs_to_the_maximum_length_and_le_alone_starts_at_the_prefix_length() {
     let ge = PrefixList::new(vec![entry(5, true, "192.0.2.0/24", Some(26), None, None)]);
     assert!(ge.permits(pfx("192.0.2.64/26")));
@@ -474,6 +483,9 @@ fn ge_alone_runs_to_the_maximum_length_and_le_alone_starts_at_the_prefix_length(
     assert!(!le.permits(pfx("192.0.2.16/29")));
     let both = entry(5, true, "192.0.2.0/24", Some(26), Some(28), None);
     assert_eq!((both.min_len, both.max_len), (26, 28));
+    let l = PrefixList::new(vec![entry(5, true, "192.0.2.0/24", None, Some(28), None)]);
+    assert!(l.permits(pfx("192.0.2.240/28")));
+    assert!(!l.permits(pfx("198.51.100.0/28")));
 }
 
 #[test]
@@ -495,13 +507,6 @@ fn the_first_prefix_line_in_ascending_sequence_wins_and_no_line_denies() {
     assert!(l.permits(pfx("192.0.2.64/26")));
     assert!(!l.permits(pfx("198.51.100.0/24")));
     assert!(!PrefixList::default().permits(pfx("192.0.2.0/24")));
-}
-
-#[test]
-fn a_prefix_line_matches_by_containment_of_the_network_address() {
-    let l = PrefixList::new(vec![entry(5, true, "192.0.2.0/24", None, Some(28), None)]);
-    assert!(l.permits(pfx("192.0.2.240/28")));
-    assert!(!l.permits(pfx("198.51.100.0/28")));
 }
 
 #[test]
@@ -573,6 +578,10 @@ fn a_term_with_more_than_one_list_matches_when_one_list_matches() {
     assert_eq!(
         run(&set, &rm, "203.0.113.0/24", &route()),
         PolicyResult::Deny
+    );
+    assert_eq!(
+        run(&set, &rm, "192.0.2.0/24", &route()),
+        PolicyResult::Permit(route())
     );
 }
 
@@ -715,6 +724,10 @@ fn rpl_drop_set_and_pass_decide_the_route() {
         permitted(run(&set, &policy, "198.51.100.0/24", &route())),
         route()
     );
+    assert_eq!(
+        run(&set, &policy, "192.0.2.0/24", &tagged),
+        PolicyResult::Deny
+    );
 }
 
 #[test]
@@ -823,6 +836,15 @@ fn the_private_as_numbers_are_the_ranges_of_rfc_6996() {
     assert!(!Asn(65535).is_private());
     assert!(Asn(4_200_000_000).is_private());
     assert!(!Asn(4_294_967_295).is_private());
+    for (number, private) in [
+        (64511, false),
+        (64512, true),
+        (65534, true),
+        (4_199_999_999, false),
+        (4_294_967_294, true),
+    ] {
+        assert_eq!(Asn(number).is_private(), private, "{number}");
+    }
 }
 
 #[test]
@@ -865,6 +887,12 @@ fn rpl_guards_combine_with_not_and_and_or() {
         run(&set, &policy, "203.0.113.0/24", &route()),
         PolicyResult::Permit(_)
     ));
+    let mut changed = route();
+    changed.origin = BgpOrigin::Incomplete;
+    assert_eq!(
+        run(&set, &policy, "192.0.2.0/24", &changed),
+        PolicyResult::Deny
+    );
 }
 
 // Set actions.
@@ -955,7 +983,8 @@ fn prepend_and_prepend_last_as_add_to_the_front_of_the_path() {
 
 #[test]
 fn next_hop_peer_address_is_the_peer_on_import_and_the_local_address_on_export() {
-    let p = route();
+    let mut p = route();
+    p.next_hop = Some(ip("192.0.2.88"));
     let nh = |d| {
         permitted(apply(
             vec![SetAction::NextHop(NextHopSet::PeerAddress)],
@@ -972,6 +1001,16 @@ fn next_hop_peer_address_is_the_peer_on_import_and_the_local_address_on_export()
         Direction::Import,
     ));
     assert_eq!(own.next_hop, Some(ip("192.0.2.254")));
+    assert_eq!(
+        permitted(apply(
+            vec![SetAction::NextHop(NextHopSet::SelfAddress)],
+            &p,
+            Direction::Export
+        ))
+        .next_hop,
+        Some(ip("192.0.2.254"))
+    );
+    assert_eq!(p.next_hop, Some(ip("192.0.2.88")));
 }
 
 #[test]
@@ -1027,6 +1066,13 @@ fn community_replace_add_and_delete_and_the_other_set_actions() {
 
 #[test]
 fn an_unhandled_term_gives_a_result_where_both_of_its_values_give_the_same_result() {
+    crate::cases::check!(
+        an_unhandled_term_gives_a_result_where_both_of_its_values_give_the_same_result_case,
+        two_permits_with_different_set_actions_are_unknown,
+    );
+}
+
+fn an_unhandled_term_gives_a_result_where_both_of_its_values_give_the_same_result_case() {
     let set = lists();
     let unhandled = || MatchTerm::Unhandled("match ip address 99".into());
     let rm = route_map(
@@ -1052,7 +1098,10 @@ fn an_unhandled_term_gives_a_result_where_both_of_its_values_give_the_same_resul
     };
     assert_eq!(u.reason.text(), "policy clause not evaluated");
     assert!(
-        u.details.iter().all(|d| d.starts_with("RM 10")),
+        !u.details.is_empty()
+            && u.details
+                .iter()
+                .all(|d| d.starts_with("RM 10") && d.contains("match ip address 99")),
         "{:?}",
         u.details
     );
@@ -1070,7 +1119,6 @@ fn an_unhandled_term_gives_a_result_where_both_of_its_values_give_the_same_resul
     );
 }
 
-#[test]
 fn two_permits_with_different_set_actions_are_unknown() {
     let set = lists();
     let rm = route_map(
@@ -1187,8 +1235,12 @@ fn an_undefined_neighbour_route_map_denies_and_an_undefined_iosxr_policy_takes_t
             profile.as_ref(),
         );
         assert_eq!(
-            matches!(r, PolicyResult::Permit(_)),
-            want_permit,
+            r,
+            if want_permit {
+                PolicyResult::Permit(route())
+            } else {
+                PolicyResult::Deny
+            },
             "{platform:?} {kind_ebgp}"
         );
     }
@@ -1215,6 +1267,10 @@ fn the_policy_stage_reads_the_policy_its_lists_and_the_applied_policies() {
     n.import_policy = Some("IN".into());
     proc_.neighbors.insert(n.address, n.clone());
     proc_.policy = lists();
+    proc_.policy.community_lists.insert(
+        "DEL".into(),
+        CommunityList::new(vec![standard(1, true, &["65000:1"])]),
+    );
     proc_.policy.policies.insert(
         "IN".into(),
         rpl(
@@ -1260,6 +1316,28 @@ fn the_policy_stage_reads_the_policy_its_lists_and_the_applied_policies() {
     assert_eq!(stage.name(), "bgp import policy");
     let r = stage.run(&(key("198.51.100.0/24"), route()));
     assert_eq!(permitted(r), route());
+    for reference in &reads {
+        match reference {
+            ObjectRef::Policy { device, vrf, .. }
+            | ObjectRef::PrefixList { device, vrf, .. }
+            | ObjectRef::CommunityList { device, vrf, .. } => {
+                assert_eq!((device.as_str(), vrf.as_str()), ("r1", "default"));
+            }
+            _ => {}
+        }
+    }
+    let mut tagged = route();
+    tagged.communities = cs(&["65000:1", "65000:2"]);
+    let mut after = tagged.clone();
+    after.communities = cs(&["65000:2"]);
+    assert_eq!(
+        permitted(stage.run(&(key("192.0.2.0/24"), tagged.clone()))),
+        after
+    );
+    assert_eq!(
+        permitted(stage.run(&(key("198.51.100.0/24"), tagged.clone()))),
+        tagged
+    );
 }
 
 #[test]
@@ -1512,10 +1590,26 @@ fn explore_keys_by_term_identity_and_caps_branch_explosion() {
             cl
         })
         .collect();
+    // Distinct clauses can disagree before the exploration budget runs out.
     let big = route_map("BIG", clauses);
-    assert_eq!(
-        unknown_reason(&run(&set, &big, "192.0.2.0/24", &route())),
-        Some(Reason::PolicyClauseNotEvaluated)
+    let result = run(&set, &big, "192.0.2.0/24", &route());
+    let PolicyResult::Unknown(cause) = &result else {
+        panic!("{result:?}")
+    };
+    assert_eq!(cause.reason, Reason::PolicyClauseNotEvaluated);
+    assert!(
+        cause
+            .details
+            .iter()
+            .any(|d| d.contains("BIG 10:") && d.contains("unknown_0")),
+        "{cause}"
+    );
+    assert!(
+        cause
+            .details
+            .iter()
+            .any(|d| d.contains("BIG 250:") && d.contains("unknown_24")),
+        "{cause}"
     );
 }
 
@@ -1934,6 +2028,19 @@ fn frr_continuation_filters_the_installed_path_and_its_export() {
     let installed = install_candidates(&result, &lab.input.processes);
     for device in ["r1", "r2"] {
         let rows = &installed[&(device.to_string(), "default".to_string())];
+        let mut got = rows
+            .iter()
+            .map(|r| (r.prefix, r.gateways.clone()))
+            .collect::<Vec<_>>();
+        got.sort();
+        let wanted = if device == "r1" {
+            vec![(pfx("198.51.100.0/26"), vec![ip("192.0.2.6")])]
+        } else {
+            ["198.51.100.0/26", "198.51.100.128/26", "198.51.100.192/26"]
+                .map(|p| (pfx(p), vec![ip("192.0.2.1")]))
+                .to_vec()
+        };
+        assert_eq!(got, wanted, "{device}");
         assert!(rows.iter().any(|r| r.prefix == pfx("198.51.100.0/26")));
         assert!(!rows.iter().any(|r| r.prefix == pfx("203.0.113.64/26")));
         for denied in ["203.0.113.64/26", "203.0.113.128/26", "203.0.113.192/26"] {

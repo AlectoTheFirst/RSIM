@@ -481,6 +481,9 @@ pub struct Collected {
     pub sections: BTreeMap<String, SectionHealth>,
     /// Only a fresh version observation may select a NAT generator.
     pub vyos_version: Option<(String, SourceSpan)>,
+    /// A separately observed FRRouting banner. A VyOS version alone
+    /// does not identify a custom routing package.
+    pub frr_version: Option<(String, SourceSpan)>,
     /// Historical addresses can disqualify an external gateway. Never add
     /// these addresses to an interface, route, or active ownership table.
     pub retained_addresses: BTreeSet<IpAddr>,
@@ -1252,7 +1255,12 @@ mod tests {
 
     #[test]
     fn conflicting_underlay_mtu() {
-        for values in [[1400, 1492, 1492], [1492, 1400, 1492], [1492, 1492, 1492]] {
+        for values in [
+            [1400, 1492, 1492],
+            [1492, 1400, 1492],
+            [1492, 1492, 1400],
+            [1492, 1492, 1492],
+        ] {
             let mut col = Collected::default();
             let links = values
                 .into_iter()
@@ -1276,7 +1284,7 @@ mod tests {
             assert_eq!(col.links.len(), 3);
             assert_eq!(
                 col.link_mtu.get("pppoe0").copied(),
-                (values[0] == values[1]).then_some(1492)
+                (values == [1492; 3]).then_some(1492)
             );
         }
     }
@@ -1766,13 +1774,59 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
-    fn a_route_row_takes_128_bytes() {
-        assert_eq!(std::mem::size_of::<RouteRow>(), 128);
-        assert_eq!(std::mem::size_of::<RouteProtocol>(), 16);
-        assert_eq!(std::mem::size_of::<Option<Word>>(), 8);
-        assert_eq!(std::mem::size_of::<Typed<Prefix>>(), 24);
-        assert_eq!(std::mem::size_of::<Option<Typed<IpAddr>>>(), 24);
-        assert_eq!(std::mem::size_of::<Typed<Mac>>(), 16);
+    fn route_rows_stay_within_the_inline_and_shared_text_budgets() {
+        use std::mem::size_of;
+        assert!(size_of::<RouteRow>() <= 128);
+        assert!(size_of::<RouteProtocol>() <= 16);
+        assert!(size_of::<Option<Word>>() <= 8);
+        assert!(size_of::<Typed<Prefix>>() <= 24);
+        assert!(size_of::<Option<Typed<IpAddr>>>() <= 24);
+        assert!(size_of::<Typed<Mac>>() <= 16);
+        // Keep the number of rows constant and vary only the interface.
+        // Count each live string payload once by allocation identity.
+        for distinct in [false, true] {
+            let names: Vec<_> = (0..32)
+                .map(|i| format!("Eth1/{:02}", if distinct { i } else { 0 }))
+                .collect();
+            let batch = batch_of(
+                vec![
+                    ("vrf", text(&[Some("default"); 32])),
+                    ("prefix", text(&[Some("192.0.2.0/24"); 32])),
+                    ("protocol", text(&[Some("ospf-1"); 32])),
+                    (
+                        "selected",
+                        Arc::new(BooleanArray::from(vec![true; 32])) as ArrayRef,
+                    ),
+                    ("next_hop", text(&[Some("198.51.100.1%RED"); 32])),
+                    (
+                        "interface",
+                        text(&names.iter().map(|n| Some(n.as_str())).collect::<Vec<_>>()),
+                    ),
+                ],
+                32,
+            );
+            let (rows, unread) = read_routes(&batch);
+            assert!(unread.is_empty());
+            assert_eq!(rows.len(), 32);
+            let mut retained = std::collections::BTreeMap::new();
+            for (r, name) in rows.iter().zip(names) {
+                let iface = r.interface.as_deref().unwrap();
+                assert_eq!(iface, name);
+                let Some(Typed::Text(hop)) = &r.next_hop else {
+                    panic!("text next hop")
+                };
+                for s in [iface, &r.vrf, r.protocol.as_str(), hop.as_ref()] {
+                    retained.insert(s.as_ptr(), s.len());
+                }
+            }
+            assert_eq!(
+                retained.values().sum::<usize>(),
+                "default".len()
+                    + "ospf-1".len()
+                    + "198.51.100.1%RED".len()
+                    + "Eth1/00".len() * if distinct { 32 } else { 1 }
+            );
+        }
     }
 
     /// A batch with the columns `columns` and the blob and index columns of

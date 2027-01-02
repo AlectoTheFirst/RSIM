@@ -18,7 +18,72 @@ mod checks;
 #[path = "../../rsim-test-support/benches/support/run.rs"]
 mod run;
 
+fn check_path(answer: &Answer, end: &str) {
+    for branch in answer.branches() {
+        let observed: Vec<_> = branch.steps.iter().map(|s| s.function.as_str()).collect();
+        let mut expected = Vec::new();
+        let mut add = |device: &str, steps: &[&str]| {
+            expected.extend(steps.iter().map(|step| format!("{device}/{step}")));
+        };
+        match end {
+            "server" => {
+                for i in 0..10 {
+                    add(
+                        &format!("r{i}"),
+                        &["in/west", "vrf", "acl", "route", "nexthop", "out/east"],
+                    );
+                }
+            }
+            "host" => {
+                for stage in 0..3 {
+                    expected.push(format!("s{stage}"));
+                    expected.push(format!(
+                        "p{stage}-{}",
+                        (branch.index >> (3 * (2 - stage))) & 7
+                    ));
+                }
+                expected.push("s3".to_string());
+            }
+            "fra01-dns" | "guest-client" => {
+                let fw = [
+                    "vrf",
+                    "zone-src",
+                    "session-lookup",
+                    "dnat",
+                    "route",
+                    "zone-dst",
+                    "policy",
+                    "snat",
+                    "session-commit",
+                    "nexthop",
+                ];
+                let core = ["vrf", "acl", "route", "nexthop"];
+                if end == "fra01-dns" {
+                    add("fra01-fgt-01", &["in/port2"]);
+                    add("fra01-fgt-01", &fw);
+                    add("fra01-fgt-01", &["out/port1"]);
+                    add("fra01-ips-01", &["in/1b", "filter-1b-1a", "out/1a"]);
+                    add("fra01-core-01", &["in/eth1-1"]);
+                    add("fra01-core-01", &core);
+                    add("fra01-core-01", &["out/vlan100"]);
+                } else {
+                    add("fra01-core-01", &["in/vlan100"]);
+                    add("fra01-core-01", &core);
+                    add("fra01-core-01", &["out/eth1-1"]);
+                    add("fra01-ips-01", &["in/1a", "filter-1a-1b", "out/1b"]);
+                    add("fra01-fgt-01", &["in/port1"]);
+                    add("fra01-fgt-01", &fw);
+                    add("fra01-fgt-01", &["out/port2"]);
+                }
+            }
+            _ => panic!("unexpected recipient {end}"),
+        }
+        assert_eq!(observed, expected);
+    }
+}
+
 fn report(name: &str, a: &Answer, recipient: &str, sender: Option<&str>, paths: usize) {
+    check_path(a, recipient);
     let delivery = |id: &str| Verdict::Deliver(Destination::Endpoint(id.into()));
     let work = checks::preflight(a, sender.is_some());
     assert_eq!(a.verdict(), Some(&delivery(recipient)));
@@ -32,6 +97,7 @@ fn report(name: &str, a: &Answer, recipient: &str, sender: Option<&str>, paths: 
                 unreachable!()
             };
             assert_eq!(a.verdict(), Some(&delivery(sender)));
+            check_path(a, sender);
         }
     }
     eprintln!(

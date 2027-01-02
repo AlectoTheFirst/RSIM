@@ -62,8 +62,18 @@ fn delay_allocations() {
             let (copies, sum) = (between - before, after - between);
             if missing {
                 assert!(sum <= len && sum < copies);
+                assert_eq!(total.known_ns(), 0);
+                assert_eq!(total.missing().len(), len);
+                for i in 0..len {
+                    assert!(
+                        total
+                            .missing()
+                            .contains(&DelayGap::Processing(fid(&format!("f{i}"))))
+                    );
+                }
             } else {
                 assert_eq!((copies, sum), (0, 0));
+                assert_eq!(total, Delay::known(len as u64));
             }
             println!(
                 "{len} steps, missing {missing}, allocations for prefix copies {copies}, path sum {sum}"
@@ -72,12 +82,13 @@ fn delay_allocations() {
     }
 }
 
-fn measure(name: &str, make: impl FnOnce() -> TwinBuilder) {
+fn measure(name: &str, expected: (usize, usize), make: impl FnOnce() -> TwinBuilder) {
     let before = LIVE.load(Ordering::Relaxed);
     let twin: Twin = make().build().unwrap();
     let after = LIVE.load(Ordering::Relaxed);
     let bytes = (after - before) as f64;
     let devices = twin.device_count();
+    assert_eq!((devices, twin.function_count()), expected, "{name}");
     println!(
         "{name:<48} devices {devices:>6}  functions {:>7}  total {:>10.1} KiB  per device {:>8.1} KiB",
         twin.function_count(),
@@ -126,12 +137,13 @@ fn main() {
         return;
     }
     println!("live heap bytes after the twin build, counted by the global allocator");
-    measure("mini-enterprise (3 devices)", || {
+    measure("mini-enterprise (3 devices)", (3, 28), || {
         mini_enterprise(MiniOpts::default())
     });
     for n in [100, 1000, 10_000] {
         measure(
             &format!("chain, 21 ACL rules, 102 routes ({n} routers)"),
+            (n, 8 * n),
             || chain(n, 20, 100),
         );
     }

@@ -15,11 +15,9 @@ use rsim_store::{Cell, Format, SectionStatus};
 
 type Names = BTreeSet<&'static str>;
 
-const OSPF: &str = "ospf ospf_interfaces ospf_neighbors ospf_lsdb_router ospf_lsdb_network
-    ospf_lsdb_summary ospf_lsdb_asbr_summary ospf_lsdb_external ospf_lsdb_nssa_external
-    ospfv3 ospfv3_interfaces ospfv3_neighbors ospfv3_lsdb_router ospfv3_lsdb_network
-    ospfv3_lsdb_inter_area_prefix ospfv3_lsdb_inter_area_router ospfv3_lsdb_external
-    ospfv3_lsdb_nssa ospfv3_lsdb_link ospfv3_lsdb_intra_area_prefix";
+#[path = "../support/ospf_catalog.rs"]
+mod ospf_catalog;
+use ospf_catalog::OSPF;
 const CISCO: &str = "interfaces cdp bundle_members rib rib_ipv6 arp ipv6_neighbors hsrp vrrp";
 
 fn plan(v: Vendor, mode: CaptureBgp) -> Vec<SectionSpec> {
@@ -66,6 +64,12 @@ fn the_ssh_plans_select_exactly_the_ospf_and_requested_bgp_inputs() {
     for v in Vendor::ALL.into_iter().filter(|v| v.ssh()) {
         let vendor = v.name();
         let mut common: Names = OSPF.split_whitespace().collect();
+        for mode in [CaptureBgp::Off, CaptureBgp::Sessions, CaptureBgp::All] {
+            ospf_catalog::check(
+                vendor,
+                plan(v, mode).iter().map(|s| (s.name, s.command.as_str())),
+            );
+        }
         let mut ospf = common.clone();
         if v == Vendor::Iosxe {
             ospf.insert("config");
@@ -210,7 +214,17 @@ fn every_static_read_has_a_known_consumer_or_a_separate_retention_purpose() {
         }
         let specs = plan(v, CaptureBgp::All);
         for s in &specs {
-            if !s.extracts.is_empty() {
+            let expected = tables(v, s.name);
+            assert_eq!(
+                s.extracts
+                    .iter()
+                    .map(|e| e.table().name)
+                    .collect::<Vec<_>>(),
+                expected,
+                "{v} {}",
+                s.name
+            );
+            if !expected.is_empty() {
                 known.insert(s.name);
             }
         }
@@ -404,34 +418,103 @@ fn tables(v: Vendor, section: &str) -> &'static [&'static str] {
     }
 }
 
-fn check_row(table: &str, name: &str, row: &[Cell]) {
-    use Cell::{Str, U64};
-    let (column, expected) = match table {
-        "links" => (2, U64(1500)),
-        "addresses" => (1, Str("192.0.2.1/24".into())),
-        "link_speeds" => (1, U64(10000)),
-        "routes" => {
-            assert_eq!(row[0], Str("RED".into()));
-            let network = if name.ends_with("ipv6") {
-                "2001:db8::/64"
+fn check_row(v: Vendor, table: &str, name: &str, row: &[Cell]) {
+    use Cell::{Bool, Null, Str, U64};
+    let text = |s: &str| Str(s.into());
+    let interface = text(if v == Vendor::Nxos {
+        "Ethernet1/1"
+    } else {
+        "eth0"
+    });
+    let prefix = text(if name.ends_with("ipv6") {
+        "2001:db8::/64"
+    } else {
+        "192.0.2.0/24"
+    });
+    let mac = text("00:00:5e:00:53:20");
+    let expected = match table {
+        "links" => vec![
+            interface,
+            Null,
+            U64(1500),
+            Bool(true),
+            if v == Vendor::Nxos { text("up") } else { Null },
+            Null,
+            Null,
+        ],
+        "addresses" => vec![interface, text("192.0.2.1/24")],
+        "link_speeds" => vec![interface, U64(10000), text("full")],
+        "routes" if v == Vendor::Nxos => vec![
+            text("RED"),
+            prefix,
+            text("direct"),
+            Bool(true),
+            Null,
+            Null,
+            Null,
+            interface,
+            Null,
+            Null,
+        ],
+        "routes" => vec![
+            text("RED"),
+            prefix,
+            text("connected"),
+            Bool(true),
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+            Null,
+        ],
+        "neighbours" => vec![
+            interface,
+            text(if name == "ipv6_neighbors" {
+                "2001:db8::2"
             } else {
-                "192.0.2.0/24"
-            };
-            (1, Str(network.into()))
-        }
-        "neighbours" if name == "ipv6_neighbors" => (1, Str("2001:db8::2".into())),
-        "neighbours" | "velocloud_bgp_session" => (1, Str("192.0.2.2".into())),
-        "mac_table" => (1, Str("00:00:5e:00:53:20".into())),
-        "clients" => (0, Str("00:00:5e:00:53:20".into())),
-        "velocloud_edge_state" => (0, Str("edge1".into())),
-        "velocloud_link_state" => (1, Str("ge1".into())),
-        "velocloud_route" => {
-            assert_eq!(row[0], Str("2".into()));
-            (1, Str("192.0.2.0/24".into()))
+                "192.0.2.2"
+            }),
+            Null,
+            Null,
+        ],
+        "mac_table" => vec![U64(10), mac, interface, Null],
+        "clients" => vec![
+            mac,
+            text("192.0.2.2"),
+            Null,
+            Null,
+            U64(10),
+            Bool(false),
+            Null,
+            Null,
+            Null,
+        ],
+        "velocloud_edge_state" => vec![text("edge1"), text("CONNECTED"), Null],
+        "velocloud_link_state" => vec![
+            text("edge1"),
+            text("ge1"),
+            Null,
+            text("STABLE"),
+            Null,
+            Null,
+            Null,
+        ],
+        "velocloud_route" => vec![
+            text("2"),
+            prefix,
+            text("EDGE"),
+            Null,
+            text("preferred"),
+            Null,
+            Null,
+        ],
+        "velocloud_bgp_session" => {
+            vec![text("edge1"), text("192.0.2.2"), Null, text("Established")]
         }
         _ => panic!("unclassified table {table}"),
     };
-    assert_eq!(row[column], expected, "{table} from {name}");
+    assert_eq!(row, expected, "{v} {table} from {name}");
 }
 
 fn capture(v: Vendor, at: u64) -> Capture {
@@ -461,6 +544,24 @@ fn the_classifier_retains_the_exact_bytes_and_each_tables_rows() {
         );
         assert_eq!(fresh.sections.len(), c.sections.len(), "{v}");
         assert_eq!(fresh.blobs.len(), c.sections.len(), "{v}");
+        let mut actual = fresh
+            .tables
+            .iter()
+            .flat_map(|(name, groups)| groups.iter().map(move |(i, _)| (name.to_string(), *i)))
+            .collect::<Vec<_>>();
+        let mut expected = c
+            .sections
+            .iter()
+            .enumerate()
+            .flat_map(|(i, s)| {
+                tables(v, s.spec.name)
+                    .iter()
+                    .map(move |name| (name.to_string(), i))
+            })
+            .collect::<Vec<_>>();
+        actual.sort();
+        expected.sort();
+        assert_eq!(actual, expected, "{v} table sources");
         for (i, section) in fresh.sections.iter().enumerate() {
             let raw = &c.sections[i];
             let spec = &raw.spec;
@@ -488,7 +589,7 @@ fn the_classifier_retains_the_exact_bytes_and_each_tables_rows() {
             for &table in outputs {
                 let rows = fresh.tables[table].iter().find(|(j, _)| *j == i).unwrap();
                 assert_eq!(rows.1.len(), 1, "{v} {name} {table}");
-                check_row(table, name, &rows.1[0]);
+                check_row(v, table, name, &rows.1[0]);
             }
         }
     }

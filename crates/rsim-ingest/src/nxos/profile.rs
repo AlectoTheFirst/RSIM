@@ -23,14 +23,10 @@ pub(super) const COPP_BYPASS: &str = "mgmt0";
 /// - `acl_default`: a packet that matches no entry of an IP ACL is denied.
 ///   The section "Implicit Rules for IP and MAC ACLs" of the NX-OS security
 ///   configuration guide gives the implicit rules.
-/// - `snat_port`: the source port of a dynamic NAT rule with no `overload`
-///   is unknown. The chapter "Configuring Static and Dynamic NAT
-///   Translation" of the "Cisco Nexus 9000 Series NX-OS Interfaces
-///   Configuration Guide, Release 10.4(x)"
-///   (<https://www.cisco.com/c/en/us/td/docs/dcn/nx-os/nexus9000/104x/configuration/interfaces/cisco-nexus-9000-series-nx-os-interfaces-configuration-guide-release-104x/m_configuring_static_and_dynamic_nat_translation_9x.html>)
-///   states the port only for PAT: "With dynamic NAT and Port Address
-///   Translation (PAT), each host uses a different address or port for each
-///   subsequent translation".
+/// - `snat_port`: a successful Basic NAT binding changes only the
+///   address (RFC 3022 sections 2.1 and 4.1). Only `overload` requests PAT.
+///   See Nexus 9000 NX-OS 9.3(x), Configuring Static and Dynamic NAT
+///   Translation, Dynamic NAT Overview.
 /// - The same chapter: "Egress ACLs are not applied to translated packets",
 ///   and no NX-OS document gives the order of an input ACL and the NAT. The
 ///   packets that a NAT rule translates are `Unknown` when an ingress
@@ -48,7 +44,7 @@ pub fn profile() -> VendorProfile {
         acl_default: RuleAction::Deny,
         firewall_default: RuleAction::Deny,
         unzoned_interface: UnzonedInterface::Unknown,
-        snat_port: PortTranslation::Allocate,
+        snat_port: PortTranslation::Preserve,
         intra_zone_default: None,
         default_vrf: Some(VrfId::new("default")),
         processing_delay_ns: None,
@@ -212,11 +208,9 @@ pub const ACE_WORDS: AceWords = AceWords {
     inert: &[("log", Words(0))],
 };
 
-/// A static NAT rule with no port leaves the port of the translated packet
-/// unknown. The chapter "Configuring Static and Dynamic NAT Translation" of
-/// the Cisco Nexus 9000 Series NX-OS Interfaces Configuration Guide states no
-/// port for a static rule with no port.
-pub const STATIC_NAT_KEEPS_PORT: bool = false;
+/// Static Basic NAT preserves the transport port. A static PAT rule
+/// supplies its explicit protocol and port pair instead.
+pub const STATIC_NAT_KEEPS_PORT: bool = true;
 
 /// NX-OS keeps state only for a NAT translation, and a flow that no rule
 /// translates gets no session. The chapter "Configuring Static and Dynamic
@@ -730,6 +724,7 @@ pub const GATE: &[Entry] = &[
     ("vlan access-map ..", Scope::None),
     ("vlan configuration ..", Scope::Vlan),
     ("vlan dot1q tag native ..", Scope::None),
+    ("vlan dot1Q tag native ..", Scope::None),
     ("ip nat ..", Scope::None),
 ];
 

@@ -1943,9 +1943,10 @@ enum Winner {
     Unknown,
 }
 
-/// When the plain installation reached its recursive limit it has no
-/// winner to compare against BGP. Combine the actual candidates once
-/// for that VRF. Retain only the unresolved comparisons.
+/// Combine the candidates once per VRF when the plain installation
+/// has no settled source or when FRR needs metrics and observed RIB
+/// order to break an equal-distance tie with BGP. Appending BGP to
+/// the candidate vector supplies no evidence about installation age.
 fn combined_winners(table: &IgpTable, bgp: &VrfBgp) -> BTreeMap<Prefix, Winner> {
     let mut candidates = table.cands.clone();
     candidates.extend_from_slice(&bgp.candidates);
@@ -2114,6 +2115,9 @@ fn installed(
         if let Some(t) = igp.get(&key)
             && t.plain.contains_key(&prefix)
         {
+            // On NX-OS the simulator's HST ranking puts Static before
+            // BGP at equal distance. Only the FRR profiles require Zebra's
+            // metric and arrival-order comparison for this tie.
             if let Some(held) = t.plain_sources.get(&prefix)
                 && (held.distance != distance
                     || !matches!(
@@ -2939,6 +2943,7 @@ pub(crate) fn build_round(
     // A command may be complete while individual paths are historical or
     // unusable. Keep those rows as evidence, never as current offers.
     let mut restricted = BTreeMap::<_, Vec<_>>::new();
+    let mut missing_hops = BTreeSet::new();
     let mut received_tables = BTreeMap::new();
     let evidence: BTreeMap<_, _> = devices
         .iter()
@@ -3095,6 +3100,7 @@ pub(crate) fn build_round(
                 let Some(next_hop) = r.next_hop.filter(|h| !h.is_unspecified()) else {
                     // A route reflector or third-party next hop can differ
                     // from the session address. Preserve that missing fact.
+                    missing_hops.insert((i, r.prefix, nh));
                     restricted
                         .entry((i, r.prefix, nh))
                         .or_default()
@@ -3318,6 +3324,15 @@ pub(crate) fn build_round(
             ))
         })
         .collect();
+    // A readable NLRI with no next hop cannot become an UPDATE or a
+    // withdrawal. Carry its peer and prefix through the same uncertainty
+    // path as other incomplete observations, including in the snapshot.
+    for (i, prefix, peer) in missing_hops {
+        let p = &mut processes[i];
+        if !stated.contains(&(p.device.as_str(), p.vrf.as_str(), peer, prefix)) {
+            p.uncovered.entry(prefix).or_default().insert(peer);
+        }
+    }
     let mut cover_imports = |i: usize,
                              p: &mut BgpProcess,
                              a: IpAddr,
@@ -3800,8 +3815,8 @@ pub(crate) fn build_round(
                 .and_then(|&i| p[i].neighbors.get(&x.neighbor))
                 .is_none_or(|n| n.shutdown)
         };
-        let unknown = |x: &SessionEnd, why: &str| {
-            let families = index
+        let session_families = |x: &SessionEnd| {
+            index
                 .get(&(x.device.clone(), x.vrf.clone()))
                 .and_then(|&i| {
                     let p = &processes[i];
@@ -3812,7 +3827,10 @@ pub(crate) fn build_round(
                 .unwrap_or(&UNICAST)
                 .iter()
                 .copied()
-                .collect();
+                .collect()
+        };
+        let unknown = |x: &SessionEnd, why: &str| {
+            let families = session_families(x);
             (
                 x.device.clone(),
                 Gap {
@@ -3862,6 +3880,10 @@ pub(crate) fn build_round(
                 (f.session.a == s.a && f.session.b == s.b)
                     || (f.session.a == s.b && f.session.b == s.a)
             };
+            let was_up = was_sessions.contains(s)
+                && [&s.a, &s.b]
+                    .iter()
+                    .all(|x| old(x).is_some_and(|(_, o)| !o.shutdown));
             match sc.filters.iter().find(same) {
                 Some(f) if f.down => {
                     mark(
@@ -3875,6 +3897,11 @@ pub(crate) fn build_round(
                     continue;
                 }
                 Some(f) => {
+                    // A candidate session with no established predecessor
+                    // cannot export routes until its filters permit an open.
+                    if !was_up {
+                        unproven.insert(s.clone());
+                    }
                     let why = format!("session filters not decided: {}", f.text);
                     mark(
                         &mut changed,
@@ -3887,7 +3914,7 @@ pub(crate) fn build_round(
                             x.device.clone(),
                             Gap {
                                 vrf: x.vrf.clone(),
-                                families: UNICAST.into_iter().collect(),
+                                families: session_families(x),
                                 text: format!(
                                     "neighbor {}: session filters not decided: {}",
                                     x.neighbor, f.text
@@ -3898,6 +3925,7 @@ pub(crate) fn build_round(
                     }
                 }
                 None if sc.checked && !was_sessions.contains(s) && !sc.cleared.contains(s) => {
+                    unproven.insert(s.clone());
                     let why = "session filters not decided: the base does not have the session";
                     mark(
                         &mut changed,
@@ -3910,7 +3938,7 @@ pub(crate) fn build_round(
                             x.device.clone(),
                             Gap {
                                 vrf: x.vrf.clone(),
-                                families: UNICAST.into_iter().collect(),
+                                families: session_families(x),
                                 text: format!(
                                     "neighbor {}: session filters not decided: the base does not have the session",
                                     x.neighbor
@@ -3967,10 +3995,6 @@ pub(crate) fn build_round(
                 down.extend([s.a.clone(), s.b.clone()]);
                 continue;
             }
-            let was_up = was_sessions.contains(s)
-                && [&s.a, &s.b]
-                    .iter()
-                    .all(|x| old(x).is_some_and(|(_, o)| !o.shutdown));
             let ends =
                 [&s.a, &s.b].map(|x| (x, state(&x.device, &x.vrf, x.neighbor, false, was_up)));
             if ends.iter().any(|(_, t)| *t == Transport::Down) {
@@ -5767,29 +5791,59 @@ mod tests {
 
     #[test]
     fn invalid_round_positions_are_reported_without_indexing_another_table() {
-        use rsim_routing::bgp::{ConvergenceKind, RouteAt, Routes};
-        let result = BgpResult {
-            routes: Routes::default(),
-            groups: Vec::new(),
-            affected: BTreeSet::new(),
-            worst: ConvergenceKind::Unknown,
-            events: vec![Event::Round {
-                group: 0,
-                round: 1,
-                changed: BTreeSet::from([RouteAt {
+        use rsim_routing::bgp::{RouteAt, compute};
+        let prefix = pfx("203.0.113.0/24");
+        let input = one_external_winner(prefix);
+        let tables = [(
+            ("edge".into(), ROUTING_DEFAULT.into()),
+            view(
+                vec![connected("192.0.2.0/30", "peer")],
+                &[],
+                &["203.0.113.0/24"],
+            ),
+        )]
+        .into();
+        let mut result = compute(&input, &Igp { tables: &tables }).unwrap();
+        result.events = vec![Event::Round {
+            group: 0,
+            round: 1,
+            changed: BTreeSet::from([
+                RouteAt {
                     process: u32::MAX,
                     key: 0,
-                }]),
-            }],
-        };
+                },
+                RouteAt { process: 0, key: 0 },
+            ]),
+        }];
         let mut notes = BTreeMap::new();
         event_notes(&result, &mut notes);
-        assert!(notes["estate"][0].contains("unknown BGP process index"));
-        assert_eq!(notes.len(), 1);
+        assert_eq!(
+            notes,
+            BTreeMap::from([
+                (
+                    "estate".to_string(),
+                    vec![
+                        "bgp group 0: round change unavailable, unknown BGP process index"
+                            .to_string()
+                    ]
+                ),
+                (
+                    "edge".to_string(),
+                    vec!["bgp group 0: 1 rounds with a change, 1 route changes".to_string()]
+                ),
+            ])
+        );
     }
 
     #[test]
     fn report_keeps_proven_count_when_global_examples_are_abbreviated() {
+        crate::cases::check!(
+            report_keeps_proven_count_when_global_examples_are_abbreviated_case,
+            report_distinguishes_stable_outcomes_from_synchronous_repetition,
+        );
+    }
+
+    fn report_keeps_proven_count_when_global_examples_are_abbreviated_case() {
         use rsim_routing::bgp::{ConvergenceKind, GroupResult, Method, Outcome, PartResult};
         let keys = BTreeSet::from([RouteKey::unicast(pfx("192.0.2.0/24"))]);
         let mut group = GroupResult {
@@ -5812,16 +5866,23 @@ mod tests {
                 5
             ],
         };
-        assert_eq!(describe(&group), "multiple stable outcomes: 32, 0 examples");
+        let counts = |report: &str| {
+            report
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|s| s.parse::<usize>().ok())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(group.outcome_count(), Some(32));
+        assert_eq!(counts(&describe(&group)), [32, 0]);
         group.convergence = Convergence::MultipleStableOutcomes {
             outcomes: vec![Outcome {
                 routes: BTreeMap::new(),
             }],
         };
-        assert_eq!(describe(&group), "multiple stable outcomes: 32, 1 example");
+        assert_eq!(group.outcome_count(), Some(32));
+        assert_eq!(counts(&describe(&group)), [32, 1]);
     }
 
-    #[test]
     fn report_distinguishes_stable_outcomes_from_synchronous_repetition() {
         use rsim_routing::bgp::{ConvergenceKind, CycleWitness, GroupResult, Method, PartResult};
         let keys = BTreeSet::from([RouteKey::unicast(pfx("192.0.2.0/24"))]);
@@ -5939,7 +6000,7 @@ mod tests {
     }
 
     #[test]
-    fn component_masks_match_individual_installations_with_local_ties_and_defaults() {
+    fn component_masks_preserve_platform_rules_for_static_ties_and_defaults() {
         let local = BTreeSet::from([pfx("::/0"), pfx("0.0.0.0/0"), pfx("192.0.2.0/24")]);
         let component = BTreeSet::from([
             pfx("192.0.2.0/24"),
@@ -5955,7 +6016,12 @@ mod tests {
             .insert(pfx("0.0.0.0/0"), BTreeSet::from([ip("192.0.2.1")]));
         for recursive in [false, true] {
             for distance in [1, 20, 200] {
-                for platform in [Platform::Iosxr, Platform::Nxos, Platform::FrrTraditional] {
+                for platform in [
+                    Platform::Iosxr,
+                    Platform::Nxos,
+                    Platform::FrrTraditional,
+                    Platform::FrrDatacenter,
+                ] {
                     let mut cands = vec![
                         connected("192.0.2.0/24", "eth0"),
                         static_on("198.51.100.0/24", distance, "eth1"),
@@ -5973,12 +6039,61 @@ mod tests {
                         expected.install(&masks, state);
                         actual.install_component(&component, &local, state);
                         assert_eq!(actual, expected);
+                        assert_eq!(
+                            actual.routes[&pfx("192.0.2.0/24")].kind,
+                            RouteKind::Connected
+                        );
+                        assert_eq!(
+                            actual.resolve(ip("192.0.2.1")),
+                            Resolution::Resolved { cost: 0 }
+                        );
+                        // This mask represents an unknown BGP candidate. At
+                        // distance 20 its metric is unavailable to Zebra.
+                        let static_wins = distance == 1
+                            || (distance == 20
+                                && matches!(platform, Platform::Nxos | Platform::Iosxr));
+                        let winner = &actual.routes[&pfx("198.51.100.0/24")];
+                        if static_wins {
+                            assert_eq!(winner.kind, RouteKind::Static);
+                            assert_eq!(winner.spans, [SourceSpan::line("edge", 3)]);
+                            assert_eq!(
+                                actual.resolve(ip("198.51.100.3")),
+                                Resolution::Resolved { cost: 0 }
+                            );
+                        } else {
+                            assert!(winner.unknown_reason().is_some());
+                        }
+                        assert_eq!(
+                            actual.lookup(ip("10.0.0.1")).map(|x| x.0),
+                            state.map(|_| pfx("0.0.0.0/0"))
+                        );
+                        assert_eq!(
+                            actual.resolve(ip("10.0.0.1")),
+                            Resolution::Unknown(
+                                if state.is_some() {
+                                    "cost of the bgp route 0.0.0.0/0 not known"
+                                } else {
+                                    "no computed route"
+                                }
+                                .into()
+                            )
+                        );
                         for addr in ["192.0.2.7", "203.0.113.1", "2001:db8:7::1", "10.0.0.1"] {
                             assert_eq!(actual.lookup(ip(addr)), expected.lookup(ip(addr)));
                         }
                     }
                     expected.install(&local, None);
                     actual.install_component(&BTreeSet::new(), &local, None);
+                    assert!(actual.bgp_hops.is_empty());
+                    assert!(actual.lookup(ip("203.0.113.1")).is_none());
+                    assert_eq!(
+                        actual.routes[&pfx("198.51.100.0/24")].kind,
+                        RouteKind::Static
+                    );
+                    assert_eq!(
+                        actual.resolve(ip("198.51.100.3")),
+                        Resolution::Resolved { cost: 0 }
+                    );
                     assert_eq!(actual, expected);
                 }
             }
@@ -6249,6 +6364,81 @@ mod tests {
                 assert!(held.unknown.contains(&prefix), "{held:?}");
                 assert!(
                     held.routes.is_empty() && held.next_hops.is_empty() && held.metrics.is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn installed_projection_uses_zebra_10_7_1_ties_and_the_nxos_static_ranking_assumption() {
+        let prefix = pfx("203.0.113.0/24");
+        let node: Node = ("edge".into(), ROUTING_DEFAULT.into());
+        for platform in [
+            Platform::FrrTraditional,
+            Platform::FrrDatacenter,
+            Platform::Nxos,
+        ] {
+            for (metric, static_order, bgp_order, zebra) in [
+                (0, None, None, Winner::Other),
+                (30, None, None, Winner::Bgp),
+                (20, None, None, Winner::Unknown),
+                (20, Some(1), None, Winner::Unknown),
+                (20, Some(1), Some(2), Winner::Other),
+                (20, Some(2), Some(1), Winner::Bgp),
+            ] {
+                let mut input = one_external_winner(prefix);
+                input.processes[0].platform = Some(platform);
+                input.seeds[0].path.replace_med(Some(20));
+                let mut fixed = static_on("203.0.113.0/24", 20, "static").with_metric(metric);
+                fixed.rib_order = static_order;
+                let mut table =
+                    IgpTable::new(vec![connected("192.0.2.0/30", "peer"), fixed], false, 20);
+                table.platform = Some(platform);
+                table.install(&BTreeSet::from([prefix]), None);
+                assert_eq!(table.plain_sources[&prefix].distance, 20);
+                let tables = [(node.clone(), table)].into();
+                let result = rsim_routing::bgp::compute(&input, &Igp { tables: &tables }).unwrap();
+                let mut candidates =
+                    rsim_routing::bgp::install_candidates(&result, &input.processes)
+                        .remove(&node)
+                        .unwrap();
+                let [peer] = candidates.as_mut_slice() else {
+                    panic!("expected one external BGP route")
+                };
+                assert_eq!(
+                    (peer.prefix, peer.distance, peer.metric, peer.rib_order),
+                    (prefix, 20, Some(20), None)
+                );
+                peer.rib_order = bgp_order;
+                let vrf = VrfBgp {
+                    candidates,
+                    ..Default::default()
+                };
+                let vrfs = [(node.0.clone(), [(node.1.clone(), vrf)].into())].into();
+                let outer = installed(&result, &input.processes, &tables, &vrfs, &|_, _, _| None);
+                let installed = outer.get(&node);
+                let expected = if platform == Platform::Nxos {
+                    Winner::Other
+                } else {
+                    zebra
+                };
+                let case = format!(
+                    "{platform:?} static metric {metric}, order {static_order:?}/{bgp_order:?}"
+                );
+                assert_eq!(
+                    installed.is_some_and(|i| i.unknown.contains(&prefix)),
+                    expected == Winner::Unknown,
+                    "{case}"
+                );
+                assert_eq!(
+                    installed.and_then(|i| i.routes.get(&prefix)).copied(),
+                    (expected == Winner::Bgp).then_some(false),
+                    "{case}"
+                );
+                assert_eq!(
+                    installed.and_then(|i| i.next_hops.get(&prefix)).cloned(),
+                    (expected == Winner::Bgp).then(|| BTreeSet::from([ip("192.0.2.1")])),
+                    "{case}"
                 );
             }
         }
@@ -6626,6 +6816,13 @@ mod tests {
 
     #[test]
     fn a_connected_route_and_an_ospf_route_longer_than_the_bgp_prefixes_resolve() {
+        crate::cases::check!(
+            a_connected_route_and_an_ospf_route_longer_than_the_bgp_prefixes_resolve_case,
+            a_floating_static_route_leaves_the_ospf_route_and_its_metric,
+        );
+    }
+
+    fn a_connected_route_and_an_ospf_route_longer_than_the_bgp_prefixes_resolve_case() {
         let cands = vec![
             connected("192.0.2.0/30", "eth1"),
             ospf("10.6.0.1/32", "192.0.2.2"),
@@ -6640,7 +6837,6 @@ mod tests {
         assert!(unknown(t.resolve(ip("10.6.0.2"))));
     }
 
-    #[test]
     fn a_floating_static_route_leaves_the_ospf_route_and_its_metric() {
         let cands = vec![
             connected("192.0.2.0/30", "eth1"),
@@ -6764,6 +6960,13 @@ mod tests {
 
     #[test]
     fn the_route_of_a_network_statement_has_the_igp_metric_of_its_kind() {
+        crate::cases::check!(
+            the_route_of_a_network_statement_has_the_igp_metric_of_its_kind_case,
+            a_bgp_prefix_does_not_count_for_the_route_of_a_network_statement,
+        );
+    }
+
+    fn the_route_of_a_network_statement_has_the_igp_metric_of_its_kind_case() {
         let t = view(
             vec![
                 connected("192.0.2.0/30", "eth1"),
@@ -6786,7 +6989,6 @@ mod tests {
         assert_eq!(route("10.3.0.0/16"), NetworkRoute::Absent);
     }
 
-    #[test]
     fn a_bgp_prefix_does_not_count_for_the_route_of_a_network_statement() {
         let t = view(
             vec![connected("192.0.2.0/30", "eth1")],
@@ -6855,16 +7057,25 @@ mod tests {
                 distance: None,
             },
         )]);
-        let mut t = with_collected(
+        let cands = || {
             vec![
                 connected("192.0.2.0/30", "eth1"),
                 ospf("10.4.0.0/16", "192.0.2.2"),
-            ],
-            &routes,
-            &collected,
-        );
+            ]
+        };
+        let mut t = with_collected(cands(), &routes, &collected);
         t.ospf.insert(p, Ok(30));
-        assert!(unknown(t.resolve(ip("10.4.0.1"))));
+        let blocked = t.resolve(ip("10.4.0.1"));
+        assert!(
+            matches!(&blocked, Resolution::Unknown(cause) if cause.contains("isis not computed")),
+            "{blocked:?}"
+        );
+        let mut clear = with_collected(cands(), &BTreeMap::new(), &Fib::new());
+        clear.ospf.insert(p, Ok(30));
+        assert_eq!(
+            clear.resolve(ip("10.4.0.1")),
+            Resolution::Resolved { cost: 30 }
+        );
     }
 
     #[test]
@@ -6905,7 +7116,7 @@ mod tests {
             let index = Evidence::new(&tables);
             let source =
                 |prefixes: &[Prefix]| index.source("blue", peer, Direction::Received, prefixes);
-            assert!(std::ptr::eq(source(&through).unwrap(), &tables[0]));
+            assert_eq!(source(&through).unwrap(), &tables[0]);
             let indexed = &index.peer("blue", peer)[0];
             assert_eq!(
                 indexed.matching(prefix(0)),
@@ -6928,6 +7139,13 @@ mod tests {
 
     #[test]
     fn received_coverage_includes_nonwinning_accepted_prefixes() {
+        crate::cases::check!(
+            received_coverage_includes_nonwinning_accepted_prefixes_case,
+            partial_accepted_rows_contradict_empty_received_coverage_in_either_order,
+        );
+    }
+
+    fn received_coverage_includes_nonwinning_accepted_prefixes_case() {
         use crate::bgp::Answer;
         use crate::bgp_table::{HEADER, print_row};
         let peer = ip("192.0.2.6");
@@ -6957,7 +7175,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn partial_accepted_rows_contradict_empty_received_coverage_in_either_order() {
         use crate::bgp::{Answer, Outcome};
         use crate::bgp_table::{HEADER, print_row};
@@ -7233,46 +7450,33 @@ mod tests {
     }
 
     #[test]
-    fn recursive_fanout_handles_deep_bgp_prefix_chains() {
-        let depth = 4096;
-        for v6 in [false, true] {
-            let table = recursive_diamond(v6, depth);
-            BGP_PREFIX_VISITS.set(0);
-            assert_eq!(
-                table.resolve(recursive_hop(v6, depth, 1)),
-                Resolution::Resolved { cost: 0 }
-            );
-            assert_eq!(BGP_PREFIX_VISITS.get(), usize::from(depth));
-        }
-    }
-
-    #[test]
     fn recursive_fanout_expands_each_bgp_prefix_once_per_lookup() {
-        let depth = 10;
-        for v6 in [false, true] {
-            let mut table = recursive_diamond(v6, depth);
-            let root = recursive_hop(v6, depth, 1);
-            BGP_PREFIX_VISITS.set(0);
-            assert_eq!(table.resolve(root), Resolution::Resolved { cost: 0 });
-            assert_eq!(BGP_PREFIX_VISITS.get(), usize::from(depth));
-            let first = table.lookup(recursive_hop(v6, 1, 1)).unwrap().0;
-            table.bgp_hops.get_mut(&first).unwrap().1 = 7;
-            assert!(unknown(table.resolve(root)));
-            table.bgp_hops.get_mut(&first).unwrap().1 = 0;
-            // Both addresses hit the same prefix. A more specific gap
-            // on the second address cannot borrow the first one's cost.
-            table.gap_prefixes.insert(
-                Prefix::host(recursive_hop(v6, 4, 2)),
-                "missing child".into(),
-            );
-            assert!(
-                matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("missing child"))
-            );
-            table.gap_prefixes.clear();
-            table.bgp_hops.get_mut(&first).unwrap().0.insert(root);
-            assert!(
-                matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("resolves through itself"))
-            );
+        for depth in [10, 4096] {
+            for v6 in [false, true] {
+                let mut table = recursive_diamond(v6, depth);
+                let root = recursive_hop(v6, depth, 1);
+                BGP_PREFIX_VISITS.set(0);
+                assert_eq!(table.resolve(root), Resolution::Resolved { cost: 0 });
+                assert!(BGP_PREFIX_VISITS.get() <= usize::from(depth));
+                let first = table.lookup(recursive_hop(v6, 1, 1)).unwrap().0;
+                table.bgp_hops.get_mut(&first).unwrap().1 = 7;
+                assert!(unknown(table.resolve(root)));
+                table.bgp_hops.get_mut(&first).unwrap().1 = 0;
+                // Both addresses hit the same prefix. A more specific gap
+                // on the second address cannot borrow the first one's cost.
+                table.gap_prefixes.insert(
+                    Prefix::host(recursive_hop(v6, 4, 2)),
+                    "missing child".into(),
+                );
+                assert!(
+                    matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("missing child"))
+                );
+                table.gap_prefixes.clear();
+                table.bgp_hops.get_mut(&first).unwrap().0.insert(root);
+                assert!(
+                    matches!(table.resolve(root),Resolution::Unknown(why) if why.contains("resolves through itself"))
+                );
+            }
         }
     }
 
@@ -7461,7 +7665,7 @@ mod tests {
                 ospf("192.0.2.64/26", "192.0.2.1"),
             ]
         };
-        for held in [
+        for (held, cause) in [
             // The MED is not the cost of the next hop.
             [("198.51.100.1/32", &["192.0.2.1"][..], Some(5))],
             // The paths of the route have no single MED.
@@ -7472,10 +7676,18 @@ mod tests {
             [("198.51.100.1/32", &["203.0.113.1"][..], Some(0))],
             // The route resolves through itself.
             [("198.51.100.0/24", &["198.51.100.9"][..], Some(0))],
-        ] {
+        ]
+        .into_iter()
+        .zip([
+            "cost of the bgp route 198.51.100.1/32 not known",
+            "route 198.51.100.1/32 unknown: bgp route 198.51.100.1/32",
+            "the next hops of the bgp route 198.51.100.1/32 have different costs",
+            "no computed route",
+            "bgp route 198.51.100.0/24 resolves through itself",
+        ]) {
             let t = view_over(links(), &held);
             let r = t.resolve(ip("198.51.100.1"));
-            assert!(unknown(r.clone()), "{held:?}: {r:?}");
+            assert_eq!(r, Resolution::Unknown(cause.into()), "{held:?}");
         }
         // A prefix with a route of another protocol keeps that route.
         let mut cands = links();

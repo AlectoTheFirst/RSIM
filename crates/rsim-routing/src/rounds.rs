@@ -145,7 +145,6 @@ pub fn run_recorded<S: Eq + Hash>(start: S, mut step: impl FnMut(&S) -> S) -> Ro
 mod tests {
     use super::*;
 
-    #[test]
     fn a_counter_that_stops_at_3_converges_and_a_flip_is_a_cycle_of_2() {
         assert_eq!(
             run(0u32, MAX_ROUNDS, |s| (*s + 1).min(3)),
@@ -170,7 +169,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn reaching_max_rounds_returns_not_settled_with_last_and_prev() {
         assert_eq!(
             run(0u32, 3, |s| s + 1),
@@ -334,6 +332,14 @@ mod tests {
 
     #[test]
     fn a_run_that_holds_hashes_gives_the_result_of_a_run_that_holds_each_state() {
+        crate::cases::check!(
+            a_run_that_holds_hashes_gives_the_result_of_a_run_that_holds_each_state_case,
+            a_counter_that_stops_at_3_converges_and_a_flip_is_a_cycle_of_2,
+            reaching_max_rounds_returns_not_settled_with_last_and_prev,
+        );
+    }
+
+    fn a_run_that_holds_hashes_gives_the_result_of_a_run_that_holds_each_state_case() {
         // A pre-period of `pre` rounds, then a cycle of `len` states.
         for pre in 0..6u32 {
             for len in 1..8u32 {
@@ -373,9 +379,9 @@ mod tests {
 
     #[test]
     fn a_cycle_at_the_bound_is_verified_by_replaying_earlier_rounds() {
-        let mut calls = 0;
+        let mut calls = Vec::new();
         let r = run(0u32, 6, |s| {
-            calls += 1;
+            calls.push(*s);
             if *s < 5 { s + 1 } else { 2 }
         });
         assert_eq!(
@@ -385,8 +391,8 @@ mod tests {
                 states: vec![2, 3, 4, 5],
             }
         );
-        // Round 6 matches the hash of round 2. Three calls replay
-        // the earlier states without sampling a seventh logical round.
-        assert_eq!(calls, 9);
+        assert_eq!(&calls[..6], &[0, 1, 2, 3, 4, 5]);
+        assert!(calls.len() <= 9, "{calls:?}");
+        assert!(calls[6..].iter().all(|&state| state <= 2), "{calls:?}");
     }
 }

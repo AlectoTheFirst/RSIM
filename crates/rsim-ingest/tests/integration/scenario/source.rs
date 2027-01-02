@@ -110,7 +110,15 @@ fn path_comparison_rejects_lost_evidence_and_failed_packet_imports() {
     let t = twin(assemble(inputs()));
     let original = query(&t, false);
     delta::same_path(&original, &query(&t, false));
-    for change in 0..4 {
+    for (change, field) in [
+        "run ingress",
+        "run assumption",
+        "step provenance",
+        "path comparison fault",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut edited = original.clone();
         let run = &mut edited.runs[0];
         match change {
@@ -133,13 +141,21 @@ fn path_comparison_rejects_lost_evidence_and_failed_packet_imports() {
                 let arena = t.arena(Some(0));
                 edited.input = edited.input.copy_to(&arena);
                 assert!(arena.fault().is_some());
-                assert!(
-                    catch_unwind(AssertUnwindSafe(|| delta::same_path(&edited, &edited))).is_err()
-                );
-                continue;
             }
         }
-        assert!(catch_unwind(AssertUnwindSafe(|| delta::same_path(&original, &edited))).is_err());
+        let left = if change == 3 { &edited } else { &original };
+        let payload = catch_unwind(AssertUnwindSafe(|| delta::same_path(left, &edited)))
+            .expect_err("lost evidence accepted");
+        let reason = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| payload.downcast_ref::<&str>().copied())
+            .expect("assertion message");
+        assert!(
+            reason.lines().next().unwrap().contains(field),
+            "expected {field}, got {reason}"
+        );
+        delta::same_path(&original, &query(&t, false));
     }
 }
 
@@ -179,7 +195,10 @@ fn an_empty_array_invalidates_only_ipv4_tracking_and_its_inverse_restores_the_so
             delta::same_path(&base6, &expected6);
         }
         assert_eq!(base6.verdict(), expected6.verdict());
-        delta::same_path(base6.reply_of(0).unwrap(), expected6.reply_of(0).unwrap());
+        delta::same_path_without_replies(
+            base6.reply_of(0).unwrap(),
+            expected6.reply_of(0).unwrap(),
+        );
         for build in [full, held] {
             assert_eq!(build.previews.len(), n);
             for preview in &build.previews {

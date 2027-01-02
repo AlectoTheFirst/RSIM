@@ -26,3 +26,7 @@ mod ospf_build;
 #[cfg(test)]
 #[path = "../tests/integration/ospf.rs"]
 mod ospf_database;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

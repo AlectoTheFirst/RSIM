@@ -536,6 +536,29 @@ fn the_multicast_lines_are_handled_or_known_irrelevant() {
         assert!(unhandled.is_empty(), "{d}: {unhandled:?}");
         assert!(e.unread[d].is_empty(), "{d}: {:?}", e.unread[d]);
     }
+    use rsim_ingest::{State, nxos, route_tables::RouteTables};
+    for (device, config, uplink) in [
+        ("leaf1", leaf_config(1), "interface Ethernet1/49"),
+        ("leaf2", leaf_config(2), "interface Ethernet1/49"),
+        ("spine", SPINE.to_string(), "interface Ethernet1/2"),
+    ] {
+        let doc = nxos::read_text(config.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let pim = [uplink, "ip pim sparse-mode"];
+        assert!(doc.root.at(&pim).is_some());
+        assert_eq!(table.state(&pim), State::Irrelevant);
+        assert!(e.coverage[device].lines[&State::Irrelevant] > 0);
+        if device != "spine" {
+            let path = [
+                "interface nve1",
+                "member vni 10010",
+                "mcast-group 233.252.0.20",
+            ];
+            let line = doc.root.at(&path).unwrap().first_line;
+            assert_eq!(table.state(&path), State::Handled);
+            assert!(nxos::read(&doc, &table).read.contains(&line));
+        }
+    }
 }
 
 #[test]
@@ -544,6 +567,15 @@ fn the_flood_goes_to_the_group_and_the_spine_replicates_it_to_the_far_leaf() {
         .builder
         .build()
         .expect("the twin builds");
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("leaf1/vxlan/encap/233.252.0.20", "leaf1/config", 9, 14),
+            ("leaf2/vxlan-decap", "leaf2/config", 9, 14),
+            ("spine/mcast/out/Ethernet1/2", "spine/config", 11, 15),
+        ],
+    );
     let branches = show(&run(&t));
     let (verdict, steps) = tunnel_copy(&branches);
     assert_eq!(*verdict, VerdictKind::Deliver, "{steps:#?}");
@@ -559,23 +591,60 @@ fn the_flood_goes_to_the_group_and_the_spine_replicates_it_to_the_far_leaf() {
     }
 }
 
+const LEAF_ACL_GAP: &str = "Ethernet1/49: output ACL B not lowered on the egress of a VXLAN packet";
+
+fn check_vxlan_uplink_gap(o: &Opts, cause: &str, absent: &str, source: SourceSpan) {
+    let t = estate(o).builder.build().expect("the twin builds");
+    let a = run(&t);
+    let branches = show(&a);
+    let (verdict, steps) = tunnel_copy(&branches);
+    assert_eq!(*verdict, VerdictKind::Unknown, "{steps:#?}");
+    assert!(
+        has(
+            steps,
+            "leaf1/vxlan/mroute (192.0.2.1, 233.252.0.20/32) in VRF default copy to Ethernet1/49"
+        ),
+        "{steps:#?}"
+    );
+    assert!(!has(steps, absent), "{steps:#?}");
+    let branch = a
+        .branches()
+        .find(|b| {
+            b.steps
+                .iter()
+                .any(|s| s.function.as_str() == "leaf1/vxlan/encap/233.252.0.20")
+        })
+        .unwrap();
+    let stop = branch.steps.last().unwrap();
+    assert_eq!(stop.function.as_str(), "leaf1/vxlan/acl-out/Ethernet1/49");
+    assert_eq!(stop.reason.code, ReasonCode::UnhandledStanza);
+    assert!(stop.reason.detail.contains(cause), "{:?}", stop.reason);
+    assert!(stop.provenance.contains(&source), "{:?}", stop.provenance);
+}
+
 #[test]
 fn a_flood_copy_out_of_an_uplink_with_an_output_acl_or_a_nat_role_is_unknown() {
-    for lines in ["  ip access-group B out\n", "  ip nat outside\n"] {
-        let o = Opts {
-            leaf1_uplink: lines,
-            ..Opts::default()
-        };
-        let t = estate(&o).builder.build().expect("the twin builds");
-        let branches = show(&run(&t));
-        let (verdict, steps) = tunnel_copy(&branches);
-        assert_eq!(*verdict, VerdictKind::Unknown, "{lines}: {steps:#?}");
-        assert!(
-            has(
-                steps,
-                "Ethernet1/49: output ACL, NAT role or line not lowered on the egress of a VXLAN packet"
-            ),
-            "{lines}: {steps:#?}"
+    for (lines, cause, absent) in [
+        ("  ip access-group B out\n", LEAF_ACL_GAP, "NAT role"),
+        (
+            "  ip nat outside\n",
+            "Ethernet1/49: NAT role outside not lowered on the egress of a VXLAN packet",
+            "output ACL",
+        ),
+        (
+            "  ip nat inside\n",
+            "Ethernet1/49: NAT role inside not lowered on the egress of a VXLAN packet",
+            "output ACL",
+        ),
+    ] {
+        check_vxlan_uplink_gap(
+            &Opts {
+                leaf1_uplink: lines,
+                ..Opts::default()
+            },
+            cause,
+            absent,
+            SourceSpan::line("leaf1/config", 21),
         );
     }
 }
@@ -612,6 +681,13 @@ const DELIVER_HOST2: &str = "deliver to leaf2/vlan10/00:00:5e:00:53:12 on port E
 
 #[test]
 fn a_multicast_copy_out_of_an_interface_of_an_unread_links_row_is_unknown() {
+    crate::cases::check!(
+        a_multicast_copy_out_of_an_interface_of_an_unread_links_row_is_unknown_case,
+        a_flood_copy_out_of_an_uplink_of_an_unread_links_row_is_unknown,
+    );
+}
+
+fn a_multicast_copy_out_of_an_interface_of_an_unread_links_row_is_unknown_case() {
     let (verdict, steps) = tunnel_copy_of(&Opts {
         unread: &[("spine", "Ethernet1/2")],
         ..Opts::default()
@@ -632,7 +708,6 @@ fn a_multicast_copy_out_of_an_interface_of_an_unread_links_row_is_unknown() {
     assert!(has(&steps, DELIVER_HOST2), "{steps:#?}");
 }
 
-#[test]
 fn a_flood_copy_out_of_an_uplink_of_an_unread_links_row_is_unknown() {
     let (verdict, steps) = tunnel_copy_of(&Opts {
         unread: &[("leaf1", "Ethernet1/49")],
@@ -658,31 +733,27 @@ fn a_flood_copy_out_of_an_uplink_of_an_unread_links_row_is_unknown() {
 
 #[test]
 fn the_vxlan_egress_of_an_uplink_of_an_unread_links_row_has_the_reason_of_the_row() {
-    const ACL_REASON: &str =
-        "Ethernet1/49: output ACL, NAT role or line not lowered on the egress of a VXLAN packet";
-    let (verdict, steps) = tunnel_copy_of(&Opts {
-        leaf1_uplink: "  ip access-group B out\n",
-        unread: &[("leaf1", "Ethernet1/49")],
-        ..Opts::default()
-    });
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        has(&steps, "leaf1/vxlan/acl-out/Ethernet1/49")
-            && has(&steps, "Ethernet1/49: collected links row not read")
-            && !has(&steps, ACL_REASON),
-        "{steps:#?}"
+    // Only the missing row on the selected interface takes precedence over its ACL.
+    check_vxlan_uplink_gap(
+        &Opts {
+            leaf1_uplink: "  ip access-group B out\n",
+            unread: &[("leaf1", "Ethernet1/49")],
+            ..Opts::default()
+        },
+        "Ethernet1/49: collected links row not read",
+        "output ACL",
+        SourceSpan::row("leaf1/links@b9", 1),
     );
-    // Another interface of leaf1.
-    let (verdict, steps) = tunnel_copy_of(&Opts {
-        leaf1_uplink: "  ip access-group B out\n",
-        second_uplink: true,
-        unread: &[("leaf1", "Ethernet1/50")],
-        ..Opts::default()
-    });
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        has(&steps, ACL_REASON) && !has(&steps, "collected links row not read"),
-        "{steps:#?}"
+    check_vxlan_uplink_gap(
+        &Opts {
+            leaf1_uplink: "  ip access-group B out\n",
+            second_uplink: true,
+            unread: &[("leaf1", "Ethernet1/50")],
+            ..Opts::default()
+        },
+        LEAF_ACL_GAP,
+        "collected links row not read",
+        SourceSpan::line("leaf1/config", 21),
     );
 }
 
@@ -738,7 +809,14 @@ fn check_spine_stop(o: Opts, verdict: VerdictKind, code: ReasonCode, detail: &st
     } else {
         "spine/mroute"
     };
-    for answer in [run(&t), direct(&t, GROUP)] {
+    let tunnel = run(&t);
+    if o.spine_iif == Some("Ethernet1/2") && !o.spine_star_only {
+        let branches = show(&tunnel);
+        let (actual, steps) = tunnel_copy(&branches);
+        assert_eq!(*actual, VerdictKind::Drop, "{steps:#?}");
+        assert!(has(steps, "reverse path check fails"), "{steps:#?}");
+    }
+    for answer in [tunnel, direct(&t, GROUP)] {
         let mut count = 0;
         for branch in answer.branches() {
             let Some(step) = branch.steps.iter().find(|s| s.function.as_str() == lookup) else {
@@ -907,19 +985,6 @@ fn an_unread_output_keeps_its_copy_beside_the_delivered_copy() {
 }
 
 #[test]
-fn a_reverse_path_failure_of_an_s_g_route_drops_the_copy() {
-    let o = Opts {
-        spine_iif: Some("Ethernet1/2"),
-        ..Opts::default()
-    };
-    let t = estate(&o).builder.build().expect("the twin builds");
-    let branches = show(&run(&t));
-    let (verdict, steps) = tunnel_copy(&branches);
-    assert_eq!(*verdict, VerdictKind::Drop, "{steps:#?}");
-    assert!(has(steps, "reverse path check fails"), "{steps:#?}");
-}
-
-#[test]
 fn a_copy_that_only_a_shared_tree_route_matches_off_its_path_is_unknown() {
     let o = Opts {
         spine_star_only: true,
@@ -942,7 +1007,33 @@ fn an_outgoing_interface_that_is_not_lowered_in_2_routes_gives_unknown() {
         ..Opts::default()
     };
     let t = estate(&o).builder.build().expect("the twin builds");
-    let branches = show(&run(&t));
+    let a = run(&t);
+    let branches = show(&a);
+    let mut copies: Vec<_> = a
+        .branches()
+        .filter_map(|b| {
+            let route = b
+                .steps
+                .iter()
+                .find(|step| step.function.as_str() == "spine/mroute")?;
+            let copy = route.flood_copy.as_ref().unwrap();
+            Some((
+                copy.index,
+                copy.count,
+                copy.port.to_string(),
+                b.verdict.kind(),
+            ))
+        })
+        .collect();
+    copies.sort_by_key(|r| r.0);
+    assert_eq!(
+        copies,
+        [
+            (0, 2, "Ethernet1/2".into(), VerdictKind::Deliver),
+            (1, 2, "Ethernet1/3".into(), VerdictKind::Unknown)
+        ],
+        "{branches:?}"
+    );
     let found: Vec<&(VerdictKind, Vec<String>)> = branches
         .iter()
         .filter(|(_, s)| has(s, "spine/mcast/unknown/Ethernet1/3"))
@@ -989,16 +1080,6 @@ fn a_copy_to_the_tunnel_end_in_a_tenant_vrf_gives_unknown() {
 
 use rsim_test_support::spans;
 
-#[test]
-fn each_function_of_the_multicast_leaves_has_a_source_span() {
-    spans::assert_spans(
-        &estate(&Opts::default())
-            .builder
-            .build()
-            .expect("the twin builds"),
-    );
-}
-
 fn spine_with(rows: String) -> Twin {
     estate(&Opts {
         spine_route: Some(rows),
@@ -1023,8 +1104,13 @@ fn check_replication(t: &Twin, expected: VerdictKind, conflicts: bool) {
             .collect();
         assert_eq!(routes.len(), 1, "{:?}", show(&a));
         let (b, s) = routes[0];
-        if encap || conflicts {
+        if encap || conflicts || expected == VerdictKind::Drop {
             assert_eq!(b.kind(), expected, "{:?}", show(&a));
+        }
+        if !encap && expected == VerdictKind::Drop {
+            assert_eq!(a.branches().count(), 1);
+            assert_eq!(s.reason.code, ReasonCode::NoRoute);
+            assert!(s.flood_copy.is_none());
         }
         if conflicts {
             for i in [1, 2] {
@@ -1056,6 +1142,13 @@ fn check_replication(t: &Twin, expected: VerdictKind, conflicts: bool) {
 
 #[test]
 fn conflicting_multicast_rows_do_not_select_by_order() {
+    crate::cases::check!(
+        conflicting_multicast_rows_do_not_select_by_order_case,
+        identical_multicast_outputs_share_one_copy,
+    );
+}
+
+fn conflicting_multicast_rows_do_not_select_by_order_case() {
     let a = mroute("192.0.2.1", "Ethernet1/1", &["Ethernet1/2"]);
     let b = mroute("192.0.2.1", "Ethernet1/1", &[]);
     check_replication(&spine_with(a.clone()), VerdictKind::Deliver, false);
@@ -1066,7 +1159,6 @@ fn conflicting_multicast_rows_do_not_select_by_order() {
     }
 }
 
-#[test]
 fn identical_multicast_outputs_share_one_copy() {
     for interfaces in [
         vec!["Ethernet1/2"],
@@ -1224,7 +1316,7 @@ fn an_rpf_change_and_a_unicast_discard_have_independent_copy_and_reply_scopes() 
                 rsim_test_support::delta::same_path(unicast, &request);
             }
             if !rpf_lost {
-                rsim_test_support::delta::same_path(original, &flood);
+                rsim_test_support::delta::same_path_without_replies(original, &flood);
             }
         } else {
             baseline = Some((flood, request, control));

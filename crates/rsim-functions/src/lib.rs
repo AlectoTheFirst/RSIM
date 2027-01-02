@@ -24,8 +24,8 @@ pub use circuit::{Circuit, CircuitLeg, FarEnd, TagOp, TagStack, Tags, VlanTag};
 pub use common::Meta;
 pub use fib::{Fib, GroupRoutes, NextHopGroup};
 pub use forwarding::{
-    DeviceDelivery, Egress, EgressMode, ExitMark, Ingress, Link, LocalInput, LocalOutput,
-    ReturnVrf, Tag, VrfSelection, ZoneLookup, ZoneRole,
+    DeviceDelivery, Egress, EgressMode, ExitMark, GatewayGap, Ingress, Link, LocalInput,
+    LocalOutput, ReturnVrf, Tag, VrfSelection, ZoneLookup, ZoneRole,
 };
 pub use host_port::{HostPort, PortState};
 pub use layer2::{
@@ -57,3 +57,7 @@ pub use tunnel::{
     VxlanDecap, VxlanEncap, WireguardAdmission, WireguardDecap, WireguardDecapInterface,
     WireguardEncap, WireguardPeer, WireguardSettings,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

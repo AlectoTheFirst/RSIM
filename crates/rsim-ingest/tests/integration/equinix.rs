@@ -217,6 +217,13 @@ fn a_circuit_with_one_tag_at_each_end_goes_to_the_link_peer_of_the_far_port() {
 
 #[test]
 fn a_qinq_end_has_the_service_tag_with_the_tpid_of_its_port() {
+    crate::cases::check!(
+        a_qinq_end_has_the_service_tag_with_the_tpid_of_its_port_case,
+        a_qinq_port_with_no_tpid_is_unknown,
+    );
+}
+
+fn a_qinq_end_has_the_service_tag_with_the_tpid_of_its_port_case() {
     let l = lowered(&BTreeMap::new());
     assert_eq!(verdict(&l, "c-qinq"), Verdict::Lowered);
     let qinq = Tags::two(
@@ -239,7 +246,6 @@ fn a_qinq_end_has_the_service_tag_with_the_tpid_of_its_port() {
     assert_eq!(far_port(leg(&l, "p2", "c-tpid")).1, tpid.near);
 }
 
-#[test]
 fn a_qinq_port_with_no_tpid_is_unknown() {
     let l = lowered(&BTreeMap::new());
     let r = unknown(&l, "c-notpid");
@@ -317,6 +323,13 @@ fn an_end_that_the_twin_does_not_follow_sends_its_frames_to_a_sink() {
 
 #[test]
 fn duplicate_items_merge_when_they_agree_in_either_order() {
+    crate::cases::check!(
+        duplicate_items_merge_when_they_agree_in_either_order_case,
+        each_item_of_a_circuit_whose_items_differ_claims_its_tags,
+    );
+}
+
+fn duplicate_items_merge_when_they_agree_in_either_order_case() {
     let l = lowered(&BTreeMap::new());
     assert_eq!(verdict(&l, "c-dup"), Verdict::Lowered);
     let dup = l.circuits.iter().find(|c| c.uuid == "c-dup").unwrap();
@@ -326,9 +339,16 @@ fn duplicate_items_merge_when_they_agree_in_either_order() {
         unknown(&l, "c-dis"),
         "the 2 items of the circuit c-dis differ"
     );
+    let parsed = parsed();
+    let rows = parsed.root("connections").unwrap().rows();
+    let evidence = [rows[5].span(), rows[6].span()];
+    assert_ne!(evidence[0], evidence[1]);
+    assert_eq!(dup.spans, evidence);
+    for port in ["p1", "p2"] {
+        assert_eq!(leg(&l, port, "c-dup").spans, evidence);
+    }
 }
 
-#[test]
 fn each_item_of_a_circuit_whose_items_differ_claims_its_tags() {
     let l = lowered(&BTreeMap::new());
     let tags: Vec<u16> = l.ports["p2"]
@@ -377,6 +397,35 @@ fn an_ended_circuit_has_no_leg_and_a_port_that_is_not_lowered_has_no_circuit() {
             .iter()
             .any(|n| n == "connections: item 28 has no uuid")
     );
+    let mut docs = connections();
+    docs.as_array_mut().unwrap().push(active(
+        "reuse",
+        colo("p1", dot1q(1100)),
+        colo("p2", dot1q(1100)),
+    ));
+    let account = equinix::read(
+        ACCT,
+        &Parsed::new(&sections(&[("ports", ports()), ("connections", docs)])),
+    );
+    let reused = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(verdict(&reused, "reuse"), Verdict::Lowered);
+    for port in ["p1", "p2"] {
+        assert!(l.ports[port].legs.iter().all(|l| l.circuit != "c-ended"));
+        assert_eq!(
+            reused.ports[port]
+                .legs
+                .iter()
+                .filter(|l| l.circuit == "reuse")
+                .count(),
+            1
+        );
+        assert!(
+            reused.ports[port]
+                .legs
+                .iter()
+                .all(|l| l.circuit != "c-ended")
+        );
+    }
 }
 
 #[test]
@@ -420,7 +469,17 @@ fn the_twin_of_an_account_builds_the_same_way_twice() {
         v.sort();
         v
     };
-    assert_eq!(ids(one), ids(two));
+    for note in [
+        "ports: item 10 has no uuid",
+        "connections: item 28 has no uuid",
+    ] {
+        assert!(one.notes[ACCT].iter().any(|n| n == note), "{:?}", one.notes);
+    }
+    let actual = ids(one);
+    for path in ["port/p1/in", "port/p2/circuit", "port/p4/in"] {
+        assert!(actual.contains(&format!("{ACCT}/{path}")));
+    }
+    assert_eq!(actual, ids(two));
 }
 
 #[test]
@@ -440,6 +499,26 @@ fn the_coverage_lists_the_paths_that_no_reader_reads() {
         !paths.iter().any(|p| p.contains("linkProtocol")),
         "{paths:?}"
     );
+    let table = equinix::coverage::table("connections");
+    use rsim_ingest::coverage::State;
+    for key in ["operationalStatus", "providerStatus", "equinixStatus"] {
+        assert_eq!(
+            table.state(&["*", "operation", key]),
+            State::Handled,
+            "{key}"
+        );
+    }
+    assert_eq!(
+        table.state(&["*", "aSide", "accessPoint", "linkProtocol", "vlanTag"]),
+        State::Handled
+    );
+    assert_eq!(
+        paths,
+        [
+            "connections/*/zSide/accessPoint/authenticationKey",
+            "connections/*/zSide/serviceToken"
+        ]
+    );
 }
 
 #[test]
@@ -455,6 +534,11 @@ fn a_masked_connection_shows_no_service_key() {
     let text = lines.join("\n");
     assert!(!text.contains("fake-service-key"), "{text}");
     assert!(text.contains("authenticationKey"));
+    let masked: Value = serde_json::from_str(&text).unwrap();
+    let mut expected = connections();
+    expected[2]["zSide"]["accessPoint"]["authenticationKey"] = json!("<secret>");
+    expected[19]["zSide"]["serviceToken"] = json!({"<secret>":"<secret>"});
+    assert_eq!(masked, expected);
 }
 
 #[test]
@@ -552,10 +636,9 @@ fn a_qinq_end_with_no_inner_tag_keeps_the_inner_tag_of_the_frame() {
     assert_eq!(verdict(&l, "c-two"), Verdict::Lowered);
     let r = "2 circuits use VLAN 340 TPID 0x88a8, each inner tag on the Fabric port lab-q1";
     assert_eq!(unknown(&l, "c-over"), r);
-    assert_eq!(
-        unknown(&l, "c-over-c"),
-        "2 circuits use VLAN 340 TPID 0x88a8, inner VLAN 5 on the Fabric port lab-q1"
-    );
+    assert_eq!(unknown(&l, "c-over-c"), r);
+    assert_eq!(leg(&l, "q1", "c-two").near, s(360));
+    assert_eq!(far_port(leg(&l, "q1", "c-two")).1, s(361));
     assert_eq!(
         unknown(&l, "c-mix"),
         "the circuit has a QINQ end with no inner tag and an end with fixed tags"
@@ -765,6 +848,8 @@ fn an_edge_interface_with_no_name_gives_a_note() {
             .any(|n| n == "edge_devices: interface 1 of the Network Edge device d1 has no name"),
         "{notes:?}"
     );
+    assert_eq!(read.edge_devices[0].interfaces[0].id.as_deref(), Some("4"));
+    assert_eq!(read.edge_devices[0].interfaces[0].name, "GigabitEthernet4");
 }
 
 #[test]
@@ -795,7 +880,7 @@ fn a_present_malformed_customer_tag_never_matches_every_inner_tag() {
 }
 
 #[test]
-fn only_duplicate_inner_tags_conflict_on_a_shared_outer_tag() {
+fn qinq_circuits_cannot_share_a_service_tag_by_selecting_customer_tags() {
     let qinq = |c| json!({"type":"QINQ","vlanSTag":310,"vlanCTag":c});
     let circuit = |id, a, b| active(id, colo("q1", qinq(a)), colo("q2", qinq(b)));
     let sections = sections(&[
@@ -813,9 +898,116 @@ fn only_duplicate_inner_tags_conflict_on_a_shared_outer_tag() {
     ]);
     let account = equinix::read(ACCT, &Parsed::new(&sections));
     let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
-    assert_eq!(verdict(&l, "b"), Verdict::Lowered);
-    for id in ["a", "c"] {
-        assert!(unknown(&l, id).contains("inner VLAN 1"));
+    let reason = "2 circuits use VLAN 310 TPID 0x88a8, each inner tag on the Fabric port lab-q1";
+    for id in ["a", "b"] {
+        assert_eq!(unknown(&l, id), reason);
+    }
+    assert!(unknown(&l, "c").contains("cannot translate customer tags"));
+    for id in ["a", "b", "c"] {
+        assert!(
+            l.notes.contains(&format!("{id}: {reason}")),
+            "missing VLAN 310 conflict for circuit {id} on q1"
+        );
+    }
+}
+
+#[test]
+fn qinq_evpl_service_translates_only_the_outer_tag_in_both_directions() {
+    use rsim_core::{
+        Context, FieldValue::*, FlowState, Header, Outcome, PROTO_TCP, PacketPair, PacketSet,
+        SetArena,
+    };
+    let account = equinix::read(
+        ACCT,
+        &Parsed::new(&sections(&[
+            (
+                "ports",
+                json!([
+                    port("q1", "ACTIVE", "QINQ", Some("0x88A8")),
+                    port("q2", "ACTIVE", "QINQ", Some("0x88A8")),
+                ]),
+            ),
+            (
+                "connections",
+                json!([active(
+                    "service",
+                    colo("q1", json!({"type":"QINQ","vlanSTag":310,"vlanCTag":500})),
+                    colo("q2", json!({"type":"QINQ","vlanSTag":320,"vlanCTag":500})),
+                )]),
+            ),
+        ])),
+    );
+    let peers = BTreeMap::from([
+        ("port/q1".into(), FunctionId::new("left/in")),
+        ("port/q2".into(), FunctionId::new("right/in")),
+    ]);
+    let l = equinix::lower(&account, &equinix::profile(), &peers);
+    assert_eq!(verdict(&l, "service"), Verdict::Lowered);
+    let arena = SetArena::standalone();
+    for (port, outer, translated, peer) in
+        [("q1", 310, 320, "right/in"), ("q2", 320, 310, "left/in")]
+    {
+        let gate = l
+            .functions
+            .iter()
+            .find(|f| f.id().as_str() == format!("{ACCT}/port/{port}/in"))
+            .unwrap();
+        for (tag, inner) in [(outer, 500), (outer, 501), (outer + 1, 500)] {
+            let mut h = Header::request(
+                "192.0.2.1".parse().unwrap(),
+                "192.0.2.2".parse().unwrap(),
+                PROTO_TCP,
+            );
+            h.src_mac = Known("00:00:5e:00:53:11".parse().unwrap());
+            h.dst_mac = Known("00:00:5e:00:53:12".parse().unwrap());
+            h.src_port = Known(40000);
+            h.dst_port = Known(443);
+            h.tcp_flags = Known(2);
+            h.dscp = Known(10);
+            h.ecn = Known(1);
+            h.vlan = Known(tag);
+            h.vlan_tpid = Known(0x88a8);
+            h.l2_priority = Known(0);
+            h.inner_vlan = Known(inner);
+            h.inner_vlan_tpid = Known(0x8100);
+            h.inner_l2_priority = Known(3);
+            let input = PacketSet::single(&arena, &h);
+            assert!(!input.is_empty());
+            let branches = gate.apply(&input, &Context::default(), &FlowState::new());
+            let [b] = branches.as_slice() else {
+                panic!("{port} {tag} {inner}: {branches:?}")
+            };
+            if tag != outer {
+                assert_eq!(b.outcome, Outcome::Unknown);
+                assert!(b.reason.detail.contains("no circuit"));
+                assert_eq!(b.packets, input);
+                continue;
+            }
+            let circuit = FunctionId::new(format!("{ACCT}/port/{port}/circuit"));
+            assert_eq!(b.outcome, Outcome::Forward(circuit.clone()));
+            assert_eq!(b.packets, input);
+            let f = l.functions.iter().find(|f| f.id() == &circuit).unwrap();
+            let sent = f.apply(&b.packets, &b.ctx, &b.state);
+            let [b] = sent.as_slice() else {
+                panic!("{port} {tag} {inner}: {sent:?}")
+            };
+            assert_eq!(b.outcome, Outcome::Forward(FunctionId::new(peer)));
+            let mut current = h.clone();
+            current.vlan = Known(translated);
+            current.l2_priority = Unknown;
+            assert_eq!(
+                b.packets,
+                PacketSet::pair(
+                    &arena,
+                    &PacketPair {
+                        original: h,
+                        current
+                    }
+                ),
+                "{port} {tag} {inner}: {:?}",
+                b.packets.witness()
+            );
+        }
     }
 }
 
@@ -845,13 +1037,13 @@ fn a_frame_on_a_port_of_an_account_with_no_connections_section_is_not_collected(
         h.vlan = FieldValue::Known(100);
         h.vlan_tpid = FieldValue::Known(0x8100);
         h.l2_priority = FieldValue::Known(0);
-        let b = gate.apply(
-            &PacketSet::single(&SetArena::standalone(), &h),
-            &Context::default(),
-            &FlowState::new(),
-        );
+        let input = PacketSet::single(&SetArena::standalone(), &h);
+        let b = gate.apply(&input, &Context::default(), &FlowState::new());
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].packets, input);
         assert_eq!(b[0].outcome, Outcome::Unknown);
         if present {
+            assert_eq!(b[0].reason.code, ReasonCode::UnhandledStanza);
             assert!(b[0].reason.detail.contains("no circuit"));
         } else {
             assert_eq!(b[0].reason.code, ReasonCode::NotCollected);
@@ -875,4 +1067,26 @@ fn an_ended_equinix_status_is_distinct_from_an_ended_connection_state() {
     let l = equinix::lower(&account, &equinix::profile(), &BTreeMap::new());
     assert!(matches!(verdict(&l, "stale"), Verdict::Unknown(_)));
     assert!(matches!(verdict(&l, "new"), Verdict::Unknown(_)));
+    for port in ["p1", "p2"] {
+        for id in ["new", "stale"] {
+            assert!(
+                l.notes
+                    .iter()
+                    .any(|n| n
+                        == &format!("{id}: 2 circuits use VLAN 30 on the Fabric port lab-{port}")),
+                "missing VLAN 30 conflict for circuit {id} on {port}"
+            );
+        }
+    }
+    stale["state"] = json!("DEPROVISIONED");
+    let ended = equinix::read(
+        ACCT,
+        &Parsed::new(&sections(&[
+            ("ports", ports()),
+            ("connections", json!([stale, new])),
+        ])),
+    );
+    let restored = equinix::lower(&ended, &equinix::profile(), &BTreeMap::new());
+    assert_eq!(verdict(&restored, "stale"), Verdict::Ended);
+    assert_eq!(verdict(&restored, "new"), Verdict::Lowered);
 }

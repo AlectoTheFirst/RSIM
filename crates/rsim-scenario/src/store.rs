@@ -547,10 +547,6 @@ pub(crate) mod tests {
     fn the_memory_store_keeps_the_rules_of_a_store() {
         a_store_writes_reads_renames_and_deletes(&MemoryStore::new());
         writes_of_one_scenario_take_turns(&MemoryStore::new());
-    }
-
-    #[test]
-    fn the_clones_of_a_memory_store_share_the_scenarios() {
         let a = MemoryStore::new();
         let b = a.clone();
         create(&a, "x").unwrap();

@@ -320,6 +320,8 @@ A snapshot uses the collected port states. A scenario can calculate the stable t
 
 The calculation supports STP and RSTP with the same links across the member VLANs, and PVST+ and Rapid PVST+ per VLAN. Each instance needs one protocol, point-to-point or dual-homed vPC bundle links, the bridge and port IDs, path costs and active VLAN membership. The calculated base must match the observed root and port roles. The IOS-XE and NX-OS readers use the running configuration and the text output of `show spanning-tree`. A UniFi port state alone cannot establish the tree.
 
+A new trunk to the root bridge can lack a path cost or port ID. When the access switch cannot change the other switches’ root paths, rsim keeps the port decisions it can prove. A flood can then include both a known forwarding copy and an `Unknown` copy on a disputed port. With only one surviving uplink to the root, the access switch can use it even if the exact cost is missing.
+
 rsim reads collected MST port states and VLAN assignments. If a change requires a new MST tree, affected paths return `Unknown` even within a single region. For example, pruning one VLAN from a trunk cannot establish a separate tree for that VLAN within a shared MST instance.
 
 A VLAN number shared by two disconnected networks does not join them. Adding a link between access ports includes their VLANs. Losing an unlinked access port leaves the other ports unchanged.

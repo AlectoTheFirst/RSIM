@@ -1079,11 +1079,14 @@ async fn sign_in_wait(
     name: &str,
     client_addr: &str,
 ) -> Result<Option<u64>> {
+    // A transaction may start before another caller records its attempt
+    // and releases the lock. Use the same post-lock statement time for
+    // both the window cutoff and the remaining duration.
     let sql = format!(
-        "SELECT ceil(extract(epoch FROM (at + interval '{SIGN_IN_WINDOW}' - now())))::bigint
+        "SELECT ceil(extract(epoch FROM (at + interval '{SIGN_IN_WINDOW}' - statement_timestamp())))::bigint
          FROM login_failures
          WHERE ($1::text IS NULL OR name = $1) AND ($2::text IS NULL OR client = $2)
-           AND at > now() - interval '{SIGN_IN_WINDOW}'
+           AND at > statement_timestamp() - interval '{SIGN_IN_WINDOW}'
          ORDER BY at DESC OFFSET $3 LIMIT 1"
     );
     let name = valid_user_name(name).then_some(name);
@@ -1260,13 +1263,14 @@ impl Db {
         let stored = if valid_user_name(name) { name } else { "" };
         let id: i64 = tx
             .query_one(
-                "INSERT INTO login_failures (name, client) VALUES ($1, $2) RETURNING id",
+                "INSERT INTO login_failures (name, client, at)
+                 VALUES ($1, $2, statement_timestamp()) RETURNING id",
                 &[&stored, &client_addr],
             )
             .await?
             .get(0);
         tx.execute(
-            "DELETE FROM login_failures WHERE at < now() - interval '1 day'",
+            "DELETE FROM login_failures WHERE at < statement_timestamp() - interval '1 day'",
             &[],
         )
         .await?;
@@ -2981,15 +2985,47 @@ mod tests {
         assert!(verify_password(&p, &h));
         assert!(!verify_password(&p[..p.len() - 1], &h));
         assert!(hash_password(&p[..MIN_PASSWORD - 1]).is_err());
+        let exact = &p[..MIN_PASSWORD];
+        assert!(verify_password(exact, &hash_password(exact).unwrap()));
     }
 
-    #[test]
-    fn a_secret_has_its_prefix_and_its_hash() {
+    #[tokio::test]
+    async fn a_secret_has_its_prefix_and_its_hash() {
         let (t, h) = new_secret(TOKEN_PREFIX).unwrap();
         assert!(t.starts_with("rsim_") && t.len() == 5 + 64);
+        assert!(t[5..].bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')));
         assert_eq!(h, secret_hash(&t));
         let (u, _) = new_secret(TOKEN_PREFIX).unwrap();
         assert_ne!(t, u);
+        let Some(db) = crate::test_database("inventory_token_lookup").await else {
+            return;
+        };
+        let (_, session) = new_secret("").unwrap();
+        let admin = db
+            .setup(
+                "admin",
+                &hash_password(&test_password()).unwrap(),
+                &session,
+                "192.0.2.1",
+            )
+            .await
+            .unwrap();
+        db.create_token(
+            &admin,
+            &CreateTokenInput {
+                name: "query",
+                scopes: &[SCOPE_TWIN_QUERY.into()],
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &h,
+            },
+        )
+        .await
+        .unwrap();
+        let resolved = db.api_token(&secret_hash(&t)).await.unwrap().unwrap();
+        assert_eq!(resolved.user_id, admin.user_id);
+        assert_eq!(resolved.scopes, [SCOPE_TWIN_QUERY]);
+        assert!(db.api_token(&secret_hash(&u)).await.unwrap().is_none());
     }
 
     fn hex(b: &[u8]) -> String {
@@ -3101,6 +3137,46 @@ mod tests {
             .unwrap();
         let stored: String = users.get(0);
         assert!(stored.starts_with("$argon2id$") && !stored.contains(&password));
+    }
+
+    #[tokio::test]
+    async fn the_retry_window_starts_after_waiting_for_other_transactions() {
+        let Some(db) = crate::test_database("auth_retry_clock").await else {
+            return;
+        };
+        let other = db.reopen();
+        let mut slot = db.client.lock().await;
+        let c = db.client(&mut slot).await.unwrap();
+        let tx = c.transaction().await.unwrap();
+
+        // Start first, then let the other connection fill the window
+        // before this transaction obtains the sign-in lock.
+        check_schema(&tx).await.unwrap();
+        let addr = "198.51.100.9";
+        for _ in 0..5 {
+            assert!(matches!(
+                other.begin_sign_in("admin", addr).await.unwrap(),
+                Attempt::Go(_)
+            ));
+        }
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&SIGN_IN_LOCK])
+            .await
+            .unwrap();
+        let row = tx
+            .query_one(
+                "SELECT count(*) FROM login_failures WHERE at > transaction_timestamp()",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, i64>(0), 5);
+        let wait = sign_in_wait(&tx, "admin", addr).await.unwrap();
+        assert!(matches!(wait, Some(1..=900)), "{wait:?}");
+        assert_eq!(
+            sign_in_wait(&tx, "admin", "198.51.100.10").await.unwrap(),
+            None
+        );
+        tx.commit().await.unwrap();
     }
 
     #[tokio::test]

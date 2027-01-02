@@ -667,6 +667,13 @@ mod tests {
 
     #[test]
     fn an_encapsulation_keeps_the_header_inside_the_outer_header() {
+        crate::cases::check!(
+            an_encapsulation_keeps_the_header_inside_the_outer_header_case,
+            the_reply_to_an_encapsulated_header_is_the_reply_to_its_outer_header,
+        );
+    }
+
+    fn an_encapsulation_keeps_the_header_inside_the_outer_header_case() {
         let e = tcp().encapsulate(&outer()).unwrap();
         assert_eq!(e.dst_port, FieldValue::Known(4789));
         assert_eq!(e.inner.as_deref(), Some(&tcp()));
@@ -675,7 +682,6 @@ mod tests {
         assert_eq!(tcp().decapsulate(), None);
     }
 
-    #[test]
     fn the_reply_to_an_encapsulated_header_is_the_reply_to_its_outer_header() {
         let r = tcp().encapsulate(&outer()).unwrap().reply();
         assert!(r.encap.is_empty() && r.inner.is_none());
@@ -692,7 +698,6 @@ mod tests {
         assert!(!tcp().is_outer());
     }
 
-    #[test]
     fn a_reply_swaps_addresses_and_ports() {
         let r = tcp().reply();
         assert_eq!(r.src_ip, FieldValue::Known(ip("10.0.0.2")));
@@ -701,7 +706,6 @@ mod tests {
         assert_eq!(r.dst_port, FieldValue::Known(40000));
     }
 
-    #[test]
     fn the_reply_to_a_syn_is_syn_and_ack() {
         let r = tcp().with_tcp_flags(0x02).reply();
         assert_eq!(r.tcp_flags, FieldValue::Known(0x12));
@@ -709,6 +713,14 @@ mod tests {
 
     #[test]
     fn the_reply_to_other_tcp_flags_has_unstated_flags() {
+        crate::cases::check!(
+            the_reply_to_other_tcp_flags_has_unstated_flags_case,
+            a_reply_swaps_addresses_and_ports,
+            the_reply_to_a_syn_is_syn_and_ack,
+        );
+    }
+
+    fn the_reply_to_other_tcp_flags_has_unstated_flags_case() {
         assert_eq!(
             tcp().with_tcp_flags(0x10).reply().tcp_flags,
             FieldValue::Unstated
@@ -722,6 +734,14 @@ mod tests {
 
     #[test]
     fn echo_reply_family() {
+        crate::cases::check!(
+            echo_reply_family_case,
+            the_reply_to_an_echo_request_is_an_echo_reply,
+            the_reply_to_an_icmpv6_echo_request_is_an_echo_reply,
+        );
+    }
+
+    fn echo_reply_family_case() {
         let arena = crate::SetArena::standalone();
         for (a, b, v6) in [
             ("192.0.2.1", "192.0.2.2", false),
@@ -741,6 +761,13 @@ mod tests {
                     }
                 );
                 let set = crate::PacketSet::single(&arena, &h).reply();
+                let mut expected = Header::request(ip(b), ip(a), proto);
+                if valid {
+                    expected.icmp_type = FieldValue::Known(reply);
+                    expected.icmp_code = FieldValue::Known(0);
+                }
+                assert_eq!(set, crate::PacketSet::single(&arena, &expected));
+                assert_eq!(arena.fault(), None);
                 let split = set.split(&crate::RulePredicate::exact(crate::MatchFields {
                     icmp_type: crate::ValueCond::one(reply),
                     ..crate::MatchFields::any()
@@ -751,14 +778,12 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_reply_to_an_echo_request_is_an_echo_reply() {
         let r = icmp(PROTO_ICMP, 8).reply();
         assert_eq!(r.icmp_type, FieldValue::Known(0));
         assert_eq!(r.icmp_code, FieldValue::Known(0));
     }
 
-    #[test]
     fn the_reply_to_an_icmpv6_echo_request_is_an_echo_reply() {
         let r = icmp(PROTO_ICMPV6, 128).reply();
         assert_eq!(r.icmp_type, FieldValue::Known(129));
@@ -800,6 +825,13 @@ mod tests {
 
     #[test]
     fn each_default_applies_to_an_unstated_tcp_field_and_a_stated_field_keeps_its_value() {
+        crate::cases::check!(
+            each_default_applies_to_an_unstated_tcp_field_and_a_stated_field_keeps_its_value_case,
+            the_syn_of_the_default_gives_a_reply_with_syn_and_ack,
+        );
+    }
+
+    fn each_default_applies_to_an_unstated_tcp_field_and_a_stated_field_keeps_its_value_case() {
         let mut h = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP).with_dst_port(22);
         h.fragment = FieldValue::Unstated;
         let applied = h.apply_defaults();
@@ -839,7 +871,6 @@ mod tests {
         assert_eq!(tagged.l2_priority, FieldValue::Unstated);
     }
 
-    #[test]
     fn the_syn_of_the_default_gives_a_reply_with_syn_and_ack() {
         let mut h = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP)
             .with_src_port(40000)

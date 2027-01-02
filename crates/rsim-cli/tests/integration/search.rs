@@ -74,6 +74,13 @@ fn check_cases(cases: Vec<Case>) {
 
 #[test]
 fn a_search_gives_a_group_for_each_table_with_a_match() {
+    crate::cases::check!(
+        a_search_gives_a_group_for_each_table_with_a_match_case,
+        two_runs_of_a_search_give_the_same_bytes,
+    );
+}
+
+fn a_search_gives_a_group_for_each_table_with_a_match_case() {
     use SearchKind as K;
     use SearchOp::*;
     let ls = "leaf-spine";
@@ -320,7 +327,6 @@ fn a_text_that_is_not_of_its_kind_is_refused() {
     }
 }
 
-#[test]
 fn two_runs_of_a_search_give_the_same_bytes() {
     for (twin, q) in [
         ("leaf-spine", "leaf1"),
@@ -383,11 +389,38 @@ fn safe_section_and_rule_diagnostics_reach_the_cli() {
             .iter()
             .find(|s| s.function == "r1/acl-in/Ethernet1/3")
             .unwrap();
-        assert!(
-            step.provenance
-                .iter()
-                .any(|p| p.file.starts_with("r1/config@"))
+        let (rule, code, detail, outcome) = match protocol {
+            "tcp" => (
+                27,
+                "match_unknown",
+                "rule members not known: address group OFFICE, ACL r1:acl:CLIENT-IN rule CLIENT-IN/10, line 27",
+                "unknown",
+            ),
+            "udp" => (
+                28,
+                "permitted",
+                "permitted, ACL r1:acl:CLIENT-IN rule CLIENT-IN/20, line 28",
+                "deliver",
+            ),
+            _ => unreachable!(),
+        };
+        let config = format!("r1/config@{:.12}", fixture_store::config_hash(&dir, "r1"));
+        assert_eq!(
+            json!(step.provenance),
+            json!([
+                {"file":config,"first_line":18,"last_line":18},
+                {"file":config,"first_line":rule,"last_line":rule},
+            ])
         );
+        assert_eq!(step.reason.code, code);
+        assert_eq!(step.reason.detail, detail);
+        let verdict = json!(answer.answer.branches[0].verdict);
+        assert_eq!(verdict["kind"], outcome);
+        if protocol == "tcp" {
+            assert_eq!(verdict["reason"], json!(step.reason));
+        } else {
+            assert_eq!(verdict["destination"]["device"], "r2");
+        }
     }
     drop(t);
     std::fs::remove_dir_all(dir).unwrap();

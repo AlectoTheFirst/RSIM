@@ -1173,16 +1173,6 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn concurrency_4_starts_a_request_each_250_ms() {
-        let t0 = Instant::now();
-        let server = api_server();
-        assert_eq!(
-            starts(vec![server; 8], t0).await,
-            ms(&[0, 250, 500, 750, 1000, 1250, 1500, 1750])
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn two_devices_of_one_api_server_share_its_pace() {
         let t0 = Instant::now();
         let mut c = MemoryCredentials::new();

@@ -678,7 +678,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn the_vrf_of_a_database_header() {
         assert_eq!(header("1"), ("1".to_string(), None));
         assert_eq!(
@@ -689,6 +688,13 @@ mod tests {
 
     #[test]
     fn two_headers_of_one_process_id_in_2_vrfs_give_2_databases() {
+        crate::cases::check!(
+            two_headers_of_one_process_id_in_2_vrfs_give_2_databases_case,
+            the_vrf_of_a_database_header,
+        );
+    }
+
+    fn two_headers_of_one_process_id_in_2_vrfs_give_2_databases_case() {
         const ROUTER: &str = concat!(
             "            OSPF Router with ID (192.0.2.1) (Process ID 10)\n",
             "\n",
@@ -743,6 +749,17 @@ mod tests {
             ids.contains(&("BLUE".into(), "10".into(), Some("192.0.2.2".into()))),
             "{ids:?}"
         );
+        assert_eq!(b.dbs.len(), 2);
+        for ((vrf, process), db) in &b.dbs {
+            assert_eq!((&db.vrf, &db.process), (vrf, process));
+            assert_eq!(db.lsas.len(), 1);
+            let k = db.lsas.keys().next().unwrap();
+            assert_eq!(k.area, Ipv4Addr::UNSPECIFIED);
+            assert!(!k.no_area);
+            assert_eq!(k.lsa_type, rsim_routing::ospf::LsaType::Router);
+            assert_eq!(Some(k.adv_router), db.router_id);
+            assert_eq!(k.lsid, k.adv_router);
+        }
     }
 
     #[test]

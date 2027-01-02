@@ -495,14 +495,43 @@ mod tests {
         sorted.sort();
         sorted.dedup();
         assert_eq!(names, sorted);
+        assert_eq!(
+            names,
+            [
+                "addresses",
+                "clients",
+                "link_speeds",
+                "links",
+                "mac_table",
+                "neighbours",
+                "routes",
+                "velocloud_bgp_session",
+                "velocloud_edge_state",
+                "velocloud_link_state",
+                "velocloud_route"
+            ]
+        );
         assert_eq!(table("routes"), Some(&ROUTES));
     }
 
     #[test]
     fn each_column_that_an_older_version_lacks_is_nullable() {
+        let older: Vec<_> = TABLES
+            .iter()
+            .flat_map(|t| t.older.iter().map(|o| (t.name, o.version)))
+            .collect();
+        assert_eq!(older, [("links", 1), ("routes", 1), ("routes", 2)]);
         for t in TABLES {
             for o in t.older {
                 assert!(o.version < t.version, "{}", t.name);
+                for old in o.columns {
+                    assert!(
+                        t.columns.iter().any(|c| c.name == old.name),
+                        "{} {}",
+                        t.name,
+                        old.name
+                    );
+                }
                 for c in t.columns {
                     match o.columns.iter().find(|x| x.name == c.name) {
                         Some(x) => {
@@ -559,6 +588,13 @@ mod tests {
 
     #[test]
     fn a_row_with_a_wrong_cell_is_rejected() {
+        crate::cases::check!(
+            a_row_with_a_wrong_cell_is_rejected_case,
+            invalid_cell_omits_its_value,
+        );
+    }
+
+    fn a_row_with_a_wrong_cell_is_rejected_case() {
         let ok = vec![Cell::Str("eth0".into()), Cell::U64(1000), Cell::Null];
         assert!(LINK_SPEEDS.check(std::slice::from_ref(&ok)).is_ok());
         let null_ok = vec![Cell::Str("eth0".into()), Cell::Null, Cell::Null];
@@ -572,7 +608,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn invalid_cell_omits_its_value() {
         let marker = "synthetic-credential";
         let row = vec![

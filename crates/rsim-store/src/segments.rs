@@ -317,6 +317,7 @@ mod tests {
         let error = context.open(&KEY, bytes).unwrap_err();
         assert!(matches!(error, StoreError::Integrity(_)));
         assert!(error.to_string().contains(&file_id(marker.as_ref())));
+        assert!(!error.to_string().contains(marker));
         assert!(!format!("{error:?}").contains(marker));
     }
 }

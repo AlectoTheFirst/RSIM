@@ -2797,7 +2797,11 @@ mod tests {
             (16, Some(24), 24),
             (2, Some(0), 0),
         ] {
-            let pair = packet(request).trace_reply(explicit).witness().unwrap();
+            let actual = packet(request).trace_reply(explicit);
+            let expected = Header::request(ip("192.0.2.2"), ip("192.0.2.1"), PROTO_TCP)
+                .with_tcp_flags(response);
+            assert_eq!(actual, PacketSet::single(&a, &expected));
+            let pair = actual.witness().unwrap();
             assert_eq!(pair.current.tcp_flags, FieldValue::Known(response));
             assert_eq!(pair.original.tcp_flags, pair.current.tcp_flags);
         }
@@ -2826,7 +2830,20 @@ mod tests {
                 ..MatchFields::any()
             }),
         ];
-        for pred in &preds {
+        let tcp = |flags| {
+            PacketSet::single(
+                &a,
+                &Header::request(ip("192.0.2.1"), ip("192.0.2.2"), PROTO_TCP).with_tcp_flags(flags),
+            )
+        };
+        let udp = PacketSet::single(&a, &Header::request(ip("192.0.2.1"), ip("192.0.2.2"), 17));
+        let transport = tcp(2).union(&tcp(18));
+        let finite = transport.union(&udp);
+        for (pred, expected) in preds.iter().zip([finite.clone(), transport, tcp(2)]) {
+            let cases = finite.split(pred);
+            assert_eq!(cases.matched, expected);
+            assert_eq!(cases.unmatched, finite.difference(&expected));
+            assert!(cases.uncertain.is_empty());
             let split = all.split(pred);
             let general = all
                 .run(&[], |ops| {
@@ -2865,8 +2882,28 @@ mod tests {
             dst_ip: Some(FieldValue::Known(ip("2001:db8::1"))),
             ..Rewrite::default()
         };
+        let arena = SetArena::standalone();
+        let gre = PacketSet::single_fields(&arena, &h);
+        assert!(!gre.is_empty());
+        let before = h.clone();
         rw.apply_to(&mut h);
         assert_eq!(h.dst_ip, FieldValue::Unknown);
+        assert_eq!(h, before);
+        assert_eq!(gre.rewrite(&rw), gre);
+        // A same-family replacement is still permitted.
+        let allowed = Rewrite {
+            dst_ip: Some(FieldValue::Known(ip("10.0.0.9"))),
+            ..Rewrite::default()
+        };
+        allowed.apply_to(&mut h);
+        assert_eq!(h.dst_ip, FieldValue::Known(ip("10.0.0.9")));
+        let rewritten = gre.rewrite(&allowed);
+        assert_eq!(
+            rewritten.single_address(AddrField::Dst),
+            Some(ip("10.0.0.9"))
+        );
+        assert_eq!(rewritten.project_original(), gre.project_original());
+        assert_eq!(rewritten.witness().unwrap().current.encap, h.encap);
 
         let mut untagged = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_TCP);
         untagged.vlan = FieldValue::Absent;
@@ -2875,8 +2912,14 @@ mod tests {
             l2_priority: Some(FieldValue::Known(5)),
             ..Rewrite::default()
         };
+        let before = untagged.clone();
+        let plain = PacketSet::single(&arena, &before);
         rw_pri.apply_to(&mut untagged);
         assert_eq!(untagged.l2_priority, FieldValue::Unstated);
+        assert_eq!(untagged, before);
+        assert!(!plain.is_empty());
+        assert_eq!(plain.rewrite(&rw_pri), plain);
+        assert_eq!(arena.fault(), None);
     }
 
     #[test]
@@ -3048,6 +3091,8 @@ mod tests {
         assert_eq!(g.key, 1);
         assert!(g.entries.is_empty());
         assert_eq!(g.subtrees.len(), 1);
+        assert_eq!(g.packets, ps);
+        assert!(part.uncertain.is_empty() && part.unmatched.is_empty());
 
         let leaf_spec = SetSpec {
             dst_ip: Some(vec!["10.128.1.0/24".parse().unwrap()]),
@@ -3059,6 +3104,9 @@ mod tests {
         let lg = &leaf_part.groups[0];
         assert_eq!(lg.key, 2);
         assert!(lg.subtrees.is_empty());
+        assert_eq!(lg.packets, leaf_ps);
+        assert!(leaf_part.uncertain.is_empty() && leaf_part.unmatched.is_empty());
+        assert_eq!(arena.fault(), None);
         assert_eq!(lg.entries.len(), 1);
         assert_eq!(t.entry(lg.entries[0]).0, "10.128.0.0/9".parse().unwrap());
     }

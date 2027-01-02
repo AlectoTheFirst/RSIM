@@ -1,4 +1,5 @@
 // The parts of the map drawing with no drawing code.
+import { checkCases } from "./cases";
 import { describe, expect, it } from "vitest";
 import { SIZE } from "../src/theme";
 import {
@@ -30,52 +31,56 @@ import { site } from "./topologyEstates";
 const device = (label: string): MapNode => ({ id: deviceId(label), kind: "device", label, device: label, count: null, functions: 1, hatch: false, edge: false, router: false });
 
 describe("wrapName", () => {
-  it("keeps a short name on one line", () => {
-    expect(wrapName("core-01", 16)).toEqual(["core-01"]);
-  });
 
-  it("breaks after a separator and keeps each character", () => {
-    const name = "dc1-fabric-leaf-0001.example";
-    const lines = wrapName(name, 16);
-    expect(lines.join("")).toBe(name);
-    expect(lines.every((l) => l.length <= 16)).toBe(true);
-    expect(lines[0]).toBe("dc1-fabric-leaf-");
-  });
-
-  it("breaks a name with no separator at the width", () => {
-    expect(wrapName("abcdefghij", 4)).toEqual(["abcd", "efgh", "ij"]);
-  });
+  it("breaks after a separator and keeps each character", checkCases([
+    ["breaks after a separator and keeps each character", () => {
+      const name = "dc1-fabric-leaf-0001.example";
+      const lines = wrapName(name, 16);
+      expect(lines.join("")).toBe(name);
+      expect(lines.every((l) => l.length <= 16)).toBe(true);
+      expect(lines[0]).toBe("dc1-fabric-leaf-");
+    }],
+    ["keeps a short name on one line", () => {
+      expect(wrapName("core-01", 16)).toEqual(["core-01"]);
+    }],
+    ["breaks a name with no separator at the width", () => {
+      expect(wrapName("abcdefghij", 4)).toEqual(["abcd", "efgh", "ij"]);
+    }],
+  ]));
 });
 
 describe("cardLines", () => {
-  it("gives the name and the vendor of a device", () => {
-    expect(cardLines(device("core-01"), "nxos")).toEqual([
-      { text: "core-01", kind: "name" },
-      { text: "nxos", kind: "sub" },
-    ]);
-  });
-
-  it("leaves the vendor out when the name fills the card", () => {
-    const long = "a".repeat(60);
-    const lines = cardLines(device(long), "nxos");
-    expect(lines.some((l) => l.kind === "sub")).toBe(false);
-    expect(lines.map((l) => l.text).join("")).toBe(long);
-  });
+  it("gives the name and the vendor of a device", checkCases([
+    ["gives the name and the vendor of a device", () => {
+      expect(cardLines(device("core-01"), "nxos")).toEqual([
+        { text: "core-01", kind: "name" },
+        { text: "nxos", kind: "sub" },
+      ]);
+    }],
+    ["leaves the vendor out when the name fills the card", () => {
+      const long = "a".repeat(60);
+      const lines = cardLines(device(long), "nxos");
+      expect(lines.some((l) => l.kind === "sub")).toBe(false);
+      expect(lines.map((l) => l.text).join("")).toBe(long);
+    }],
+    ["has room for the lines of a card", () => {
+      expect(CARD_LINES * SIZE.mapCardLine).toBeLessThanOrEqual(SIZE.mapCardHeight);
+    }],
+  ]));
 
   it("fits each line of a name inside the card", () => {
     const n = { ...device("x".repeat(40)), hatch: true };
     const room = SIZE.mapCard - textInset(n) - SIZE.mapCardPad;
-    for (const l of cardLines(n, null)) expect(l.text.length * SIZE.valueChar).toBeLessThanOrEqual(room);
+    expect(textInset(n)).toBe(SIZE.mapCardPad + SIZE.hatchSquare);
+    const lines = cardLines(n, null);
+    expect(lines.map((l) => l.text).join("")).toBe(n.label);
+    for (const l of lines) expect(l.text.length * SIZE.valueChar).toBeLessThanOrEqual(room);
   });
 
   it("gives the number of an endpoints card", () => {
     const n: MapNode = { id: "g:leaf-01", kind: "endpoints", label: "", device: "leaf-01", count: 40, functions: null, hatch: false, edge: false, router: false };
     expect(cardLines(n, null)).toEqual([{ text: "40 endpoints", kind: "name" }]);
     expect(cardLines({ ...n, count: 1 }, null)).toEqual([{ text: "1 endpoint", kind: "name" }]);
-  });
-
-  it("has room for the lines of a card", () => {
-    expect(CARD_LINES * SIZE.mapCardLine).toBeLessThanOrEqual(SIZE.mapCardHeight);
   });
 });
 
@@ -121,27 +126,27 @@ describe("the labels at the middle of a line", () => {
 describe("panelLinks", () => {
   const g = buildGraph({ topology: site(), outside: [{ device: "edge-01", port: "Te0/0/0/9", neighbour: "isp-a", remotePort: null }] });
 
-  it("gives one row for each link with the ports from the side of the card", () => {
-    const rows = panelLinks(g, deviceId("core-01"), "physical");
-    const toCore2 = rows.filter((r) => r.far === deviceId("core-02"));
-    expect(toCore2.map((r) => [r.near, r.farPort, r.speed])).toEqual([
-      ["Te1/0/47", "Te1/0/47", 10000],
-      ["Te1/0/48", "Te1/0/48", 10000],
-    ]);
-    const toAcc1 = rows.find((r) => r.far === deviceId("acc-01"))!;
-    expect(toAcc1.speed).toBeNull();
-  });
-
-  it("gives the tunnels of the overlay layer", () => {
-    const rows = panelLinks(g, deviceId("acc-01"), "overlay");
-    expect(rows.length).toBe(2);
-    expect(rows.every((r) => r.far === deviceId("acc-03") && r.vnis === "50001")).toBe(true);
-  });
-
-  it("gives the links of a neighbour outside the twin", () => {
-    const rows = panelLinks(g, outsideId("isp-a"), "physical");
-    expect(rows).toEqual([{ far: deviceId("edge-01"), farLabel: "edge-01", near: null, farPort: "Te0/0/0/9", speed: null, vnis: null }]);
-  });
+  it("gives one row for each link with the ports from the side of the card", checkCases([
+    ["gives one row for each link with the ports from the side of the card", () => {
+      const rows = panelLinks(g, deviceId("core-01"), "physical");
+      const toCore2 = rows.filter((r) => r.far === deviceId("core-02"));
+      expect(toCore2.map((r) => [r.near, r.farPort, r.speed])).toEqual([
+        ["Te1/0/47", "Te1/0/47", 10000],
+        ["Te1/0/48", "Te1/0/48", 10000],
+      ]);
+      const toAcc1 = rows.find((r) => r.far === deviceId("acc-01"))!;
+      expect(toAcc1.speed).toBeNull();
+    }],
+    ["gives the tunnels of the overlay layer", () => {
+      const rows = panelLinks(g, deviceId("acc-01"), "overlay");
+      expect(rows.length).toBe(2);
+      expect(rows.every((r) => r.far === deviceId("acc-03") && r.vnis === "50001")).toBe(true);
+    }],
+    ["gives the links of a neighbour outside the twin", () => {
+      const rows = panelLinks(g, outsideId("isp-a"), "physical");
+      expect(rows).toEqual([{ far: deviceId("edge-01"), farLabel: "edge-01", near: null, farPort: "Te0/0/0/9", speed: null, vnis: null }]);
+    }],
+  ]));
 });
 
 describe("the requests", () => {
@@ -205,43 +210,59 @@ describe("pathData", () => {
   it("draws the points of a line", () => {
     expect(pathData([0, 0, 0, 40, 120, 40])).toBe("M0 0L0 40L120 40");
   });
-
-  it("gives each line of a layout as horizontal and vertical segments", () => {
-    const l = layoutMap(buildGraph({ topology: site() }));
-    for (const line of l.lines) {
-      for (let i = 2; i < line.pts.length; i += 2) {
-        const dx = line.pts[i]! - line.pts[i - 2]!;
-        const dy = line.pts[i + 1]! - line.pts[i - 1]!;
-        expect(dx === 0 || dy === 0).toBe(true);
-      }
-    }
-  });
 });
 
 describe("openView", () => {
   const layout = layoutMap(buildGraph({ topology: site() }));
 
-  it("fits the whole map when its text shows", () => {
-    const v = openView(layout, [], 4000, 4000);
-    expect(v.zoom).toBeGreaterThanOrEqual(TEXT_ZOOM);
-    expect(v.zoom).toBeLessThanOrEqual(1);
-  });
+  it("fits the whole map when its text shows", checkCases([
+    ["fits the whole map when its text shows", () => {
+      const v = openView(layout, [], 4000, 4000);
+      expect(v.zoom).toBeGreaterThanOrEqual(TEXT_ZOOM);
+      expect(v.zoom).toBeLessThanOrEqual(1);
+      expect(v.x).toBeLessThanOrEqual(0);
+      expect(v.y).toBeLessThanOrEqual(0);
+      expect((layout.width - v.x) * v.zoom).toBeLessThanOrEqual(4000);
+      expect((layout.height - v.y) * v.zoom).toBeLessThanOrEqual(4000);
+      for (const c of layout.cards) {
+        expect((c.x - v.x) * v.zoom, c.id).toBeGreaterThanOrEqual(0);
+        expect((c.y - v.y) * v.zoom, c.id).toBeGreaterThanOrEqual(0);
+        expect((c.x + c.w - v.x) * v.zoom, c.id).toBeLessThanOrEqual(4000);
+        expect((c.y + c.h - v.y) * v.zoom, c.id).toBeLessThanOrEqual(4000);
+      }
+    }],
+    ["gives each line of a layout as horizontal and vertical segments", () => {
+      const l = layout;
+      expect(l.lines.length).toBeGreaterThan(0);
+      expect(l.lines.map((x) => x.key).sort()).toEqual(buildGraph({ topology: site() }).pairs.map((x) => x.key).sort());
+      for (const line of l.lines) {
+        expect(line.pts.length).toBeGreaterThanOrEqual(4);
+        expect(line.pts.length % 2).toBe(0);
+        for (let i = 2; i < line.pts.length; i += 2) {
+          const dx = line.pts[i]! - line.pts[i - 2]!;
+          const dy = line.pts[i + 1]! - line.pts[i - 1]!;
+          expect(dx === 0 || dy === 0).toBe(true);
+        }
+      }
+    }],
+  ]));
 
-  it("keeps the zoom at which text shows and centres the focus cards in a small window", () => {
-    const id = deviceId("core-01");
-    const c = layout.card.get(id)!;
-    const v = openView(layout, [id], 300, 200);
-    expect(v.zoom).toBeGreaterThanOrEqual(TEXT_ZOOM);
-    const cx = (c.x + c.w / 2 - v.x) * v.zoom;
-    const cy = (c.y + c.h / 2 - v.y) * v.zoom;
-    expect(cx).toBeCloseTo(150);
-    expect(cy).toBeCloseTo(100);
-  });
-
-  it("starts at the left and top edges of a map wider and higher than the window", () => {
-    const v = openView(layout, [], 120, 80);
-    expect(v.zoom).toBe(TEXT_ZOOM);
-    expect(v.x).toBe(0);
-    expect(v.y).toBe(0);
-  });
+  it("keeps the zoom at which text shows and centres the focus cards in a small window", checkCases([
+    ["keeps the zoom at which text shows and centres the focus cards in a small window", () => {
+      const id = deviceId("core-01");
+      const c = layout.card.get(id)!;
+      const v = openView(layout, [id], 300, 200);
+      expect(v.zoom).toBeGreaterThanOrEqual(TEXT_ZOOM);
+      const cx = (c.x + c.w / 2 - v.x) * v.zoom;
+      const cy = (c.y + c.h / 2 - v.y) * v.zoom;
+      expect(cx).toBeCloseTo(150);
+      expect(cy).toBeCloseTo(100);
+    }],
+    ["starts at the left and top edges of a map wider and higher than the window", () => {
+      const v = openView(layout, [], 120, 80);
+      expect(v.zoom).toBe(TEXT_ZOOM);
+      expect(v.x).toBe(0);
+      expect(v.y).toBe(0);
+    }],
+  ]));
 });

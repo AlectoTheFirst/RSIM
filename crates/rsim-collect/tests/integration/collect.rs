@@ -464,8 +464,16 @@ async fn the_manifest_of_an_ssh_device_with_a_pinned_key_has_the_pin() {
     assert_eq!(s.devices["site-a"].ssh_host_key, None);
 }
 
-#[tokio::test(start_paused = true)]
-async fn the_manifest_of_a_device_has_its_other_names() {
+#[test]
+fn the_manifest_of_a_device_has_its_other_names() {
+    crate::cases::check!(
+        the_manifest_of_a_device_has_its_other_names_case,
+        the_manifest_of_a_device_has_its_ha_setting
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn the_manifest_of_a_device_has_its_other_names_case() {
     let mut e = env(vec![vyos("r1"), site("site-a")], Limits::default());
     let names = vec!["core-a".to_string(), "core-a.example.net".to_string()];
     e.c.set_other_names(BTreeMap::from([("r1".to_string(), names.clone())]));
@@ -476,8 +484,17 @@ async fn the_manifest_of_a_device_has_its_other_names() {
     assert!(s.devices["site-a"].other_names.is_empty());
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with_the_new_names() {
+#[test]
+fn a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with_the_new_names() {
+    crate::cases::check!(
+        a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with_the_new_names_case,
+        a_change_of_the_ha_setting_with_no_due_device_writes_the_manifest_with_the_new_setting
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with_the_new_names_case()
+ {
     let dir = tempfile::tempdir().unwrap();
     let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
     let (mut c, s0) = collected_at_version_4(&t, dir.path()).await;
@@ -501,7 +518,7 @@ async fn a_change_of_the_other_names_with_no_due_device_writes_the_manifest_with
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn the_manifest_of_a_device_has_its_ha_setting() {
     let mut e = env(vec![vyos("r1"), site("site-a")], Limits::default());
     e.c.set_ha(BTreeMap::from([("r1".to_string(), HaSetting::All)]));
@@ -512,7 +529,7 @@ async fn the_manifest_of_a_device_has_its_ha_setting() {
     assert_eq!(s.devices["site-a"].ha, HaSetting::None);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn a_change_of_the_ha_setting_with_no_due_device_writes_the_manifest_with_the_new_setting() {
     let dir = tempfile::tempdir().unwrap();
     let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
@@ -624,7 +641,7 @@ async fn a_change_of_each_class_is_reported_with_its_class() {
     );
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn a_device_that_the_collector_does_not_reach_keeps_its_previous_address() {
     // With no previous manifest, a failed device records no address.
     let mut e = env(vec![vyos("r1"), vyos("r2")], Limits::default());
@@ -661,8 +678,16 @@ async fn a_device_that_the_collector_does_not_reach_keeps_its_previous_address()
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_failed_device_keeps_its_data_and_backs_off() {
+#[test]
+fn a_failed_device_keeps_its_data_and_backs_off() {
+    crate::cases::check!(
+        a_failed_device_keeps_its_data_and_backs_off_case,
+        a_device_that_the_collector_does_not_reach_keeps_its_previous_address
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn a_failed_device_keeps_its_data_and_backs_off_case() {
     let mut e = env(vec![vyos("r1"), vyos("r2")], Limits::default());
     e.c.run_cycle().await.unwrap();
     let neigh_before = rows(&e, table("neighbours").unwrap(), "r1");
@@ -1127,6 +1152,7 @@ async fn a_reconfigured_collector_records_the_inventory_version_and_keeps_its_sc
     assert_eq!(s0.manifest.inventory_version, Some(4));
 
     // A new version adds r2. r1 is not due again, so only r2 is fetched.
+    let before = t.log().len();
     tokio::time::advance(Duration::from_secs(10)).await;
     c.reconfigure(
         Box::new(InventoryList {
@@ -1141,6 +1167,10 @@ async fn a_reconfigured_collector_records_the_inventory_version_and_keeps_its_sc
     let s1 = c.store().latest().unwrap().unwrap();
     assert_eq!(s1.manifest.inventory_version, Some(5));
     assert_eq!(s1.devices.keys().collect::<Vec<_>>(), ["r1", "r2"]);
+    let log = t.log();
+    assert!(log.len() > before && log[before..].iter().all(|(id, _)| id == "r2"));
+    assert_eq!(s1.devices["r1"].sections, s0.devices["r1"].sections);
+    assert_eq!(s1.devices["r2"].tables["links"].cycle, 1);
 }
 
 /// A collector whose first cycle collects r1 with the inventory version 4,
@@ -1197,11 +1227,25 @@ async fn a_changed_inventory_with_no_due_device_writes_the_devices_of_head_with_
     assert_eq!((r.due, r.snapshot), (0, Some(1)), "{r:?}");
     assert!(r.changed.is_empty() && r.removed.is_empty());
     assert!(t.log().is_empty());
-    let s1 = c.store().latest().unwrap().unwrap();
+    let reader = Store::open(dir.path(), keys()).unwrap();
+    let s1 = reader.latest().unwrap().unwrap();
     assert_eq!(s1.manifest.inventory_version, Some(5));
     assert_eq!(s1.manifest.parent, Some(0));
     assert!(!s1.manifest.checkpoint);
     assert_eq!(s1.devices, s0.devices);
+
+    tokio::time::advance(Duration::from_secs(10)).await;
+    let r = c.run_cycle().await.unwrap();
+    assert_eq!((r.due, r.snapshot), (0, None), "second idle cycle: {r:?}");
+    assert!(r.changed.is_empty() && r.removed.is_empty());
+    assert!(t.log().is_empty());
+    let reader = Store::open(dir.path(), keys()).unwrap();
+    assert_eq!(reader.head().unwrap(), Some(1));
+    let after = reader.snapshot(1).unwrap();
+    assert_eq!(after.devices, s1.devices);
+    assert_eq!(after.manifest.inventory_version, Some(5));
+    assert_eq!(after.manifest.parent, Some(0));
+    assert!(!after.manifest.checkpoint);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1215,22 +1259,6 @@ async fn the_same_inventory_with_no_due_device_writes_no_snapshot() {
     let r = c.run_cycle().await.unwrap();
     assert_eq!((r.due, r.snapshot), (0, None), "{r:?}");
     assert_eq!(c.store().head().unwrap(), Some(0));
-}
-
-#[tokio::test(start_paused = true)]
-async fn two_cycles_with_no_due_device_after_one_inventory_change_write_one_snapshot() {
-    let dir = tempfile::tempdir().unwrap();
-    let t = Arc::new(FakeTransport::new(Duration::from_millis(5)));
-    let (mut c, _) = collected_at_version_4(&t, dir.path()).await;
-
-    tokio::time::advance(Duration::from_secs(10)).await;
-    set_version(&mut c, &t, 5);
-    let r = c.run_cycle().await.unwrap();
-    assert_eq!(r.snapshot, Some(1), "{r:?}");
-    tokio::time::advance(Duration::from_secs(10)).await;
-    let r = c.run_cycle().await.unwrap();
-    assert_eq!((r.due, r.snapshot), (0, None), "{r:?}");
-    assert_eq!(c.store().head().unwrap(), Some(1));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1997,23 +2025,35 @@ async fn an_old_links_section_makes_the_traffic_of_its_interfaces_unknown() {
                     .without_reply(),
             )
             .unwrap();
-        let b = a.branches().next().unwrap();
-        assert_eq!(
-            b.verdict.kind(),
-            if failed {
-                VerdictKind::Unknown
-            } else {
-                VerdictKind::Deliver
-            },
-            "{:?}",
-            b.steps
-        );
-        if failed {
-            assert!(
-                b.steps.iter().any(|s| s.reason.detail.contains("links")),
+        assert_eq!(a.branch_count(), if failed { 1 } else { 3 }, "{h:?}");
+        for b in a.branches() {
+            assert_eq!(
+                b.verdict.kind(),
+                if failed {
+                    VerdictKind::Unknown
+                } else {
+                    VerdictKind::Deliver
+                },
                 "{:?}",
                 b.steps
             );
+            if !failed {
+                assert!(
+                    matches!(b.verdict,rsim_core::Verdict::Deliver(rsim_core::Destination::Device(d)) if d.as_str()=="r1")
+                );
+            }
+            if failed {
+                assert!(
+                    b.steps
+                        .iter()
+                        .any(|s| s.reason.code == rsim_core::ReasonCode::UnhandledStanza
+                            && s.reason
+                                .detail
+                                .contains("eth0: collected links row not read")),
+                    "{:?}",
+                    b.steps
+                );
+            }
         }
     }
 }
@@ -2114,22 +2154,26 @@ async fn a_dynamic_default_uses_only_the_current_route_table_of_its_family() {
                             .without_reply(),
                     )
                     .unwrap();
-                let branch = a.branches().next().unwrap();
-                let step = branch
-                    .steps
-                    .iter()
-                    .find(|s| s.function.as_str() == "r1/route")
-                    .unwrap_or_else(|| panic!("{access} {family} {i} {dst} {:?}", branch.steps));
-                assert_eq!(
-                    step.reason.code,
-                    if v6 == ipv6 {
-                        expected
-                    } else {
-                        ReasonCode::NoRoute
-                    },
-                    "{access} {family} {i} {dst} {:?}",
-                    step.reason
-                );
+                assert_eq!(a.branch_count(), 3, "{h:?}");
+                for branch in a.branches() {
+                    let step = branch
+                        .steps
+                        .iter()
+                        .find(|s| s.function.as_str() == "r1/route")
+                        .unwrap_or_else(|| {
+                            panic!("{access} {family} {i} {dst} {:?}", branch.steps)
+                        });
+                    assert_eq!(
+                        step.reason.code,
+                        if v6 == ipv6 {
+                            expected
+                        } else {
+                            ReasonCode::NoRoute
+                        },
+                        "{access} {family} {i} {dst} {:?}",
+                        step.reason
+                    );
+                }
             }
         }
     }
@@ -2219,19 +2263,26 @@ async fn fresh_empty_lldp_refutes_both_directions_but_missing_and_old_are_no_rep
                 .with_ingress(format!("r{n}"), "eth0")
                 .without_reply();
             let a = Executor::new(&t).run(&q).unwrap();
-            let b = a.branches().next().unwrap();
-            assert_eq!(
-                b.verdict.kind(),
+            assert_eq!(a.branch_count(), 3, "{h:?}");
+            for b in a.branches() {
+                assert_eq!(
+                    b.verdict.kind(),
+                    if i == 3 {
+                        VerdictKind::Unknown
+                    } else {
+                        VerdictKind::Deliver
+                    },
+                    "{i} r{n} {:?}",
+                    b.steps
+                );
+                if i != 3 {
+                    assert!(
+                        matches!(b.verdict,rsim_core::Verdict::Deliver(rsim_core::Destination::Device(d)) if d.as_str()==format!("r{peer}"))
+                    );
+                }
                 if i == 3 {
-                    VerdictKind::Unknown
-                } else {
-                    VerdictKind::Deliver
-                },
-                "{i} r{n} {:?}",
-                b.steps
-            );
-            if i == 3 {
-                assert_eq!(b.steps.last().unwrap().reason.code, ReasonCode::NoLink);
+                    assert_eq!(b.steps.last().unwrap().reason.code, ReasonCode::NoLink);
+                }
             }
         }
     }

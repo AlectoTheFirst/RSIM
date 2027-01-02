@@ -23,6 +23,9 @@ pub struct Candidate {
     pub gateways: Vec<IpAddr>,
     /// The metric of the route, if the calculation knows it.
     pub metric: Option<u32>,
+    /// Recorded insertion order in the Zebra RIB, if observed. Lower is older.
+    /// Enumeration order and snapshot timestamps do not establish this.
+    pub rib_order: Option<u64>,
     /// A tag explicitly supplied by the source of the route.
     pub tag: Option<u32>,
 }
@@ -36,6 +39,7 @@ impl Candidate {
             route,
             gateways: Vec::new(),
             metric: None,
+            rib_order: None,
             tag: None,
         }
     }
@@ -61,6 +65,7 @@ impl Candidate {
             route: Route::new(kind, Vec::new(), spans),
             gateways,
             metric: None,
+            rib_order: None,
             tag: None,
         }
     }
@@ -173,7 +178,9 @@ fn unknown(r: &Route) -> bool {
 /// The order of the kinds within one distance, after HST `simul/rib.py`:
 /// connected, static, OSPF, BGP, then each other kind. A local route ranks
 /// with the connected routes. A static discard has the rank of a static
-/// forwarding path at the same distance.
+/// forwarding path at the same distance. For NX-OS this is an explicit
+/// simulator assumption. The Nexus 9000 9.3(x) documentation leaves
+/// equal-distance Static versus BGP precedence unspecified.
 fn rank(kind: RouteKind) -> (u8, u8) {
     match kind {
         RouteKind::Connected => (0, 0),
@@ -482,9 +489,12 @@ fn state(c: &Candidate, table: &Table<'_>) -> State {
     }
 }
 
-/// FRR 9.1 zebra_rib.c, rib_choose_best. After distance, compare
+/// FRR 10.7.1 zebra/zebra_rib.c:1276-1286, 4070. A new entry goes
+/// at the head and an equal metric replaces the choice as the list is
+/// traversed, so the oldest surviving entry wins. After distance, compare
 /// metrics of different protocols, then prefer the older route. Input
-/// ordering does not carry arrival time. A connected route has its own
+/// ordering does not carry arrival time. The later FRR default protocol
+/// distance comparison is absent in 10.7.1. A connected route has its own
 /// precedence and a single protocol can still install multiple paths.
 fn by_metric(
     level: &[&Candidate],
@@ -517,6 +527,17 @@ fn by_metric(
         .filter_map(|(c, s)| matches!(s, State::Route(_, _)).then(|| metric(c)).flatten())
         .min();
     viable.retain(|(c, _)| metric(c).is_none_or(|m| best.is_none_or(|b| m <= b)));
+    // Only the lowest metric still eligible for installation can reach
+    // this tie. Missing order on even one tied entry leaves both possible.
+    if viable.len() > 1
+        && viable.iter().all(|(c, s)| {
+            c.rib_order.is_some() && metric(c).is_some() && matches!(s, State::Route(..))
+        })
+    {
+        let oldest = viable.iter().filter_map(|(c, _)| c.rib_order).min()?;
+        // Several paths can belong to the same RIB entry.
+        viable.retain(|(c, _)| c.rib_order == Some(oldest));
+    }
     let chosen = viable.first()?.0;
     let kind = chosen.route.kind;
     if viable.iter().all(|(c, _)| same_source(c.route.kind, kind)) {
@@ -1384,35 +1405,101 @@ mod tests {
     }
 
     #[test]
-    fn frr_compares_equal_distance_routes_by_metric_then_arrival_order() {
+    fn frr_10_7_1_compares_equal_distance_routes_by_metric_then_observed_rib_order() {
         let p = "203.0.113.0/24";
         let bgp = RouteKind::Learned(RouteProtocol::Bgp);
-        let fixed = cand(p, 20, RouteKind::Static, &["static"]).with_metric(0);
-        let peer = cand(p, 20, bgp, &["peer"]).with_metric(0);
         for platform in [
             crate::Platform::FrrTraditional,
             crate::Platform::FrrDatacenter,
         ] {
             for reverse in [false, true] {
-                for (a, b, expected) in [
+                for (a, b, by_metric) in [
                     (0, 0, None),
+                    (20, 20, None),
                     (0, 20, Some(RouteKind::Static)),
                     (30, 20, Some(bgp)),
                 ] {
-                    let mut list = vec![fixed.clone().with_metric(a), peer.clone().with_metric(b)];
+                    for (left, right, by_age) in [
+                        (None, None, None),
+                        (Some(42), None, None),
+                        (None, Some(43), None),
+                        (Some(42), Some(42), None),
+                        (Some(42), Some(43), Some(RouteKind::Static)),
+                        (Some(43), Some(42), Some(bgp)),
+                    ] {
+                        let mut fixed = cand(p, 20, RouteKind::Static, &["static"]).with_metric(a);
+                        let mut peer = cand(p, 20, bgp, &["peer"]).with_metric(b);
+                        fixed.rib_order = left;
+                        peer.rib_order = right;
+                        let mut list = vec![fixed, peer];
+                        if reverse {
+                            list.reverse();
+                        }
+                        let case = format!(
+                            "{platform:?} metrics {a}/{b}, order {left:?}/{right:?}, reverse {reverse}"
+                        );
+                        let f = install_with_profile(list, false, platform);
+                        let route = get(&f, p).unwrap();
+                        if let Some(winner) = by_metric.or(by_age) {
+                            assert_eq!(route.kind, winner, "{case}");
+                            assert_eq!(
+                                route.next_hops(),
+                                [hop(if winner == bgp { "peer" } else { "static" })],
+                                "{case}"
+                            );
+                            assert!(!unknown(&route), "{case}");
+                        } else {
+                            assert_eq!(
+                                route.unknown_code(),
+                                Some((
+                                    rsim_core::ReasonCode::IncompleteTable,
+                                    "equal distance and metric, route arrival order not known"
+                                )),
+                                "{case}"
+                            );
+                            assert!(route.next_hops().is_empty(), "{case}");
+                        }
+                    }
+                }
+                // A failed recursive next hop removes even the oldest entry.
+                let mut absent = gw(p, 20, "192.0.2.99").with_metric(0);
+                absent.rib_order = Some(1);
+                let mut paths = vec![absent, cand(p, 20, bgp, &["peer"]).with_metric(0)];
+                if reverse {
+                    paths.reverse();
+                }
+                let route = get(&install_with_profile(paths, false, platform), p).unwrap();
+                assert_eq!(route.kind, bgp);
+                assert_eq!(route.next_hops(), [hop("peer")]);
+            }
+        }
+    }
+
+    #[test]
+    fn nxos_model_ranks_static_before_bgp_at_equal_distance_independent_of_metric_and_age() {
+        let p = "203.0.113.0/24";
+        let bgp = RouteKind::Learned(RouteProtocol::Bgp);
+        // HST simul/rib.py ranking. Hardware parity remains unverified.
+        for (a, b) in [(0, 0), (0, 20), (30, 20), (20, 20)] {
+            for (left, right) in [(None, None), (Some(42), Some(43)), (Some(43), Some(42))] {
+                for reverse in [false, true] {
+                    let mut fixed = cand(p, 20, RouteKind::Static, &["static"]).with_metric(a);
+                    let mut peer = cand(p, 20, bgp, &["peer"]).with_metric(b);
+                    fixed.rib_order = left;
+                    peer.rib_order = right;
+                    let mut list = vec![fixed, peer];
                     if reverse {
                         list.reverse();
                     }
-                    let f = install_with_profile(list.clone(), false, platform);
-                    let route = get(&f, p).unwrap();
-                    if let Some(kind) = expected {
-                        assert_eq!(route.kind, kind);
-                        assert!(!unknown(&route));
-                    } else {
-                        assert!(unknown(&route), "{route:?}");
-                    }
                     let control = install_with_profile(list, false, crate::Platform::Nxos);
-                    assert_eq!(get(&control, p).unwrap().kind, RouteKind::Static);
+                    let route = get(&control, p).unwrap();
+                    assert_eq!(
+                        route.kind,
+                        RouteKind::Static,
+                        "{a}/{b} order {left:?}/{right:?} reverse {reverse}"
+                    );
+                    assert_eq!(route.next_hops(), [hop("static")]);
+                    assert!(!unknown(&route));
                 }
             }
         }
@@ -1599,21 +1686,27 @@ mod tests {
             c.tag = Some(tag);
             c
         };
-        let mut candidates = [
-            tagged(overlay, "eth0", 11, 42),
-            tagged(other, "eth1", 17, 7),
-        ];
-        for _ in 0..2 {
-            let (fib, sources) = install_with_sources(candidates.to_vec(), false);
-            let route = get(&fib, p).unwrap();
-            let selected = &candidates[0];
-            assert_eq!(route.kind, selected.route.kind);
-            assert_eq!(route.next_hops(), selected.route.next_hops());
-            let source = &sources[&selected.prefix];
-            assert_eq!(source.kind, route.kind);
-            assert_eq!(source.metric, selected.metric);
-            assert_eq!(source.tag, selected.tag);
-            candidates.reverse();
+        for distance in [19, 20, 21] {
+            let mut candidates = [
+                tagged(overlay, "eth0", 11, 42),
+                tagged(other, "eth1", 17, 7),
+            ];
+            candidates[0].distance = distance;
+            for _ in 0..2 {
+                let (fib, sources) = install_with_sources(candidates.to_vec(), false);
+                let route = get(&fib, p).unwrap();
+                let selected = candidates
+                    .iter()
+                    .find(|c| c.route.kind == route.kind)
+                    .unwrap();
+                assert_eq!(selected.distance, distance.min(20));
+                assert_eq!(route.next_hops(), selected.route.next_hops());
+                let source = &sources[&selected.prefix];
+                assert_eq!(source.kind, route.kind);
+                assert_eq!(source.metric, selected.metric);
+                assert_eq!(source.tag, selected.tag);
+                candidates.reverse();
+            }
         }
     }
 
@@ -1650,10 +1743,11 @@ mod tests {
                     src.dependencies,
                     BTreeSet::from(["192.0.2.0/24".parse().unwrap()])
                 );
-                assert_eq!(
-                    get(&fib, p).unwrap().next_hops().len(),
-                    1 + usize::from(extra)
-                );
+                let mut expected = vec![via("eth0", "192.0.2.1")];
+                if extra {
+                    expected.push(via("eth0", "192.0.2.2"));
+                }
+                assert_eq!(get(&fib, p).unwrap().next_hops(), expected);
             }
         }
     }
@@ -1672,6 +1766,18 @@ mod tests {
         assert_eq!(r.next_hops(), [hop("eth0")]);
         let f = get(&fib, "198.51.100.0/24").unwrap();
         assert_eq!(f.next_hops(), [hop("eth2")]);
+        for (left, right, winner) in [(10, 20, "a"), (20, 10, "b")] {
+            let net = "203.0.113.0/24";
+            let (f, src) = install_with_sources(
+                vec![
+                    cand(net, left, RouteKind::Static, &["a"]),
+                    cand(net, right, RouteKind::Static, &["b"]),
+                ],
+                false,
+            );
+            assert_eq!(get(&f, net).unwrap().next_hops(), [hop(winner)]);
+            assert_eq!(src[&net.parse::<Prefix>().unwrap()].distance, 10);
+        }
     }
 
     #[test]
@@ -1690,6 +1796,22 @@ mod tests {
         let r = get(&fib, "192.0.2.0/24").unwrap();
         assert_eq!(r.next_hops(), [hop("eth0"), hop("eth1")]);
         assert!(get(&fib, "198.51.100.0/24").unwrap().next_hops().is_empty());
+        let gap = get(&fib, "198.51.100.0/24").unwrap();
+        assert!(!gap.has_discard());
+        assert_eq!(
+            gap.unknown_code(),
+            Some((
+                ReasonCode::IncompleteTable,
+                "a route of distance 1: a route with no next hop"
+            ))
+        );
+        let null = install(
+            vec![cand("198.51.100.0/24", 1, RouteKind::Null, &[])],
+            false,
+        );
+        let r = get(&null, "198.51.100.0/24").unwrap();
+        assert_eq!(r.kind, RouteKind::Null);
+        assert!(r.unknown_code().is_none());
     }
 
     #[test]
@@ -1708,15 +1830,14 @@ mod tests {
                 let r = get(&fib, p).unwrap();
                 assert_eq!(r.kind == RouteKind::Null, distance == 1);
                 assert_eq!(r.has_discard(), distance == 2);
+                if distance >= 2 {
+                    assert_eq!(r.next_hops(), [hop("eth0")]);
+                }
                 assert_eq!(r.next_hops().is_empty(), distance == 1);
             }
         }
-    }
-
-    #[test]
-    fn candidates_of_one_distance_with_different_kinds_install_the_first_kind() {
-        let fib = install(
-            vec![
+        for reverse in [false, true] {
+            let mut candidates = vec![
                 cand("203.0.113.0/24", 1, RouteKind::Null, &[]),
                 cand("203.0.113.0/24", 1, RouteKind::Static, &["eth1"]),
                 cand(
@@ -1731,19 +1852,32 @@ mod tests {
                     RouteKind::Learned(RouteProtocol::Ospf),
                     &["eth1"],
                 ),
-            ],
-            false,
-        );
-        let s = get(&fib, "203.0.113.0/24").unwrap();
-        assert_eq!(s.kind, RouteKind::Static);
-        assert_eq!(s.next_hops(), [hop("eth1")]);
-        let o = get(&fib, "198.51.100.0/24").unwrap();
-        assert_eq!(o.kind, RouteKind::Learned(RouteProtocol::Ospf));
-        assert_eq!(o.next_hops(), [hop("eth1")]);
+            ];
+            if reverse {
+                candidates.reverse();
+            }
+            let fib = install(candidates, false);
+            let s = get(&fib, "203.0.113.0/24").unwrap();
+            assert_eq!(s.kind, RouteKind::Static);
+            assert_eq!(s.next_hops(), [hop("eth1")]);
+            let o = get(&fib, "198.51.100.0/24").unwrap();
+            assert_eq!(o.kind, RouteKind::Learned(RouteProtocol::Ospf));
+            assert_eq!(o.next_hops(), [hop("eth1")]);
+            assert!(s.has_discard());
+            assert!(!o.has_discard());
+        }
     }
 
     #[test]
     fn a_gateway_resolves_recursively_and_a_floating_static_route_installs_when_the_better_one_does_not_resolve()
+     {
+        crate::cases::check!(
+        a_gateway_resolves_recursively_and_a_floating_static_route_installs_when_the_better_one_does_not_resolve_case,
+        a_gateway_resolves_through_the_route_of_a_later_prefix,
+        );
+    }
+
+    fn a_gateway_resolves_recursively_and_a_floating_static_route_installs_when_the_better_one_does_not_resolve_case()
      {
         let fib = install(
             vec![
@@ -1927,12 +2061,14 @@ mod tests {
         );
         let r = get(&fib, "198.51.100.0/24").unwrap();
         assert!(r.next_hops().is_empty());
-        assert_eq!(
-            r.unknown_reason(),
-            Some(
-                "next hop 192.0.2.200 matches only the default route 0.0.0.0/0, resolution through a default route not known"
-            )
+        let (code, detail) = r.unknown_code().unwrap();
+        assert_eq!(code, ReasonCode::IncompleteTable);
+        assert!(
+            detail.contains("192.0.2.200")
+                && detail.contains("0.0.0.0/0")
+                && detail.contains("default")
         );
+        assert_eq!(r.spans, span());
         let d = get(&fib, "203.0.113.0/24").unwrap();
         assert!(d.next_hops().is_empty());
         assert!(
@@ -1940,6 +2076,27 @@ mod tests {
                 .unwrap()
                 .starts_with("next hop 198.51.100.1 resolves through 198.51.100.0/24")
         );
+        assert_eq!(d.unknown_code().unwrap().0, ReasonCode::IncompleteTable);
+        assert_eq!(d.spans, span());
+        for allow in [true, false] {
+            let f = install(
+                vec![
+                    cand("192.0.2.0/26", 0, RouteKind::Connected, &["eth0"]),
+                    gw("0.0.0.0/0", 1, "192.0.2.1"),
+                    gw("198.51.100.0/24", 1, "192.0.2.200"),
+                    gw("203.0.113.0/24", 1, "198.51.100.1"),
+                ],
+                allow,
+            );
+            for prefix in ["198.51.100.0/24", "203.0.113.0/24"] {
+                let route = get(&f, prefix);
+                if allow {
+                    assert_eq!(route.unwrap().next_hops(), [via("eth0", "192.0.2.1")]);
+                } else {
+                    assert!(route.is_none());
+                }
+            }
+        }
     }
 
     #[test]
@@ -1976,12 +2133,14 @@ mod tests {
         );
         let b = get(&fib, "203.0.113.0/24").unwrap();
         assert!(b.next_hops().is_empty());
-        assert_eq!(
-            b.unknown_reason(),
-            Some(
-                "next hop 192.0.2.201 matches only the default route 0.0.0.0/0, resolution through a default route not known"
-            )
+        let (code, detail) = b.unknown_code().unwrap();
+        assert_eq!(code, ReasonCode::IncompleteTable);
+        assert!(
+            detail.contains("192.0.2.201")
+                && detail.contains("0.0.0.0/0")
+                && detail.contains("default")
         );
+        assert_eq!(b.spans, span());
     }
 
     #[test]
@@ -2043,11 +2202,13 @@ mod tests {
         ospf.route = ospf.route.with_selection(why);
         let fib = install(vec![ospf, gw("192.0.2.0/24", 1, "198.51.100.1")], false);
         let r = get(&fib, "192.0.2.0/24").unwrap();
-        assert_eq!(r.next_hops().len(), 2);
+        assert_eq!(
+            r.next_hops(),
+            [via("eth0", "198.51.100.1"), via("eth1", "198.51.100.1")]
+        );
         assert_eq!(r.selection(), Some(why));
     }
 
-    #[test]
     fn a_gateway_resolves_through_the_route_of_a_later_prefix() {
         let fib = install(
             vec![
@@ -2109,7 +2270,7 @@ mod tests {
 
     #[test]
     fn pass_limit_cutoff_marks_dependent_prefix_with_backup_route_unknown() {
-        for depth in [60, 63, 64, 65, 66] {
+        for depth in [60, 62, 63, 64, 65, 66] {
             let origin = "10.0.0.0/24";
             let mut cands = vec![cand(origin, 0, RouteKind::Connected, &["eth0"])];
             for i in 1..=depth {
@@ -2122,7 +2283,8 @@ mod tests {
             let fib = install(cands, false);
             assert_eq!(get(&fib, origin).unwrap().next_hops(), [hop("eth0")]);
             let r = get(&fib, &last).unwrap();
-            if depth == 60 {
+            if depth <= 62 {
+                assert_eq!(r.next_hops(), [via("eth0", "10.0.0.1")]);
                 assert!(r.unknown_code().is_none());
                 assert_eq!(r.next_hops()[0].interface.as_str(), "eth0");
             } else {

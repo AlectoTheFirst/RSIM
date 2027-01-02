@@ -44,3 +44,6 @@ mod velocloud;
 
 #[cfg(any(feature = "equinix", feature = "infrahub", feature = "pve"))]
 mod refresh;
+
+#[path = "../../../../tests/cases.rs"]
+mod cases;

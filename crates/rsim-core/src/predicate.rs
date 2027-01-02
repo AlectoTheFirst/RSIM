@@ -1021,9 +1021,17 @@ mod tests {
                 src_ip: AddrCond::prefixes(&["172.31.11.0/24"]),
                 ..MatchFields::any()
             },
-            Match::any(),
+            MatchFields {
+                src_ip: AddrCond::prefixes(&["172.31.10.0/23"]),
+                ..MatchFields::any()
+            },
         );
         assert_eq!(p.classify(&h()), MatchClass::Uncertain);
+        let mut probe = h();
+        probe.src_ip = FieldValue::Known("172.31.11.255".parse().unwrap());
+        assert_eq!(p.classify(&probe), MatchClass::Match);
+        probe.src_ip = FieldValue::Known("172.31.12.0".parse().unwrap());
+        assert_eq!(p.classify(&probe), MatchClass::NoMatch);
     }
 
     #[test]
@@ -1125,8 +1133,23 @@ mod tests {
 
     #[test]
     fn a_match_and_a_predicate_are_small() {
-        assert_eq!(std::mem::size_of::<Match>(), 16);
-        assert!(std::mem::size_of::<RulePredicate>() <= 24);
+        use std::mem::{size_of, size_of_val};
+        assert!(size_of::<Match>() <= 16);
+        assert!(size_of::<RulePredicate>() <= 24);
+        let wildcard = Match::any();
+        let dns = Match::any()
+            .with_protocol(ValueCond::one(17))
+            .with_dst_port(PortCond::one(53));
+        assert_eq!(size_of_val(&*wildcard.conds), 0);
+        assert_eq!(size_of_val(&*dns.conds), 2 * size_of::<Cond>());
+        assert!(size_of_val(&*dns.conds) < size_of::<MatchFields>());
+        let RulePredicate::Bounded(bounds) = RulePredicate::bounded(dns, wildcard) else {
+            panic!("missing bounds")
+        };
+        assert_eq!(
+            size_of_val(&*bounds),
+            2 * size_of::<Match>() + size_of::<MatchGaps>()
+        );
     }
 
     proptest! {
@@ -1168,6 +1191,30 @@ mod tests {
             prop_assert_eq!(p.definite(), &m);
             prop_assert_eq!(p.upper(), &n);
             prop_assert_eq!(m.reads().len(), m.conds.len());
+            let any = MatchFields::any();
+            let expected: Vec<_> = [
+                (f.src_ip != any.src_ip, HeaderField::SrcIp),
+                (f.dst_ip != any.dst_ip, HeaderField::DstIp),
+                (f.protocol != any.protocol, HeaderField::Protocol),
+                (f.src_port != any.src_port, HeaderField::SrcPort),
+                (f.dst_port != any.dst_port, HeaderField::DstPort),
+                (f.dscp != any.dscp, HeaderField::Dscp),
+                (f.ecn != any.ecn, HeaderField::Ecn),
+                (f.fragment != any.fragment, HeaderField::Fragment),
+                (f.tcp_flags != any.tcp_flags, HeaderField::TcpFlags),
+                (f.icmp_type != any.icmp_type, HeaderField::IcmpType),
+                (f.icmp_code != any.icmp_code, HeaderField::IcmpCode),
+                (f.src_mac != any.src_mac, HeaderField::SrcMac),
+                (f.dst_mac != any.dst_mac, HeaderField::DstMac),
+                (f.vlan != any.vlan, HeaderField::Vlan),
+                (f.l2_priority != any.l2_priority, HeaderField::L2Priority),
+                (f.vlan_tpid != any.vlan_tpid, HeaderField::VlanTpid),
+                (f.inner_vlan != any.inner_vlan, HeaderField::InnerVlan),
+                (f.inner_l2_priority != any.inner_l2_priority, HeaderField::InnerL2Priority),
+                (f.inner_vlan_tpid != any.inner_vlan_tpid, HeaderField::InnerVlanTpid),
+                (f.mpls_tc != any.mpls_tc, HeaderField::MplsTrafficClass),
+            ].into_iter().filter_map(|(read, field)| read.then_some(field)).collect();
+            prop_assert_eq!(m.reads(), expected);
         }
     }
 }

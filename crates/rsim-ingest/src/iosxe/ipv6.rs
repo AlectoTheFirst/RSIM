@@ -574,6 +574,13 @@ S   2001:DB8:9::/48 [5/0]
 
     #[test]
     fn the_routes_of_each_table_with_their_paths() {
+        crate::cases::check!(
+            the_routes_of_each_table_with_their_paths_case,
+            a_route_table_with_lone_cr_line_ends_gives_the_routes_of_lf_line_ends,
+        );
+    }
+
+    fn the_routes_of_each_table_with_their_paths_case() {
         let r = routes(TABLE, "f", &Names::default());
         assert_eq!(r.vrfs, ["BLUE", "default"].map(String::from).into());
         let of = |p: &str| -> Vec<&RoutePath> {
@@ -604,7 +611,6 @@ S   2001:DB8:9::/48 [5/0]
         assert_eq!(r.rib.unread[0].prefix, "2001:db8:200::/48".parse().ok());
     }
 
-    #[test]
     fn a_route_table_with_lone_cr_line_ends_gives_the_routes_of_lf_line_ends() {
         let want = routes(TABLE, "f", &Names::default());
         assert!(!want.rib.paths.is_empty());

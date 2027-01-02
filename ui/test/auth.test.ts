@@ -1,6 +1,6 @@
 // The sign-in, access scopes and API tokens as data.
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { ApiProblem, getMe, getSourceLines, getTwin, listTwins, onNewestRun, onReplaced, onUnauthorized, retryAfterSeconds, revokeToken, signIn } from "../src/api/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { ApiProblem, getMe, getSourceLines, getTwin, listTwins, getImpact, getQuery, getQuerySteps, setUp, signOut, tableRows, onReplaced, onUnauthorized, retryAfterSeconds, revokeToken, signIn } from "../src/api/client";
 import type { Me, TokenInfo } from "../src/api/types";
 import { navFor } from "../src/page/frame";
 import { viewOf, viewSearch } from "../src/page/url";
@@ -105,6 +105,8 @@ describe("tokens", () => {
   const now = "2026-11-19T12:00:00Z";
   it("gives the state of a token", () => {
     expect(tokenState(token({}), now)).toBe("active");
+    expect(tokenState(token({ expires_at: now }), now)).toBe("expired");
+    expect(tokenState(token({ revoked: true, expires_at: "2026-11-18T12:00:00Z" }), now)).toBe("revoked");
     expect(tokenState(token({ revoked: true }), now)).toBe("revoked");
     expect(tokenState(token({ expires_at: "2026-11-18T12:00:00Z" }), now)).toBe("expired");
     expect(tokenState(token({ expires_at: "2026-12-18T12:00:00Z" }), now)).toBe("active");
@@ -120,7 +122,7 @@ describe("tokens", () => {
   });
 
   it("keeps the scopes in the order of the user", () => {
-    expect(chosenScopes(["rsim.twin.query", "rsim.inventory.write", "rsim.admin"], new Set(["rsim.admin", "rsim.twin.query"]))).toEqual([
+    expect(chosenScopes(["rsim.twin.query", "rsim.inventory.write", "rsim.admin"], new Set(["rsim.admin", "rsim.twin.query", "rsim.mcp"]))).toEqual([
       "rsim.twin.query",
       "rsim.admin",
     ]);
@@ -174,6 +176,8 @@ describe("the requests", () => {
     answer(401, { code: "sign_in_failed", detail: "the user name or the password is wrong" });
     await expect(signIn("ada", "x")).rejects.toMatchObject({ status: 401, code: "sign_in_failed" });
     await expect(getMe()).rejects.toMatchObject({ status: 401 });
+    await expect(setUp("ada", "x")).rejects.toMatchObject({ status: 401 });
+    await expect(signOut()).rejects.toMatchObject({ status: 401 });
     expect(calls).toBe(0);
   });
 
@@ -214,29 +218,33 @@ describe("the requests", () => {
     expect(calls).toBe(0);
   });
 
-  it("keeps a trace step and source lines on their run", () => {
-    expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503/tables/devices/rows?limit=5")).toBe("/v1/twins/store/tables/devices/rows?limit=5");
-    expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503/queries")).toBe("/v1/twins/store/queries");
-    expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503")).toBe("/v1/twins/store");
-    expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503/queries/q1/steps/0/7")).toBeNull();
-    expect(onNewestRun("/v1/twins/snapshot-2026-11-22-140503/sources?file=x&lines=1-2")).toBeNull();
-    expect(
-      onNewestRun("/v1/twins/snapshot-2026-11-22-140503/blast-radius?against=snapshot-2026-11-22-140503&down=core1%3Aeth0"),
-    ).toBe("/v1/twins/store/blast-radius?against=store&down=core1%3Aeth0");
-    expect(
-      onNewestRun("/v1/twins/snapshot-2026-11-22-140503/impact?against=snapshot-2026-11-22-140000", "snapshot-2026-11-22-140503"),
-    ).toBe("/v1/twins/store/impact?against=snapshot-2026-11-22-140000");
-    expect(
-      onNewestRun("/v1/twins/snapshot-2026-11-22-140503/queries/diff?against=snapshot-2026-11-22-140000&down=core1%3Aeth0", "snapshot-2026-11-22-140000"),
-    ).toBe("/v1/twins/snapshot-2026-11-22-140503/queries/diff?against=store&down=core1%3Aeth0");
-    expect(
-      onNewestRun("/v1/twins/store/queries/diff?against=snapshot-2026-11-22-140000&down=core1%3Aeth0"),
-    ).toBe("/v1/twins/store/queries/diff?against=store&down=core1%3Aeth0");
-    expect(onNewestRun("/v1/twins/builtin.ecmp/tables")).toBeNull();
+  it("retries only snapshot metadata when the replacement detail has no ID", async () => {
+    const pin = "snapshot-2026-11-22-140503";
+    const base = "snapshot-2026-11-22-140000";
+    const root = "/v1/twins/" + pin;
+    const paths: string[] = [];
+    globalThis.fetch = async (input) => {
+      paths.push(String(input));
+      if (input === "/v1/twins/store") return Response.json({ twin: { id: "latest" } });
+      return Response.json({ code: "snapshot_replaced", detail: "No longer available" }, { status: 410 });
+    };
+    await expect(getTwin(pin)).resolves.toEqual({ twin: { id: "latest" } });
+    const replaced = { status: 410, code: "snapshot_replaced" };
+    await expect(getQuerySteps(pin, "q1")).rejects.toMatchObject(replaced);
+    await expect(tableRows(pin, "devices", { limit: "5" })).rejects.toMatchObject(replaced);
+    await expect(getQuery(pin, "q1")).rejects.toMatchObject(replaced);
+    await expect(getImpact(pin, { against: base })).rejects.toMatchObject(replaced);
+    await expect(getTwin("builtin.ecmp")).rejects.toMatchObject(replaced);
+    expect(paths).toEqual([
+      root, "/v1/twins/store", root + "/queries/q1?form=steps", root + "/tables/devices/rows?limit=5",
+      root + "/queries/q1?form=full&compact=true", root + "/impact?against=" + base, "/v1/twins/builtin.ecmp",
+    ]);
   });
 
   it("takes a 204 of a revoke", async () => {
-    answer(204, null);
+    const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
+    globalThis.fetch = send;
     await expect(revokeToken(3)).resolves.toBeUndefined();
+    expect(send.mock.calls).toMatchObject([["/v1/auth/tokens/3", { method: "DELETE" }]]);
   });
 });

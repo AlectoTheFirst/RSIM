@@ -98,11 +98,18 @@ async fn route_replies_at_combination() {
         let peers = &addresses[..n];
         for size in [512, 16 * 1024] {
             let ssh = Arc::new(Serial(FakeTransport::default()));
-            let body = serde_json::to_vec(&"x".repeat(size - 2)).unwrap();
+            let content = |peer: Ipv4Addr, d: usize| {
+                let key = format!("{peer}:{d}:");
+                format!("{key}{}", "x".repeat(size - 2 - key.len()))
+            };
             for &peer in peers {
                 for d in 0..3 {
                     let command = bgp_route_command(DEFAULT_VRF, peer, d);
-                    ssh.0.reply("r1", &command, Ok(body.clone()));
+                    ssh.0.reply(
+                        "r1",
+                        &command,
+                        Ok(serde_json::to_vec(&content(peer, d)).unwrap()),
+                    );
                 }
             }
             let bytes = fetch(ssh.clone(), peers).await;
@@ -111,8 +118,12 @@ async fn route_replies_at_combination() {
             assert_eq!(section[DEFAULT_VRF].as_object().unwrap().len(), n);
             for p in peers {
                 let tables = &section[DEFAULT_VRF][p.to_string()];
-                for d in ["received-routes", "routes", "advertised-routes"] {
+                for (i, d) in ["received-routes", "routes", "advertised-routes"]
+                    .into_iter()
+                    .enumerate()
+                {
                     assert_eq!(tables[d]["answer"].as_str().unwrap().len(), size - 2);
+                    assert_eq!(tables[d]["answer"], content(*p, i), "{p} {d}");
                 }
             }
         }

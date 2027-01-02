@@ -402,3 +402,7 @@ impl Counts {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

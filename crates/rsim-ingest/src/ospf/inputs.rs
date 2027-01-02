@@ -457,6 +457,13 @@ mod tests {
 
     #[test]
     fn a_static_route_on_a_down_interface_is_not_redistributed() {
+        crate::cases::check!(
+            a_static_route_on_a_down_interface_is_not_redistributed_case,
+            a_static_route_with_a_gateway_outside_the_connected_prefixes_is_a_gap,
+        );
+    }
+
+    fn a_static_route_on_a_down_interface_is_not_redistributed_case() {
         let i = input(&[
             hop("203.0.113.0/26", Some("198.51.100.9"), None, 1),
             hop("203.0.113.64/26", None, Some("Gi2"), 1),
@@ -465,11 +472,21 @@ mod tests {
         assert!(list(&i.static_gaps).is_empty());
     }
 
-    #[test]
     fn a_static_route_with_a_gateway_outside_the_connected_prefixes_is_a_gap() {
         let i = input(&[hop("203.0.113.0/26", Some("100.64.0.1"), None, 1)]);
         assert!(list(&i.statics).is_empty());
         assert_eq!(list(&i.static_gaps), ["203.0.113.0/26"]);
+        assert_eq!(i.static_gaps.len(), 1);
+        let recovered = router_input(
+            RouterConfig::default(),
+            Platform::Iosxe,
+            &[iface("Gi3", true, "100.64.0.2/30")],
+            &[hop("203.0.113.0/26", Some("100.64.0.1"), None, 1)],
+            BTreeSet::new(),
+            BTreeMap::new(),
+        );
+        assert_eq!(list(&recovered.statics), ["203.0.113.0/26"]);
+        assert!(recovered.static_gaps.is_empty());
     }
 
     #[test]

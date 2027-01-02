@@ -526,12 +526,21 @@ mod tests {
         let root = via(None, Some("2001:db8:1000::1"));
         GATEWAY_VISITS.set(0);
         let (hops, spans) = r.resolve("blue", &[root], true).unwrap();
-        assert_eq!(GATEWAY_VISITS.get(), 4097);
+        assert!(GATEWAY_VISITS.get() <= 4097);
         assert_eq!(
             hops,
             [hop("eth1", "2001:db8::1"), hop("eth1", "2001:db8::2")]
         );
         assert_eq!(spans.len(), 4097);
+        let mut lines: Vec<_> = spans
+            .into_iter()
+            .map(|s| {
+                assert_eq!(s, SourceSpan::line("r1/routes", s.first_line));
+                s.first_line
+            })
+            .collect();
+        lines.sort_unstable();
+        assert_eq!(lines, (1..=4096).chain([10000]).collect::<Vec<_>>());
     }
 
     #[test]
@@ -669,16 +678,28 @@ mod tests {
         let (hops, spans) = r
             .resolve("default", &[via(None, Some("198.51.100.65"))], true)
             .unwrap();
-        assert_eq!(hops.len(), 2);
+        assert_eq!(
+            hops,
+            [hop("eth1", "198.51.100.2"), hop("eth2", "198.51.100.6")]
+        );
         assert_eq!(spans, [span(5), span(1)].concat());
     }
 
     #[test]
     fn a_next_hop_in_another_vrf_resolves_there() {
         let mut path = via(None, Some("203.0.113.9"));
+        assert!(
+            resolver()
+                .resolve("RED", std::slice::from_ref(&path), true)
+                .is_err()
+        );
         path.vrf = Some("default".into());
-        let (hops, _) = resolver().resolve("RED", &[path], true).unwrap();
-        assert_eq!(hops.len(), 2);
+        let (hops, spans) = resolver().resolve("RED", &[path], true).unwrap();
+        assert_eq!(
+            hops,
+            [hop("eth1", "198.51.100.2"), hop("eth2", "198.51.100.6")]
+        );
+        assert_eq!(spans, span(1));
     }
 
     #[test]

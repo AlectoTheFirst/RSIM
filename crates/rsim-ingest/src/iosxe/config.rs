@@ -863,18 +863,44 @@ fn interface_line(i: &mut Interface, c: &Stanza) -> bool {
         }
         ["switchport", "trunk", "allowed", "vlan", rest @ ..] => {
             i.switchport = Some(true);
-            let list = match rest {
-                ["none"] => Some((false, Vec::new())),
-                ["all"] => Some((false, vec![(1, 4094)])),
-                ["add", l] => vlan_list(l).map(|v| (true, v)),
-                [l] => vlan_list(l).map(|v| (false, v)),
-                _ => None,
+            // The implicit trunk list is all VLANs. Both add and remove
+            // operate on that list and leave disjoint, ordered intervals.
+            let (op, values) = match rest {
+                ["none"] => ("set", Vec::new()),
+                ["all"] => ("set", vec![(1, 4094)]),
+                [op @ ("add" | "remove"), list] => {
+                    let Some(v) = vlan_list(list) else {
+                        return false;
+                    };
+                    (*op, v)
+                }
+                [list] => {
+                    let Some(v) = vlan_list(list) else {
+                        return false;
+                    };
+                    ("set", v)
+                }
+                _ => return false,
             };
-            match list {
-                Some((true, v)) => i.allowed.get_or_insert_with(|| vec![(1, 4094)]).extend(v),
-                Some((false, v)) => i.allowed = Some(v),
-                None => return false,
+            let mut active = [false; 4096];
+            if op != "set" {
+                for &(a, b) in i.allowed.as_deref().unwrap_or(&[(1, 4094)]) {
+                    active[usize::from(a)..=usize::from(b)].fill(true);
+                }
             }
+            for (a, b) in values {
+                active[usize::from(a)..=usize::from(b)].fill(op != "remove");
+            }
+            let mut ranges = Vec::new();
+            let mut start = None;
+            for (v, on) in (1u16..=4095).zip(&active[1..]) {
+                if *on {
+                    start.get_or_insert(v);
+                } else if let Some(first) = start.take() {
+                    ranges.push((first, v - 1));
+                }
+            }
+            i.allowed = Some(ranges);
         }
         ["switchport", "trunk", "encapsulation", "dot1q"] => i.switchport = Some(true),
         ["standby", "version", v] => match v.parse() {

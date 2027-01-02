@@ -303,12 +303,72 @@ fn vyos_nht_new_peer_needs_default_tracking_or_a_specific_route() {
                         "{step:?}"
                     );
                     // No ARP or ND observation was supplied for the gateway.
-                    assert!(matches!(branch.verdict, Verdict::Unknown(_)), "{branch:?}");
+                    assert!(matches!(branch.verdict, Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable && r.detail.contains(gateway)), "{branch:?}");
                     assert!(answer.reply_of(i).is_none());
                 }
                 answer
             });
             rsim_test_support::delta::same_path(&answers[0], &answers[1]);
+            if profile == "traditional" && blocked.is_none() {
+                use rsim_core::{Header, PROTO_TCP, Verdict};
+                use rsim_engine::{Executor, Query};
+                use rsim_ingest::collected::{LinkRow, NeighbourRow, row_span};
+                let (src, dst, gate) = if ipv6 {
+                    ("2001:db8:10::11", "2001:db8:20::11", "2001:db8:1::2")
+                } else {
+                    ("198.51.100.11", "203.0.113.11", "192.0.2.2")
+                };
+                let mut bound = pair(profile, ipv6, blocked, specific, true);
+                let Input::Vyos { collected, .. } = &mut bound[0] else {
+                    unreachable!()
+                };
+                collected.links.push(LinkRow {
+                    interface: "eth0".into(),
+                    mac: Some("00:00:5e:00:53:11".into()),
+                    admin_up: Some(true),
+                    oper_state: Some("UP".into()),
+                    parent: None,
+                    vlan: None,
+                    span: row_span("r1", "links", "b1", 0),
+                });
+                collected.neighbours.push(NeighbourRow {
+                    interface: "eth0".into(),
+                    ip: gate.into(),
+                    mac: Some("00:00:5e:00:53:12".into()),
+                    state: Some("REACHABLE".into()),
+                    span: row_span("r1", "neighbours", "b1", 0),
+                });
+                let [e, _] = activate(
+                    bound,
+                    pair(profile, ipv6, blocked, specific, false),
+                    &BTreeMap::new(),
+                );
+                let t = e.builder.build().unwrap();
+                let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(443)
+                    .with_tcp_flags(2);
+                let a = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress("r1", "eth1"))
+                    .unwrap();
+                assert_eq!(a.branch_count(), 1, "{a:?}");
+                let branch = a.branches().next().unwrap();
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::NoLink&&r.detail.contains("eth0")),
+                    "{:?}",
+                    branch.verdict
+                );
+                let hop = branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == "r1/nexthop")
+                    .unwrap();
+                assert!(hop.reason.detail.contains(gate), "{:?}", hop.reason);
+                assert_eq!(
+                    hop.output.witness().unwrap().current.dst_mac,
+                    rsim_core::FieldValue::Known("00:00:5e:00:53:12".parse().unwrap())
+                );
+            }
         }
     }
 }
@@ -507,8 +567,15 @@ fn vyos_nht_missing_ipv4_table_is_not_a_known_unreachable_peer() {
 #[test]
 fn vyos_nht_preserves_the_unhandled_system_family_with_the_exact_other_setting() {
     for family in ["ip", "ipv6"] {
+        // IPv4 disable-forwarding is now modeled. Retain the unsupported
+        // sibling alongside NHT on both families.
+        let sibling = if family == "ip" {
+            "unsupported-forwarding"
+        } else {
+            "disable-forwarding"
+        };
         let cfg = json!({"system":{(family):{
-            "disable-forwarding":{},
+            (sibling):{},
             "nht":{"no-resolve-via-default":{}}
         }}});
         let doc = read_json(cfg.to_string().as_bytes()).unwrap();
@@ -516,10 +583,7 @@ fn vyos_nht_preserves_the_unhandled_system_family_with_the_exact_other_setting()
         let coverage = classify(&doc, &table);
         let mut parsed = vyos::read(&doc);
         vyos::config::set_unhandled(&mut parsed, &coverage.at);
-        let disabled = doc
-            .root
-            .at(&["system", family, "disable-forwarding"])
-            .unwrap();
+        let disabled = doc.root.at(&["system", family, sibling]).unwrap();
         assert_eq!(parsed.device_unhandled.len(), 1);
         let (path, lines) = &parsed.device_unhandled[0];
         assert_eq!(path, &format!("system/{family}"));
@@ -637,13 +701,61 @@ fn malformed_nht_pair(ipv6: bool, bad_v6: bool, shut: bool) -> Vec<Input> {
     inputs
 }
 
+fn invalid_tracking(inputs: &[Input], vrf: &str, ipv6: bool, setting: &str) {
+    assert_eq!(inputs.len(), 2);
+    for input in inputs {
+        let Input::Vyos { config, .. } = input else {
+            unreachable!()
+        };
+        let doc = read_json(config).unwrap();
+        let parsed = vyos::read(&doc);
+        let family = if ipv6 { "ipv6" } else { "ip" };
+        let [invalid] = parsed.invalid_nht.as_slice() else {
+            panic!("{:?}", parsed.invalid_nht)
+        };
+        assert_eq!(invalid.0, vrf);
+        assert_eq!(invalid.1, ipv6);
+        assert!(invalid.2.contains(&format!("{family}/nht")), "{invalid:?}");
+        let node = if vrf == "default" {
+            doc.root.get("system").unwrap()
+        } else {
+            doc.root.at(&["vrf", "name", vrf]).unwrap()
+        };
+        let child = node.at(&[family, "nht", setting]).unwrap();
+        assert_eq!(invalid.3.first, child.first_line);
+    }
+}
+
+fn tracking_peers(e: &estate::Estate, ipv6: bool) {
+    assert_eq!(e.control.sessions.len(), 2);
+    for (device, far, peer) in [("r1", "r2", 2), ("r2", "r1", 1)] {
+        let s = e
+            .control
+            .sessions
+            .iter()
+            .find(|s| s.device == device)
+            .unwrap();
+        assert_eq!(s.vrf, "default");
+        assert_eq!(s.far.as_deref(), Some(far));
+        assert_eq!(
+            s.peer.to_string(),
+            if ipv6 {
+                format!("2001:db8:2::{peer}")
+            } else {
+                format!("192.0.2.1{peer}")
+            }
+        );
+    }
+}
+
 #[test]
 fn vyos_nht_malformed_default_rule_cannot_establish_both_initiators_are_blocked() {
     for ipv6 in [false, true] {
         let initial = malformed_nht_pair(ipv6, ipv6, true);
         let activated = malformed_nht_pair(ipv6, ipv6, false);
+        invalid_tracking(&activated, "default", ipv6, "no-resolve-via-default");
         for e in activate(initial, activated, &BTreeMap::new()) {
-            assert_eq!(e.control.sessions.len(), 2);
+            tracking_peers(&e, ipv6);
             for s in &e.control.sessions {
                 assert_eq!(s.state, SessionState::Unknown, "{ipv6} {s:?}");
                 assert!(
@@ -709,7 +821,7 @@ fn vyos_nht_malformed_default_rule_keeps_the_other_family_decidable() {
                             .contains(&format!("via {gateway} on eth0")),
                     "{step:?}"
                 );
-                assert!(matches!(branch.verdict, Verdict::Unknown(_)));
+                assert!(matches!(branch.verdict, Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable && r.detail.contains(gateway)));
                 assert!(a.reply_of(i).is_none());
             }
             a
@@ -743,10 +855,17 @@ fn vyos_nht_unknown_child_keeps_its_family_and_vrf_scope() {
                 }
                 inputs
             };
-            let cases = activate(peers(true), peers(false), &BTreeMap::new());
+            let activated = peers(false);
+            invalid_tracking(
+                &activated,
+                if named { "RED" } else { "default" },
+                ipv6 == same,
+                "unrecognised-setting",
+            );
+            let cases = activate(peers(true), activated, &BTreeMap::new());
             if !named && same {
                 for e in cases {
-                    assert_eq!(e.control.sessions.len(), 2);
+                    tracking_peers(&e, ipv6);
                     for s in &e.control.sessions {
                         assert_eq!(s.state, SessionState::Unknown, "{s:?}");
                         assert!(
@@ -780,6 +899,9 @@ fn vyos_nht_unknown_child_keeps_its_family_and_vrf_scope() {
                         .find(|s| s.function.as_str() == "r1/route")
                         .unwrap_or_else(|| panic!("{ipv6} {named} {branch:?}"));
                     assert!(step.reason.detail.contains(wanted), "{step:?}");
+                    let gateway=if ipv6 {"2001:db8:1::2"}else{"192.0.2.2"};
+                    assert!(step.reason.detail.contains(&format!("via {gateway} on eth0")));
+                    assert!(matches!(branch.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable && r.detail.contains(gateway)));
                     assert!(a.reply_of(i).is_none());
                 }
                 a
@@ -907,7 +1029,7 @@ fn vyos_named_update_source_needs_a_unique_common_bit_match() {
                             .contains(&format!("via {gateway} on eth0")),
                         "{route:?}"
                     );
-                    assert!(matches!(b.verdict, Verdict::Unknown(_)));
+                    assert!(matches!(b.verdict, Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable && r.detail.contains(gateway)));
                     assert!(a.reply_of(i).is_none());
                 }
                 a

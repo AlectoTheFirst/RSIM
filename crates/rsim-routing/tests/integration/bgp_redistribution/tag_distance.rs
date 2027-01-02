@@ -114,7 +114,7 @@ fn conditional(row: Option<RouteState>, tag: Tag) {
             "{u}"
         );
     } else {
-        assert!(!u.details.is_empty());
+        assert!(u.details.iter().any(|d| d.contains("Tag([42])")), "{u}");
     }
 }
 
@@ -168,7 +168,14 @@ fn export_checks_the_community_of_the_same_tag_that_passed_redistribution() {
             assert_eq!(as_path_of(&r, "peer", CONTROL), Some(vec![65001]));
             match tag {
                 Tag::Known(7) => assert!(state(&r, "edge", TARGET).is_none()),
-                Tag::Known(_) => assert!(best(&r, "edge", TARGET).is_some()),
+                Tag::Known(t) => {
+                    let origin = best(&r, "edge", TARGET).unwrap().best;
+                    assert_eq!(origin.tag, Some(t));
+                    assert_eq!(
+                        origin.communities,
+                        BTreeSet::from([Community::new(65001, t.try_into().unwrap())])
+                    );
+                }
                 _ => conditional(state(&r, "edge", TARGET), tag),
             }
             let installed = candidates(&lab, &r, "peer", "default");
@@ -179,6 +186,14 @@ fn export_checks_the_community_of_the_same_tag_that_passed_redistribution() {
                 Tag::Disputed if wanted == 8 => Some(false),
                 Tag::Disputed | Tag::Missing => None,
             };
+            assert_eq!(
+                installed.len(),
+                if advertised == Some(false) { 1 } else { 2 }
+            );
+            let control = installed.iter().find(|c| c.prefix == pfx(CONTROL)).unwrap();
+            assert_eq!(control.gateways, [ip("192.0.2.1")]);
+            assert_eq!(control.distance, 20);
+            assert_eq!(control.route.unknown_reason(), None);
             match advertised {
                 Some(true) => {
                     let Some(RouteState::Selected(s)) = received else {
@@ -187,7 +202,7 @@ fn export_checks_the_community_of_the_same_tag_that_passed_redistribution() {
                     assert_eq!(s.best.next_hop, Some(ip("192.0.2.1")));
                     assert_eq!(s.best.tag, None);
                     assert_eq!(s.best.tag_choices(), None);
-                    assert!(s.best.communities.contains(&community));
+                    assert_eq!(s.best.communities, BTreeSet::from([community]));
                     assert!(s.best.spans.contains(&SourceSpan::line("edge/lsdb", 11)));
                     assert_eq!(row.unwrap().gateways, [ip("192.0.2.1")]);
                 }
@@ -195,6 +210,7 @@ fn export_checks_the_community_of_the_same_tag_that_passed_redistribution() {
                     conditional(received, tag);
                     let candidate = row.unwrap();
                     assert_eq!(candidate.distance, 20);
+                    assert!(candidate.gateways.is_empty());
                     assert!(candidate.route.unknown_reason().is_some());
                 }
                 Some(false) => {

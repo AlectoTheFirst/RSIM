@@ -217,9 +217,27 @@ mod tests {
             7
         );
         assert_eq!(cov.lines[&State::Handled], 4 + 3 + 4 + 3);
+        let row = &doc.root.get("data").unwrap().children()[0];
+        for field in [
+            "aggregate_members",
+            "aggregate_num_ports",
+            "isolation",
+            "op_mode",
+            "port_security_enabled",
+            "port_security_mac_address",
+            "tagged_networkconf_ids",
+        ] {
+            assert_eq!(
+                state(&PORT_PROFILES, row.get(field).unwrap()),
+                State::Handled,
+                "{field}"
+            );
+        }
         let doc = read_json(br#"{"data":[{"networkgroup":"lan"}]}"#).unwrap();
         classify(&doc, "networks", &NETWORKS, &mut cov);
+        assert_eq!(cov.ranked().len(), 1);
         assert_eq!(cov.ranked()[0].0, "networks/*/networkgroup");
+        assert_eq!(cov.lines[&State::Unhandled], 1);
     }
 
     #[test]

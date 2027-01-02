@@ -771,6 +771,31 @@ mod tests {
             }
             let snapshot = store.latest().unwrap().unwrap();
             let expected = of_snapshot(&store, &snapshot).unwrap();
+            let branch_facts = expected
+                .iter()
+                .filter(|(name, _)| name.starts_with("branch-"))
+                .collect::<Vec<_>>();
+            assert_eq!(branch_facts.len(), branches as usize);
+            for id in 0..branches {
+                let name = format!("branch-{id}");
+                let facts = &expected[&name];
+                assert_eq!(facts.vendor, "infrahub");
+                assert_eq!(facts.store_device, name);
+                assert_eq!(
+                    facts.management_address,
+                    Fact::Known {
+                        value: format!("198.51.100.{}", id + 1),
+                        span: None
+                    }
+                );
+                assert_eq!(
+                    facts.collected_at,
+                    fixture_store::TIME + if id == 0 { 1000 } else { 4000 }
+                );
+                for field in [&facts.platform, &facts.os_version, &facts.serial] {
+                    assert_eq!(field, &Fact::Unknown(Reason::NotRead));
+                }
+            }
             SNAPSHOT_READS.set(0);
             let (inputs, skipped) = estate::inputs(&store, &snapshot).unwrap();
             assert_eq!(SNAPSHOT_READS.replace(0), usize::from(branches > 0));

@@ -986,6 +986,33 @@ fn each_stanza_is_classified_and_the_same_sections_give_the_same_result() {
     assert!(cov.lines[&State::Irrelevant] > 0);
     assert_eq!(coverage::classify(&parsed(&m)), cov);
     assert_eq!(ent(&m), ent(&m));
+    let table = coverage::table("edges");
+    for (path, state) in [
+        ("*/logicalId", State::Handled),
+        ("*/activationKey", State::Irrelevant),
+        ("*/ha/data/haMode", State::Unhandled),
+    ] {
+        assert_eq!(
+            table.state(&path.split('/').collect::<Vec<_>>()),
+            state,
+            "{path}"
+        );
+    }
+    for (key, state) in [
+        ("logicalId", State::Handled),
+        ("activationKey", State::Irrelevant),
+        ("unreadField", State::Unhandled),
+    ] {
+        let mut sample = BTreeMap::new();
+        sample.insert("edges".into(), json!([{(key):"sample"}]));
+        let measured = coverage::classify(&parsed(&sample));
+        let expected = if state == State::Handled {
+            BTreeMap::from([(state, 3)])
+        } else {
+            BTreeMap::from([(State::Handled, 2), (state, 1)])
+        };
+        assert_eq!(measured.lines, expected, "{key}");
+    }
 }
 
 #[test]
@@ -1043,7 +1070,18 @@ fn the_masked_lines_of_each_fixture_show_no_secret() {
             .unwrap()
             .join("\n");
         assert!(!text.contains("FAKE"), "{name}: {text}");
-        assert!(text.lines().count() > 0);
+        let public = match *name {
+            "aggregates" => "Example One",
+            "bgp_sessions" => "10.9.9.2",
+            "edge_modules" => "MPLS-A",
+            "edges" => "branch-1",
+            "object_groups" => "grp-users",
+            "profiles" => "profile-77",
+            "route_table" => "10.20.20.0/24:1",
+            "sdwan_peers" => "hub-1",
+            _ => unreachable!(),
+        };
+        assert!(text.contains(public), "{name}: {text}");
     }
 }
 
@@ -1154,4 +1192,6 @@ fn malformed_route_keys_and_missing_exit_types_have_separate_diagnostics() {
     assert_eq!(t.counts.router, 0);
     assert_eq!(t.rows.len(), 1);
     assert_eq!(t.rows[0].segment, 1);
+    assert_eq!(t.rows[0].prefix, "198.51.102.0/24".parse().unwrap());
+    assert_eq!(t.rows[0].edge.as_deref(), Some("e-hub"));
 }

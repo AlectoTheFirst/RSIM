@@ -139,6 +139,32 @@ impl App {
         let Ok(answer) = serde_json::from_value::<TwinJson>(value["twin"].clone()) else {
             return false;
         };
+        let pin = if let Want::Claim {
+            stage: ClaimStage::Run,
+            ..
+        } = want
+        {
+            let Some(claim) = &self.claim else {
+                return false;
+            };
+            let scope = if claim.qid.is_some() {
+                "query"
+            } else if claim.params.iter().any(|(name, _)| name == "device") {
+                "devices"
+            } else {
+                "twin"
+            };
+            if value["claim"] != claim.claim || value["scope"] != scope {
+                return false;
+            }
+            if pin == "store" && snapshot_second(&answer.base).is_some() {
+                answer.base.as_str()
+            } else {
+                pin
+            }
+        } else {
+            pin
+        };
         if !matches_twin(&answer, pin, layers) {
             return false;
         }

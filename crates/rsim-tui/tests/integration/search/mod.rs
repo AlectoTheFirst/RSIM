@@ -163,9 +163,34 @@ fn a_search_on_mini_enterprise_gives_the_groups_of_a_device_and_a_text() {
 fn two_runs_of_a_search_give_the_same_answer() {
     let (mut a, api) = started(false);
     let mut runs = Vec::new();
-    for _ in 0..2 {
+    for attempt in 0..2 {
+        if attempt == 1 {
+            command(&mut a, &api, "search leaf1");
+            assert_eq!(
+                groups(&a)[0],
+                group("devices", &[("device", SearchOp::Eq, 1)], 1)
+            );
+        }
         command(&mut a, &api, "search spine");
         let out = a.search.as_ref().unwrap().out.as_ref().unwrap();
+        assert_eq!(out.q, "spine");
+        assert_eq!(
+            out.groups
+                .iter()
+                .map(|g| g.table.as_str())
+                .collect::<Vec<_>>(),
+            ["devices", "functions", "fib", "links"]
+        );
+        let devices = &out.groups[0];
+        let device = devices.columns.iter().position(|c| c == "device").unwrap();
+        assert_eq!(
+            devices
+                .rows
+                .iter()
+                .map(|r| r[device].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["spine1", "spine2"]
+        );
         runs.push(serde_json::to_string(out).unwrap());
     }
     assert_eq!(runs[0], runs[1]);
@@ -286,18 +311,37 @@ fn enter_on_a_row_opens_the_row_in_its_table() {
     a.search.as_mut().unwrap().selected = at;
     let s = a.search.as_ref().unwrap().out.clone().unwrap();
     let fib = &s.groups[4];
-    let value = |c: &str| {
-        let i = fib.columns.iter().position(|x| x == c).unwrap();
-        fib.rows[0][i].as_str().map(str::to_string)
-    };
     press_run(&mut a, &api, KeyCode::Enter);
     assert_eq!(a.error, None);
-    assert_eq!(a.view.as_ref().unwrap().table, "fib");
-    let want: Vec<(String, String)> = ["device", "vrf", "prefix", "function"]
-        .iter()
-        .filter_map(|k| value(k).map(|v| pair(k, &v)))
-        .collect();
-    assert_eq!(filters(&a), want);
+    let view = a.view.as_ref().unwrap();
+    assert_eq!(view.table, "fib");
+    assert_eq!(
+        filters(&a),
+        [
+            pair("device", "leaf1"),
+            pair("vrf", "default"),
+            pair("prefix", "192.0.2.1/32"),
+            pair("function", "leaf1/route")
+        ]
+    );
+    assert_eq!(view.grid.as_ref().unwrap().rows[view.row], fib.rows[0]);
+    let mut typed = fib.clone();
+    typed.columns = ["index", "optional", "active", "tags"]
+        .map(str::to_string)
+        .to_vec();
+    let row = [
+        serde_json::json!(17),
+        serde_json::Value::Null,
+        serde_json::json!(false),
+        serde_json::json!(["blue"]),
+    ];
+    let keys = ["active", "tags", "optional", "index", "missing"].map(str::to_string);
+    let view = rsim_tui::search::row_view(&typed, &row, &keys);
+    assert!(view.open_row);
+    assert_eq!(
+        view.sel.filters,
+        [pair("active", "false"), pair("index", "17")]
+    );
     assert_eq!(a.focus, Focus::Panel);
     check_all(&[
         ("search-row-selected".to_string(), selected),
@@ -327,4 +371,37 @@ fn the_search_sends_the_link_down_layers_and_refuses_a_wrong_text() {
         "{:?}",
         a.error
     );
+    let dir = folder("search-layers");
+    fixture_store::write_triangle(&dir);
+    let (mut a, api) = started_on(Local::with_store(&dir), false);
+    let base = a.pinned.clone().unwrap();
+    a.layers = vec!["r1:Ethernet1/1".into(), "r2:Ethernet1/2".into()];
+    let jobs = a.command("search r1");
+    let [Job::Json { path, query, .. }] = jobs.as_slice() else {
+        panic!("{jobs:?}")
+    };
+    assert_eq!(path, &format!("/v1/twins/{base}/search"));
+    assert_eq!(
+        query,
+        &[
+            pair("q", "r1"),
+            pair("down", "r1:Ethernet1/1"),
+            pair("down", "r2:Ethernet1/2")
+        ]
+    );
+    run(&mut a, &api, jobs);
+    assert_eq!(a.error, None);
+    let out = a.search.as_ref().unwrap().out.as_ref().unwrap();
+    let twin = rsim_contract::twin::TwinJson::scenario(
+        rsim_contract::twin::snapshot_second(&base).unwrap() * 1000,
+        vec![
+            "link-down r1:Ethernet1/1".into(),
+            "link-down r2:Ethernet1/2".into(),
+        ],
+    );
+    assert_eq!(out.twin.id, twin.id);
+    assert_eq!(out.twin.base, base);
+    assert_eq!(out.twin.layers, twin.layers);
+    assert_eq!(out.groups[0].table, "devices");
+    assert_eq!(out.groups[0].rows[0][0], "r1");
 }

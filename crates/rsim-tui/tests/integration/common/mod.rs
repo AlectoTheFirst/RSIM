@@ -312,9 +312,8 @@ fn same(name: &str, buf: &Buffer) -> bool {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/frames")
         .join(format!("{name}.txt"));
-    if std::env::var_os("RSIM_BLESS").is_some() {
+    if std::env::var("RSIM_BLESS").as_deref() == Ok("1") {
         std::fs::write(&path, &actual).unwrap();
-        return true;
     }
     let stored = std::fs::read_to_string(&path).unwrap_or_default();
     if stored != actual {

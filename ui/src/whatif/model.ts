@@ -598,7 +598,7 @@ export function parseEditsOverlay(session: WhatIfSession | null): TopologyOverla
     for (const e of l.edits) texts.push(e);
   }
   for (const p of session.scenario.previews ?? []) {
-    editedDevices.add(p.device);
+    if (session.scenario.layers.some((l) => l.layer === p.layer && l.enabled)) editedDevices.add(p.device);
   }
 
   for (const t of texts) {
@@ -896,11 +896,8 @@ export function buildBlastQueryBody(
       .map((x) => x.trim())
       .filter(Boolean);
     if (devices.length > 0) body["devices"] = devices;
-    const links = d.links
-      .split(",")
-      .map((x) => x.trim())
-      .filter(Boolean);
-    if (links.some((l) => !l.includes(":"))) return { error: "links must be <device>:<interface>" };
+    const links = sweepLinks(d.links);
+    if (!links) return { error: "links must be <device>:<interface>" };
     if (links.length > 0) body["links"] = links;
     const depth = Number(d.depth);
     if (!Number.isSafeInteger(depth) || depth < 1) return { error: "depth must be a positive integer" };
@@ -914,6 +911,39 @@ export function buildBlastQueryBody(
     }
   }
   return { body };
+}
+
+/** Keep JSON quoting in the target sent to the layer parser. */
+function sweepLinks(input: string): string[] | null {
+  const links: string[] = [];
+  let quoted = false;
+  let start = 0;
+  let colon = -1;
+  const valid = (field: string) => {
+    if (!field.includes('"')) return !!field.trim();
+    try {
+      const name: unknown = JSON.parse(field);
+      return typeof name === "string" && !!name.trim() && !/[\u0000-\u001f\u007f]/.test(name);
+    } catch {
+      return false;
+    }
+  };
+  for (let i = 0; i <= input.length; i++) {
+    const ch = input[i];
+    if (quoted && ch === "\\") i++;
+    else if (ch === '"') quoted = !quoted;
+    else if (!quoted && ch === ":" && colon < 0) colon = i;
+    else if (!quoted && (ch === "," || i === input.length)) {
+      const link = input.slice(start, i).trim();
+      if (link) {
+        if (colon < 0 || !valid(input.slice(start, colon)) || !valid(input.slice(colon + 1, i))) return null;
+        links.push(link);
+      }
+      start = i + 1;
+      colon = -1;
+    }
+  }
+  return quoted ? null : links;
 }
 
 /** Full-domain values of unconstrained packet header fields. */

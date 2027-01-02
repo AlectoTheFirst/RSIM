@@ -34,6 +34,10 @@ fn a_vni_selects_only_the_packets_of_its_segment() {
     let plain = PacketSet::single(&a, &inner());
     let e10 = plain.encapsulate(&outer(10)).done;
     let e20 = plain.encapsulate(&outer(20)).done;
+    assert!(!e10.is_empty() && !e20.is_empty() && e10.intersect(&e20).is_empty());
+    assert!(plain.encapsulate(&outer(10)).nested.is_empty());
+    assert!(plain.encapsulate(&outer(20)).nested.is_empty());
+    assert_eq!(a.fault(), None);
     let both = e10.union(&e20).union(&plain);
     assert_eq!(both.vxlan_vni(10), e10);
     assert_eq!(both.vxlan_vni(20), e20);
@@ -41,17 +45,10 @@ fn a_vni_selects_only_the_packets_of_its_segment() {
     assert!(plain.vxlan_vni(0).is_empty());
     assert!(both.vxlan_vni(10).has_free_levels());
     assert!(both.vxlan_vni(10).has_valid_tags());
-}
-
-#[test]
-fn an_outer_header_with_unknown_fields_decapsulates_to_the_inner_header() {
-    let a = SetArena::standalone();
-    let plain = PacketSet::single(&a, &inner());
-    let e = plain.encapsulate(&outer(10)).done;
-    let w = e.witness().unwrap().current;
+    let w = e10.witness().unwrap().current;
     assert_eq!(w.src_port, FieldValue::Unknown);
     assert_eq!(w.dst_port, FieldValue::Known(4789));
-    assert_eq!(e.decapsulate().done, plain);
+    assert_eq!(e10.decapsulate().done, plain);
 }
 
 #[test]
@@ -59,7 +56,11 @@ fn grouped_vnis_preserve_table_indices_and_reject_invalid_entries() {
     let a = SetArena::standalone();
     let plain = PacketSet::single(&a, &inner());
     let [zero, one, two, last] = [0, 1, 2, 16_777_215].map(|v| plain.encapsulate(&outer(v)).done);
-    let all = zero.union(&one).union(&two).union(&last);
+    let mut all = plain.empty();
+    for singleton in [&zero, &one, &two, &last] {
+        assert!(!singleton.is_empty() && singleton.intersect(&all).is_empty());
+        all = all.union(singleton);
+    }
     let parts = all.partition_by_vxlan_vni(&[0, 1, 16_777_215], &|i| [4, 3, 4][i]);
     assert_eq!(parts.groups.len(), 2);
     assert_eq!(parts.groups[0].key, 3);
@@ -89,6 +90,9 @@ fn grouped_vnis_preserve_table_indices_and_reject_invalid_entries() {
         let scratch = a.scratch(None);
         let result = all.copy_to(&scratch).partition_by_vxlan_vni(vnis, &|_| key);
         assert!(result.groups.is_empty());
-        assert!(scratch.fault().is_some());
+        assert!(matches!(
+            scratch.fault(),
+            Some(rsim_core::DdError::InvariantBroken(_))
+        ));
     }
 }

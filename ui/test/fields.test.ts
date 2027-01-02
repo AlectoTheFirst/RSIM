@@ -2,6 +2,7 @@
 // The fields of the query bar: the field module from the OpenAPI
 // document, the check of the form of a value, the list of names of a
 // field, and the request body, the command and the fields of an echo.
+import { checkCases } from "./cases";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { operations } from "../src/api/schema";
@@ -43,20 +44,21 @@ const openapi = JSON.parse(readFileSync(new URL("../../crates/rsim-api/openapi.j
 const schemas = openapi.components.schemas;
 
 describe("field module", () => {
-  it("has each argument of a path query and of a set query, except topology, form and mode", () => {
-    const isField = (k: string) => !["topology", "form", "mode"].includes(k);
-    const args = Object.keys(schemas.PathQueryArgs.properties).filter(isField);
-    expect(Object.keys(FIELD_SCHEMA).sort()).toEqual(args.sort());
-    const setArgs = Object.keys(schemas.SetQueryArgs.properties).filter(isField);
-    expect(setArgs.sort()).toEqual(args.sort());
-    expect(FIELD_SCHEMA.unstated.set).toBe(FIELD_SCHEMA.unstated.path);
-    expect(FIELD_SCHEMA.unstated.values).toEqual(["all", "defaults"]);
-  });
-
-  it("puts each field in the query bar once", () => {
-    expect([...QUERY_FIELDS].sort()).toEqual(Object.keys(FIELD_SCHEMA).sort());
-    expect(new Set(QUERY_FIELDS).size).toBe(QUERY_FIELDS.length);
-  });
+  it("has each argument of a path query and of a set query, except topology, form and mode", checkCases([
+    ["has each argument of a path query and of a set query, except topology, form and mode", () => {
+      const isField = (k: string) => !["topology", "form", "mode"].includes(k);
+      const args = Object.keys(schemas.PathQueryArgs.properties).filter(isField);
+      expect(Object.keys(FIELD_SCHEMA).sort()).toEqual(args.sort());
+      const setArgs = Object.keys(schemas.SetQueryArgs.properties).filter(isField);
+      expect(setArgs.sort()).toEqual(args.sort());
+      expect(FIELD_SCHEMA.unstated.set).toBe(FIELD_SCHEMA.unstated.path);
+      expect(FIELD_SCHEMA.unstated.values).toEqual(["all", "defaults"]);
+    }],
+    ["puts each field in the query bar once", () => {
+      expect([...QUERY_FIELDS].sort()).toEqual(Object.keys(FIELD_SCHEMA).sort());
+      expect(new Set(QUERY_FIELDS).size).toBe(QUERY_FIELDS.length);
+    }],
+  ]));
 
   it("takes the descriptions, the ranges and the names from the OpenAPI document", () => {
     expect(FIELD_SCHEMA["destination.port"].path).toBe(schemas.PathQueryArgs.properties["destination.port"].description);
@@ -90,6 +92,15 @@ describe("field module", () => {
 describe("field labels", () => {
   it("give each field of the query bar a short label of its own", () => {
     expect(Object.keys(FIELD_LABELS).sort()).toEqual([...QUERY_FIELDS].sort());
+    expect(Object.fromEntries(QUERY_FIELDS.map((k) => [k, labelOf(k)]))).toEqual({
+      "source.ip": "source address", "source.port": "source port", "source.mac": "source MAC",
+      "destination.ip": "destination address", "destination.port": "destination port", "destination.mac": "destination MAC",
+      "network.transport": "transport protocol", "network.iana_number": "IP protocol number",
+      "network.vlan.id": "VLAN tag", "network.vlan.tpid": "VLAN TPID", l2_priority: "layer 2 priority",
+      "network.inner.vlan.id": "inner VLAN tag", "network.inner.vlan.tpid": "inner VLAN TPID", inner_l2_priority: "inner tag priority",
+      ingress: "entry point", tcp_flags: "TCP flags", reply_tcp_flags: "reply TCP flags", icmp_type: "ICMP type",
+      icmp_code: "ICMP code", fragment: "fragment state", dscp: "DSCP", ecn: "ECN", reply: "reply run", unstated: "unstated fields",
+    });
     for (const k of QUERY_FIELDS) {
       const label = labelOf(k);
       expect(label.length, k).toBeGreaterThan(0);
@@ -104,6 +115,9 @@ describe("form check", () => {
     expect(parseIp("192.0.2.1")?.width).toBe(32);
     expect(parseIp("2001:db8::1")?.width).toBe(128);
     expect(parseIp("::")?.bits).toBe(0n);
+    expect(parseIp("192.0.2.1")?.bits).toBe(0xc0000201n);
+    expect(parseIp("2001:db8::1")?.bits).toBe(0x20010db8000000000000000000000001n);
+    expect(parseIp("::ffff:192.0.2.1")?.bits).toBe(0xffffc0000201n);
     expect(parseIp("::ffff:192.0.2.1")?.width).toBe(128);
     expect(parseIp("1:2:3:4:5:6:7:8")?.width).toBe(128);
     for (const bad of ["192.0.2", "192.0.2.256", "192.0.2.01", "1::2::3", "1:2:3:4:5:6:7:8:9", "1:2:3:4:5:6:7::8", "2001:db8::g", ""]) {
@@ -259,6 +273,8 @@ describe("list of names", () => {
     expect(filterValues(["tcp", "udp", "icmp", "icmpv6"], "p")).toEqual(["tcp", "udp", "icmp", "icmpv6"]);
     expect(filterValues(["unfragmented", "first", "later"], "te")).toEqual(["unfragmented", "later"]);
     expect(filterValues(["tcp", "udp"], "x")).toEqual([]);
+    expect(filterValues(["icmp", "tcp", "udp"], "c")).toEqual(["icmp", "tcp"]);
+    expect(filterValues(["icmp", "cmp"], "c")).toEqual(["cmp", "icmp"]);
   });
 
   it("filters by the item that is typed and puts a choice in its place", () => {
@@ -336,25 +352,30 @@ describe("query of the bar", () => {
     });
   });
 
-  it("reads the fields of an echo, with no protocol number next to a protocol name", () => {
-    const echo = {
-      topology: "store",
-      "source.ip": "192.0.2.10",
-      "network.iana_number": 6,
-      "network.transport": "tcp",
-      tcp_flags: ["syn", "ack"],
-      reply: false,
-      dscp: null,
-    };
-    expect(fieldsOf(echo)).toEqual({
-      "source.ip": "192.0.2.10",
-      "network.transport": "tcp",
-      tcp_flags: "syn+ack",
-      reply: "false",
-    });
-    expect(queryMode(fieldsOf(echo))).toBe("path");
-    expect(fieldsOf({ "network.iana_number": 47 })).toEqual({ "network.iana_number": "47" });
-  });
+  it("reads the fields of an echo, with no protocol number next to a protocol name", checkCases([
+    ["reads the fields of an echo, with no protocol number next to a protocol name", () => {
+      const echo = {
+        topology: "store",
+        "source.ip": "192.0.2.10",
+        "network.iana_number": 6,
+        "network.transport": "tcp",
+        tcp_flags: ["syn", "ack"],
+        reply: false,
+        dscp: null,
+      };
+      expect(fieldsOf(echo)).toEqual({
+        "source.ip": "192.0.2.10",
+        "network.transport": "tcp",
+        tcp_flags: "syn+ack",
+        reply: "false",
+      });
+      expect(queryMode(fieldsOf(echo))).toBe("path");
+      expect(fieldsOf({ "network.iana_number": 47 })).toEqual({ "network.iana_number": "47" });
+    }],
+    ["comes back from the echo of a path query", () => {
+      expect(fieldsOf({ "source.ip": "172.31.10.20", unstated: "defaults" })).toEqual({ "source.ip": "172.31.10.20", unstated: "defaults" });
+    }],
+  ]));
 });
 
 describe("unstated setting", () => {
@@ -393,10 +414,6 @@ describe("unstated setting", () => {
         expect(firstError({ ...f, "destination.ip": "198.51.100.7" })).toBeNull();
       }
     }
-  });
-
-  it("comes back from the echo of a path query", () => {
-    expect(fieldsOf({ "source.ip": "172.31.10.20", unstated: "defaults" })).toEqual({ "source.ip": "172.31.10.20", unstated: "defaults" });
   });
 });
 
@@ -447,13 +464,17 @@ describe("swap of source and destination", () => {
     const f = { "source.ip": "192.0.2.10", "destination.ip": "198.51.100.53", "destination.port": "53", "network.transport": "udp" };
     expect(swapped(f)).toEqual({ "source.ip": "198.51.100.53", "destination.ip": "192.0.2.10", "source.port": "53", "network.transport": "udp" });
     expect(swapped(swapped(f))).toEqual(f);
+    expect(swapped({ ...f, "source.mac": "02:00:00:00:00:01", "destination.mac": "02:00:00:00:00:02" })).toEqual({
+      "source.mac": "02:00:00:00:00:02", "destination.mac": "02:00:00:00:00:01",
+      "source.ip": "198.51.100.53", "destination.ip": "192.0.2.10", "source.port": "53", "network.transport": "udp",
+    });
   });
 });
 
 it("identifies the model and the CLI replay limitation", () => {
   for (const twin of ["snapshot-2026-11-22-140504", "snapshot-2026-11-22-140505~lab~1"]) {
     const replay = explainReplay("path", twin, {}, 0, 3, null);
-    expect(replay).toContain(twin);
-    expect(replay).toContain("latest snapshot without named scenario edits");
+    expect(replay).toBe("# Trace on " + twin + ". This command uses the latest snapshot without named scenario edits.\n" +
+      "rsim explain store:<data folder> --branch 0 --step 3");
   }
 });

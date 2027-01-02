@@ -197,28 +197,75 @@ fn names_layer(a: &Answer, layer: &str) -> bool {
 #[test]
 fn the_base_guard_matches_each_collected_route_but_the_bgp_route() {
     let e = assemble(inputs(false));
-    for d in ["r1", "r2", "r3"] {
-        let rows = &e.guard[d];
-        let other: Vec<String> = rows
-            .iter()
-            .filter(|r| r.category != rsim_guard::Category::Match)
-            .map(|r| {
-                format!(
-                    "{} {:?} {:?} {:?}",
-                    r.prefix, r.category, r.computed, r.collected
-                )
-            })
-            .collect();
-        let expected: Vec<String> = if d == "r1" {
-            vec!["192.0.2.128/25".into()]
-        } else {
-            Vec::new()
-        };
-        let got: Vec<String> = other
-            .iter()
-            .map(|x| x.split(' ').next().unwrap().to_string())
-            .collect();
-        assert_eq!(got, expected, "{d}: {other:#?}");
+    use rsim_guard::Category;
+    assert_eq!(
+        e.guard.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["r1", "r2", "r3"]
+    );
+    for (device, locals, opposite) in [
+        (
+            "r1",
+            ["198.51.100.1/32", "198.51.100.5/32", "203.0.113.1/32"],
+            "198.51.100.8/30",
+        ),
+        (
+            "r2",
+            ["198.51.100.2/32", "198.51.100.9/32", "203.0.113.65/32"],
+            "198.51.100.4/30",
+        ),
+        (
+            "r3",
+            ["198.51.100.6/32", "198.51.100.10/32", "203.0.113.129/32"],
+            "198.51.100.0/30",
+        ),
+    ] {
+        let mut expected = [
+            "198.51.100.0/30",
+            "198.51.100.4/30",
+            "198.51.100.8/30",
+            "203.0.113.0/26",
+            "203.0.113.64/26",
+            "203.0.113.128/26",
+        ]
+        .into_iter()
+        .chain(locals)
+        .map(|p| (p, Category::Match))
+        .collect::<BTreeMap<_, _>>();
+        if device == "r1" {
+            expected.insert("192.0.2.128/25", Category::NotComputed);
+        }
+        for row in &e.guard[device] {
+            let prefix = row.prefix.to_string();
+            assert_eq!(row.vrf, "default");
+            assert_eq!(
+                expected.remove(prefix.as_str()),
+                Some(row.category),
+                "{device}: {row:?}"
+            );
+            let collected = row.collected.as_ref().unwrap();
+            assert!(collected.unknown.is_none());
+            if row.category == Category::Match {
+                assert_eq!(row.computed.as_ref(), Some(collected), "{device}: {row:?}");
+                assert!(row.fields.is_empty());
+                if prefix == opposite {
+                    assert_eq!(row.protocol, "ospf-1");
+                    assert_eq!(collected.next_hops.len(), 2);
+                    assert_ne!(collected.next_hops[0], collected.next_hops[1]);
+                }
+            } else {
+                assert_eq!(row.protocol, "bgp-64500");
+                assert_eq!(collected.next_hops, ["198.51.100.2@Ethernet1/1"]);
+                let uncomputed = row.computed.as_ref().unwrap();
+                assert_eq!(uncomputed.kind, "bgp");
+                assert!(uncomputed.next_hops.is_empty());
+                assert_eq!(
+                    uncomputed.unknown.as_deref(),
+                    Some("no bgp process of the vrf")
+                );
+                assert_eq!(row.reason, "no bgp process of the vrf");
+            }
+        }
+        assert!(expected.is_empty(), "{device}: {expected:?}");
     }
     assert_eq!(
         e.links.get(&("r1".to_string(), "Ethernet1/1".to_string())),
@@ -378,16 +425,49 @@ fn a_bgp_route_of_a_device_with_no_bgp_process_is_unknown_in_a_scenario_and_defi
 
 #[test]
 fn a_scenario_with_no_layer_is_the_snapshot_twin_and_a_scenario_is_the_same_in_2_builds() {
-    let dsts = ["203.0.113.74", "203.0.113.138", "192.0.2.130"];
-    let answers =
-        |t: &Twin| -> Vec<Vec<String>> { dsts.iter().map(|d| text(&run(t, d))).collect() };
-    let snapshot = answers(&twin(assemble(inputs(false))));
-    let none = answers(&twin(scenario(false, &[])));
-    assert_eq!(none, snapshot);
-    let one = answers(&twin(scenario(false, &["r1:Ethernet1/1"])));
-    let two = answers(&twin(scenario(false, &["r1:Ethernet1/1"])));
-    assert_eq!(one, two);
-    assert_ne!(one, snapshot);
+    let base = twin(assemble(inputs(false)));
+    let none = twin(scenario(false, &[]));
+    let cut = || twin(scenario(false, &["r1:Ethernet1/1"]));
+    let (one, two) = (cut(), cut());
+    for destination in [
+        "203.0.113.74",
+        "203.0.113.138",
+        "192.0.2.130",
+        "203.0.113.65",
+    ] {
+        let trace = |t: &Twin| {
+            let h = Header::request(ip("203.0.113.10"), ip(destination), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(22);
+            Executor::new(t)
+                .run(&Query::path(t, &h).with_ingress("r1", "Ethernet1/3"))
+                .unwrap()
+        };
+        let snapshot = trace(&base);
+        delta::same_path(&snapshot, &trace(&none));
+        let edited = trace(&one);
+        delta::same_path(&edited, &trace(&two));
+        if matches!(destination, "203.0.113.74" | "203.0.113.65") {
+            assert_eq!(path(&snapshot).0, ["r1", "r2"]);
+            assert_eq!(path(&edited).0, ["r1", "r3", "r2"]);
+            if destination.ends_with(".65") {
+                for (a, route) in [
+                    (&snapshot, vec!["r2", "r1"]),
+                    (&edited, vec!["r2", "r3", "r1"]),
+                ] {
+                    assert_eq!(path(a).1, VerdictKind::Deliver);
+                    delta::assert_reply_coverage(a);
+                    let back = a
+                        .reply_of(0)
+                        .expect("r2 returns the SYN response to the LAN of r1");
+                    assert_eq!(path(back).0, route);
+                    assert_eq!(last_reason(back), LAN_EGRESS);
+                }
+            } else {
+                assert_eq!(last_reason(&edited), LAN_EGRESS);
+            }
+        }
+    }
 }
 
 #[test]
@@ -427,20 +507,28 @@ fn scenario_of(texts: &[&str]) -> Result<Estate, String> {
 
 #[test]
 fn an_ospf_session_down_layer_moves_the_path_and_keeps_the_interface_up() {
-    let layer = "session-down ospf r1:Ethernet1/1";
-    let t = twin(scenario_of(&[layer]).expect("the scenario builds"));
-    let a = run(&t, "203.0.113.74");
-    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
-    assert!(names_layer(&a, &format!("layer 1: {layer}")));
-    // The far end r2 has no adjacency on the link, and the connected
-    // network of the link stays at r1.
-    let back = run_from(&t, "r2", "203.0.113.74", "203.0.113.10");
-    assert_eq!(path(&back).0, ["r2", "r3", "r1"], "{:#?}", text(&back));
-    let link = run(&t, "198.51.100.2");
-    assert_eq!(path(&link).0, ["r1", "r2"], "{:#?}", text(&link));
-    // The same layer from the far end gives the same answers.
-    let other = twin(scenario_of(&["session-down ospf r2:Ethernet1/1"]).unwrap());
-    assert_eq!(path(&run(&other, "203.0.113.74")).0, ["r1", "r3", "r2"]);
+    for endpoint in ["r1", "r2"] {
+        let layer = format!("session-down ospf {endpoint}:Ethernet1/1");
+        let t = twin(scenario_of(&[&layer]).expect("the scenario builds"));
+        for (src, from, dst, to, neighbor) in [
+            ("r1", "203.0.113.10", "r2", "203.0.113.74", "198.51.100.2"),
+            ("r2", "203.0.113.74", "r1", "203.0.113.10", "198.51.100.1"),
+        ] {
+            let a = run_from(&t, src, from, to);
+            assert_eq!(path(&a).0, [src, "r3", dst], "{layer} {:?}", text(&a));
+            assert_eq!(path(&a).1, VerdictKind::Unknown);
+            assert_eq!(last_reason(&a), LAN_EGRESS);
+            assert!(names_layer(&a, &format!("layer 1: {layer}")));
+            let connected = run_from(&t, src, from, neighbor);
+            assert_eq!(path(&connected).0, [src, dst]);
+            assert_eq!(
+                connected.verdict(),
+                Some(&rsim_core::Verdict::Deliver(
+                    rsim_core::Destination::Device(dst.into())
+                ))
+            );
+        }
+    }
 }
 
 #[test]
@@ -1100,6 +1188,12 @@ fn an_added_link_between_2_routed_ports_takes_the_path_and_its_steps_name_the_la
         Some(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION)
     );
     step(&a, "r1/out/Ethernet1/4");
+
+    assert_eq!(last_reason(&a), LAN_EGRESS);
+    let local = run(&t, "203.0.113.65");
+    assert_eq!(path(&local).0, ["r1", "r2"]);
+    assert_eq!(path(&local).1, VerdictKind::Deliver);
+    step(&local, "r1/out/Ethernet1/4");
 }
 
 #[test]
@@ -1117,6 +1211,13 @@ fn a_link_down_layer_takes_down_the_2_ends_of_an_added_link() {
 
 #[test]
 fn an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer() {
+    crate::cases::check!(
+        an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer_case,
+        each_function_of_an_added_device_has_a_span_of_its_layer,
+    );
+}
+
+fn an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer_case() {
     let e = build_layers(&[r4()]).expect("the scenario builds");
     assert_eq!(e.vendors.get("r4").map(String::as_str), Some("nxos"));
     let t = twin(e);
@@ -1129,9 +1230,31 @@ fn an_added_device_has_the_functions_of_its_config_and_the_spans_of_its_layer() 
         lan.contains("[layer 1: add-device r4/config:11-16"),
         "{lan}"
     );
+
+    let local = run_from(&t, "r4", "203.0.113.202", "203.0.113.193");
+    assert_eq!(path(&local).0, ["r4"]);
+    assert_eq!(
+        local.verdict(),
+        Some(&rsim_core::Verdict::Deliver(
+            rsim_core::Destination::Device("r4".into())
+        ))
+    );
+    let branch = local.branches().next().unwrap();
+    let received = branch
+        .steps
+        .iter()
+        .find(|step| step.function.as_str() == "r4/in/Ethernet1/3")
+        .unwrap();
+    assert!(
+        received
+            .provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "layer 1: add-device r4/config"
+                && s.first_line == 11
+                && s.last_line == 16)
+    );
 }
 
-#[test]
 fn each_function_of_an_added_device_has_a_span_of_its_layer() {
     let t = twin(build_layers(&[r4()]).expect("the scenario builds"));
     spans::assert_spans(&t);
@@ -1141,6 +1264,7 @@ fn each_function_of_an_added_device_has_a_span_of_its_layer() {
         .collect();
     assert!(!added.is_empty());
     for f in added {
+        assert!(!f.provenance().is_empty(), "{} lacks its source", f.id());
         for s in f.provenance() {
             assert!(
                 s.file.starts_with("layer 1: add-device r4/config"),
@@ -1214,6 +1338,13 @@ fn switch(name: &str) -> Layer {
 
 #[test]
 fn an_added_router_linked_to_the_twin_forwards_over_ospf_with_assumption() {
+    crate::cases::check!(
+        an_added_router_linked_to_the_twin_forwards_over_ospf_with_assumption_case,
+        the_build_on_a_held_base_lowers_again_each_switch_of_an_add_layer,
+    );
+}
+
+fn an_added_router_linked_to_the_twin_forwards_over_ospf_with_assumption_case() {
     let layers = vec![
         free_port("r2", "198.51.100.17"),
         r4(),
@@ -1265,7 +1396,63 @@ fn a_link_between_switch_ports_of_2_added_devices_joins_and_builds() {
     let end = |d: &str| (d.to_string(), "Ethernet1/1".to_string());
     assert_eq!(e.links.get(&end("s1")), Some(&vec![end("s2")]));
     assert_eq!(e.links.get(&end("s2")), Some(&vec![end("s1")]));
-    let _twin = e.builder.build().expect("the twin builds");
+    use rsim_core::{
+        Attr, BridgeDomainId, Context, FieldValue, FlowState, FunctionId, Outcome, PacketSet,
+        VlanTag,
+    };
+    let t = twin(e);
+    let frame = PacketSet::single(
+        &t.arena(None),
+        &Header::request(ip("192.0.2.1"), ip("192.0.2.2"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(80),
+    );
+    for (a, b) in [("s1", "s2"), ("s2", "s1")] {
+        let bd =
+            |device: &str, vlan| Attr::Known(BridgeDomainId::new(format!("{device}/vlan{vlan}")));
+        let port =
+            |device: &str, dir: &str| FunctionId::new(format!("{device}/port/Ethernet1/1/{dir}"));
+        let source = t.function(&port(a, "out")).unwrap();
+        let receiver = t.function(&port(b, "in")).unwrap();
+        let state = FlowState::default();
+        for vlan in [10, 11] {
+            let ctx = Context {
+                bridge_domain: bd(a, vlan),
+                ..Context::default()
+            };
+            let rows = source.apply(&frame, &ctx, &state);
+            rsim_engine::check_partition(&frame, &rows).unwrap();
+            let [sent] = rows.as_slice() else {
+                panic!("{rows:?}")
+            };
+            let tagged = frame.set_vlan(Some(VlanTag::dot1q(vlan)));
+            if vlan == 10 {
+                assert_eq!(sent.outcome, Outcome::Forward(port(b, "in")));
+                assert_eq!(sent.packets, tagged);
+            } else {
+                assert_eq!(sent.outcome, Outcome::Drop);
+            }
+            let rows = receiver.apply(&tagged, &sent.ctx, &state);
+            rsim_engine::check_partition(&tagged, &rows).unwrap();
+            let [received] = rows.as_slice() else {
+                panic!("{rows:?}")
+            };
+            if vlan == 10 {
+                assert_eq!(received.ctx.bridge_domain, bd(b, vlan));
+                assert_eq!(received.packets, tagged);
+                assert!(
+                    matches!(received.outcome, Outcome::Forward(_)),
+                    "{received:?}"
+                );
+                assert_eq!(
+                    received.packets.witness().unwrap().current.vlan,
+                    FieldValue::Known(10)
+                );
+            } else {
+                assert_eq!(received.outcome, Outcome::Drop, "{received:?}");
+            }
+        }
+    }
 }
 
 /// The inputs where r1 has a collected OSPF neighbour table with the router
@@ -1357,6 +1544,28 @@ fn an_ospf_route_over_the_maximum_paths_gives_candidates_with_the_assumption() {
         "{:#?}",
         text(&a)
     );
+
+    let mut paths = Vec::new();
+    for b in a.branches() {
+        assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+        assert_eq!(b.steps.last().unwrap().reason.detail, LAN_EGRESS);
+        let arena = rsim_core::SetArena::standalone();
+        let requests = a.input.copy_to(&arena).project_original();
+        assert!(!requests.is_empty());
+        assert_eq!(b.packets.copy_to(&arena).project_original(), requests);
+        assert!(arena.fault().is_none());
+        let hop = b.steps.iter().find(|s| s.alternative.is_some()).unwrap();
+        let devices = member_routes::routers(&b);
+        let expected = if devices.len() == 2 {
+            "198.51.100.2 on Ethernet1/1"
+        } else {
+            "198.51.100.6 on Ethernet1/2"
+        };
+        assert!(hop.reason.detail.contains(expected), "{hop:?}");
+        paths.push(devices);
+    }
+    paths.sort();
+    assert_eq!(paths, [vec!["r1", "r2"], vec!["r1", "r3", "r2"]]);
 }
 
 /// The triangle with the address 198.51.100.13/30 on r2 Ethernet1/1 and the
@@ -1403,6 +1612,13 @@ fn link_notes(e: &Estate, device: &str) -> Vec<String> {
 
 #[test]
 fn an_ospf_adjacency_on_a_port_that_the_link_join_links_to_another_router_is_a_router_gap() {
+    crate::cases::check!(
+        an_ospf_adjacency_on_a_port_that_the_link_join_links_to_another_router_is_a_router_gap_case,
+        an_ospf_adjacency_on_a_port_with_no_link_in_the_link_join_is_no_gap,
+    );
+}
+
+fn an_ospf_adjacency_on_a_port_that_the_link_join_links_to_another_router_is_a_router_gap_case() {
     let e = assemble(moved_subnet(true));
     assert_eq!(
         e.links.get(&("r1".to_string(), "Ethernet1/1".to_string())),
@@ -1428,7 +1644,6 @@ fn an_ospf_adjacency_on_a_port_that_the_link_join_links_to_another_router_is_a_r
     assert_eq!(row.category, rsim_guard::Category::NotComputed, "{row:?}");
 }
 
-#[test]
 fn an_ospf_adjacency_on_a_port_with_no_link_in_the_link_join_is_no_gap() {
     let e = assemble(moved_subnet(false));
     assert_eq!(
@@ -1735,36 +1950,169 @@ fn an_unread_or_different_external_tag_preserves_the_path_to_the_default_origina
     }
 }
 
+fn check_database_disagreement(e: &Estate, lsdb: Lsdb) {
+    use rsim_guard::ospf::Category;
+
+    let (key, kind, category, line) = match lsdb {
+        Lsdb::Differ => ("192.0.2.3", LsaType::Router, Category::Differ, 102),
+        Lsdb::OnlyCollected => ("192.0.2.9", LsaType::Router, Category::OnlyCollected, 105),
+        Lsdb::OnlyBuilt => ("198.51.100.8/30", LsaType::Network, Category::OnlyBuilt, 0),
+        _ => unreachable!(),
+    };
+    for device in ["r1", "r2", "r3"] {
+        let rows = &e.ospf_guard[device];
+        assert_eq!(rows.len(), 5 + usize::from(lsdb == Lsdb::OnlyCollected));
+        let disputed: Vec<_> = rows
+            .iter()
+            .filter(|row| row.category != Category::Match)
+            .collect();
+        let row = if lsdb == Lsdb::OnlyBuilt {
+            // Without the network LSA the two routers can identify
+            // the DR, but cannot resolve its address to the subnet.
+            let [r2, r3, network] = disputed.as_slice() else {
+                panic!("{rows:?}")
+            };
+            for (router, id, addr, source) in [
+                (r2, "192.0.2.2", "198.51.100.9", 101),
+                (r3, "192.0.2.3", "198.51.100.10", 102),
+            ] {
+                assert_eq!(
+                    (router.key.as_str(), router.lsa_type, router.category),
+                    (id, LsaType::Router, Category::Differ)
+                );
+                assert_eq!(router.fields, ["links"]);
+                assert_eq!(
+                    router.collected_spans,
+                    [SourceSpan::line(format!("{device}/ospf"), source)]
+                );
+                assert!(
+                    router
+                        .built
+                        .as_ref()
+                        .unwrap()
+                        .contains(&format!("transit 198.51.100.8/30 data {addr} metric 10"))
+                );
+                assert_eq!(
+                    router
+                        .built
+                        .as_ref()
+                        .unwrap()
+                        .replace("transit 198.51.100.8/30", "transit dr 198.51.100.10"),
+                    *router.collected.as_ref().unwrap()
+                );
+            }
+            network
+        } else {
+            let [row] = disputed.as_slice() else {
+                panic!("{rows:?}")
+            };
+            row
+        };
+        assert_eq!(
+            (row.key.as_str(), row.lsa_type, row.category),
+            (key, kind, category)
+        );
+        assert_eq!(
+            (row.version, row.vrf.as_str(), row.area),
+            (Version::V2, "default", Some(v4("0.0.0.0")))
+        );
+        assert!(row.affects_spf());
+        assert_eq!(row.built.is_some(), lsdb != Lsdb::OnlyCollected);
+        assert_eq!(row.collected.is_some(), lsdb != Lsdb::OnlyBuilt);
+        if lsdb == Lsdb::Differ {
+            assert_eq!(row.fields, ["links"]);
+            for (value, metric) in [(&row.built, 10), (&row.collected, 20)] {
+                assert!(
+                    value
+                        .as_ref()
+                        .unwrap()
+                        .contains(&format!("192.0.2.1 data 198.51.100.6 metric {metric}")),
+                    "{row:?}"
+                );
+            }
+        } else {
+            assert!(row.fields.is_empty());
+        }
+        if lsdb == Lsdb::OnlyBuilt {
+            assert!(row.collected_spans.is_empty());
+        } else {
+            assert_eq!(
+                row.collected_spans,
+                [SourceSpan::line(format!("{device}/ospf"), line)]
+            );
+        }
+    }
+}
+
+fn check_ospf_detour(t: &Twin) {
+    for dst in ["203.0.113.65", "203.0.113.74"] {
+        let a = run(t, dst);
+        assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:?}", text(&a));
+        assert!(step(&a, "r1/route").contains("via 198.51.100.6 on Ethernet1/2"));
+        assert!(step(&a, "r3/route").contains("via 198.51.100.9 on Ethernet1/2"));
+        assert!(names_layer(&a, "layer 1: link-down r1:Ethernet1/1"));
+        if dst.ends_with(".65") {
+            assert!(
+                matches!(a.verdict(), Some(rsim_core::Verdict::Deliver(rsim_core::Destination::Device(d))) if d.as_str()=="r2")
+            );
+        } else {
+            assert_eq!(path(&a).1, VerdictKind::Unknown);
+            assert_eq!(last_reason(&a), LAN_EGRESS);
+        }
+    }
+}
+
 #[test]
-fn a_collected_ospf_database_that_differs_from_the_base_makes_a_changed_ospf_route_of_its_area_unknown()
- {
-    let all = [1, 2, 3];
+fn the_forward_detour_survives_a_reverse_metric_or_an_isolated_stub_router() {
     let down = [Layer::parse("link-down r1:Ethernet1/1").unwrap()];
-    let cases = [
-        (Lsdb::Differ, "r3 192.0.2.3 Differ"),
-        (Lsdb::OnlyCollected, "r3 192.0.2.9 OnlyCollected"),
-        (Lsdb::OnlyBuilt, "r3 198.51.100.8/30 OnlyBuilt"),
-    ];
-    for (lsdb, row) in cases {
-        let e = assemble(ospf_inputs(true, lsdb, &all));
-        let rows = guard_rows(&e);
-        assert!(rows.iter().any(|r| r == row), "{lsdb:?}: {rows:#?}");
-        let t = ospf_scenario(ospf_inputs(true, lsdb, &all), &down);
-        let a = run(&t, "203.0.113.74");
+    for lsdb in [Lsdb::Differ, Lsdb::OnlyCollected] {
+        let inputs = ospf_inputs(true, lsdb, &[1, 2, 3]);
+        check_database_disagreement(&assemble(inputs.clone()), lsdb);
+        let t = ospf_scenario(inputs, &down);
+        check_ospf_detour(&t);
+        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+    }
+}
+
+#[test]
+fn the_detour_depends_on_the_missing_transit_network_lsa() {
+    let down = [Layer::parse("link-down r1:Ethernet1/1").unwrap()];
+    let inputs = ospf_inputs(true, Lsdb::OnlyBuilt, &[1, 2, 3]);
+    check_database_disagreement(&assemble(inputs.clone()), Lsdb::OnlyBuilt);
+    let t = ospf_scenario(inputs, &down);
+    for dst in ["203.0.113.65", "203.0.113.74"] {
+        let a = run(&t, dst);
         assert_eq!(
             path(&a),
             (vec!["r1".to_string()], VerdictKind::Unknown),
-            "{lsdb:?}: {:#?}",
+            "{:?}",
             text(&a)
         );
-        assert!(
-            last_reason(&a).contains(OSPF_DATABASE_DIFFERS),
-            "{lsdb:?}: {:#?}",
-            text(&a)
-        );
-        // A route that the layer does not change keeps the collected route.
-        assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+        let branch = a.branches().next().unwrap();
+        let end = branch.steps.last().unwrap();
+        assert_eq!(end.function.as_str(), "r1/route");
+        assert_eq!(end.rib_guard, rsim_core::RibGuardFlag::NotChecked);
+        assert!(last_reason(&a).contains(OSPF_DATABASE_DIFFERS));
     }
+    assert_eq!(path(&run(&t, "203.0.113.138")).0, ["r1", "r3"]);
+    // The disputed r2-r3 network is the only way past r3 after the cut.
+    let complete = || ospf_inputs(true, Lsdb::Same, &[1, 2, 3]);
+    check_ospf_detour(&ospf_scenario(complete(), &down));
+    let lost = [
+        down[0].clone(),
+        Layer::parse("link-down r3:Ethernet1/2").unwrap(),
+    ];
+    let a = run(&ospf_scenario(complete(), &lost), "203.0.113.65");
+    assert_eq!(
+        path(&a),
+        (vec!["r1".to_string(), "r3".to_string()], VerdictKind::Drop),
+        "{:?}",
+        text(&a)
+    );
+    let branch = a.branches().next().unwrap();
+    let end = branch.steps.last().unwrap();
+    assert_eq!(end.function.as_str(), "r3/route");
+    assert_eq!(end.reason.code, rsim_core::ReasonCode::NoRoute);
 }
 
 /// A collected static route row of the VRF `default` of switch `device`.
@@ -1806,19 +2154,21 @@ fn routes_of<'a>(inputs: &'a mut [Input], device: &str) -> &'a mut Vec<RouteRow>
 #[test]
 fn a_recursive_seeded_static_route_whose_gateway_route_a_remote_layer_withdraws_is_unknown() {
     let all = [1, 2, 3];
-    let with_static = || {
+    let with_static = |hop: &str, interface: Option<&str>| {
         let mut inputs = ospf_inputs(true, Lsdb::Same, &all);
-        routes_of(&mut inputs, "r1").push(static_row(
-            "r1",
-            "198.51.100.128/25",
-            "203.0.113.74",
-            None,
-            1,
-        ));
+        routes_of(&mut inputs, "r1").push(static_row("r1", "198.51.100.128/25", hop, interface, 1));
         inputs
     };
     let down = [Layer::parse("link-down r2:Ethernet1/3").unwrap()];
-    let t = ospf_scenario(with_static(), &down);
+    let recursive = || with_static("203.0.113.74", None);
+    let restored = ospf_scenario(recursive(), &[]);
+    let active = run(&restored, "203.0.113.74");
+    assert_eq!(path(&active).0, ["r1", "r2"]);
+    assert_eq!(last_reason(&active), LAN_EGRESS);
+    let t = ospf_scenario(recursive(), &down);
+    let withdrawn = run(&t, "203.0.113.74");
+    assert_ne!(path(&withdrawn).0, ["r1", "r2"]);
+    assert!(!step(&withdrawn, "r1/route").contains("via 198.51.100.2 on Ethernet1/1"));
     let a = run(&t, "198.51.100.130");
     assert_eq!(
         path(&a),
@@ -1831,18 +2181,40 @@ fn a_recursive_seeded_static_route_whose_gateway_route_a_remote_layer_withdraws_
         "{:#?}",
         text(&a)
     );
+
+    assert_eq!(
+        a.branches()
+            .next()
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .function
+            .as_str(),
+        "r1/route"
+    );
+    let connected = ospf_scenario(with_static("198.51.100.2", Some("Ethernet1/1")), &down);
+    let known = run(&connected, "198.51.100.130");
+    assert!(
+        step(&known, "r1/route").contains("via 198.51.100.2 on Ethernet1/1"),
+        "{:?}",
+        text(&known)
+    );
+    step(&known, "r2/route");
+    let repaired = run(&ospf_scenario(recursive(), &[]), "203.0.113.74");
+    delta::same_path_without_replies(&active, &repaired);
 }
 
 #[test]
 fn a_seeded_floating_static_route_does_not_hide_an_ospf_route_that_a_layer_adds() {
-    let inputs = || {
+    let inputs = |distance| {
         let mut inputs = inputs_of(triangle::ospf_devices(true));
         routes_of(&mut inputs, "r1").push(static_row(
             "r1",
             "198.51.100.64/26",
             "198.51.100.6",
             Some("Ethernet1/2"),
-            250,
+            distance,
         ));
         for i in &mut inputs {
             if let Input::Nxos {
@@ -1863,14 +2235,14 @@ fn a_seeded_floating_static_route_does_not_hide_an_ospf_route_that_a_layer_adds(
         }
         inputs
     };
-    let base = twin(assemble(inputs()));
+    let base = twin(assemble(inputs(250)));
     let a = run(&base, "198.51.100.65");
     assert_eq!(path(&a).0, ["r1", "r3"], "{:#?}", text(&a));
     let layers = [merge(
         "r2",
         "interface Ethernet1/4\n  no switchport\n  ip address 198.51.100.65/26\n  ip ospf network point-to-point\n  ip ospf cost 5\n  ip router ospf 1 area 0.0.0.0\n  no shutdown\n",
     )];
-    let t = ospf_scenario(inputs(), &layers);
+    let t = ospf_scenario(inputs(250), &layers);
     let a = run(&t, "198.51.100.65");
     assert_eq!(
         path(&a),
@@ -1878,28 +2250,53 @@ fn a_seeded_floating_static_route_does_not_hide_an_ospf_route_that_a_layer_adds(
         "{:#?}",
         text(&a)
     );
+
+    assert!(last_reason(&a).contains(GUARD_MISMATCH), "{:?}", text(&a));
+    let end = *a.branches().next().unwrap().steps.last().unwrap();
+    assert_eq!(end.function.as_str(), "r1/route");
+    assert_eq!(end.rib_guard, rsim_core::RibGuardFlag::DiffersFromCollected);
+    let preferred = run(&ospf_scenario(inputs(1), &layers), "198.51.100.65");
+    assert_eq!(
+        path(&preferred).0,
+        ["r1", "r3", "r2"],
+        "{:?}",
+        text(&preferred)
+    );
+    assert_eq!(path(&preferred).1, VerdictKind::Deliver);
+    assert!(step(&preferred, "r3/route").contains("via 198.51.100.9 on Ethernet1/2"));
+    assert!(step(&preferred, "r1/route").contains("via 198.51.100.6 on Ethernet1/2"));
+    let mut unseeded = inputs(250);
+    routes_of(&mut unseeded, "r1").retain(|r| r.prefix.text() != "198.51.100.64/26");
+    let learned = run(&ospf_scenario(unseeded, &layers), "198.51.100.65");
+    assert_eq!(path(&learned).0, ["r1", "r2"], "{:?}", text(&learned));
+    assert_eq!(path(&learned).1, VerdictKind::Deliver);
+    assert!(step(&learned, "r1/route").contains("via 198.51.100.2 on Ethernet1/1"));
 }
 
 #[test]
-fn an_ospf_route_of_a_differing_area_that_the_scenario_withdraws_is_unknown() {
-    let all = [1, 2, 3];
+fn a_disputed_reverse_metric_cannot_restore_either_severed_exit() {
     let down = [
         Layer::parse("link-down r1:Ethernet1/1").unwrap(),
         Layer::parse("link-down r1:Ethernet1/2").unwrap(),
     ];
-    let t = ospf_scenario(ospf_inputs(true, Lsdb::Differ, &all), &down);
-    let a = run(&t, "203.0.113.74");
-    assert_eq!(
-        path(&a),
-        (vec!["r1".to_string()], VerdictKind::Unknown),
-        "{:#?}",
-        text(&a)
-    );
-    assert!(
-        last_reason(&a).contains(OSPF_DATABASE_DIFFERS),
-        "{:#?}",
-        text(&a)
-    );
+    let inputs = ospf_inputs(true, Lsdb::Differ, &[1, 2, 3]);
+    check_database_disagreement(&assemble(inputs.clone()), Lsdb::Differ);
+    check_ospf_detour(&ospf_scenario(inputs.clone(), &down[..1]));
+    let t = ospf_scenario(inputs, &down);
+    for dst in ["203.0.113.65", "203.0.113.74"] {
+        let a = run(&t, dst);
+        assert_eq!(
+            path(&a),
+            (vec!["r1".to_string()], VerdictKind::Drop),
+            "{:?}",
+            text(&a)
+        );
+        let branch = a.branches().next().unwrap();
+        let end = branch.steps.last().unwrap();
+        assert_eq!(end.function.as_str(), "r1/route");
+        assert_eq!(end.reason.code, rsim_core::ReasonCode::NoRoute);
+        assert!(!last_reason(&a).contains(OSPF_DATABASE_DIFFERS));
+    }
 }
 
 #[test]
@@ -1908,31 +2305,70 @@ fn the_collected_router_id_of_a_process_with_none_in_its_config_holds_in_a_scena
     let all = [1, 2, 3];
     let down = Layer::parse("link-down r1:Ethernet1/1").unwrap();
     let e = assemble(ospf_inputs(false, Lsdb::Same, &all));
-    assert!(all_match(&e), "{:#?}", guard_rows(&e));
-    let t = ospf_scenario(
-        ospf_inputs(false, Lsdb::Same, &all),
-        std::slice::from_ref(&down),
-    );
-    let a = run(&t, "203.0.113.74");
-    assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{:#?}", text(&a));
-    assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
-
-    // With no collected database of r3, its process has no router ID.
-    let t = ospf_scenario(
-        ospf_inputs(false, Lsdb::Same, &[1, 2]),
-        std::slice::from_ref(&down),
-    );
-    let a = run(&t, "203.0.113.74");
-    assert_eq!(path(&a).1, VerdictKind::Unknown, "{:#?}", text(&a));
-
-    // A source layer on r3 leaves its collected database out.
-    let layers = [
-        merge("r3", "interface Ethernet1/3\n    ip ospf cost 10\n"),
-        down,
-    ];
-    let t = ospf_scenario(ospf_inputs(false, Lsdb::Same, &all), &layers);
-    let a = run(&t, "203.0.113.74");
-    assert_eq!(path(&a).1, VerdictKind::Unknown, "{:#?}", text(&a));
+    let rows = guard_rows(&e);
+    assert_eq!(rows.len(), 15, "{rows:?}");
+    assert!(all_match(&e), "{rows:?}");
+    let test = |observed: &[usize], costs: &[u32], changed: &[&str], known: bool| {
+        let mut layers = costs
+            .iter()
+            .map(|cost| {
+                merge(
+                    "r3",
+                    &format!("interface Ethernet1/3\n    ip ospf cost {cost}\n"),
+                )
+            })
+            .collect::<Vec<_>>();
+        layers.push(down.clone());
+        let estate = delta::assemble_scenario_with_changes(
+            ospf_inputs(false, Lsdb::Same, observed),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &layers,
+            changed,
+        )
+        .unwrap();
+        let t = twin(estate);
+        for dst in ["203.0.113.65", "203.0.113.74"] {
+            let a = run(&t, dst);
+            let case = format!("databases {observed:?}, r3 costs {costs:?}, destination {dst}");
+            if known {
+                assert_eq!(path(&a).0, ["r1", "r3", "r2"], "{case}: {:?}", text(&a));
+                if dst.ends_with(".65") {
+                    assert!(
+                        matches!(a.verdict(), Some(rsim_core::Verdict::Deliver(rsim_core::Destination::Device(d))) if d.as_str()=="r2"),
+                        "{case}: {:?}",
+                        text(&a)
+                    );
+                } else {
+                    assert_eq!(path(&a).1, VerdictKind::Unknown);
+                    assert_eq!(last_reason(&a), LAN_EGRESS, "{case}");
+                }
+            } else {
+                assert_eq!(
+                    path(&a),
+                    (vec!["r1".to_owned()], VerdictKind::Unknown),
+                    "{case}: {:?}",
+                    text(&a)
+                );
+                let branch = a.branches().next().unwrap();
+                let end = branch.steps.last().unwrap();
+                assert_eq!(end.function.as_str(), "r1/route", "{case}: {:?}", text(&a));
+                assert!(
+                    last_reason(&a).contains("of r3 has no known router ID"),
+                    "{case}: {:?}",
+                    text(&a)
+                );
+            }
+        }
+    };
+    test(&all, &[], &[], true);
+    test(&[1, 2], &[], &[], false);
+    // Repeating the collected cost keeps the source and its observed
+    // router ID. A real cost edit invalidates that observation until undo.
+    test(&all, &[10], &[], true);
+    test(&all, &[11], &["r3"], false);
+    test(&all, &[11, 10], &[], true);
+    test(&all, &[], &[], true);
 }
 
 /// The triangle with the link of r1 and r2 on the routed `port-channel1`
@@ -2010,6 +2446,13 @@ fn lag_scenario(members: &[usize], down: &str) -> Twin {
 
 #[test]
 fn a_link_down_on_the_one_member_of_a_port_channel_takes_down_the_channel_and_its_far_end() {
+    crate::cases::check!(
+        a_link_down_on_the_one_member_of_a_port_channel_takes_down_the_channel_and_its_far_end_case,
+        the_build_on_a_held_base_lowers_again_each_end_of_a_link_down_on_a_member_port,
+    );
+}
+
+fn a_link_down_on_the_one_member_of_a_port_channel_takes_down_the_channel_and_its_far_end_case() {
     let base = twin(assemble(lag_inputs(&[1])));
     let a = run(&base, "203.0.113.74");
     assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
@@ -2111,20 +2554,55 @@ fn one_member_loss_invalidates_a_bandwidth_based_ospf_cost() {
         ["r1", "r2"]
     );
     let after = assemble_scenario(
-        inputs,
+        inputs.clone(),
         &BTreeMap::new(),
         &BTreeMap::new(),
         &layers(&["r1:Ethernet1/4"]),
     )
     .unwrap();
-    let answer = run(&twin(after), "203.0.113.74");
+    let uncertain = twin(after);
+    let answer = run(&uncertain, "203.0.113.74");
     assert_eq!(
         path(&answer).1,
         VerdictKind::Unknown,
         "{:#?}",
         text(&answer)
     );
-    assert_ne!(last_reason(&answer), LAN_EGRESS);
+    let reason = last_reason(&answer);
+    assert!(
+        reason.contains("port channel port-channel1: automatic OSPF cost unknown after member loss: remaining bandwidth not known"),
+        "{:?}",
+        text(&answer)
+    );
+    let peer = run(&uncertain, "198.51.100.2");
+    assert_eq!(path(&peer).0, ["r1", "r2"], "{:?}", text(&peer));
+    assert_eq!(path(&peer).1, VerdictKind::Deliver);
+    let local = run_from(&uncertain, "r2", "203.0.113.74", "203.0.113.65");
+    assert_eq!(path(&local).0, ["r2"]);
+    assert_eq!(path(&local).1, VerdictKind::Deliver);
+    // Keep the 4 Gb/s total. At the 40 Gb/s reference a surviving
+    // 1 Gb/s member costs 40, a 3 Gb/s one costs 13, via r3 costs 20.
+    for (survivor, expected) in [
+        (1_000_000, vec!["r1", "r3", "r2"]),
+        (3_000_000, vec!["r1", "r2"]),
+    ] {
+        let mut complete = inputs.clone();
+        for input in complete.iter_mut().take(2) {
+            let Input::Nxos { sections, .. } = input else {
+                unreachable!()
+            };
+            let rows = serde_json::json!({"TABLE_interface":{"ROW_interface":[
+                {"interface":"port-channel1","eth_bw":4_000_000,"state":"up","admin_state":"up"},
+                {"interface":"Ethernet1/1","eth_bw":survivor,"state":"up","admin_state":"up"},
+                {"interface":"Ethernet1/4","eth_bw":4_000_000-survivor,"state":"up","admin_state":"up"}
+            ]}});
+            sections.get_mut("interfaces").unwrap().0 = rows.to_string().into_bytes();
+        }
+        let fixed = ospf_scenario(complete, &layers(&["r1:Ethernet1/4"]));
+        let answer = run(&fixed, "203.0.113.65");
+        assert_eq!(path(&answer).0, expected, "{survivor} {:?}", text(&answer));
+        assert_eq!(path(&answer).1, VerdictKind::Deliver);
+    }
 }
 
 #[test]
@@ -2339,7 +2817,23 @@ fn an_added_link_between_ospf_sub_interfaces_carries_the_ospf_routes() {
         Layer::parse("link-add r1:Ethernet1/4 r2:Ethernet1/4").unwrap(),
     ];
     let e = build_layers(&layers).expect("the scenario builds");
-    for p in &e.previews {
+    use rsim_ingest::scenario::ImpactDomain;
+    assert_eq!(e.previews.len(), 2, "{:?}", e.previews);
+    for (p, (layer, device)) in e.previews.iter().zip([(1, "r1"), (2, "r2")]) {
+        assert_eq!((p.layer, p.device.as_str()), (layer, device));
+        assert!(
+            p.stanzas_added
+                .iter()
+                .any(|path| path == &["interface Ethernet1/4.100"]),
+            "{p:?}"
+        );
+        for domain in [
+            ImpactDomain::Igp,
+            ImpactDomain::LinkAttributes,
+            ImpactDomain::L2Topology,
+        ] {
+            assert!(p.impact_domains.contains(&domain), "{p:?}");
+        }
         assert!(
             !p.impact_domains
                 .contains(&rsim_ingest::scenario::ImpactDomain::Filter),
@@ -2364,6 +2858,24 @@ fn an_added_link_between_ospf_sub_interfaces_carries_the_ospf_routes() {
         ),
         "{:#?}",
         text(&a)
+    );
+
+    let branch = a.branches().next().unwrap();
+    let wire = branch
+        .steps
+        .iter()
+        .find(|step| {
+            step.function.as_str().starts_with("r1/")
+                && step.output.witness().unwrap().current.vlan == rsim_core::FieldValue::Known(10)
+        })
+        .expect("802.1Q tag 10 on the wire");
+    assert_eq!(
+        wire.output.witness().unwrap().current.inner_vlan,
+        rsim_core::FieldValue::Absent
+    );
+    assert_eq!(
+        branch.packets.witness().unwrap().current.vlan,
+        rsim_core::FieldValue::Absent
     );
 }
 
@@ -2422,6 +2934,16 @@ fn an_added_link_between_ospf_sub_interfaces_of_2_network_types_is_a_gap_of_its_
     let back = run_from(&t, "r3", "203.0.113.138", "203.0.113.10");
     assert_eq!(path(&back).0, ["r3", "r1"], "{:#?}", text(&back));
     assert_eq!(last_reason(&back), LAN_EGRESS, "{:#?}", text(&back));
+
+    let route = step(&a, "r1/route");
+    assert!(route.contains("via 198.51.100.2 on Ethernet1/1"), "{route}");
+    step(&a, "r1/out/Ethernet1/1");
+    assert!(a.branches().flat_map(|b| b.steps).all(|s| {
+        s.assumption
+            .as_ref()
+            .is_none_or(|a| !a.contains(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION))
+    }));
+    assert!(step(&back, "r3/route").contains("via 198.51.100.5 on Ethernet1/1"));
 }
 
 /// The twin of an added link between the OSPF sub-interfaces of r1 and r2
@@ -2448,7 +2970,6 @@ fn sub_link(r1: &str, r2: &str, cost: u32) -> Twin {
     twin(build_layers(&layers).expect("the scenario builds"))
 }
 
-#[test]
 fn an_added_link_whose_smaller_mtu_end_has_no_mtu_ignore_keeps_the_path_of_the_base() {
     let t = sub_link(MTU_1500, "  mtu 9000\n", 5);
     let a = run(&t, "203.0.113.74");
@@ -2456,10 +2977,20 @@ fn an_added_link_whose_smaller_mtu_end_has_no_mtu_ignore_keeps_the_path_of_the_b
     assert!(!route.contains("Ethernet1/4.100"), "{route}");
     assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
     assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+
+    assert!(route.contains("via 198.51.100.2 on Ethernet1/1"), "{route}");
+    step(&a, "r1/out/Ethernet1/1");
 }
 
 #[test]
 fn an_added_link_whose_smaller_mtu_end_has_mtu_ignore_carries_the_ospf_routes() {
+    crate::cases::check!(
+        an_added_link_whose_smaller_mtu_end_has_mtu_ignore_carries_the_ospf_routes_case,
+        an_added_link_whose_smaller_mtu_end_has_no_mtu_ignore_keeps_the_path_of_the_base,
+    );
+}
+
+fn an_added_link_whose_smaller_mtu_end_has_mtu_ignore_carries_the_ospf_routes_case() {
     let t = sub_link("  mtu 1500\n  ip ospf mtu-ignore\n", "  mtu 9000\n", 5);
     let a = run(&t, "203.0.113.74");
     let route = step(&a, "r1/route");
@@ -2512,6 +3043,16 @@ fn an_added_link_with_an_mtu_that_is_not_known_is_a_gap_of_its_adjacency() {
     let back = run_from(&t, "r3", "203.0.113.138", "203.0.113.10");
     assert_eq!(path(&back).0, ["r3", "r1"], "{:#?}", text(&back));
     assert_eq!(last_reason(&back), LAN_EGRESS, "{:#?}", text(&back));
+
+    let route = step(&a, "r1/route");
+    assert!(route.contains("via 198.51.100.2 on Ethernet1/1"), "{route}");
+    step(&a, "r1/out/Ethernet1/1");
+    assert!(a.branches().flat_map(|b| b.steps).all(|s| {
+        s.assumption
+            .as_ref()
+            .is_none_or(|a| !a.contains(rsim_ingest::scenario::ADDED_LINK_ARP_ASSUMPTION))
+    }));
+    assert!(step(&back, "r3/route").contains("via 198.51.100.5 on Ethernet1/1"));
 }
 
 #[test]
@@ -2521,9 +3062,34 @@ fn a_link_override_on_both_ends_of_a_point_to_point_ospf_link_keeps_the_path() {
     let a = run(&t, "203.0.113.74");
     assert_eq!(path(&a).0, ["r1", "r2"], "{:#?}", text(&a));
     assert_eq!(last_reason(&a), LAN_EGRESS, "{:#?}", text(&a));
+
+    for (device, src, dst) in [
+        ("r1", "203.0.113.10", "203.0.113.65"),
+        ("r2", "203.0.113.74", "203.0.113.1"),
+    ] {
+        let local = run_from(&t, device, src, dst);
+        assert_eq!(path(&local).1, VerdictKind::Deliver);
+        let b = local.branches().next().unwrap();
+        let limit = b.mtu.as_ref().unwrap().all();
+        assert_eq!(
+            limit,
+            rsim_core::MtuBound {
+                bytes: Some(1400),
+                upper_bound: false
+            }
+        );
+        assert_eq!(limit.fits(1399), Some(true));
+        assert_eq!(limit.fits(1400), Some(true));
+        assert_eq!(limit.fits(1401), Some(false));
+        let link = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == format!("{device}/out/Ethernet1/1"))
+            .unwrap();
+        assert_eq!(link.mtu, Some(rsim_core::MtuCondition::Link(Some(1400))));
+    }
 }
 
-#[test]
 fn the_build_on_a_held_base_lowers_again_each_switch_of_an_add_layer() {
     let layers = vec![
         free_port("r2", "198.51.100.17"),
@@ -2572,7 +3138,6 @@ fn the_build_on_a_held_base_lowers_again_the_summary_of_an_end_of_an_added_link(
     assert!(!reused.summaries.contains("r1"), "{reused:?}");
 }
 
-#[test]
 fn the_build_on_a_held_base_lowers_again_each_end_of_a_link_down_on_a_member_port() {
     let layers = layers(&["r1:Ethernet1/1"]);
     let (_, reused) = delta::held_scenario(
@@ -2763,7 +3328,25 @@ mod fib {
                 let restored = changed(input.clone(), &[layer.clone(), remove], "198.51.100.65");
                 assert_eq!(path(&restored).1, VerdictKind::Drop);
             }
+            if distance == Some(250) {
+                let mut unseeded = input.clone();
+                routes_of(&mut unseeded, "r1").retain(|r| r.prefix.text() != "198.51.100.64/26");
+                let learned = changed(unseeded, std::slice::from_ref(&layer), "198.51.100.65");
+                assert_eq!(path(&learned).0, ["r1", "r2"]);
+                assert_eq!(path(&learned).1, VerdictKind::Deliver);
+                assert!(step(&learned, "r1/route").contains("via 198.51.100.2 on Ethernet1/1"));
+            }
             let a = changed(input, &[layer], "198.51.100.65");
+            let end = *a.branches().next().unwrap().steps.last().unwrap();
+            assert_eq!(end.function.as_str(), "r1/route");
+            match distance {
+                Some(250) => {
+                    assert!(end.reason.detail.contains(GUARD_MISMATCH), "{end:?}");
+                    assert_eq!(end.rib_guard, rsim_core::RibGuardFlag::DiffersFromCollected);
+                }
+                Some(1) => assert_eq!(end.reason.code, rsim_core::ReasonCode::NullRoute),
+                _ => {}
+            }
             assert_eq!(
                 path(&a).1,
                 if distance == Some(1) {
@@ -2828,16 +3411,32 @@ mod fib {
                 "192.0.2.5",
             );
             assert_eq!(path(&restored).1, VerdictKind::Drop);
+            let end = *restored.branches().next().unwrap().steps.last().unwrap();
+            assert_eq!(end.function.as_str(), "r1/route");
+            assert_eq!(end.reason.code, rsim_core::ReasonCode::NullRoute);
+            assert!(end.reason.detail.contains("192.0.2.5/32"), "{end:?}");
             let a = changed(input, &[delete(DROP)], "192.0.2.5");
+            assert_eq!(path(&a).1, VerdictKind::Unknown);
+            assert_eq!(last_reason(&a), LAN_EGRESS);
+            let branch = a.branches().next().unwrap();
+            let route = branch
+                .steps
+                .iter()
+                .find(|step| step.function.as_str() == "r1/route")
+                .unwrap();
             assert!(
-                text(&a).join(" ").contains("192.0.2.0/26"),
-                "{:?}",
-                text(&a)
+                route.reason.detail.contains("192.0.2.0/26")
+                    && route.reason.detail.contains("Ethernet1/3"),
+                "{route:?}"
             );
-            assert!(
-                text(&a).join(" ").contains("00:00:5e:00:53:55"),
-                "{:?}",
-                text(&a)
+            let hop = branch
+                .steps
+                .iter()
+                .find(|step| step.function.as_str() == "r1/nexthop")
+                .unwrap();
+            assert_eq!(
+                hop.output.witness().unwrap().current.dst_mac,
+                rsim_core::FieldValue::Known("00:00:5e:00:53:55".parse().unwrap())
             );
         }
     }
@@ -3018,6 +3617,27 @@ fn an_isolated_ospf_difference_preserves_triangle_failover() {
                 .iter()
                 .any(|r| r.category == rsim_guard::ospf::Category::Differ)
         );
+        let differences = base.ospf_guard["isolated"]
+            .iter()
+            .filter(|r| r.affects_spf())
+            .collect::<Vec<_>>();
+        let [difference] = differences.as_slice() else {
+            panic!("{differences:?}")
+        };
+        assert_eq!(
+            difference.version,
+            if protocol == "ospf" {
+                Version::V2
+            } else {
+                Version::V3
+            }
+        );
+        assert_eq!(difference.area, Some(v4("0.0.0.0")));
+        assert!(
+            difference.built.as_ref().unwrap().contains("metric 3")
+                && difference.collected.as_ref().unwrap().contains("metric 8"),
+            "{difference:?}"
+        );
         let base = twin(base);
         let (_, verdict) = path(&run(&base, "203.0.113.74"));
         let sessions = BTreeMap::new();
@@ -3033,10 +3653,18 @@ fn an_isolated_ospf_difference_preserves_triangle_failover() {
         .unwrap();
         let on = delta::same(&fresh, &on, &base).unwrap();
         let after = run(&twin(fresh), "203.0.113.74");
-        delta::same_path(&after, &run(&on, "203.0.113.74"));
+        delta::same_path_without_replies(&after, &run(&on, "203.0.113.74"));
         let (devices, result) = path(&after);
         assert_eq!(devices, ["r1", "r3", "r2"]);
         assert_eq!(result, verdict);
+        assert_eq!(last_reason(&after), LAN_EGRESS);
+        assert!(after.branches().flat_map(|b| b.steps).all(|s| {
+            !s.reason.detail.contains(OSPF_DATABASE_DIFFERS)
+                && s.provenance
+                    .iter()
+                    .all(|p| p.file.as_ref() != "isolated/config")
+        }));
+        assert!(names_layer(&after, "layer 1: link-down r1:Ethernet1/1"));
     }
 }
 
@@ -3304,7 +3932,7 @@ fn a_link_down_on_a_member_takes_down_the_channel_below_the_min_links_of_the_far
         assert!(last_reason(&failed).contains("no route"));
         assert_eq!(path(&run(&isolated, "203.0.113.138")).0, ["r1", "r3"]);
     }
-    delta::same_path(&before, &run(&build(&[]), "203.0.113.74"));
+    delta::same_path_without_replies(&before, &run(&build(&[]), "203.0.113.74"));
 }
 
 fn triangle_with_backup_cost(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
@@ -3488,7 +4116,16 @@ fn a_filter_only_layer_keeps_the_not_computed_routes_of_the_other_devices() {
     });
     let changes = [edit, undo];
     for n in [0, 1, 2, 1] {
-        let t = ospf_scenario(inputs(false), &changes[..n]);
+        let t = twin(
+            delta::assemble_scenario_with_changes(
+                inputs(false),
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &changes[..n],
+                if n == 1 { &["r3"] } else { &[] },
+            )
+            .unwrap(),
+        );
         assert_eq!(path(&run(&t, dst)), base, "{n} edits");
     }
     assert_eq!(
@@ -3599,7 +4236,7 @@ fn the_edited_far_minimum_controls_a_member_failure() {
             ["r2", "r3", "r1"]
         );
     }
-    delta::same_path(&before, &run(&build(1, &[down]), "203.0.113.74"));
+    delta::same_path_without_replies(&before, &run(&build(1, &[down]), "203.0.113.74"));
 }
 
 #[test]
@@ -3632,6 +4269,10 @@ fn an_ospf_port_channel_with_no_shutdown_line_takes_the_collected_admin_state() 
             .any(|s| s.contains("port-channel1") && s.contains("admin state not known"))
     };
     assert!(!unhandled(&e), "{:?}", e.notes["r1"]);
+    assert!(
+        e.ospf_active
+            .contains(&("r1".into(), "port-channel1".into()))
+    );
     let row = e.guard["r1"]
         .iter()
         .find(|r| r.prefix.to_string() == "203.0.113.64/26")
@@ -3640,7 +4281,38 @@ fn an_ospf_port_channel_with_no_shutdown_line_takes_the_collected_admin_state() 
     let down = [Layer::link_down("r1:Ethernet1/2").unwrap()];
     let t = ospf_scenario(build(Some("up")), &down);
     assert_eq!(path(&run(&t, "203.0.113.74")).0, ["r1", "r2"]);
-    assert!(!unhandled(&assemble(build(Some("down")))));
+    let down = assemble(build(Some("down")));
+    assert!(!unhandled(&down));
+    assert!(
+        !down
+            .ospf_active
+            .contains(&("r1".into(), "port-channel1".into()))
+    );
+    assert!(
+        down.control
+            .adjacencies
+            .iter()
+            .all(|a| a.device != "r1" || a.interface != "port-channel1")
+    );
+    let route = down.guard["r1"]
+        .iter()
+        .find(|r| r.prefix.to_string() == "203.0.113.64/26")
+        .unwrap();
+    assert_eq!(
+        route.computed.as_ref().unwrap().next_hops,
+        ["198.51.100.6@Ethernet1/2"],
+        "{route:?}"
+    );
+    let mut failed = build(Some("down"));
+    for row in routes_of(&mut failed, "r1") {
+        if row.prefix.text() == "203.0.113.64/26" {
+            row.next_hop = Some("198.51.100.6".into());
+            row.interface = Some("Ethernet1/2".into());
+        }
+    }
+    let detour = run(&twin(assemble(failed)), "203.0.113.74");
+    assert_eq!(path(&detour).0, ["r1", "r3", "r2"]);
+    assert_eq!(last_reason(&detour), LAN_EGRESS);
     assert!(unhandled(&assemble(build(None))));
 }
 
@@ -3650,13 +4322,173 @@ fn two_area_inputs(config_cost: u32, advertised_cost: u32) -> Vec<Input> {
     inter_area_inputs(config_cost, advertised_cost, false)
 }
 
+// Hand-transcribed LSAs at Y. The input of the guard must be independent
+// of the implementation that builds its other side from the configuration.
+fn backbone_observation(cost: u32, third_area: bool) -> Database {
+    let mut db = Database::new(Version::V2, "default", "1");
+    let rid = |n| Ipv4Addr::new(192, 0, 2, n);
+    let addr = |n| Ipv4Addr::new(198, 51, 100, n);
+    let area = Some(Ipv4Addr::UNSPECIFIED);
+    db.router_id = Some(rid(5));
+    for (n, remote, port) in [(2, 17, 1), (4, 22, 2)] {
+        db.neighbors.push(Neighbor {
+            router_id: rid(n),
+            address: Some(addr(remote).into()),
+            interface: Some(format!("Ethernet1/{port}")),
+            state: Some("FULL".into()),
+            span: SourceSpan::line("r5/ospf", port),
+        });
+    }
+    let mut insert = |n, line, body| {
+        let (lsa_type, lsid) = match &body {
+            Body::Router { .. } => (LsaType::Router, rid(n)),
+            Body::Summary { prefix, .. } => {
+                let IpAddr::V4(address) = prefix.addr() else {
+                    unreachable!()
+                };
+                (LsaType::Summary, address)
+            }
+            _ => unreachable!(),
+        };
+        db.insert(Lsa {
+            lsa_type,
+            area,
+            lsid,
+            adv_router: rid(n),
+            seq: None,
+            checksum: None,
+            generated: false,
+            virtual_link_endpoint: false,
+            age: Some(10),
+            body,
+            span: SourceSpan::line("r5/ospf", line),
+        });
+    };
+    let link = |kind, id, data, metric| RouterLink {
+        kind,
+        id,
+        data: Some(data),
+        metric,
+        interface_id: None,
+        neighbor_interface_id: None,
+    };
+    for (n, peers) in [
+        (
+            2,
+            vec![
+                (4, 9, if third_area { 20 } else { 10 }),
+                (5, 17, if third_area { 15 } else { 5 }),
+            ],
+        ),
+        (3, vec![(4, 13, 20)]),
+        (4, vec![(2, 10, 10), (3, 14, 20), (5, 22, 6)]),
+        (5, vec![(2, 18, 5), (4, 21, cost)]),
+    ] {
+        let mut links = Vec::new();
+        for (peer, own, metric) in peers {
+            links.push(link(LinkKind::PointToPoint, rid(peer), addr(own), metric));
+            links.push(link(
+                LinkKind::Stub,
+                addr(own & !3),
+                v4("255.255.255.252"),
+                metric,
+            ));
+        }
+        if n == 4 {
+            links.push(link(
+                LinkKind::Stub,
+                v4("203.0.113.0"),
+                v4("255.255.255.192"),
+                1,
+            ));
+        }
+        insert(n, 100 + u32::from(n), Body::Router { links });
+    }
+    // A reaches R1 at cost 10, B at cost 5. R1's LAN adds 1.
+    for (i, (n, prefix, metric)) in [
+        (2, "198.51.100.0/30", 10),
+        (2, "198.51.100.4/30", 15),
+        (2, "203.0.113.64/26", 11),
+        (3, "198.51.100.0/30", 15),
+        (3, "198.51.100.4/30", 5),
+        (3, "203.0.113.64/26", 6),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        insert(
+            n,
+            200 + i as u32,
+            Body::Summary {
+                prefix: prefix.parse().unwrap(),
+                metric,
+            },
+        );
+    }
+    if third_area {
+        insert(
+            3,
+            206,
+            Body::Summary {
+                prefix: "203.0.113.128/26".parse().unwrap(),
+                metric: 1,
+            },
+        );
+    }
+    db
+}
+
+fn assert_backbone_guard(base: &Estate, agree: bool, third_area: bool) {
+    use rsim_guard::ospf::Category;
+    let rows = &base.ospf_guard["r5"];
+    assert_eq!(rows.len(), 10 + usize::from(third_area), "{rows:#?}");
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.lsa_type == LsaType::Router)
+            .count(),
+        4
+    );
+    for row in rows {
+        assert_eq!(row.version, Version::V2);
+        assert_eq!(row.area, Some(Ipv4Addr::UNSPECIFIED));
+        if !agree && row.key == "192.0.2.5" {
+            assert_eq!(row.category, Category::Differ, "{row:?}");
+            assert_eq!(row.fields, ["links"]);
+            assert_eq!(row.collected_spans, [SourceSpan::line("r5/ospf", 105)]);
+            assert!(row.affects_spf());
+        } else {
+            assert_eq!(row.category, Category::Match, "{row:?}");
+        }
+    }
+    for (key, metric) in [
+        ("203.0.113.64/26 from 192.0.2.2", "metric 11"),
+        ("203.0.113.64/26 from 192.0.2.3", "metric 6"),
+    ] {
+        let summary = rows
+            .iter()
+            .find(|row| row.key == key && row.lsa_type == LsaType::Summary)
+            .unwrap();
+        assert_eq!(summary.built.as_deref(), Some(metric));
+        assert_eq!(summary.collected.as_deref(), Some(metric));
+    }
+}
+
+fn check_summary_path(answer: &Answer, winner: &str) {
+    let route = if winner == "r2" {
+        vec!["r1", "r2", "r5", "r4"]
+    } else {
+        vec!["r1", "r3", "r4"]
+    };
+    assert_eq!(path(answer).0, route, "{:?}", text(answer));
+    assert_eq!(path(answer).1, VerdictKind::Unknown);
+    assert_eq!(last_reason(answer), LAN_EGRESS);
+}
+
 fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area: bool) -> Vec<Input> {
-    use rsim_ingest::{nxos, route_tables::RouteTables, source::SourceFile};
-    use rsim_routing::ospf::build::{RouterInput, build};
     use std::fmt::Write as _;
 
     let mut devices = Vec::new();
-    let mut observations = BTreeMap::new();
+
     let target = "203.0.113.0/26";
     for n in 1..=5 {
         let name = format!("r{n}");
@@ -3767,32 +4599,15 @@ fn inter_area_inputs(config_cost: u32, advertised_cost: u32, third_area: bool) -
         }
         writeln!(d.config, "router ospf 1\n  router-id 192.0.2.{n}").unwrap();
         d.lldp = serde_json::json!({"TABLE_nbor_detail":{"ROW_nbor_detail":rows}}).to_string();
-        let doc = nxos::read_text(d.config.as_bytes());
-        let cfg = nxos::read(&doc, &nxos::table(&RouteTables::default()));
-        let mut observed = nxos::ospf_config::read(&doc, &cfg, SourceFile::new("observed"));
-        if n == 5 {
-            observed.processes[0]
-                .interfaces
-                .iter_mut()
-                .find(|f| f.name == "Ethernet1/2")
-                .unwrap()
-                .cost = Some(advertised_cost);
-        }
-        observations.insert(
-            name,
-            RouterInput::new(observed, rsim_routing::Platform::Nxos),
-        );
         devices.push(d);
     }
     // Only Y's database is collected. Areas at R1 have no discrepancy.
-    let mut dbs = build(&observations).databases;
+
     let mut inputs = inputs_of(devices);
     let Input::Nxos { collected, .. } = &mut inputs[4] else {
         unreachable!()
     };
-    let db = dbs
-        .remove(&("r5".into(), "default".into(), Version::V2, "1".into()))
-        .unwrap();
+    let db = backbone_observation(advertised_cost, third_area);
     collected.ospf = Some(DeviceOspf::built(vec![db]));
     inputs
 }
@@ -3806,6 +4621,7 @@ fn an_inter_area_route_through_a_differing_area_is_unknown() {
     for (config, observed, expected) in [(6, 6, "r2"), (50, 50, "r3"), (50, 6, "")] {
         let inputs = two_area_inputs(config, observed);
         let base = assemble(inputs.clone());
+        assert_backbone_guard(&base, config == observed, false);
         assert_eq!(
             all_match(&base),
             config == observed,
@@ -3818,10 +4634,12 @@ fn an_inter_area_route_through_a_differing_area_is_unknown() {
                 .any(|r| r.prefix.to_string() == "203.0.113.0/26"
                     && r.category == rsim_guard::Category::Match)
         );
-        assert_eq!(path(&query(&twin(base))).0, ["r1", "r2", "r4"]);
+        let initial = query(&twin(base));
+        assert_eq!(path(&initial).0, ["r1", "r2", "r4"]);
+        assert_eq!(last_reason(&initial), LAN_EGRESS);
         let answer = query(&ospf_scenario(inputs, std::slice::from_ref(&cut)));
         if config == observed {
-            assert_eq!(path(&answer).0[1], expected, "{:?}", text(&answer));
+            check_summary_path(&answer, expected);
         } else {
             assert_eq!(
                 path(&answer),
@@ -3849,11 +4667,10 @@ fn a_new_summary_winner_depends_on_a_losing_link_while_an_unrelated_area_keeps_i
     let query = |t: &Twin, dst: &str| run_from(t, "r1", "203.0.113.74", dst);
     for (configured, observed, winner) in [(6, 6, "r2"), (50, 50, "r3"), (50, 6, "")] {
         let inputs = inter_area_inputs(configured, observed, true);
-        let baseline = twin(assemble(inputs.clone()));
-        assert_eq!(
-            path(&query(&baseline, "203.0.113.10")).0,
-            ["r1", "r3", "r4"]
-        );
+        let unedited = assemble(inputs.clone());
+        assert_backbone_guard(&unedited, configured == observed, true);
+        let baseline = twin(unedited);
+        check_summary_path(&query(&baseline, "203.0.113.10"), "r3");
         let edited = ospf_scenario(inputs.clone(), std::slice::from_ref(&lower));
         let answer = query(&edited, "203.0.113.10");
         if winner.is_empty() {
@@ -3865,7 +4682,7 @@ fn a_new_summary_winner_depends_on_a_losing_link_while_an_unrelated_area_keeps_i
             );
             assert!(last_reason(&answer).contains(OSPF_DATABASE_DIFFERS));
         } else {
-            assert_eq!(path(&answer).0[1], winner, "{:?}", text(&answer));
+            check_summary_path(&answer, winner);
         }
         // Area 2 attaches to B. The alternative advertisement through A
         // still loses to B's local summary in either backbone topology.
@@ -3878,10 +4695,10 @@ fn a_new_summary_winner_depends_on_a_losing_link_while_an_unrelated_area_keeps_i
         );
         assert_eq!(last_reason(&independent), LAN_EGRESS);
         let restored = ospf_scenario(inputs, &[lower.clone(), undo.clone()]);
-        assert_eq!(
-            path(&query(&restored, "203.0.113.10")).0,
-            ["r1", "r3", "r4"]
-        );
+        check_summary_path(&query(&restored, "203.0.113.10"), "r3");
+        let other = query(&restored, "203.0.113.138");
+        assert_eq!(path(&other).0, ["r1", "r3"]);
+        assert_eq!(last_reason(&other), LAN_EGRESS);
     }
 }
 
@@ -3938,6 +4755,17 @@ fn a_reused_broadcast_prefix_cannot_supply_a_replacement_route_after_an_uplink_l
             config: config.into_bytes(),
             file: format!("{name}/config"),
             collected: Collected {
+                neighbours: if n == 1 {
+                    vec![NeighbourRow {
+                        interface: "Ethernet1/3".into(),
+                        ip: "203.0.113.62".into(),
+                        mac: Some("00:00:5e:00:53:62".into()),
+                        state: Some("REACHABLE".into()),
+                        span: row_span(&name, "neighbours", "b3", 1),
+                    }]
+                } else {
+                    Vec::new()
+                },
                 routes,
                 ..Collected::default()
             },
@@ -3951,7 +4779,8 @@ fn a_reused_broadcast_prefix_cannot_supply_a_replacement_route_after_an_uplink_l
         }
         let e =
             assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &cut).unwrap();
-        let a = run(&twin(e), "203.0.113.74");
+        let t = twin(e);
+        let a = run(&t, "203.0.113.74");
         assert_eq!(
             path(&a),
             (vec!["r1".to_string()], VerdictKind::Unknown),
@@ -3959,10 +4788,46 @@ fn a_reused_broadcast_prefix_cannot_supply_a_replacement_route_after_an_uplink_l
             text(&a)
         );
         let reason = last_reason(&a);
+        let end = *a.branches().next().unwrap().steps.last().unwrap();
+        assert_eq!(end.function.as_str(), "r1/route");
         assert!(
-            reason.contains("adjacency") || reason.contains(GUARD_MISMATCH),
-            "{reason}"
+            reason
+                .contains("adjacency on Ethernet1/1: no proven bridge path across 198.51.100.0/29"),
+            "{:?}",
+            text(&a)
         );
+        let outside = run(&t, "198.18.0.1");
+        assert!(
+            step(&outside, "r1/route").contains("via 203.0.113.62 on Ethernet1/3"),
+            "{:?}",
+            text(&outside)
+        );
+        assert_eq!(path(&outside).1, VerdictKind::Exit);
+        assert_eq!(
+            last_reason(&outside),
+            "exit at r1 Ethernet1/3, default route"
+        );
+        let mut isolated = inputs.clone();
+        for device in &mut isolated {
+            let Input::Nxos { config, .. } = device else {
+                unreachable!()
+            };
+            *config = String::from_utf8_lossy(config)
+                .replacen(
+                    "  ip ospf cost 50\n",
+                    "  ip ospf cost 50\n  ip ospf passive-interface\n",
+                    1,
+                )
+                .into_bytes();
+        }
+        let clear = run(&ospf_scenario(isolated, &cut), "203.0.113.74");
+        assert!(
+            step(&clear, "r1/route").contains("via 203.0.113.62 on Ethernet1/3"),
+            "{:?}",
+            text(&clear)
+        );
+        assert_eq!(path(&clear).1, VerdictKind::Exit);
+        assert_eq!(last_reason(&clear), last_reason(&outside));
     }
 }
 
@@ -4615,8 +5480,14 @@ fn reordering_a_numbered_xe_filter_rechecks_the_bgp_session_and_the_packet() {
         (&reordered, true),
     ] {
         let edits = [replace("r1", "hash-r1", config)];
-        let (e, held) =
-            delta::held_scenario(inputs.clone(), &BTreeMap::new(), &hashes(), &edits).unwrap();
+        let (e, held) = delta::held_scenario_with_changes(
+            inputs.clone(),
+            &BTreeMap::new(),
+            &hashes(),
+            &edits,
+            if blocked { &["r1"] } else { &[] },
+        )
+        .unwrap();
         assert!(held.is_some());
         let preview = &e.previews[0];
         assert_eq!(
@@ -4680,8 +5551,14 @@ fn a_long_ordered_source_history_keeps_every_preview_and_restores_the_original_p
         }
     }
     let build = |edits: &[Layer]| {
-        let (e, held) =
-            delta::held_scenario(inputs(false), &BTreeMap::new(), &hashes(), edits).unwrap();
+        let (e, held) = delta::held_scenario_with_changes(
+            inputs(false),
+            &BTreeMap::new(),
+            &hashes(),
+            edits,
+            if edits.len() % 2 == 1 { &["r1"] } else { &[] },
+        )
+        .unwrap();
         assert!(held.is_some());
         assert_eq!(
             e.previews.iter().map(|p| p.layer).collect::<Vec<_>>(),
@@ -4694,7 +5571,7 @@ fn a_long_ordered_source_history_keeps_every_preview_and_restores_the_original_p
     let base = twin(scenario(false, &[]));
     let dst = "203.0.113.74";
     assert_eq!(path(&run(&before, dst)).0, ["r1", "r3", "r2"]);
-    delta::same_path(&run(&base, dst), &run(&restored, dst));
+    delta::same_path_without_replies(&run(&base, dst), &run(&restored, dst));
     let mut conflict = layers;
     conflict.push(replace("r1", "stale", &candidate()));
     conflict.push(Layer::parse("device-down missing").unwrap());

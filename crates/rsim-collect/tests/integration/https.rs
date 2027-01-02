@@ -114,7 +114,8 @@ async fn respond(state: Arc<State>, req: Request<hyper::body::Incoming>) -> Resp
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let api_token = authorization.as_deref() == Some("Token tok-velo");
+    let second = authorization.as_deref() == Some("Token tok-second");
+    let api_token = second || authorization.as_deref() == Some("Token tok-velo");
     *state.authorization.lock().unwrap() = authorization;
     if path == "/api/auth/login" {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -198,6 +199,10 @@ async fn respond(state: Arc<State>, req: Request<hyper::body::Incoming>) -> Resp
         "/forbidden" => reply(StatusCode::FORBIDDEN, forbidden_body()),
         "/unimplemented" => reply(StatusCode::NOT_IMPLEMENTED, unimplemented_body()),
         _ if method == Method::POST => reply(StatusCode::OK, body),
+        _ if second => reply(
+            StatusCode::OK,
+            format!(r#"{{"path":"{path}","identity":"lab2"}}"#),
+        ),
         _ => reply(StatusCode::OK, format!("{{\"path\":\"{path}\"}}")),
     }
 }
@@ -422,7 +427,13 @@ async fn parallel_reads_open_a_bounded_set_of_connections() {
     let paths: Vec<String> = (0..8).map(|i| format!("/p{i}")).collect();
     for round in 0..2 {
         let outs = join_all(paths.iter().map(|p| t.get(&d, p))).await;
-        assert!(outs.iter().all(Result::is_ok), "round {round}");
+        for (path, out) in paths.iter().zip(outs) {
+            assert_eq!(
+                out.unwrap(),
+                format!(r#"{{"path":"{path}"}}"#).as_bytes(),
+                "round {round} {path}"
+            );
+        }
     }
     assert_eq!(f.state.logins.load(Ordering::SeqCst), 1);
     assert_eq!(f.state.connections.load(Ordering::SeqCst), 2);
@@ -739,12 +750,15 @@ fn token() -> Secret {
 /// The credentials `lab` and `lab2`, each with the API token.
 fn token_credentials() -> Arc<MemoryCredentials> {
     let mut c = MemoryCredentials::new();
-    for name in ["lab", "lab2"] {
+    for (name, secret) in [
+        ("lab", token()),
+        ("lab2", Secret::Token("tok-second".into())),
+    ] {
         c.insert(
             name,
             Credential {
                 user: String::new(),
-                secret: token(),
+                secret,
             },
         );
     }
@@ -852,8 +866,16 @@ async fn a_post_path_outside_the_read_paths_is_never_sent() {
     assert!(f.state.starts.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
-async fn a_429_waits_for_retry_after_in_seconds() {
+#[test]
+fn a_429_waits_for_retry_after_in_seconds() {
+    crate::cases::check!(
+        a_429_waits_for_retry_after_in_seconds_case,
+        a_429_waits_until_the_http_date_of_retry_after
+    );
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn a_429_waits_for_retry_after_in_seconds_case() {
     let f = serve(rustls::DEFAULT_VERSIONS).await;
     let t = api(&f, 4, retries(1));
     f.state.limit(Some("1"));
@@ -869,7 +891,7 @@ async fn a_429_waits_for_retry_after_in_seconds() {
     );
 }
 
-#[tokio::test]
+#[tokio::main(flavor = "current_thread")]
 async fn a_429_waits_until_the_http_date_of_retry_after() {
     let f = serve(rustls::DEFAULT_VERSIONS).await;
     let t = api(&f, 4, retries(1)).with_clock(Arc::new(TokioClock::new(CLOCK_MS)));
@@ -927,6 +949,19 @@ async fn a_429_holds_the_requests_of_4_workers() {
     }
 }
 
+fn check_api_read(path: &str, second: bool, result: Result<HttpReply, TransportError>) {
+    let body = if second {
+        format!(r#"{{"path":"{path}","identity":"lab2"}}"#)
+    } else {
+        format!(r#"{{"path":"{path}"}}"#)
+    };
+    assert_eq!(
+        result.unwrap(),
+        HttpReply::Body(body.into_bytes()),
+        "{path}"
+    );
+}
+
 #[tokio::test]
 async fn four_requests_start_in_each_second_at_concurrency_4() {
     let f = serve(rustls::DEFAULT_VERSIONS).await;
@@ -934,7 +969,9 @@ async fn four_requests_start_in_each_second_at_concurrency_4() {
     let d = device(&f.address, "default");
     let paths: Vec<String> = (0..8).map(|i| format!("/p{i}")).collect();
     let outs = join_all(paths.iter().map(|p| t.get_status(&d, p))).await;
-    assert!(outs.iter().all(Result::is_ok), "{outs:?}");
+    for (path, out) in paths.iter().zip(outs) {
+        check_api_read(path, false, out);
+    }
     let s = f.state.starts("/p");
     assert_eq!(s.len(), 8);
     assert_pace(&s, Duration::from_millis(250));
@@ -952,7 +989,9 @@ async fn two_devices_of_one_api_server_share_its_pace() {
         .map(|i| (if i < 4 { &one } else { &two }, format!("/p{i}")))
         .collect();
     let outs = join_all(reads.iter().map(|(d, p)| t.get_status(d, p))).await;
-    assert!(outs.iter().all(Result::is_ok), "{outs:?}");
+    for (i, ((_, path), out)) in reads.iter().zip(outs).enumerate() {
+        check_api_read(path, i >= 4, out);
+    }
     let s = f.state.starts("/p");
     assert_eq!(s.len(), 8);
     assert_pace(&s, Duration::from_millis(250));
@@ -966,7 +1005,9 @@ async fn the_parallel_requests_to_an_api_server_stop_at_its_concurrency() {
     let d = device(&f.address, "default");
     let paths: Vec<String> = (0..8).map(|i| format!("/slow/{i}")).collect();
     let outs = join_all(paths.iter().map(|p| t.get_status(&d, p))).await;
-    assert!(outs.iter().all(Result::is_ok), "{outs:?}");
+    for (path, out) in paths.iter().zip(outs) {
+        check_api_read(path, false, out);
+    }
     assert_eq!(f.state.peak.load(Ordering::SeqCst), 4);
     let n = f.state.connections.load(Ordering::SeqCst);
     assert!((1..=4).contains(&n), "{n} connections");
@@ -983,7 +1024,9 @@ async fn two_devices_of_one_api_server_share_its_connection_limit() {
         .map(|i| (if i < 4 { &one } else { &two }, format!("/slow/{i}")))
         .collect();
     let outs = join_all(reads.iter().map(|(d, p)| t.get_status(d, p))).await;
-    assert!(outs.iter().all(Result::is_ok), "{outs:?}");
+    for (i, ((_, path), out)) in reads.iter().zip(outs).enumerate() {
+        check_api_read(path, i >= 4, out);
+    }
     assert_eq!(f.state.peak.load(Ordering::SeqCst), 4);
     let open = f.state.open_peak.load(Ordering::SeqCst);
     assert!((1..=4).contains(&open), "{open} open connections");

@@ -1,5 +1,5 @@
 //! Accepted FRR paths without inbound soft reconfiguration.
-use rsim_core::{Header, PROTO_TCP};
+use rsim_core::{Header, PROTO_TCP, ReasonCode, Verdict};
 use rsim_engine::{Executor, Query};
 use rsim_guard::Category;
 use rsim_ingest::bgp::{Collected as Section, SESSIONS, SessionSections};
@@ -170,6 +170,8 @@ fn check(down: &[&str], expected: &[&str]) {
     let answer = packet(full);
     delta::same_path(&answer, &packet(held));
     let mut gateways = BTreeSet::new();
+    assert_eq!(answer.branch_count(), expected.len().max(1), "{down:?}");
+    assert!(answer.replies.is_empty());
     for branch in answer.branches() {
         let step = branch
             .steps
@@ -178,18 +180,25 @@ fn check(down: &[&str], expected: &[&str]) {
             .unwrap();
         if expected.is_empty() {
             assert!(
-                matches!(branch.verdict, rsim_core::Verdict::Drop(_)),
+                matches!(branch.verdict, Verdict::Drop(r) if r.code == ReasonCode::NoRoute),
                 "{branch:?}"
             );
+            assert_eq!(branch.steps.last().unwrap().function.as_str(), "edge/route");
+            assert_eq!(step.reason.code, ReasonCode::NoRoute);
+            assert!(!step.reason.detail.contains("via "), "{step:?}");
         } else {
             let hop = expected
                 .iter()
                 .find(|hop| step.reason.detail.contains(&format!("via {hop} on eth0")))
                 .unwrap_or_else(|| panic!("{step:?}"));
-            gateways.insert(*hop);
+            assert!(gateways.insert(*hop), "duplicate gateway {hop}");
+            assert_eq!(step.reason.code, ReasonCode::Routed);
+            assert!(
+                matches!(branch.verdict, Verdict::Unknown(r) if r.code == ReasonCode::IncompleteTable && r.detail.contains(*hop)),
+                "{branch:?}"
+            );
         }
     }
-    assert!(answer.branch_count() > 0);
     assert_eq!(gateways, expected.iter().copied().collect());
     assert_eq!(row.category, Category::Seeded, "{row:?}");
 }
@@ -200,11 +209,12 @@ fn wan_loss_keeps_both_paths() {
 }
 #[test]
 fn best_peer_down_keeps_second() {
-    check(&["session-down bgp edge default 203.0.113.2"], &[B]);
-}
-#[test]
-fn second_peer_down_keeps_best() {
-    check(&["session-down bgp edge default 203.0.113.3"], &[A]);
+    for (down, remaining) in [
+        ("session-down bgp edge default 203.0.113.2", B),
+        ("session-down bgp edge default 203.0.113.3", A),
+    ] {
+        check(&[down], &[remaining]);
+    }
 }
 #[test]
 fn both_down_withdraws_prefix() {
@@ -218,6 +228,14 @@ fn both_down_withdraws_prefix() {
 }
 
 fn ipv6_scenario(changes: &[&str], gateway: &str) -> rsim_functions::Fib {
+    ipv6_with_gateway_evidence(changes, gateway, false)
+}
+
+fn ipv6_with_gateway_evidence(
+    changes: &[&str],
+    gateway: &str,
+    connected: bool,
+) -> rsim_functions::Fib {
     let (mut inputs, tables) = fixture("");
     let Input::Vyos {
         config, collected, ..
@@ -230,10 +248,21 @@ fn ipv6_scenario(changes: &[&str], gateway: &str) -> rsim_functions::Fib {
     device["interfaces"]["pppoe"] = json!({"pppoe0":{"source-interface":"eth1.7"}});
     device["interfaces"]["ethernet"]["eth0"]["address"] = json!(["203.0.113.1/28", "fe80::1/64"]);
     *config = device.to_string().into_bytes();
-    for (prefix, protocol, interface, hop) in [
+    let mut rows = vec![
         ("fe80::/64", "connected", "lo", None),
         ("::/0", "kernel", "pppoe0", Some(gateway)),
-    ] {
+    ];
+    if connected {
+        collected
+            .addresses
+            .push(rsim_ingest::collected::AddressRow {
+                interface: "pppoe0".into(),
+                prefix: "2001:db8::1/64".into(),
+                span: row_span("edge", "addresses", "b2", 0),
+            });
+        rows.push(("2001:db8::/64", "connected", "pppoe0", None));
+    }
+    for (prefix, protocol, interface, hop) in rows {
         let mut row = collected.routes[0].clone();
         row.prefix = prefix.into();
         row.protocol = protocol.into();
@@ -263,6 +292,17 @@ fn ipv6_scenario(changes: &[&str], gateway: &str) -> rsim_functions::Fib {
         .clone()
 }
 
+fn known_ipv6_hop(fib: &rsim_functions::Fib, prefix: &str, iface: &str, gateway: Option<&str>) {
+    let route = fib.get(&prefix.parse().unwrap()).unwrap();
+    assert_eq!(route.unknown_reason(), None);
+    assert_eq!(route.next_hops().len(), 1);
+    assert_eq!(route.next_hops()[0].interface.as_str(), iface);
+    assert_eq!(
+        route.next_hops()[0].gateway,
+        gateway.map(|g| g.parse().unwrap())
+    );
+}
+
 #[test]
 fn losing_bgp_sessions_keeps_unrelated_ipv6_routes() {
     let changes = [
@@ -271,36 +311,51 @@ fn losing_bgp_sessions_keeps_unrelated_ipv6_routes() {
     ];
     for n in 1..=2 {
         let fib = ipv6_scenario(&changes[..n], "fe80::2");
-        for (prefix, iface, gateway) in [
-            ("fe80::/64", "lo", None),
-            ("::/0", "pppoe0", Some("fe80::2".parse().unwrap())),
-        ] {
-            let route = fib.get(&prefix.parse().unwrap()).unwrap();
-            assert_eq!(route.unknown_reason(), None);
-            assert_eq!(route.next_hops().len(), 1);
-            assert_eq!(route.next_hops()[0].interface.as_str(), iface);
-            assert_eq!(route.next_hops()[0].gateway, gateway);
-        }
+        known_ipv6_hop(&fib, "fe80::/64", "lo", None);
+        known_ipv6_hop(&fib, "::/0", "pppoe0", Some("fe80::2"));
     }
 }
 
 #[test]
 fn losing_the_underlay_does_not_keep_the_pppoe_default() {
-    let fib = ipv6_scenario(&["link-down edge:eth1.7"], "fe80::2");
-    assert!(
-        fib.get(&"::/0".parse().unwrap())
-            .is_none_or(|r| r.next_hops().is_empty())
-    );
+    for cut in [
+        "link-down edge:eth1.7",
+        "link-down edge:eth1",
+        "link-down edge:pppoe0",
+    ] {
+        let fib = ipv6_scenario(&[cut], "fe80::2");
+        let default = fib.get(&"::/0".parse().unwrap());
+        assert!(default.is_none(), "{cut}: {default:?}");
+        assert!(
+            fib.lookup("2001:db8:ffff::1".parse().unwrap()).is_none(),
+            "{cut}"
+        );
+        known_ipv6_hop(&fib, "fe80::/64", "lo", None);
+    }
+    let restored = ipv6_scenario(&[], "fe80::2");
+    known_ipv6_hop(&restored, "::/0", "pppoe0", Some("fe80::2"));
 }
 
 #[test]
 fn a_kernel_default_without_a_link_local_gateway_stays_uncertain() {
-    let fib = ipv6_scenario(
-        &["session-down bgp edge default 203.0.113.2"],
-        "2001:db8::2",
-    );
-    assert_eq!(
-        fib.get(&"::/0".parse().unwrap()).unwrap().unknown_reason(),
-        Some(rsim_ingest::scenario::NOT_RECOMPUTED)
-    );
+    let change = ["session-down bgp edge default 203.0.113.2"];
+    for connected in [false, true] {
+        let fib = ipv6_with_gateway_evidence(&change, "2001:db8::2", connected);
+        let default = fib.get(&"::/0".parse().unwrap()).unwrap();
+        assert_eq!(
+            default.unknown_reason(),
+            Some(rsim_ingest::scenario::NOT_RECOMPUTED)
+        );
+        assert!(default.next_hops().is_empty());
+        known_ipv6_hop(&fib, "fe80::/64", "lo", None);
+        if connected {
+            // A reachable global gateway alone does not establish that the
+            // kernel default was negotiated on this PPPoE link.
+            known_ipv6_hop(&fib, "2001:db8::/64", "pppoe0", None);
+        }
+    }
+    let scoped = ipv6_with_gateway_evidence(&change, "fe80::2", true);
+    known_ipv6_hop(&scoped, "::/0", "pppoe0", Some("fe80::2"));
+    let restored = ipv6_with_gateway_evidence(&[], "2001:db8::2", true);
+    known_ipv6_hop(&restored, "::/0", "pppoe0", Some("2001:db8::2"));
 }

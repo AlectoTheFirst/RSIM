@@ -82,6 +82,14 @@ fn reverse_conversion_keeps_later_changes_and_replay_keys() {
     for n in 1..=file.revisions.len() {
         let revision = format!("r{n}");
         let mut out = scenarios.get("a", Some(&revision)).unwrap();
+        assert_eq!(out.author.as_deref(), Some("ann"));
+        assert!(!out.revisions.is_empty());
+        for rev in &out.revisions {
+            assert_eq!(rev.author, "ann", "{} writer", rev.revision);
+        }
+        for layer in &out.layers {
+            assert_eq!(layer.author, "ann", "{} layer {}", revision, layer.layer);
+        }
         out.meta = Default::default();
         assert_eq!(
             serde_json::to_value(out).unwrap(),
@@ -97,12 +105,20 @@ fn reverse_conversion_keeps_later_changes_and_replay_keys() {
     let audit = rt.block_on(db.audit(100, None)).unwrap().records;
     assert_eq!(reopened.convert_history(false).unwrap(), 1);
     assert_eq!(reopened.read("a").unwrap(), saved);
-    assert_eq!(
-        rt.block_on(db.audit(100, None)).unwrap().records.len(),
-        audit.len()
-    );
+    assert!(!audit.is_empty());
+    assert!(audit.windows(2).all(|pair| pair[0].id > pair[1].id));
+    for event in &audit {
+        assert_eq!(event.actor, "ann");
+        assert_eq!(event.key, "a");
+        assert_eq!(event.kind, "scenario");
+    }
+    assert_eq!(rt.block_on(db.audit(100, None)).unwrap().records, audit);
     append(&reopened, &mut file, 13);
+    let extended = rt.block_on(db.audit(100, None)).unwrap().records;
+    assert_eq!(extended[0].actor, "ann");
+    assert_eq!(&extended[1..], audit);
     assert_eq!(reopened.convert_history(true).unwrap(), 1);
+    assert_eq!(rt.block_on(db.audit(100, None)).unwrap().records, extended);
     assert_eq!(reopened.read("a").unwrap().file, file);
     let replay = reopened
         .select(
@@ -245,6 +261,26 @@ fn measure_history(roots: bool) {
             .unwrap();
         (r.get::<_, i64>(0), r.get::<_, i64>(1))
     };
+    // All changes below affect only slots one and two. The right half of
+    // these power-of-two trees must retain both its keys and stored rows.
+    let right_subtree = || {
+        let rows=rt.block_on(client.query(
+          "WITH RECURSIVE current_root AS (
+             SELECT n.scenario_id,n.r FROM scenarios s
+             JOIN scenario_revisions rev USING (scenario_id)
+             JOIN scenario_nodes n ON n.scenario_id=s.scenario_id AND n.node=rev.root
+             WHERE s.name='a' ORDER BY rev.number DESC LIMIT 1
+           ), tree AS (
+             SELECT n.node,n.l,n.r,n.scenario_id,n.xmin::text AS written
+             FROM current_root root JOIN scenario_nodes n ON n.scenario_id=root.scenario_id AND n.node=root.r
+             UNION ALL
+             SELECT n.node,n.l,n.r,n.scenario_id,n.xmin::text FROM tree t
+             JOIN scenario_nodes n ON n.scenario_id=t.scenario_id AND n.node IN (t.l,t.r)
+           ) SELECT node,written FROM tree ORDER BY node",&[])).unwrap();
+        rows.into_iter()
+            .map(|r| (r.get::<_, String>(0), r.get::<_, String>(1)))
+            .collect::<Vec<_>>()
+    };
     let scenarios = Scenarios::with_store(Arc::new(store.clone()));
     let cases = [(8, 0), (8, 32), (8, 128), (32, 0), (128, 0), (256, 0)];
     for (slots, toggles) in cases.into_iter().chain(roots.then_some((512, 0))) {
@@ -296,6 +332,14 @@ fn measure_history(roots: bool) {
         append(&store, &mut file, slots - 1);
         let append_us = start.elapsed().as_micros();
         let (nodes, locked_us) = metrics();
+        let stable = right_subtree();
+        assert_eq!(stable.len(), if roots { slots - 1 } else { 0 });
+        let mut order = file.revisions[file.head()].layers.clone();
+        let current = || {
+            let view = store.select("a", Select::default()).unwrap();
+            view.file.revisions[view.file.head()].layers.clone()
+        };
+        assert_eq!(current(), order);
         let start = Instant::now();
         let reopened = PgScenarioStore::new(&db, rt.handle().clone());
         let head = reopened.select("a", Select::default()).unwrap();
@@ -314,6 +358,10 @@ fn measure_history(roots: bool) {
             .unwrap();
         let random_us = start.elapsed().as_micros();
         assert_eq!(selected.slots, slots / 2);
+        assert_eq!(
+            selected.file.revisions[selected.file.head()].layers,
+            file.revisions[slots / 2].layers
+        );
         let start = Instant::now();
         assert_eq!(store.summaries().unwrap()[0].layers, slots);
         let list_us = start.elapsed().as_micros();
@@ -342,6 +390,9 @@ fn measure_history(roots: bool) {
             .unwrap();
         let front_us = start.elapsed().as_micros();
         let (after_front, front_lock_us) = metrics();
+        order[0].enabled = !order[0].enabled;
+        assert_eq!(current(), order, "front roots={roots} slots={slots}");
+        assert_eq!(right_subtree(), stable, "front roots={roots} slots={slots}");
         let start = Instant::now();
         store
             .publish_revision("a", "a", "ann", Select::default(), &mut |mut view| {
@@ -351,6 +402,13 @@ fn measure_history(roots: bool) {
             .unwrap();
         let delete_us = start.elapsed().as_micros();
         let (after_delete, delete_lock_us) = metrics();
+        order.remove(1);
+        assert_eq!(current(), order, "delete roots={roots} slots={slots}");
+        assert_eq!(
+            right_subtree(),
+            stable,
+            "delete roots={roots} slots={slots}"
+        );
         let start = Instant::now();
         store
             .publish_revision(
@@ -373,6 +431,11 @@ fn measure_history(roots: bool) {
         let revert_us = start.elapsed().as_micros();
         let (after_revert, revert_lock_us) = metrics();
         assert_eq!(after_delete, after_revert);
+        assert_eq!(
+            current(),
+            file.revisions[slots / 2].layers,
+            "revert roots={roots} slots={slots}"
+        );
         assert_eq!(
             store.select("a", Select::default()).unwrap().slots,
             slots / 2
@@ -441,24 +504,23 @@ fn stored_route_change_and_revert_match_fresh_config_bytes_and_replies() {
         .unwrap();
     assert_eq!(reverted.out.twin.id, initial.out.twin.id);
     let original = commands::load_store(path).unwrap();
-    // Build the expected complete config independently of the stored
-    // snippet. Keep the same collected observations and request a fresh
-    // scenario solve so that the affected routes are recomputed.
-    let bytes =
-        fixture_store::triangle_config("r1").replacen("ip ospf cost 10", "ip ospf cost 100", 1);
-    let replacement =
-        rsim_ingest::scenario::Layer::Source(rsim_ingest::scenario::SourcePatch::ReplaceSection {
-            device: "r1".into(),
-            section: "config".into(),
-            base_blob_hash: fixture_store::config_hash(&data, "r1"),
-            text: bytes,
-        });
-    let edited = commands::load_store_at(path, None, &[replacement]).unwrap();
+    let changed_data = root.path().join("repriced");
+    fixture_store::write_repriced_triangle(&changed_data);
+    let edited = commands::load_store(changed_data.to_str().unwrap()).unwrap();
+    assert_ne!(
+        fixture_store::config_hash(&data, "r1"),
+        fixture_store::config_hash(&changed_data, "r1")
+    );
 
     let args = json!({"topology":"store","ingress":"r1/Ethernet1/3","source.ip":"203.0.113.10",
         "destination.ip":"203.0.113.74","network.transport":"tcp",
         "source.port":40000,"destination.port":22,"reply":true});
     let query = rsim_cli::args::query(args.as_object().unwrap(), &[]).unwrap();
+    // The host-facing links are open, so a response is not generated.
+    // Send the reverse flow explicitly to check the asymmetric metric.
+    let reverse = json!({"topology":"store","ingress":"r2/Ethernet1/3","source.ip":"203.0.113.74",
+        "destination.ip":"203.0.113.10","network.transport":"tcp","source.port":22,"destination.port":40000,"reply":true});
+    let reverse = rsim_cli::args::query(reverse.as_object().unwrap(), &[]).unwrap();
     let selection = Selection {
         columns: Some(
             ["device", "vrf", "prefix", "kind", "next_hops"]
@@ -467,38 +529,124 @@ fn stored_route_change_and_revert_match_fresh_config_bytes_and_replies() {
         ),
         ..Default::default()
     };
-    let outcome = |loaded: &commands::Loaded| {
+    let outcome = |loaded: &commands::Loaded, detour: bool| {
         let routes = tables::show("store", loaded, "fib", &selection).unwrap();
         assert!(routes.next_cursor.is_none());
-        let answer = commands::path(&query, loaded).unwrap().answer;
-        let paths = |a: &rsim_contract::json::AnswerJson| {
-            a.branches
+        let verify = |back: bool| {
+            let answer = commands::path(if back { &reverse } else { &query }, loaded)
+                .unwrap()
+                .answer;
+            assert!(answer.branches_cut.is_none());
+            assert_eq!(answer.branches.len(), 1);
+            let branch = &answer.branches[0];
+            assert_eq!(branch.verdict.kind, "unknown");
+            let reason = branch.verdict.reason.as_ref().unwrap();
+            assert_eq!(reason.code, "no_link");
+            assert_eq!(reason.detail, "no link on interface Ethernet1/3");
+            assert!(answer.replies.is_empty());
+            let mut routers = branch
+                .steps
                 .iter()
-                .map(|b| {
-                    let steps = b.steps.iter().map(|s| &s.function).collect::<Vec<_>>();
-                    json!([b.verdict.kind, steps])
-                })
-                .collect::<Vec<_>>()
+                .filter_map(|s| s.device.as_deref())
+                .collect::<Vec<_>>();
+            routers.dedup();
+            let want = if back {
+                vec!["r2", "r1"]
+            } else if detour {
+                vec!["r1", "r3", "r2"]
+            } else {
+                vec!["r1", "r2"]
+            };
+            assert_eq!(routers, want);
+            let hops = branch
+                .steps
+                .iter()
+                .filter(|s| s.function.ends_with("/route"))
+                .collect::<Vec<_>>();
+            assert_eq!(hops.len(), want.len());
+            let via = if back {
+                "198.51.100.1 on Ethernet1/1"
+            } else if detour {
+                "198.51.100.6 on Ethernet1/2"
+            } else {
+                "198.51.100.2 on Ethernet1/1"
+            };
+            assert!(hops[0].reason.detail.ends_with(via), "{:?}", hops[0].reason);
+            for (step, owner) in hops.iter().zip(want) {
+                assert_eq!(step.function, format!("{owner}/route"));
+                assert!(
+                    step.provenance
+                        .iter()
+                        .any(|span| span.file.starts_with(&format!("{owner}/"))
+                            && span.first_line > 0
+                            && span.last_line >= span.first_line),
+                    "{:?}",
+                    step.provenance
+                );
+            }
+            let (src, dst, sport, dport) = if back {
+                ("203.0.113.74", "203.0.113.10", 22, 40000)
+            } else {
+                ("203.0.113.10", "203.0.113.74", 40000, 22)
+            };
+            let packets = json!(branch.packets);
+            let members = packets["members"].as_array().unwrap();
+            assert!(!members.is_empty());
+            for member in members {
+                for side in ["original", "current"] {
+                    let h = &member[side];
+                    assert_eq!(h["source.ip"]["known"], src);
+                    assert_eq!(h["destination.ip"]["known"], dst);
+                    assert_eq!(h["source.port"]["known"], sport);
+                    assert_eq!(h["destination.port"]["known"], dport);
+                    assert_eq!(h["network.iana_number"]["known"], 6);
+                }
+            }
+            json!([
+                branch.index,
+                branch.verdict,
+                branch.packets,
+                branch.steps.iter().map(|s| &s.function).collect::<Vec<_>>(),
+                answer.replies
+            ])
         };
-        let replies = answer
-            .replies
-            .iter()
-            .map(|r| {
-                json!([
-                    r.forward_branch,
-                    r.ran,
-                    r.not_run_reason,
-                    r.answer.as_ref().map(paths)
-                ])
-            })
-            .collect::<Vec<_>>();
-        json!({"routes":routes.rows,"forward":paths(&answer),"replies":replies})
+        json!({"routes":routes.rows,"forward":verify(false),"reverse":verify(true)})
     };
-    let before = outcome(&original);
-    let after = outcome(&edited);
+    let before = outcome(&original, false);
+    let mut after = outcome(&edited, true);
+    // The independent snapshot has a collected-only BGP route. There is
+    // no BGP process in the fixture. A cost edit invalidates this one
+    // observation, so its scenario projection must be unknown.
+    let bgp = json!([
+        "r1",
+        "default",
+        "192.0.2.128/25",
+        "bgp",
+        ["198.51.100.2@Ethernet1/1"]
+    ]);
+    let remote = json!([
+        "r1",
+        "default",
+        "203.0.113.64/26",
+        "ospf",
+        ["198.51.100.6@Ethernet1/2"]
+    ]);
+    assert!(
+        after["routes"].as_array().unwrap().contains(&remote),
+        "{:?}",
+        after["routes"]
+    );
+    let mut observed = after["routes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|row| **row == bgp);
+    *observed.next().unwrap() = json!(["r1", "default", "192.0.2.128/25", "unknown", []]);
+    assert!(observed.next().is_none());
     assert_ne!(before["routes"], after["routes"]);
     assert_ne!(before["forward"], after["forward"]);
-    assert_eq!(outcome(changed.twin.as_ref().unwrap()), after);
+    assert_eq!(before["reverse"], after["reverse"]);
+    assert_eq!(outcome(changed.twin.as_ref().unwrap(), true), after);
     for roots in [true, false, true] {
         assert_eq!(store.convert_history(roots).unwrap(), 1);
         for (number, expected) in [("r1", &before), ("r2", &after), ("r3", &before)] {
@@ -513,7 +661,10 @@ fn stored_route_change_and_revert_match_fresh_config_bytes_and_replies() {
                 .unwrap();
             let plan = Plan::of(&view.file, &view.file.revisions[0]).unwrap();
             let restored = commands::load_scenario(path, "route", BASE, &plan).unwrap();
-            assert_eq!(outcome(&restored), *expected);
+            assert_eq!(outcome(&restored, number == "r2"), *expected);
+            if number != "r2" {
+                assert_eq!(restored.identity.id, initial.out.twin.id);
+            }
             if number == "r2" {
                 assert_eq!(
                     plan.previews(&restored.previews),

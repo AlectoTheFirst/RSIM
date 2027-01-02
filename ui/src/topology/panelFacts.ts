@@ -14,19 +14,19 @@ export interface PanelFacts {
 
 /** The facts of `device` in `twin`. The answer of the read of another device is not given. */
 export function useDeviceFacts(twin: string, device: string): PanelFacts {
-  const [facts, setFacts] = useState<({ device: string } & PanelFacts) | null>(null);
+  const [facts, setFacts] = useState<({ twin: string; device: string } & PanelFacts) | null>(null);
   useEffect(() => {
     let live = true;
     tableRows(twin, "devices", deviceFactsParams(device))
       .then((t) => {
-        if (live) setFacts({ device, list: deviceFacts(t.columns, t.rows), problem: null });
+        if (live) setFacts({ twin, device, list: deviceFacts(t.columns, t.rows), problem: null });
       })
       .catch((e: unknown) => {
-        if (live) setFacts({ device, list: null, problem: problemText(e) });
+        if (live) setFacts({ twin, device, list: null, problem: problemText(e) });
       });
     return () => {
       live = false;
     };
   }, [twin, device]);
-  return facts && facts.device === device ? { list: facts.list, problem: facts.problem } : { list: null, problem: null };
+  return facts && facts.twin === twin && facts.device === device ? { list: facts.list, problem: facts.problem } : { list: null, problem: null };
 }

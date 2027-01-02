@@ -1451,6 +1451,7 @@ impl<'a> L<'a> {
         let e = self.e;
         let sid = s.id;
         let mut rules: Vec<FRule<FunctionId>> = Vec::new();
+        let mut assumptions = BTreeMap::new();
         match self.business_rules(s) {
             Err(r) => {
                 rules.push(FRule::unhandled(
@@ -1461,9 +1462,16 @@ impl<'a> L<'a> {
             Ok((business, tail)) => {
                 for r in business {
                     let (within, action) = Traffic::Internet.business_rule(r);
-                    match self.policy_target(s, r, action) {
-                        Ok(next) => rules
-                            .push(FRule::new(r.id.clone(), within, next).with_span(r.span.clone())),
+                    let mut assumption = None;
+                    match self.policy_target(s, r, action, &mut assumption) {
+                        Ok(next) => {
+                            if let Some(text) = assumption {
+                                assumptions.insert(rules.len(), text);
+                            }
+                            rules.push(
+                                FRule::new(r.id.clone(), within, next).with_span(r.span.clone()),
+                            );
+                        }
                         Err(why) => {
                             self.note(format!("business rule {}: {why}", r.id));
                             rules.push(FRule::unhandled_within(
@@ -1484,12 +1492,15 @@ impl<'a> L<'a> {
             }
         }
         let meta = self.meta(&format!("policy/{sid}"), self.span());
-        self.add(PolicyRoute::new(
-            meta,
-            ObjectId::new(format!("{}:business:{sid}", e.device)),
-            rules.into_iter().map(|r| (None, r)).collect(),
-            self.id("deliver"),
-        ));
+        self.add(
+            PolicyRoute::new(
+                meta,
+                ObjectId::new(format!("{}:business:{sid}", e.device)),
+                rules.into_iter().map(|r| (None, r)).collect(),
+                self.id("deliver"),
+            )
+            .with_rule_assumptions(assumptions),
+        );
     }
 
     /// The next function of a business rule for internet traffic: the
@@ -1500,6 +1511,7 @@ impl<'a> L<'a> {
         s: &EdgeSegment,
         r: &Rule<BusinessAction>,
         action: Option<&RouteAction>,
+        assumption: &mut Option<String>,
     ) -> Result<FunctionId, String> {
         if r.action.nat {
             return Err("NAT action not lowered".to_string());
@@ -1520,7 +1532,7 @@ impl<'a> L<'a> {
                     .backhaul
                     .first()
                     .ok_or_else(|| "backhaul with no hub".to_string())?;
-                self.hub_target(s, first)?
+                self.hub_target(s, first, assumption)?
             }
             Word::Known(RoutePolicy::Auto) => return Err("route policy auto not lowered".into()),
             Word::NotStated => return Err("route policy not stated".to_string()),
@@ -1601,7 +1613,12 @@ impl<'a> L<'a> {
 
     /// The tunnel selection to a backhaul hub. A cluster whose hub is not
     /// collected follows the hub choice.
-    fn hub_target(&mut self, s: &EdgeSegment, r: &HubRef) -> Result<FunctionId, String> {
+    fn hub_target(
+        &mut self,
+        s: &EdgeSegment,
+        r: &HubRef,
+        assumption: &mut Option<String>,
+    ) -> Result<FunctionId, String> {
         let e = self.e;
         let label = r.name.clone().or_else(|| r.id.clone()).unwrap_or_default();
         if e.hub {
@@ -1676,7 +1693,9 @@ impl<'a> L<'a> {
                             hubs: many.to_vec(),
                         },
                         HubChoice::One => {
-                            self.note(format!("cluster {cluster}: hub {} assumed", many[0]));
+                            let text = format!("cluster {cluster}: hub {} assumed", many[0]);
+                            self.note(text.clone());
+                            *assumption = Some(text);
                             Far::Edge(many[0].clone())
                         }
                     },

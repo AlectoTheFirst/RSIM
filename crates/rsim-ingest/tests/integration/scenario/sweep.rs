@@ -116,7 +116,8 @@ fn different_labels_enabled_layers_order_and_snapshots_cannot_reuse_a_prefix() {
     let labels = ["first".into(), "second".into(), "fail".into()];
     let sweep = ScenarioSweep::new(&base, twin, &store, &snap, &prefix, Some(&labels[..2]));
     let down = Layer::link_down("r2:Ethernet1/2").unwrap();
-    for (mut active, names) in [
+    assert_eq!(sweep.source_reuses(), 0);
+    for (i, (mut active, names)) in [
         (prefix.to_vec(), labels.to_vec()),
         (
             prefix.to_vec(),
@@ -129,11 +130,20 @@ fn different_labels_enabled_layers_order_and_snapshots_cannot_reuse_a_prefix() {
             (0..4).map(label).collect(),
         ),
         (prefix.to_vec(), labels.to_vec()),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         active.push(down.clone());
         let fresh = estate::build_scenario_as(&store, &snap, &active, &names).unwrap();
         let cached = sweep.build(&active, Some(&names)).unwrap();
         delta::same(&fresh, &cached, twin).unwrap();
+        // Only the final unchanged prefix can restore the first member's edits.
+        assert_eq!(
+            sweep.source_reuses(),
+            usize::from(i == 5),
+            "member {i}: {names:?}"
+        );
     }
     fixture_store::write_triangle_config(&dir, "r2", "ip route 192.0.2.55/32 Null0\n");
     let newer = store.latest().unwrap().unwrap();
@@ -142,9 +152,12 @@ fn different_labels_enabled_layers_order_and_snapshots_cannot_reuse_a_prefix() {
     active.push(down);
     let problem = wrong.build(&active, Some(&labels)).err().unwrap();
     assert!(problem.to_string().contains("another snapshot"));
+    assert_eq!(wrong.source_reuses(), 0);
     let cached = sweep.build(&active, Some(&labels)).unwrap();
     let fresh = estate::build_scenario_as(&store, &snap, &active, &labels).unwrap();
     delta::same(&fresh, &cached, twin).unwrap();
+
+    assert_eq!(sweep.source_reuses(), 2);
 }
 
 #[test]

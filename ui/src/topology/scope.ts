@@ -229,7 +229,8 @@ export type ScopeResult =
 
 /** The number of devices of a refused view of more than the largest number of nodes of one response. */
 export function tooManyNodes(e: unknown): number | null | undefined {
-  if (!(e instanceof ApiProblem) || e.code !== "invalid_filter") return undefined;
+  if (!(e instanceof ApiProblem) || e.status !== 422 || e.code !== "invalid_filter") return undefined;
+  if (e.nodeCount !== undefined && Number.isSafeInteger(e.nodeCount) && e.nodeCount >= 0) return e.nodeCount;
   const m = /the view has (\d+) nodes/.exec(e.detail);
   return m ? Number(m[1]) : /more than \d+/.test(e.detail) ? null : undefined;
 }

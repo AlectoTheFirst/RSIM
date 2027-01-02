@@ -1144,75 +1144,131 @@ mod tests {
 
     #[test]
     fn the_import_checks_what_the_collector_checks() {
-        for (text, needle) in [
-            ("VYOS_CORE1_IP=192.0.2.1\n", "VYOS_USER"),
-            ("VYOS_CORE1_IP=192.0.2.1\nVYOS_USER=u\n", "VYOS_PASS"),
+        for (text, error, correction, group) in [
+            (
+                "VYOS_CORE1_IP=192.0.2.1\n",
+                "VYOS_USER is not set",
+                "VYOS_USER=u\nVYOS_PASS=p\n",
+                "vyos",
+            ),
+            (
+                "VYOS_CORE1_IP=192.0.2.1\nVYOS_USER=u\n",
+                "VYOS_PASS, VYOS_KEY_FILE or VYOS_AGENT is not set",
+                "VYOS_PASS=p\n",
+                "vyos",
+            ),
             (
                 "VYOS_X_IP=10.0.0.1\nVYOS_X_VIA=nope\nVYOS_USER=u\nVYOS_PASS=p\n",
-                "JUMP_NOPE_IP",
+                "JUMP_NOPE_IP is not set",
+                "JUMP_NOPE_IP=192.0.2.2\nJUMP_NOPE_USER=u\nJUMP_NOPE_PASS=p\n",
+                "vyos",
             ),
             (
                 "VYOS_R1_IP=192.0.2.1\nVYOS_USER=u\nVYOS_PASS=p\nVYOS_R1_TIMEOUT=0\n",
-                "positive number of seconds",
+                "VYOS_R1_TIMEOUT 0 is not a positive number of seconds: a whole number from 1 to 86400",
+                "VYOS_R1_TIMEOUT=1\n",
+                "vyos",
             ),
             (
                 "VYOS_R1_IP=192.0.2.1\nVYOS_USER=u\nVYOS_PASS=p\nVYOS_CAPTURE_BGP=ALL\n",
-                "sessions, all or off",
+                "VYOS_CAPTURE_BGP ALL is not sessions, all or off",
+                "VYOS_CAPTURE_BGP=all\n",
+                "vyos",
             ),
             (
                 "VYOS_R1_SECTION_IP=192.0.2.3\nVYOS_R1_SECTION_TIMEOUT=10\nVYOS_USER=u\nVYOS_PASS=p\n",
-                "another name",
+                "VYOS_R1_SECTION_TIMEOUT is the device time of VYOS_R1_SECTION_IP and the section time of VYOS_R1; give the device another name",
+                "-VYOS_R1_SECTION_TIMEOUT",
+                "vyos",
             ),
             (
                 "VYOS_CORE1_IP=192.0.2.1\nNXOS_CORE1_IP=192.0.2.2\nVYOS_USER=u\nVYOS_PASS=p\n\
                  NXOS_USER=u\nNXOS_PASS=p\n",
-                "one id",
+                "the vyos device 192.0.2.1 and the nxos device 192.0.2.2 have one id: core1",
+                "-NXOS_CORE1_IP",
+                "vyos",
             ),
             (
                 "NXOS_X_IP=192.0.2.1\nNXOS_USER=u\nNXOS_PASS=p\nNXOS_X_JSON=xml\n",
-                "plain or native",
+                "NXOS_X_JSON xml is not plain or native",
+                "NXOS_X_JSON=native\n",
+                "nxos",
             ),
             (
                 "UNIFI_CONTROLLER=192.0.2.8\nUNIFI_TLS=ca\nUNIFI_API_KEY=k\n",
-                "UNIFI_CA_FILE",
+                "UNIFI_TLS=ca needs UNIFI_CA_FILE",
+                "UNIFI_CA_FILE=/ca.pem\n",
+                "unifi",
             ),
             (
                 "VYOS_R1_IP=192.0.2.1\nVYOS_USER=u\nVYOS_PASS=p\nVYOS_PROXY=ftp://h:1\n",
-                "scheme ftp",
+                "VYOS_PROXY: the proxy scheme ftp is not supported",
+                "VYOS_PROXY=http://h:1\n",
+                "vyos",
             ),
             (
                 "VELOCLOUD_LAB_URL=https://198.51.100.10\nVELOCLOUD_LAB_RELEASE=6.4.0\n",
-                "VELOCLOUD_LAB_TOKEN",
+                "VELOCLOUD_LAB_TOKEN is not set",
+                "VELOCLOUD_LAB_TOKEN=t\n",
+                "velocloud-lab",
             ),
             (
                 "VELOCLOUD_LAB_URL=https://198.51.100.10\nVELOCLOUD_LAB_TOKEN=t\n\
                  VELOCLOUD_LAB_RELEASE=4.5.0\n",
-                "before 5.0.0.0",
+                "VELOCLOUD_LAB_RELEASE: the release 4.5.0 is before 5.0.0.0, the first release with the API v2 reads",
+                "VELOCLOUD_LAB_RELEASE=6.4.0\n",
+                "velocloud-lab",
             ),
             (
                 "VELOCLOUD_LAB_URL=https://198.51.100.10\nVELOCLOUD_LAB_TOKEN=t\n",
-                "VELOCLOUD_LAB_RELEASE",
+                "VELOCLOUD_LAB_RELEASE is not set",
+                "VELOCLOUD_LAB_RELEASE=6.4.0\n",
+                "velocloud-lab",
             ),
             (
                 "VELOCLOUD_LAB_URL=https://198.51.100.10\nVELOCLOUD_LAB_TOKEN=t\n\
                  VELOCLOUD_LAB_RELEASE=6.4.0\nVELOCLOUD_LAB_CONCURRENCY=17\n",
-                "from 1 to 16",
+                "VELOCLOUD_LAB_CONCURRENCY 17 is not a number from 1 to 16",
+                "VELOCLOUD_LAB_CONCURRENCY=16\n",
+                "velocloud-lab",
             ),
             (
                 "VELOCLOUD_LAB_URL=https://198.51.100.10\nVELOCLOUD_LAB_TOKEN=t\n\
                  VELOCLOUD_LAB_RELEASE=6.4.0\nVELOCLOUD_LAB_CLIENT_CERT=/c.pem\n",
-                "client certificate",
+                "VELOCLOUD_LAB_CLIENT_CERT: the inventory has no client certificate of an orchestrator",
+                "-VELOCLOUD_LAB_CLIENT_CERT",
+                "velocloud-lab",
             ),
         ] {
-            let err = import(&parse_env(text))
-                .err()
-                .unwrap_or_else(|| panic!("{text}"));
-            assert!(err.contains(needle), "{text}: {err}");
+            // A complete earlier device must not leak into a failed import.
+            let mut env = parse_env("IOSXR_OK_IP=192.0.2.90\nIOSXR_USER=ok\nIOSXR_PASS=p\n");
+            env.extend(parse_env(text));
+            assert_eq!(import(&env), Err(error.to_string()), "{text}");
+            if let Some(key) = correction.strip_prefix('-') {
+                assert!(env.remove(key).is_some());
+            } else {
+                env.extend(parse_env(correction));
+            }
+            let valid = import(&env).unwrap_or_else(|e| panic!("{text}: {e}"));
+            assert!(valid.groups.iter().any(|g| g.name == group), "{text}");
+            assert!(
+                valid
+                    .devices
+                    .iter()
+                    .any(|d| d.name == "ok" && d.group == "iosxr")
+            );
         }
     }
 
     #[test]
     fn a_proxy_url_loses_its_login() {
+        crate::cases::check!(
+            a_proxy_url_loses_its_login_case,
+            a_proxy_url_needs_a_host_and_a_numeric_port,
+        );
+    }
+
+    fn a_proxy_url_loses_its_login_case() {
         assert_eq!(
             split_proxy("http://u:p@proxy.example:3128/").unwrap(),
             ("http://proxy.example:3128".to_string(), true)
@@ -1224,7 +1280,6 @@ mod tests {
         assert!(split_proxy("http://proxy.example").is_err());
     }
 
-    #[test]
     fn a_proxy_url_needs_a_host_and_a_numeric_port() {
         for (url, needle) in [
             ("socks5://[2001:db8::1]", "no port"),

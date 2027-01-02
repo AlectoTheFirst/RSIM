@@ -176,9 +176,38 @@ async fn ordinary_and_forced_reads_agree_on_wireless_confirmation_and_router_res
         assert_eq!(report.snapshot.is_some(), changed);
         assert_eq!(!report.changed.is_empty(), changed);
         check_station(&e, confirmed, resolved);
+        let before = e.t.log().len();
+        let prior = latest(&e).manifest.cycle;
         e.c.request(vec!["r1".into()]);
         let forced = e.c.run_cycle().await.unwrap();
+        assert_eq!(forced.due, 1);
+        assert!(
+            forced.failed.is_empty() && forced.extract_errors.is_empty(),
+            "{forced:?}"
+        );
         assert!(forced.changed.is_empty());
+        let command = command(&e.devices[0], "neighbours");
+        let log = e.t.log();
+        assert_eq!(
+            log[before..]
+                .iter()
+                .filter(|(id, cmd)| id == "r1" && *cmd == command)
+                .count(),
+            1
+        );
+        let snap = latest(&e);
+        let evidence = snap.devices["r1"].section("neighbours").unwrap();
+        assert_eq!(evidence.status, SectionStatus::Fresh);
+        assert_eq!(
+            e.c.store().read_blob(&evidence.blob.unwrap()).unwrap(),
+            rows.to_string().as_bytes()
+        );
+        if !changed {
+            assert!(
+                forced.snapshot.is_some_and(|cycle| cycle > prior),
+                "{forced:?}"
+            );
+        }
         check_station(&e, confirmed, resolved);
     }
 }
@@ -203,6 +232,33 @@ async fn failed_site_sections_keep_the_last_valid_rows_until_an_authoritative_em
         e.c.run_cycle().await.unwrap();
         let snap = latest(&e);
         let device = &snap.devices["site-a"];
+        let expected = if failed || body == VALID {
+            vec![row(&[
+                "00:00:5e:00:53:11",
+                "-",
+                "-",
+                "-",
+                "-",
+                "false",
+                "-",
+                "-",
+                "-",
+            ])]
+        } else {
+            vec![]
+        };
+        let all =
+            e.c.store()
+                .read_table(&snap, table("clients").unwrap())
+                .unwrap();
+        let actual: Vec<_> = all
+            .iter()
+            .flat_map(|(id, b)| {
+                assert_eq!(id, "site-a");
+                text(b, table("clients").unwrap())
+            })
+            .collect();
+        assert_eq!(actual, expected, "{body}");
         for spec in &sections {
             let item = device.section(spec.name).unwrap();
             let bytes = e.c.store().read_blob(&item.blob.unwrap()).unwrap();

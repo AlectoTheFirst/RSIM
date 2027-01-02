@@ -219,13 +219,23 @@ mod tests {
     #[test]
     fn one_refuted_row_refutes_and_one_unknown_row_makes_it_unknown() {
         use ClaimResult::*;
-        assert_eq!(
-            combine(&[row(Confirmed), row(Refuted), row(Unknown)]).0,
-            Refuted
-        );
-        assert_eq!(combine(&[row(Confirmed), row(Unknown)]).0, Unknown);
-        assert_eq!(combine(&[row(Confirmed), row(Confirmed)]).0, Confirmed);
-        assert_eq!(combine(&[]).0, Unknown);
-        assert_eq!(combine(&[row(Confirmed), row(Refuted)]).1.refuted, 1);
+        let check = |results: &[ClaimResult], expected, counts| {
+            let evidence = results.iter().copied().map(row).collect::<Vec<_>>();
+            let (out, c) = combine(&evidence);
+            assert_eq!(out, expected, "{results:?}");
+            assert_eq!((c.confirmed, c.refuted, c.unknown), counts, "{results:?}");
+        };
+        check(&[], Unknown, (0, 0, 0));
+        check(&[Confirmed, Confirmed], Confirmed, (2, 0, 0));
+        check(&[Confirmed, Unknown], Unknown, (1, 0, 1));
+        check(&[Confirmed, Refuted], Refuted, (1, 1, 0));
+        check(&[Unknown, Unknown], Unknown, (0, 0, 2));
+        check(&[Refuted, Refuted], Refuted, (0, 2, 0));
+        for (a, b) in [(Refuted, Unknown), (Unknown, Refuted)] {
+            check(&[a, b], Refuted, (0, 1, 1));
+            for rows in [[Confirmed, a, b], [a, Confirmed, b], [a, b, Confirmed]] {
+                check(&rows, Refuted, (1, 1, 1));
+            }
+        }
     }
 }

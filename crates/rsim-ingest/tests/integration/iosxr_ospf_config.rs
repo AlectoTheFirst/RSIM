@@ -66,6 +66,13 @@ interface Bundle-Ether10
 
 #[test]
 fn the_process_level_lines() {
+    crate::cases::check!(
+        the_process_level_lines_case,
+        a_router_id_of_an_interface_takes_its_primary_address,
+    );
+}
+
+fn the_process_level_lines_case() {
     let text = format!(
         "{INTERFACES}router ospf CORE
  router-id 192.0.2.1
@@ -91,7 +98,6 @@ fn the_process_level_lines() {
     assert!(p.unhandled.is_empty(), "{:?}", p.unhandled);
 }
 
-#[test]
 fn a_router_id_of_an_interface_takes_its_primary_address() {
     let text = format!("{INTERFACES}router ospf 1\n router-id Loopback0\n area 0\n");
     let p = &ospf(&text).processes[0];
@@ -100,6 +106,13 @@ fn a_router_id_of_an_interface_takes_its_primary_address() {
 
 #[test]
 fn an_interface_takes_the_address_the_bandwidth_and_the_admin_state_of_its_config() {
+    crate::cases::check!(
+        an_interface_takes_the_address_the_bandwidth_and_the_admin_state_of_its_config_case,
+        an_interface_of_a_type_with_no_known_network_type_is_unhandled,
+    );
+}
+
+fn an_interface_takes_the_address_the_bandwidth_and_the_admin_state_of_its_config_case() {
     let text = format!(
         "{INTERFACES}router ospf 1
  area 0
@@ -202,6 +215,13 @@ fn an_interface_takes_the_address_the_bandwidth_and_the_admin_state_of_its_confi
 
 #[test]
 fn the_interface_takes_a_setting_from_its_area_else_from_the_process() {
+    crate::cases::check!(
+        the_interface_takes_a_setting_from_its_area_else_from_the_process_case,
+        a_bare_passive_line_makes_the_interface_passive_and_ospf_shutdown_makes_it_down,
+    );
+}
+
+fn the_interface_takes_a_setting_from_its_area_else_from_the_process_case() {
     let text = format!(
         "{INTERFACES}router ospf 1
  passive enable
@@ -244,7 +264,6 @@ fn the_interface_takes_a_setting_from_its_area_else_from_the_process() {
     );
 }
 
-#[test]
 fn a_bare_passive_line_makes_the_interface_passive_and_ospf_shutdown_makes_it_down() {
     let text = format!(
         "{INTERFACES}router ospf 1
@@ -303,6 +322,13 @@ fn the_area_types() {
 
 #[test]
 fn the_redistribute_lines_and_the_default_route() {
+    crate::cases::check!(
+        the_redistribute_lines_and_the_default_route_case,
+        a_default_route_line_with_no_option,
+    );
+}
+
+fn the_redistribute_lines_and_the_default_route_case() {
     let text = "router ospf 1
  redistribute connected
  redistribute static metric 30 metric-type 1
@@ -344,12 +370,12 @@ fn the_redistribute_lines_and_the_default_route() {
     assert!(p.unhandled.is_empty(), "{:?}", p.unhandled);
 }
 
-#[test]
 fn a_default_route_line_with_no_option() {
     let p = &ospf("router ospf 1\n default-information originate\n").processes[0];
     let d = p.default_originate.as_ref().unwrap();
     assert!(!d.always);
     assert_eq!(d.metric, None);
+    assert_eq!((d.metric_type, d.route_map.as_ref()), (None, None));
 }
 
 #[test]
@@ -639,6 +665,13 @@ fn an_unreadable_form_of_a_handled_line_is_not_handled_in_the_coverage() {
 
 #[test]
 fn an_ospf_interface_with_no_interface_stanza_is_unhandled() {
+    crate::cases::check!(
+        an_ospf_interface_with_no_interface_stanza_is_unhandled_case,
+        an_ospfv2_interface_with_no_primary_address_is_unhandled,
+    );
+}
+
+fn an_ospf_interface_with_no_interface_stanza_is_unhandled_case() {
     let text = "router ospf 1\n area 0\n  interface GigabitEthernet0/0/0/7\n  !\n !\n!\n";
     let p = &ospf(text).processes[0];
     assert_eq!(p.interfaces[0].address, None);
@@ -647,6 +680,13 @@ fn an_ospf_interface_with_no_interface_stanza_is_unhandled() {
 
 #[test]
 fn a_default_vrf_with_only_vrf_stanzas_gives_no_default_process() {
+    crate::cases::check!(
+        a_default_vrf_with_only_vrf_stanzas_gives_no_default_process_case,
+        a_default_vrf_with_only_an_unreadable_area_keeps_its_process,
+    );
+}
+
+fn a_default_vrf_with_only_vrf_stanzas_gives_no_default_process_case() {
     let text = "router ospf 1
  passive enable
  vrf RED
@@ -661,7 +701,6 @@ fn a_default_vrf_with_only_vrf_stanzas_gives_no_default_process() {
     assert_eq!(unhandled(&c.processes[0]), [("passive enable", 2)]);
 }
 
-#[test]
 fn a_default_vrf_with_only_an_unreadable_area_keeps_its_process() {
     let text = "router ospf 1
  area x
@@ -676,6 +715,11 @@ fn a_default_vrf_with_only_an_unreadable_area_keeps_its_process() {
     let vrfs: Vec<&str> = c.processes.iter().map(|p| p.vrf.as_str()).collect();
     assert_eq!(vrfs, ["default", "RED"]);
     assert_eq!(unhandled(&c.processes[0]), [("area x", 2)]);
+    assert!(unhandled(&c.processes[1]).is_empty());
+    assert_eq!(
+        c.processes[1].areas.keys().copied().collect::<Vec<_>>(),
+        [area(0)]
+    );
 }
 
 #[test]
@@ -696,6 +740,11 @@ router ospf 1
     assert_eq!(
         p.interfaces[0].secondaries,
         [("203.0.113.1".parse().unwrap(), 24)]
+    );
+    assert_eq!(p.interfaces.len(), 1);
+    assert_eq!(
+        p.interfaces[0].address,
+        Some(("198.51.100.1".parse().unwrap(), 24))
     );
 }
 
@@ -792,7 +841,6 @@ fn an_ospfv3_line_that_is_not_read_is_unhandled_in_the_coverage() {
     assert_eq!(paths, ["router ospfv3 */area */interface */instance 3"]);
 }
 
-#[test]
 fn an_interface_of_a_type_with_no_known_network_type_is_unhandled() {
     let text = "router ospf 1\n area 0\n  interface FooBar0/1\n  !\n !\n!\n";
     let p = &ospf(text).processes[0];
@@ -838,7 +886,6 @@ fn a_vrf_process_gets_each_unread_interface_line_of_the_default_vrf() {
     );
 }
 
-#[test]
 fn an_ospfv2_interface_with_no_primary_address_is_unhandled() {
     let text = "interface Loopback0
  ipv4 address 192.0.2.1 255.255.255.255

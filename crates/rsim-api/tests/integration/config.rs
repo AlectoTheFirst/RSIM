@@ -158,14 +158,25 @@ fn pages(
             "{path}"
         );
         next = c["next_line"].as_u64();
-        assert!(next.is_none_or(|n| n == out.len() as u64 + 1), "{path}");
+        let total = c["total_lines"].as_u64().unwrap();
+        assert_eq!(next, (last < total).then_some(last + 1), "{path}");
+        assert!(
+            next.is_none_or(|n| n > first && n == out.len() as u64 + 1),
+            "{path}"
+        );
     }
     out
 }
 
 /// A data folder with one device that has the section `config`.
 #[allow(clippy::disallowed_methods)]
-fn one_device_store(dir: &Path, device: &str, vendor: &str, format: Format, bytes: &[u8]) {
+pub(super) fn one_device_store(
+    dir: &Path,
+    device: &str,
+    vendor: &str,
+    format: Format,
+    bytes: &[u8],
+) {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), fixture_store::keys(dir)).unwrap();
@@ -251,6 +262,40 @@ fn the_pages_of_an_nxos_config_join_to_the_whole_text() {
     assert_eq!(c["lines"].as_array().unwrap().len(), want.len());
     assert_eq!(c["next_line"], Value::Null);
 
+    // Cross the default page boundary with a real 2001-line section.
+    let large_dir = tmp("rsim-api-config-continuation");
+    let mut expected = vec!["hostname r1".to_string()];
+    expected.extend((2..=2001).map(|n| format!("! line {n}")));
+    one_device_store(
+        &large_dir,
+        "r1",
+        "nxos",
+        Format::Text,
+        expected.join("\n").as_bytes(),
+    );
+    let large = state(&large_dir);
+    let large_id = twin(&get(&large, "/v1/twins/store"));
+    let large_path = format!("/v1/twins/{large_id}/config?device=r1");
+    let default = get(&large, &large_path);
+    assert_eq!(default.status, 200);
+    let first = &json(&default)["config"];
+    assert_eq!(first["total_lines"], 2001);
+    assert_eq!(first["next_line"], 2001);
+    let rows = first["lines"].as_array().unwrap();
+    assert_eq!(rows.len(), 2000);
+    for (i, line) in rows.iter().enumerate() {
+        assert_eq!(*line, json!({"number":i+1,"text":expected[i]}));
+    }
+    assert_eq!(
+        pages(&|p| get(&large, p), &large_id, "r1", "config", 2000),
+        expected
+    );
+    let eof = get(&large, &format!("{large_path}&lines=2002-2002"));
+    assert_eq!(eof.status, 200);
+    let page = &json(&eof)["config"];
+    assert_eq!(page["lines"], json!([]));
+    assert_eq!(page["next_line"], Value::Null);
+
     // A range after the last line gives no line.
     let after = want.len() + 1;
     let v = json(&get(&s, &format!("{path}&lines={after}-{}", after + 5)));
@@ -293,11 +338,13 @@ fn a_secret_is_in_clear_in_the_config_text_and_masked_in_the_source_lines() {
             &s,
             &format!("/v1/twins/{id}/sources?file={file}&lines={first}-{last}"),
         );
+        assert_eq!(r.status, 200, "{first}-{last}");
+        assert_eq!(
+            json(&r)["source"],
+            super::sources::vyos_page(&file, first, last),
+            "{first}-{last}"
+        );
         first = last + 1;
-        if r.status != 200 {
-            assert_eq!(r.status, 403);
-            continue;
-        }
         for l in json(&r)["source"]["lines"].as_array().unwrap() {
             let n = l["number"].as_u64().unwrap() as usize;
             let text = l["text"].as_str().unwrap();
@@ -312,7 +359,7 @@ fn a_secret_is_in_clear_in_the_config_text_and_masked_in_the_source_lines() {
         }
     }
     assert!(
-        same > 0 && masked > 0,
+        same > 0 && masked == 4,
         "{same} equal lines, {masked} masked lines"
     );
 }
@@ -522,9 +569,13 @@ fn a_user_with_no_scope_of_the_config_text_gets_no_config() {
         .enable_all()
         .build()
         .unwrap();
-    let Some(db) = rt.block_on(rsim_inventory::test_database("api_config_scope")) else {
+    if std::env::var_os(rsim_inventory::TEST_URL_VAR).is_none() {
+        eprintln!("skipped api_config_scope without RSIM_TEST_DATABASE_URL");
         return;
-    };
+    }
+    let db = rt
+        .block_on(rsim_inventory::test_database("api_config_scope"))
+        .expect("configured test database");
     let dir = fixture_dir("rsim-api-config-scope");
     let key = rsim_inventory::SecretKey::parse(&"ab".repeat(32)).unwrap();
     let s = State::new(Settings {
@@ -565,11 +616,22 @@ fn a_user_with_no_scope_of_the_config_text_gets_no_config() {
         assert_eq!(r.status, 403, "{path}");
         let v = json(&r);
         assert_eq!(v["code"], "forbidden", "{path}");
-        assert!(
-            v["detail"].as_str().unwrap().contains("rsim.twin.config"),
-            "{v}"
-        );
-        assert_eq!(with(own.as_str(), &path).status, 200, "{path}");
+        assert_eq!(v["detail"], "this route needs the scope rsim.twin.config");
+        assert!(v.get("config").is_none() && v.get("sections").is_none());
+        assert!(!String::from_utf8_lossy(&r.body).contains("FAKEVYOSPASSWORD"));
+        let allowed = with(own.as_str(), &path);
+        assert_eq!(allowed.status, 200, "{path}");
+        let a = json(&allowed);
+        assert_eq!(a["twin"]["id"], id);
+        if path.contains("/sections?") {
+            assert_eq!(
+                a["sections"],
+                json!([{"section":"config","file":file_of(&dir,"r1","config"),"format":"json","lines":505}])
+            );
+        } else {
+            assert_eq!(a["config"]["device"], "r1");
+            assert!(String::from_utf8_lossy(&allowed.body).contains("FAKEVYOSPASSWORD"));
+        }
     }
     let ask = |path: &str| with(own.as_str(), path);
     let clear = pages(&ask, &id, "r1", "config", 2000);

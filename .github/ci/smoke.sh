@@ -11,6 +11,13 @@ for binary in rsim rsim-api rsim-inventory rsim-collect; do
   if [[ "$binary" == rsim-api ]]; then
     "${run[@]}" --openapi | cmp - crates/rsim-api/openapi.json
   else
-    "${run[@]}" --help >/dev/null
+    help=$("${run[@]}" --help)
+    grep -Eq "^Usage: $binary( |$)" <<< "$help"
+    case "$binary" in
+      rsim) verb=path ;;
+      rsim-inventory) verb=migrate ;;
+      rsim-collect) verb=run ;;
+    esac
+    grep -Eq "^[[:space:]]+$verb[[:space:]]" <<< "$help"
   fi
 done

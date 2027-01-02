@@ -1656,7 +1656,14 @@ Bundle-Ether1
         ]);
         let notes = keep_bundled(&mut channel, &Ok(members));
         assert_eq!(channel.keys().collect::<Vec<_>>(), ["a", "c", "d"]);
-        assert_eq!(notes.len(), 3);
+        assert_eq!(
+            notes,
+            [
+                "b: member state x of Po1, not in the port channel",
+                "c: member state x of Po1 not known, in the port channel",
+                "d: no member state of Po1 in section bundle_members",
+            ]
+        );
     }
 
     #[test]
@@ -1885,7 +1892,7 @@ Bundle-Ether1
             ("Gi1(P) Gi2(H)", false, true, false),
             ("Gi1(P) Gi2(P)", true, true, false),
             ("Gi1(P) Gi2(s)", true, false, true),
-            ("Gi1(P) Gi2(H)", true, false, false),
+            ("Gi1(H) Gi2(P)", true, false, false),
         ] {
             let text = format!("1 Po1(RU) LACP {row}");
             let (members, coverage) = observe(&text, "members", &SUMMARY, &Names::default());
@@ -1898,6 +1905,33 @@ Bundle-Ether1
             });
             assert_eq!(result.uncertain.contains_key("Po1"), conflict, "{row}");
             assert_eq!(result.down.contains("Po1"), down, "{row}");
+            let live = !conflict && !down;
+            assert_eq!(
+                result.live.get("Po1").copied(),
+                live.then_some((1, 1)),
+                "{row}"
+            );
+            if live {
+                let members = members.unwrap();
+                let mut rates = Rates::default();
+                for (port, member) in &members {
+                    let rate = Some(if port == "Gi1" { 100 } else { 200 });
+                    if member.standby() {
+                        rates.standby.insert(port.clone(), (None, rate));
+                    } else if member.bundled != Some(false) {
+                        rates.active.insert(port.clone(), rate);
+                    }
+                }
+                let mut survivors = map.clone();
+                survivors.remove("Gi1");
+                assert!(keep_bundled(&mut survivors, &Ok(members)).is_empty());
+                assert_eq!(survivors, BTreeMap::from([("Gi2".into(), "Po1".into())]));
+                assert_eq!(
+                    rates.remaining(&BTreeSet::from(["Gi1".into()])),
+                    Some((200, Some(200))),
+                    "{row}"
+                );
+            }
         }
     }
 
@@ -1965,8 +1999,22 @@ Bundle-Ether1
         ] {
             let mut channel = BTreeMap::from([("a".to_string(), "Po1".to_string())]);
             let notes = keep_bundled(&mut channel, &read(text, &form, &names));
-            assert_eq!(channel.len(), 1, "{text}");
-            assert_eq!(notes.len(), 1, "{text}");
+            assert_eq!(
+                channel,
+                BTreeMap::from([("a".into(), "Po1".into())]),
+                "{text}"
+            );
+            let cause = if text.starts_with('%') {
+                "the answer is an error"
+            } else {
+                "the answer has no port channel"
+            };
+            assert_eq!(
+                notes,
+                [format!(
+                    "section bundle_members not read: {cause}, the members of the config stay in their port channels"
+                )]
+            );
         }
         let mut empty = BTreeMap::new();
         assert!(keep_bundled(&mut empty, &read("", &SUMMARY, &names)).is_empty());

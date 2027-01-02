@@ -206,21 +206,35 @@ fn find<'a>(w: &'a [BgpProcess], d: &str) -> &'a BgpProcess {
     w.iter().find(|p| p.device == d).unwrap()
 }
 
-type Stage = fn(&[BgpProcess]) -> (BTreeSet<ObjectRef>, String);
+use rsim_routing::bgp::{Decision, Offer, PolicyResult, RouteKey};
 
-fn policy(w: &[BgpProcess], dev: &str, n: &str, dir: Direction) -> (BTreeSet<ObjectRef>, String) {
+#[derive(Debug, PartialEq, Eq)]
+enum Observations {
+    Policy(Vec<(RouteKey, PolicyResult)>),
+    Decision(Vec<Decision>),
+    Session(Vec<(RouteKey, (Offer, Offer))>),
+    Origin(Vec<(RouteKey, Vec<Offer>)>),
+}
+type Stage = fn(&[BgpProcess]) -> (BTreeSet<ObjectRef>, Observations);
+
+fn policy(
+    w: &[BgpProcess],
+    dev: &str,
+    n: &str,
+    dir: Direction,
+) -> (BTreeSet<ObjectRef>, Observations) {
     let s = PolicyStage {
         process: find(w, dev),
         neighbor: ip(n),
         direction: dir,
     };
-    let mut out = String::new();
+    let mut out = Vec::new();
     for k in keys() {
         for p in paths() {
-            out.push_str(&format!("{:?}\n", s.run(&(k, p))));
+            out.push((k, s.run(&(k, p))));
         }
     }
-    (s.reads(), out)
+    (s.reads(), Observations::Policy(out))
 }
 
 fn stages() -> Vec<(&'static str, Stage)> {
@@ -240,10 +254,8 @@ fn stages() -> Vec<(&'static str, Stage)> {
                 key: key(P),
             };
             let ps = paths();
-            let out: String = (0..ps.len())
-                .map(|i| format!("{:?}\n", s.run(&ps[i..].to_vec())))
-                .collect();
-            (s.reads(), out)
+            let out = (0..ps.len()).map(|i| s.run(&ps[i..].to_vec())).collect();
+            (s.reads(), Observations::Decision(out))
         }),
         ("r1 to r2 session", |w: &[BgpProcess]| {
             let session = Session {
@@ -263,16 +275,16 @@ fn stages() -> Vec<(&'static str, Stage)> {
                 receiver: find(w, "r2"),
                 session: &session,
             };
-            let mut out = String::new();
+            let mut out = Vec::new();
             for k in keys() {
                 for p in paths() {
-                    out.push_str(&format!("{:?}\n", s.run(&(k, p))));
+                    out.push((k, s.run(&(k, p))));
                 }
             }
-            (s.reads(), out)
+            (s.reads(), Observations::Session(out))
         }),
         ("r1 originate", |w: &[BgpProcess]| {
-            let mut out = String::new();
+            let mut out = Vec::new();
             let mut reads = BTreeSet::new();
             for k in keys() {
                 let s = OriginateStage {
@@ -285,17 +297,17 @@ fn stages() -> Vec<(&'static str, Stage)> {
                     rsim_routing::bgp::NetworkRoute::Unknown,
                 ] {
                     let contributors = paths().into_iter().map(BestPath::Path).collect();
-                    out.push_str(&format!(
-                        "{:?}\n",
+                    out.push((
+                        k,
                         s.run(&OriginateInput {
                             route_present: present,
                             contributors,
-                        })
+                        }),
                     ));
                 }
                 reads.extend(s.reads());
             }
-            (reads, out)
+            (reads, Observations::Origin(out))
         }),
     ]
 }
@@ -316,6 +328,8 @@ fn mutations(w: &[BgpProcess]) -> Vec<(String, Mutation)> {
                 },
                 Box::new(|p: &mut BgpProcess| {
                     p.router_id = Some(v4("10.255.9.9"));
+                    // Change the AS checked on receipt as well.
+                    p.asn = rsim_routing::bgp::Asn(65001);
                     p.cluster_id = Some(v4("10.255.8.8"));
                     p.options.always_compare_med = !p.options.always_compare_med;
                     p.options.default_local_pref = Some(7);
@@ -422,6 +436,8 @@ fn mutations(w: &[BgpProcess]) -> Vec<(String, Mutation)> {
 #[test]
 fn each_stage_reads_only_the_objects_that_it_declares() {
     let base = world();
+    let mut exercised = BTreeSet::new();
+    let mut declared_inputs = BTreeSet::new();
     for (name, stage) in stages() {
         let (reads, want) = stage(&base);
         let (mut applied, mut declared, mut changed) = (0, 0, 0);
@@ -430,8 +446,10 @@ fn each_stage_reads_only_the_objects_that_it_declares() {
             change(w.iter_mut().find(|p| p.device == device).unwrap());
             let (_, got) = stage(&w);
             if reads.contains(&object) {
+                declared_inputs.insert(object.clone());
                 declared += 1;
                 if got != want {
+                    exercised.insert(object);
                     changed += 1;
                 }
                 continue;
@@ -444,6 +462,11 @@ fn each_stage_reads_only_the_objects_that_it_declares() {
             "{name}: {applied} {declared} {changed}"
         );
     }
+    assert_eq!(
+        declared_inputs.difference(&exercised).collect::<Vec<_>>(),
+        Vec::<&ObjectRef>::new(),
+        "objects never affecting any typed result"
+    );
 }
 
 #[test]

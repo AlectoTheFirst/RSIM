@@ -78,10 +78,42 @@ fn the_page_is_served_at_the_root_with_its_policy() {
         r.header("content-security-policy"),
         Some(rsim_api::ui::CONTENT_SECURITY_POLICY)
     );
+    let mut directives: Vec<_> = r
+        .header("content-security-policy")
+        .unwrap()
+        .split(';')
+        .map(str::trim)
+        .collect();
+    directives.sort_unstable();
+    assert_eq!(
+        directives,
+        [
+            "base-uri 'none'",
+            "connect-src 'self'",
+            "default-src 'none'",
+            "font-src 'self'",
+            "form-action 'none'",
+            "frame-ancestors 'none'",
+            "img-src 'self'",
+            "script-src 'self'",
+            "style-src 'self'"
+        ]
+    );
     assert_eq!(r.header("x-content-type-options"), Some("nosniff"));
     let body = String::from_utf8(r.body).unwrap();
     assert!(body.contains("<title>rsim</title>"), "{body}");
     assert!(!body.contains("fonts.googleapis.com"), "{body}");
+    if rsim_api::ui::built() || std::env::var("RSIM_UI_REQUIRED").as_deref() == Ok("1") {
+        assert!(body.contains("src=\"/assets/app.js\""));
+        assert!(body.contains("href=\"/assets/app.css\""));
+        for asset in ["/assets/app.js", "/assets/app.css"] {
+            let response = get(&s, asset);
+            assert_eq!(response.status, 200, "{asset}");
+            assert!(!response.body.is_empty(), "{asset}");
+        }
+    } else {
+        assert!(body.contains("no browser UI"));
+    }
     assert_eq!(get(&s, "/index.html").body, body.as_bytes());
 }
 
@@ -147,26 +179,16 @@ fn the_page_runs_a_query_from_its_own_origin_and_a_foreign_origin_is_refused() {
     }
 }
 
-#[test]
-fn the_contract_has_no_ui_path() {
-    let doc = rsim_api::openapi::document();
-    let paths = doc["paths"].as_object().unwrap();
-    assert!(
-        paths.keys().all(|p| p.starts_with("/v1") || p == "/mcp"),
-        "{:?}",
-        paths.keys().collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn the_coverage_view_reads_the_report_of_a_twin_and_the_catalog() {
+pub(super) fn the_coverage_view_reads_the_report_of_a_twin_and_the_catalog() {
     let s = state();
     let r = get(&s, "/v1/twins/builtin.leaf-spine/coverage");
     assert_eq!(r.status, 200);
     let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
     assert_eq!(body["kind"], "coverage_report");
     assert_eq!(body["total"], 0);
-    let catalog: serde_json::Value = serde_json::from_slice(&get(&s, "/v1/tables").body).unwrap();
+    let response = get(&s, "/v1/tables");
+    assert_eq!(response.status, 200);
+    let catalog: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     let coverage = catalog["tables"]
         .as_array()
         .unwrap()

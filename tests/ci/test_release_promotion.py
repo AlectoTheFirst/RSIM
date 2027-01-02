@@ -36,7 +36,9 @@ class Promotion(unittest.TestCase):
         return registry
 
     def refuse_incomplete_publication(self, registry, failure):
-        registry.publish(failure=failure, success=False)
+        expected = (registry.commits + registry.tags if failure.startswith("drift-")
+                    else [failure.removeprefix("interrupt-")])
+        self.assertEqual(registry.publish(failure=failure, success=False), expected, failure)
         with self.assertRaisesRegex(ValueError, "receipt"):
             self.commit(self.source, API, COLLECTOR, (registry.root / "outputs").read_text())
         self.assertEqual(self.selected.read_bytes(), self.previous)

@@ -217,14 +217,17 @@ pub fn branch_mtu(subject: String, m: &PathMtu, min: Option<u64>) -> Evidence {
         )
     };
     let (result, reason, detail) = match min {
-        Some(min) => match all.bytes {
-            Some(v) if v < min => (
+        Some(min) => match all.fits(min) {
+            Some(false) => (
                 ClaimResult::Refuted,
                 "below_minimum",
-                format!("path MTU {v} is below {min}"),
+                format!(
+                    "path MTU {} is below {min}",
+                    all.bytes.expect("known upper bound")
+                ),
             ),
-            Some(_) if !all.upper_bound => (ClaimResult::Confirmed, "match", String::new()),
-            _ => not_known(),
+            Some(true) => (ClaimResult::Confirmed, "match", String::new()),
+            None => not_known(),
         },
         None => match (
             inside.and_then(|i| i.bytes),
@@ -2880,19 +2883,47 @@ mod tests {
         let mut a = leaf_spine_mtu(1500, 1600);
         let run = a.runs[0].clone();
         a.runs.resize(4097, run);
-        let mut rows = symmetry(&a);
-        no_unknown(&a, "", &mut rows);
-        branch_mtus(&a, "", None, &mut rows);
-        assert_eq!(rows.len(), 3);
-        assert!(
-            rows.iter()
-                .all(|r| r.result == ClaimResult::Unknown && r.detail.contains("abbreviated"))
-        );
+        let mut unknowns = Vec::new();
+        no_unknown(&a, "", &mut unknowns);
+        let mut mtus = Vec::new();
+        branch_mtus(&a, "", None, &mut mtus);
+        let count = a.checked_branch_count().unwrap();
+        assert!(count >= 4097);
+        for (claim, rows, reason) in [
+            ("symmetry", symmetry(&a), "evidence_budget"),
+            ("no-unknown", unknowns, "reply_not_run"),
+            ("path-mtu", mtus, "evidence_budget"),
+        ] {
+            let [row] = rows.as_slice() else {
+                panic!("{claim}: {rows:?}")
+            };
+            assert_eq!(row.result, ClaimResult::Unknown, "{claim}");
+            assert_eq!(row.subject, "path evidence", "{claim}");
+            assert_eq!(row.reason, reason, "{claim}");
+            assert_eq!(
+                row.observed.as_ref().unwrap()["forward_paths"],
+                count,
+                "{claim}"
+            );
+            assert!(
+                row.detail.starts_with(
+                    "path evidence abbreviated because expansion may exceed 4096 branches"
+                ),
+                "{claim}: {row:?}"
+            );
+        }
     }
 
     #[cfg(feature = "test-fixtures")]
     #[test]
     fn a_vxlan_path_over_a_1500_byte_underlay_refutes_path_mtu() {
+        crate::cases::check!(
+            a_vxlan_path_over_a_1500_byte_underlay_refutes_path_mtu_case,
+            a_vxlan_path_over_a_jumbo_underlay_confirms_path_mtu,
+        );
+    }
+
+    fn a_vxlan_path_over_a_1500_byte_underlay_refutes_path_mtu_case() {
         let a = leaf_spine_mtu(1500, 1500);
         let mut rows = Vec::new();
         branch_mtus(&a, "", None, &mut rows);
@@ -2902,6 +2933,7 @@ mod tests {
             .filter(|r| !r.subject.starts_with("reply"))
             .collect();
         assert!(!forward.is_empty());
+        let owners: Vec<_> = forward.iter().map(|r| r.subject.clone()).collect();
         for r in forward {
             assert_eq!(
                 (r.result, r.reason.as_str(), r.detail.as_str()),
@@ -2915,6 +2947,19 @@ mod tests {
         }
         let mut rows = Vec::new();
         branch_mtus(&a, "", Some(1500), &mut rows);
+        let forward: Vec<_> = rows
+            .iter()
+            .filter(|r| !r.subject.starts_with("reply"))
+            .collect();
+        assert_eq!(
+            forward.iter().map(|r| &r.subject).collect::<Vec<_>>(),
+            owners.iter().collect::<Vec<_>>()
+        );
+        for r in forward {
+            assert_eq!(r.observed.as_ref().unwrap()["mtu"], 1450, "{}", r.subject);
+            assert_eq!(r.expected.as_ref().unwrap()["min"], 1500, "{}", r.subject);
+            assert_eq!(r.detail, "path MTU 1450 is below 1500", "{}", r.subject);
+        }
         assert!(
             rows.iter()
                 .all(|r| r.result == ClaimResult::Refuted && r.reason == "below_minimum"),
@@ -2923,7 +2968,6 @@ mod tests {
     }
 
     #[cfg(feature = "test-fixtures")]
-    #[test]
     fn a_vxlan_path_over_a_jumbo_underlay_confirms_path_mtu() {
         let a = leaf_spine_mtu(1500, 9216);
         let mut rows = Vec::new();
@@ -3150,7 +3194,7 @@ mod tests {
         let (rows, _) = rib_fib_agree(&guard, &BTreeMap::new(), &BTreeMap::new(), None, &|_| true);
         assert_eq!(rows[0].result, ClaimResult::Refuted);
         assert_eq!(rows[0].detail, "kind and next_hops differ");
-        assert_eq!(rows[0].provenance.len(), 2);
+        assert_eq!(rows[0].provenance, ["routes:2-2", "config:3-3"]);
     }
 
     #[test]
@@ -3351,68 +3395,100 @@ mod reply_tests {
     #[test]
     fn the_default_set_execution_exposes_the_interrupted_return() {
         use rsim_engine::ReturnTarget;
-        let twin = alias_sender(64..=127);
-        let fields = json!({
-            "topology":"edge","ingress":"border/clients","source.ip":"10.254.64.0/18",
-            "destination.ip":"198.18.0.1","network.transport":"tcp",
-            "source.port":"40000","destination.port":"443","tcp_flags":"syn","reply":true
-        });
-        let input = crate::args::set_query(fields.as_object().unwrap(), &[]).unwrap();
-        let answer = commands::run_set(&input, &twin).unwrap();
-        let response = answer.reply_of(0).expect("executed reply");
-        let mut branches = response.branches();
-        let reply = branches.next().unwrap();
-        assert!(branches.next().is_none());
-        assert_eq!(
-            response.runs[reply.run].return_target(reply.end),
-            ReturnTarget::Budget { nodes: 1_000_000 }
-        );
-        let failures = unfinished(&answer);
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].reason, "return_budget");
-        assert!(symmetry_report(&answer).1);
-        let mut model = commands::load("edge-dnat").unwrap();
-        model.twin = twin;
-        let output = crate::service::set_output(&input, &model, &answer).unwrap();
-        let full = &output.answer.replies[0].answer.as_ref().unwrap().branches[0];
-        assert_eq!(full.verdict.kind, "deliver");
-        assert_eq!(
-            full.verdict
-                .destination
-                .as_ref()
-                .unwrap()
-                .endpoint
-                .as_deref(),
-            Some("sender")
-        );
-        assert_eq!(full.verdict.reason.as_ref().unwrap().code, "return_budget");
-        assert!(full.round_trip.is_none());
-        assert!(crate::text::set(&output).contains(&return_limit(1_000_000)));
-        for form in [
-            rsim_contract::args::Form::Summary,
-            rsim_contract::args::Form::Steps,
-        ] {
-            let brief = crate::json::try_brief_json(&answer, form).unwrap();
-            let branch = &brief.replies[0].answer.as_ref().unwrap().branches[0];
+        let run = |forced: bool| {
+            let (twin, source, budget) = if forced {
+                (alias_sender(1..=1), "10.254.1.0/24", 20_000)
+            } else {
+                (alias_sender(64..=127), "10.254.64.0/18", 1_000_000)
+            };
+            let fields = json!({
+                "topology":"edge","ingress":"border/clients","source.ip":source,
+                "destination.ip":"198.18.0.1","network.transport":"tcp",
+                "source.port":"40000","destination.port":"443","tcp_flags":"syn","reply":true
+            });
+            let input = crate::args::set_query(fields.as_object().unwrap(), &[]).unwrap();
+            let answer = if forced {
+                crate::service::Request::Set(&input)
+                    .run(
+                        &twin,
+                        rsim_engine::ExecOptions {
+                            node_budget: Some(budget),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap()
+            } else {
+                commands::run_set(&input, &twin).unwrap()
+            };
+            assert_eq!(answer.branch_count(), 1);
+            assert_eq!(answer.replies.len(), 1);
+            let response = answer.reply_of(0).expect("executed reply");
+            let mut branches = response.branches();
+            let reply = branches.next().unwrap();
+            assert!(branches.next().is_none());
+            let target = response.runs[reply.run].return_target(reply.end);
+            if !forced && target == ReturnTarget::Sender {
+                let (rows, incomplete, failures) = symmetry_report(&answer);
+                assert!(!incomplete && failures.is_empty() && !rows.is_empty());
+                assert_eq!(claim::combine(&rows).0, ClaimResult::Confirmed);
+                assert!(
+                    matches!(reply.verdict, rsim_core::Verdict::Deliver(rsim_core::Destination::Endpoint(id)) if id.as_str() == "sender")
+                );
+                return;
+            }
+            assert_eq!(target, ReturnTarget::Budget { nodes: budget });
+            let failures = unfinished(&answer);
+            assert_eq!(failures.len(), 1);
+            assert_eq!(failures[0].reason, "return_budget");
+            assert!(symmetry_report(&answer).1);
+            let mut model = commands::load("edge-dnat").unwrap();
+            model.twin = twin;
+            let output = crate::service::set_output(&input, &model, &answer).unwrap();
+            let full = &output.answer.replies[0].answer.as_ref().unwrap().branches[0];
+            assert_eq!(full.verdict.kind, "deliver");
             assert_eq!(
-                branch.verdict.reason.as_ref().unwrap().code,
-                "return_budget"
+                full.verdict
+                    .destination
+                    .as_ref()
+                    .unwrap()
+                    .endpoint
+                    .as_deref(),
+                Some("sender")
             );
-            assert!(branch.round_trip.is_none());
-        }
-        let report = crate::blast::radius(&input, &model, &model, Some(0)).unwrap();
-        for side in ["before", "after"] {
-            assert!(
-                report
+            assert_eq!(full.verdict.reason.as_ref().unwrap().code, "return_budget");
+            assert!(full.round_trip.is_none());
+            assert!(crate::text::set(&output).contains(&return_limit(budget)));
+            for form in [
+                rsim_contract::args::Form::Summary,
+                rsim_contract::args::Form::Steps,
+            ] {
+                let brief = crate::json::try_brief_json(&answer, form).unwrap();
+                let branch = &brief.replies[0].answer.as_ref().unwrap().branches[0];
+                assert_eq!(
+                    branch.verdict.reason.as_ref().unwrap().code,
+                    "return_budget"
+                );
+                assert!(branch.round_trip.is_none());
+            }
+            let markers = if forced {
+                crate::blast::symmetry(&answer, &answer, 0, input.reply_mask()).incomplete
+            } else {
+                crate::blast::radius(&input, &model, &model, Some(0))
+                    .unwrap()
                     .incomplete
-                    .iter()
-                    .any(|marker| marker.starts_with(side)
+            };
+            for side in ["before", "after"] {
+                assert!(
+                    markers.iter().any(|marker| marker.starts_with(side)
                         && marker.contains("reply 0 run 0")
-                        && marker.contains(&return_limit(1_000_000))),
-                "{:?}",
-                report.incomplete
-            );
-        }
+                        && marker.contains(&return_limit(budget))),
+                    "{:?}",
+                    markers
+                );
+            }
+        };
+        run(true);
+        run(false);
     }
 
     #[test]

@@ -119,6 +119,8 @@ struct L<'a> {
     /// The interface and the span of each gate of an interface
     /// ([`Collected::interface_gates`]).
     iface_gates: Vec<(String, SourceSpan)>,
+    /// IPv4 sources for which the RIB cannot confirm the return interface.
+    source_gaps: BTreeMap<String, Vec<Prefix>>,
     out: Lowered,
 }
 
@@ -154,7 +156,7 @@ impl L<'_> {
     /// A function at `f` that gives `Unknown` for each packet when the
     /// interface has an unhandled stanza. At an ingress, the unhandled
     /// stanzas of the device and an input QoS policy apply too.
-    fn unhandled_sink(&self, i: &Interface, f: &str) -> Option<AclMatch> {
+    fn unhandled_sink(&self, i: &Interface, f: &str, addrs: &Addrs) -> Option<AclMatch> {
         let mut items: Vec<(String, String, Lines)> = i
             .unhandled
             .iter()
@@ -205,28 +207,48 @@ impl L<'_> {
         if items.is_empty() && gates.is_empty() && iface_gates.is_empty() {
             return None;
         }
-        let mut spans: Vec<SourceSpan> = items.iter().map(|(_, _, x)| self.span(*x)).collect();
+        let mut spans = Vec::new();
+        let mut rules = Vec::new();
+        for (name, path, x) in &items {
+            let span = self.span(*x);
+            let rname = format!("{name}: {path} not lowered");
+            if let Some((_, ipv6, _, _)) = self
+                .cfg
+                .invalid_nht
+                .iter()
+                .find(|(_, _, _, lines)| lines == x)
+            {
+                rules.push(unhandled_in(
+                    if *ipv6 { Family::V6 } else { Family::V4 },
+                    rname,
+                    span.clone(),
+                ));
+            } else {
+                let Some(scope) = self.gate_scope(path, i, addrs) else {
+                    continue;
+                };
+                if path == "vpn/ipsec" && self.cfg.service_interfaces.contains_key(path) {
+                    let udp = MatchFields {
+                        protocol: ValueCond::one(17),
+                        dst_port: PortCond::In(super::profile::IPSEC_UDP_PORTS.to_vec()),
+                        ..MatchFields::any()
+                    };
+                    rules.push(FRule::unhandled_within(
+                        rname.clone(),
+                        RulePredicate::exact(udp),
+                        span.clone(),
+                    ));
+                }
+                rules.push(FRule::unhandled_within(
+                    rname,
+                    RulePredicate::exact(scope),
+                    span.clone(),
+                ));
+            }
+            spans.push(span);
+        }
         spans.extend(gates.iter().map(|(_, sp)| sp.clone()));
         spans.extend(iface_gates.iter().map(|(_, sp)| sp.clone()));
-        let mut rules: Vec<_> = items
-            .iter()
-            .map(|(name, path, x)| {
-                let span = self.span(*x);
-                let rname = format!("{name}: {path} not lowered");
-                if let Some((_, ipv6, _, _)) = self
-                    .cfg
-                    .invalid_nht
-                    .iter()
-                    .find(|(_, _, _, lines)| lines == x)
-                {
-                    return unhandled_in(if *ipv6 { Family::V6 } else { Family::V4 }, rname, span);
-                }
-                match self.gate_scope(path) {
-                    Some(m) => FRule::unhandled_within(rname, RulePredicate::exact(m), span),
-                    None => FRule::unhandled(rname, span),
-                }
-            })
-            .collect();
         rules.extend(
             gates
                 .iter()
@@ -238,6 +260,9 @@ impl L<'_> {
                 sp.clone(),
             )
         }));
+        if rules.is_empty() {
+            return None;
+        }
         Some(AclMatch {
             meta: self.meta(f, spans),
             acl: ObjectId::new(format!("{}:{f}", self.dev)),
@@ -248,30 +273,107 @@ impl L<'_> {
         })
     }
 
-    /// The packets that a relay of the device gate changes: UDP to the
-    /// ports of the relay. `None` for each other path.
-    fn gate_scope(&self, path: &str) -> Option<Match> {
-        let ports: Vec<(u16, u16)> = if path == "service/broadcast-relay" {
-            self.cfg
-                .broadcast_relay_ports
-                .as_ref()?
-                .iter()
-                .map(|p| (*p, *p))
-                .collect()
-        } else {
-            let (_, r) = crate::vyos::profile::RELAY_PORTS
-                .iter()
-                .find(|(p, _)| *p == path)?;
-            vec![*r]
-        };
-        Some(
-            MatchFields {
-                protocol: ValueCond::one(17),
-                dst_port: PortCond::In(ports),
-                ..MatchFields::any()
+    /// The upper bound on the traffic an unsupported stanza can affect.
+    /// No match here means the feature is on another attachment.
+    fn gate_scope(&self, path: &str, interface: &Interface, addrs: &Addrs) -> Option<Match> {
+        if self
+            .cfg
+            .service_interfaces
+            .get(path)
+            .is_some_and(|names| !names.contains(&interface.name))
+        {
+            return None;
+        }
+        let mut m = MatchFields::any();
+        match path {
+            "service/broadcast-relay" => {
+                m.protocol = ValueCond::one(17);
+                let mut destinations = vec![Prefix::host(std::net::Ipv4Addr::BROADCAST.into())];
+                for &(addr, len, _) in addrs.get(&interface.name).into_iter().flatten() {
+                    if let IpAddr::V4(ip) = addr
+                        && (1..=30).contains(&len)
+                    {
+                        let bcast = std::net::Ipv4Addr::from(u32::from(ip) | (u32::MAX >> len));
+                        destinations.push(Prefix::host(bcast.into()));
+                    }
+                }
+                m.dst_ip = AddrCond::In(destinations);
+                if let Some(ports) = &self.cfg.broadcast_relay_ports
+                    && !ports.is_empty()
+                {
+                    let ranges = ports
+                        .iter()
+                        .filter(|p| {
+                            self.cfg
+                                .relay_interfaces
+                                .get(p)
+                                .is_none_or(|names| names.contains(&interface.name))
+                        })
+                        .map(|p| (*p, *p))
+                        .collect::<Vec<_>>();
+                    if ranges.is_empty() {
+                        return None;
+                    }
+                    m.dst_port = PortCond::In(ranges);
+                }
             }
-            .into(),
-        )
+            "high-availability/virtual-server" => {
+                if let Some(ports) = &self.cfg.server_ports {
+                    m.dst_port = PortCond::In(ports.iter().map(|&port| (port, port)).collect());
+                }
+            }
+            "interfaces/bonding" => {
+                if let Some(nets) = &self.cfg.bond_networks {
+                    m.dst_ip = AddrCond::In(nets.clone());
+                }
+            }
+            "vrf/bind-to-all" => {
+                let local = addrs
+                    .values()
+                    .flatten()
+                    .map(|(ip, _, _)| Prefix::host(*ip))
+                    .collect::<Vec<_>>();
+                if !local.is_empty() {
+                    m.dst_ip = AddrCond::In(local);
+                }
+            }
+            "firewall/global-options/source-validation" if self.cfg.strict_validation => {
+                m.src_ip = if interface.vrf.as_deref().unwrap_or(VRF) == VRF
+                    && let Some(gaps) = self.source_gaps.get(&interface.name)
+                {
+                    if gaps.is_empty() {
+                        return None;
+                    }
+                    AddrCond::In(gaps.clone())
+                } else {
+                    AddrCond::prefixes(&["0.0.0.0/0"])
+                };
+            }
+            "vpn/ipsec" if self.cfg.service_interfaces.contains_key(path) => {
+                m.protocol = ValueCond::In(super::profile::IPSEC_PROTOCOLS.into());
+            }
+            "protocols/mpls" if self.cfg.service_interfaces.contains_key(path) => {
+                m.mpls_tc = ValueCond::In((0..8).collect());
+            }
+            _ => {
+                if let Some((_, range)) =
+                    super::profile::RELAY_PORTS.iter().find(|(p, _)| *p == path)
+                {
+                    m.protocol = ValueCond::one(17);
+                    m.dst_port = PortCond::In(vec![*range]);
+                    if path == "service/mdns" {
+                        let AddrCond::In(mut groups) =
+                            AddrCond::prefixes(&["224.0.0.251/32", "ff02::fb/128"])
+                        else {
+                            unreachable!()
+                        };
+                        groups.extend(addrs.values().flatten().map(|(ip, _, _)| Prefix::host(*ip)));
+                        m.dst_ip = AddrCond::In(groups);
+                    }
+                }
+            }
+        }
+        Some(m.into())
     }
 
     /// The span of line 1 of the config, in the base config for a candidate
@@ -298,6 +400,61 @@ impl L<'_> {
 /// The addresses of each interface, each with its prefix length and the
 /// span of its collected row.
 type Addrs = BTreeMap<String, Vec<(IpAddr, u8, Option<SourceSpan>)>>;
+
+/// Evaluate strict reverse-path eligibility on intervals of constant
+/// longest match. A more specific route can override a connected subnet.
+fn unverified_sources(fib: &Fib) -> BTreeMap<String, Vec<Prefix>> {
+    let mut boundaries = BTreeSet::from([0u64, 1u64 << 32]);
+    for prefix in fib.prefixes() {
+        let IpAddr::V4(addr) = prefix.addr() else {
+            continue;
+        };
+        let start = u64::from(u32::from(addr));
+        boundaries.extend([start, start + (1u64 << (32 - prefix.len()))]);
+    }
+    let ip = |n: u64| IpAddr::V4(std::net::Ipv4Addr::from(n as u32));
+    let mut offsets = BTreeMap::<String, u64>::new();
+    let mut gaps = BTreeMap::<String, Vec<Prefix>>::new();
+    for (&start, &end) in boundaries.iter().zip(boundaries.iter().skip(1)) {
+        let Some((_, group)) = fib.lookup(ip(start)) else {
+            continue;
+        };
+        let Some(first) = group.next_hops.first() else {
+            continue;
+        };
+        if group.unknown.is_some()
+            || group.discard
+            || group.withdrawal.is_some()
+            || group
+                .next_hops
+                .iter()
+                .any(|hop| hop.interface != first.interface)
+        {
+            continue;
+        }
+        let iface = first.interface.as_str();
+        let next = offsets.entry(iface.into()).or_default();
+        if *next < start {
+            gaps.entry(iface.into())
+                .or_default()
+                .extend(rsim_functions::nat::prefixes_of_range(
+                    ip(*next),
+                    ip(start - 1),
+                ));
+        }
+        *next = end;
+    }
+    for (iface, start) in offsets {
+        let list = gaps.entry(iface).or_default();
+        if start < 1 << 32 {
+            list.extend(rsim_functions::nat::prefixes_of_range(
+                ip(start),
+                ip(u32::MAX.into()),
+            ));
+        }
+    }
+    gaps
+}
 
 /// An interface address: the address and the prefix length.
 fn iface_addr(s: &str) -> Option<(IpAddr, u8)> {
@@ -397,22 +554,42 @@ pub fn igp_tables(
     cfg: &Config,
     col: &Collected,
 ) -> Vec<(String, crate::guard::IgpRoutes)> {
-    let pass = crate::scenario::Pass::Snapshot;
+    igp_tables_in(
+        device,
+        file,
+        profile,
+        cfg,
+        col,
+        &crate::scenario::Pass::Snapshot,
+    )
+}
+
+/// The BGP next-hop calculation needs the same evidence for an access
+/// default as the final route installation.
+pub(crate) fn igp_tables_in(
+    device: &str,
+    file: SourceFile<'_>,
+    profile: &VendorProfile,
+    cfg: &Config,
+    col: &Collected,
+    pass: &crate::scenario::Pass,
+) -> Vec<(String, crate::guard::IgpRoutes)> {
     let bgp = BTreeMap::new();
     let mut l = L {
         dev: device,
         file,
         profile,
         cfg,
-        pass: &pass,
+        pass,
         bgp: &bgp,
         gates: Vec::new(),
         iface_gates: Vec::new(),
+        source_gaps: BTreeMap::new(),
         out: Lowered::default(),
     };
     let addrs = addresses(cfg, col);
     let main = main_addresses(cfg, &addrs);
-    let locals = local_routes(&main);
+    let locals = local_routes(&main, cfg, col);
     l.main_fib(col, &main, &locals);
     l.out.igp
 }
@@ -513,6 +690,7 @@ pub fn lower_in(
         bgp,
         gates: col.device_gates(),
         iface_gates: col.interface_gates(),
+        source_gaps: BTreeMap::new(),
         out: Lowered::default(),
     };
     if let Some(Err(e)) = &col.lldp {
@@ -539,9 +717,15 @@ pub fn lower_in(
         "route"
     };
 
+    let local_routes = local_routes(&main_addrs, cfg, col);
+    let main_fib = l.main_fib(col, &main_addrs, &local_routes);
+    if cfg.strict_validation {
+        l.source_gaps = unverified_sources(&main_fib);
+    }
+
     // Ingress, VRF and source zone.
     for i in &active {
-        let sink = l.unhandled_sink(i, &format!("in/{}/unhandled", i.name));
+        let sink = l.unhandled_sink(i, &format!("in/{}/unhandled", i.name), &addrs);
         let span = l.span(i.lines);
         let meta = l.meta(&format!("in/{}", i.name), vec![span]);
         l.add(Ingress {
@@ -733,7 +917,10 @@ pub fn lower_in(
                     }
                     Err(why) => {
                         l.note(format!("{name}: {why}"));
-                        unhandled_in(Family::V4, name, span)
+                        // An invalid target still has the match conditions
+                        // of its own rule. Disjoint flows can use the main table.
+                        let pr = l.predicate(&r.matches, &r.unhandled, Some(Family::V4), &name);
+                        FRule::unhandled_within(name, pr, span)
                     }
                 };
                 rules.push((Some(scope.clone()), rule));
@@ -780,8 +967,6 @@ pub fn lower_in(
         }
     }
     let main = l.id("route");
-    let local_routes = local_routes(&main_addrs);
-    let main_fib = l.main_fib(col, &main_addrs, &local_routes);
     if !twin_read {
         l.note("default route edges not marked: address rows of the twin not read".into());
     }
@@ -873,6 +1058,28 @@ pub fn lower_in(
             l.id("policy"),
         )));
         "filter-forward"
+    };
+    // Keep the kernel forwarding switch outside the stateful firewall:
+    // accepting an established flow cannot override forwarding being off.
+    let forward_entry = if let Some(lines) = cfg.ip_forwarding_disabled {
+        let span = l.span(lines);
+        let rule = FRule::new(
+            "system ip disable-forwarding",
+            RulePredicate::exact(family_match(Some(Family::V4))),
+            RuleAction::Deny,
+        )
+        .with_span(span.clone());
+        l.add(AclMatch {
+            meta: l.meta("ip-forwarding", vec![span]),
+            acl: ObjectId::new(format!("{device}:ip-forwarding")),
+            rules: vec![rule],
+            default: RuleAction::Permit,
+            next: l.id(forward_entry),
+            skips_local: false,
+        });
+        "ip-forwarding"
+    } else {
+        forward_entry
     };
     let has_dnat = !dnat.is_empty();
     let output_rules = l.zone_out_or_none(local_zone.as_deref());
@@ -1234,7 +1441,7 @@ pub fn lower_in(
                 next: l.id(&out_name(i)),
             });
         }
-        if let Some(s) = l.unhandled_sink(i, &out_name(i)) {
+        if let Some(s) = l.unhandled_sink(i, &out_name(i), &addrs) {
             if i.kind == Kind::Wireguard {
                 gated.insert(&i.name);
             }
@@ -1307,7 +1514,8 @@ pub fn lower_in(
             .interfaces
             .iter()
             .find(|i| i.name == *phys && !i.disabled);
-        if let Some(s) = port.and_then(|i| l.unhandled_sink(i, &format!("handoff/{phys}"))) {
+        if let Some(s) = port.and_then(|i| l.unhandled_sink(i, &format!("handoff/{phys}"), &addrs))
+        {
             l.add(s);
             continue;
         }
@@ -1614,7 +1822,7 @@ pub fn interface_mac(col: &Collected, iface: &str) -> Option<Mac> {
 }
 
 /// The local routes: one host route for each interface address.
-fn local_routes(addrs: &Addrs) -> Vec<(Prefix, Route)> {
+fn local_routes(addrs: &Addrs, cfg: &Config, col: &Collected) -> Vec<(Prefix, Route)> {
     let mut v = Vec::new();
     for list in addrs.values() {
         for (a, _, span) in list {
@@ -1622,6 +1830,22 @@ fn local_routes(addrs: &Addrs) -> Vec<(Prefix, Route)> {
                 Prefix::host(*a),
                 Route::new(RouteKind::Local, Vec::new(), span.iter().cloned().collect()),
             ));
+        }
+    }
+    // Observed loopback addresses are intentionally absent from link
+    // resolution and connected networks. Keep their local host routes.
+    if cfg
+        .interfaces
+        .iter()
+        .any(|i| i.name == "lo" && !i.disabled && i.vrf.is_none())
+    {
+        for row in col.addresses.iter().filter(|r| *r.interface == *"lo") {
+            if let Some((ip, _)) = iface_addr(&row.prefix).filter(|(ip, _)| ip.is_loopback()) {
+                v.push((
+                    Prefix::host(ip),
+                    Route::new(RouteKind::Local, Vec::new(), vec![row.span.clone()]),
+                ));
+            }
         }
     }
     v
@@ -1874,6 +2098,28 @@ impl L<'_> {
             let Some(p) = r.prefix.value() else {
                 continue;
             };
+            // The snapshot identified a single link-local kernel default
+            // learned over PPPoE. After that interface loses its underlay
+            // the stale row must not become an unknown kernel candidate
+            // and mask the withdrawal or a surviving backup.
+            if p == default6
+                && r.protocol == RouteProtocol::Kernel
+                && let crate::scenario::Pass::Scenario(sc) = self.pass
+                && sc
+                    .base
+                    .get(VRF)
+                    .and_then(|b| b.routes.get(&p))
+                    .is_some_and(|old| {
+                        old.class == rsim_guard::Class::Seeded && old.protocol == "kernel"
+                    })
+                && self.cfg.interfaces.iter().any(|i| {
+                    i.kind == Kind::Pppoe
+                        && i.disabled
+                        && r.interface.as_deref() == Some(i.name.as_str())
+                })
+            {
+                continue;
+            }
             let seeded = r.interface.as_deref().is_some_and(|i| access.contains(i))
                 && !given.contains(&p)
                 && (r.protocol != RouteProtocol::Kernel || (ppp_default && p == default6));
@@ -3465,6 +3711,7 @@ mod tests {
             bgp: &bgp,
             gates: Vec::new(),
             iface_gates: Vec::new(),
+            source_gaps: BTreeMap::new(),
             out: Lowered::default(),
         };
         let rules = l.rule_set(Family::V4, "WAN-LAN", false);

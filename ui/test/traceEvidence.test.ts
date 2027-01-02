@@ -23,17 +23,23 @@ function unresolved(index: number, atIngress: boolean): Branch {
 
 it("keeps direction-specific path evidence separate from a same-kind summary", () => {
   const forward = unresolved(2, true);
-  const reply = unresolved(0, false);
-  const answer = { ...a, branches: [forward, reply, { ...reply, index: 4 }],
+  const otherForward = unresolved(0, false);
+  const answer = { ...a, branches: [forward, otherForward, { ...otherForward, index: 4 }], replies: [],
     summary: [{ packets: a.input, result: { kind: "same_kind", verdict_kind: "unknown" } }] };
   expect(resultRows(answer)).toMatchObject([{ kind: "unknown", verdict: undefined }]);
   expect(unresolvedPaths(answer)).toEqual([
     { paths: [3], detail: placement.detail, policy: "Policy not evaluated" },
     { paths: [1, 5], detail: neighbour.detail, policy: expect.stringContaining(policy.reason.detail) },
   ]);
-  expect(unresolvedPaths({ ...a, branches: [reply] })).toHaveLength(1);
+  const reply = { ...a.replies[0]!.answer!, branches: [otherForward], replies: [] };
+  const withReturn = { ...a, branches: [forward, base], replies: [{ ...a.replies[0]!, forward_branch: base.index, answer: reply }] };
+  expect(unresolvedPaths(withReturn)).toEqual([{ paths: [3], detail: placement.detail, policy: "Policy not evaluated" }]);
+  expect(withReturn.replies[0]!.forward_branch).toBe(1);
+  expect(unresolvedPaths(withReturn.replies[0]!.answer)).toEqual([
+    { paths: [1], detail: neighbour.detail, policy: expect.stringContaining(policy.reason.detail) },
+  ]);
   expect(unknownLabel(forward.verdict)).toBe("Client placement unresolved");
-  expect(unknownLabel(reply.verdict)).toBe("Neighbour entry missing");
+  expect(unknownLabel(otherForward.verdict)).toBe("Neighbour entry missing");
   const other = { code: "incomplete_table", detail: "Routing table incomplete" };
   expect(unknownLabel({ kind: "unknown", reason: other })).toBe(other.detail);
 });
@@ -56,6 +62,7 @@ it("counts distinct addresses in a fragmented set while keeping exact original f
     ...m.original, "source.ip": { known: "198.51.100.1" }, "destination.ip": { in: dst },
   } }] });
   const original = packets(addresses);
+  const before = structuredClone(original);
   expect(packetScope(packets(["192.0.2.0/24"]), original)).toBe("198.51.100.1 to 6 addresses");
-  expect(original.members[0]!.original["destination.ip"].in).toHaveLength(7);
+  expect(original).toEqual(before);
 });

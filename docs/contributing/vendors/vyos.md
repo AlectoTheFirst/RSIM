@@ -12,7 +12,10 @@ Keep defaults, scenario impact and the scope of unsupported features in the [VyO
 
 - An unhandled interface stanza affects ingress, egress and the physical port handoff. Subinterfaces inherit the uncertainty of their parents. Keep sibling interfaces independent.
 - Add a path to `SCOPED` only when its reader limits `Unknown` to the affected packets or records a routing gap. An unsupported filter option affects its family at that hook. A rule with an uncertain match needs bounds on the match. A VRRP group affects frames to a MAC address the port handoff cannot identify.
-- An unhandled device setting can affect every ingress. This includes `policy local-route` and `local-route6`, which can match forwarded traffic, and a QoS policy in a direction other than `egress`. For DHCP, DHCPv6 and mDNS relays, use the UDP destination ports in `RELAY_PORTS`. For a broadcast relay, narrow the scope only if the configuration establishes the ports.
+- An unhandled device setting can affect every ingress. This includes `policy local-route` and `local-route6`, which can match forwarded traffic, and a QoS policy in a direction other than `egress`. For DHCP, DHCPv6 and mDNS relays, use the UDP destination ports in `RELAY_PORTS`. For a broadcast relay, check the broadcast address and each configured port and ingress together. For mDNS, check the link-local group or a router address and the participating interface. Remote unicast to the same port remains transit.
+- For strict IPv4 source validation, use the longest matching return route. An unambiguous route back through the ingress clears that uncertainty. A more specific route can override a connected subnet.
+- Bound an interface-scoped IPsec gap to ESP, AH and UDP destination ports 500 and 4500. MPLS uncertainty on a selected interface requires a label. Keep plain IP as an independent control.
+- Apply `system ip disable-forwarding` to IPv4 transit after route selection, before stateful policy or source NAT. Local delivery and IPv6 remain independent.
 
 ## Interfaces and discovery
 

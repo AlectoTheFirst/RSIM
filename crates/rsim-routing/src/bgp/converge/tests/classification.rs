@@ -72,6 +72,16 @@ fn classification_charges_the_signature_before_accepting_a_member() {
     assert!(classify(&mut measured));
     let visits = DOMAIN_VISITS - measured.visits;
     let bytes = DOMAIN_BYTES - measured.bytes;
+    // One matcher and one line, one key, one network and one span slice.
+    assert_eq!(visits, 2 + 1 + 1 + 1);
+    assert_eq!(
+        bytes,
+        size_of::<PecSig>()
+            + size_of::<(Family, Option<RouteDistinguisher>)>()
+            + size_of::<bool>()
+            + size_of::<PecNetwork>()
+            + size_of::<&[SourceSpan]>()
+    );
     for cap in [visits - 1, visits, visits + 1] {
         assert_eq!(
             classify(&mut ClassBudget { visits: cap, bytes }),

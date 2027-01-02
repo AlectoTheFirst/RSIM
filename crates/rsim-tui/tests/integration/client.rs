@@ -68,17 +68,47 @@ fn the_client_reads_each_route_of_the_table_view_over_http() {
             &q(&[("column", "prefix"), ("count", "2")]),
         )
         .unwrap();
-    assert!(top.rows.len() <= 2);
+    let routes = |table: &TableOut| {
+        assert_eq!(&table.columns[..3], ["device", "vrf", "prefix"]);
+        table
+            .rows
+            .iter()
+            .map(|r| serde_json::json!(&r[..3]))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        routes(&top),
+        [
+            serde_json::json!(["leaf1", "default", "192.0.2.4/32"]),
+            serde_json::json!(["leaf2", "default", "192.0.2.4/32"]),
+        ]
+    );
     let rows: TableOut = api
         .json(
             &format!("{fib}/rows"),
             &q(&[("device", "leaf1"), ("limit", "2")]),
         )
         .unwrap();
-    assert!(rows.rows.len() <= 2);
-    let _: TableOut = api
+    assert_eq!(
+        routes(&rows),
+        [
+            serde_json::json!(["leaf1", "default", "192.0.2.1/32"]),
+            serde_json::json!(["leaf1", "default", "192.0.2.2/32"]),
+        ]
+    );
+    let lpm: TableOut = api
         .json(&format!("{fib}/lpm"), &q(&[("address", "10.1.0.10")]))
         .unwrap();
+    assert_eq!(
+        routes(&lpm),
+        ["leaf1", "leaf2", "leaf3", "leaf4"].map(|d| serde_json::json!([
+            d,
+            "tenant",
+            "10.1.0.0/24"
+        ]))
+    );
+    assert_eq!(lpm.rows[0][3], "connected");
+    assert_eq!(lpm.rows[0][5], serde_json::json!(["eth9"]));
     let found: SearchOut = api
         .json(&format!("{base}/search"), &q(&[("q", "leaf1")]))
         .unwrap();
@@ -94,27 +124,53 @@ fn the_client_reads_each_route_of_the_table_view_over_http() {
     assert!(csv.starts_with("device,"), "{csv}");
     let again = api.download(&format!("{fib}/export"), &q(&[("format", "csv")]), &to);
     assert!(matches!(again, Err(ApiError::Failed(e)) if e.contains("exists")));
+    assert_eq!(std::fs::read(&to).unwrap(), csv.as_bytes());
     std::fs::remove_file(&to).unwrap();
+    // Successful headers followed by an interrupted response must leave no partial file.
+    struct Interrupted;
+    impl std::io::Read for Interrupted {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("stream ended early"))
+        }
+    }
+    impl rsim_tui::client::Transport for Interrupted {
+        fn get(&self, _: &str, _: &[(String, String)]) -> Result<rsim_tui::client::Reply, String> {
+            use std::io::Read;
+            Ok(rsim_tui::client::Reply {
+                status: 200,
+                content_type: Some("text/csv".into()),
+                retry_after: None,
+                body: Box::new(b"device,vrf\n".as_slice().chain(Interrupted)),
+            })
+        }
+    }
+    let failure = Api::new(Arc::new(Interrupted)).download(
+        &format!("{fib}/export"),
+        &q(&[("format", "csv")]),
+        &to,
+    );
+    assert!(
+        matches!(failure,Err(ApiError::Failed(ref e)) if e.contains("stream ended early")),
+        "{failure:?}"
+    );
+    assert!(!to.exists());
     let missing = api.json::<Value>(&format!("{base}/tables/nope/rows"), &[]);
     assert!(
         matches!(&missing, Err(ApiError::Problem { status: 404, .. })),
         "{missing:?}"
     );
-    let span = rows
-        .rows
-        .first()
-        .and_then(|r| r.last())
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    if let Some((file, lines)) = span.as_deref().and_then(rsim_tui::app::span_range) {
-        let r = api.json::<Value>(
-            &format!("{base}/sources"),
-            &q(&[("file", file.as_str()), ("lines", lines.as_str())]),
-        );
-        assert!(matches!(r, Err(ApiError::Problem { .. })), "{r:?}");
-    }
+    let column = rows.columns.iter().position(|c| c == "provenance").unwrap();
+    let span = rows.rows[0][column][0].as_str().unwrap();
+    assert_eq!(span, "leaf1.conf:12-12");
+    let (file, lines) = rsim_tui::app::span_range(span).unwrap();
+    let r = api.json::<Value>(
+        &format!("{base}/sources"),
+        &q(&[("file", file.as_str()), ("lines", lines.as_str())]),
+    );
+    assert!(
+        matches!(&r,Err(ApiError::Problem{status:404,code,..}) if code=="no_source_text"),
+        "{r:?}"
+    );
 
     let mut a = app(false);
     let jobs = a.start();

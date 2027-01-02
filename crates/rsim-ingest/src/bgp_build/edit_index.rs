@@ -42,8 +42,12 @@ impl<'a> Positions<'a> {
         }
     }
 
+    pub(super) fn indexed(&self) -> bool {
+        !self.rows.is_empty()
+    }
+
     pub(super) fn paths(&mut self, seeds: &[Seed], target: Key<'_>) -> &mut Vec<usize> {
-        if self.rows.is_empty() {
+        if !self.indexed() {
             self.scan.clear();
             self.scan.extend(
                 seeds

@@ -48,6 +48,9 @@ function panel() {
       act(() => render(h(Probe, { blast, selectedCause }), root)),
     search: (value: string) => act(() => filter().onInput({ currentTarget: { value } })),
     click: (label: string) => act(() => button(label)!.onClick()),
+    rows: () => nodes.filter((n) => (n.type === "tr" && toChildArray(n.props.children).some((c) => isValidElement(c) && c.type === "td"))
+      || (n.type === "button" && "class" in n.props && String(n.props.class).includes("whatif-cause-card")))
+      .map((n) => content(n.props.children, [])),
     text: () => text, button, filter, select,
   };
 }
@@ -83,23 +86,36 @@ it("clears a local filter while retaining totals and selected evidence", async (
   await p.click("rerouted");
   expect(p.select).toHaveBeenCalledWith(cause);
   await p.show(blast, cause);
+  const checkTotals = () => {
+    for (const label of ["summary (2)", "results (1)", "raw paths (2)", "symmetry (1)"]) {
+      expect(p.button(label), label).toBeDefined();
+    }
+  };
+  checkTotals();
   for (const [tab, evidence] of [
     ["summary (2)", "rerouted"], ["results (1)", "unknown"], ["raw paths (2)", "r3"], ["symmetry (1)", "return ACL deny 10"],
   ] as const) {
     await p.click(tab);
+    const rows = p.rows();
+    expect(rows.join(" "), tab).toContain(evidence);
     await p.search("unmatched phrase");
+    expect(p.rows()).toEqual([]);
+    checkTotals();
     expect(p.button(tab)?.["aria-pressed"]).toBe(true);
     expect(p.text()).toContain("No matching rows");
     expect(p.text()).not.toMatch(/no (forwarding causes changed|changed results|changed paths|regressions)/);
     await p.click("Clear filter");
     expect(p.filter().value).toBe("");
-    expect(p.text()).toContain(evidence);
+    expect(p.rows()).toEqual(rows);
+    checkTotals();
   }
   expect(JSON.stringify(blast)).toBe(original);
   await p.search("unmatched phrase");
   await p.show({ ...blast, twin: { ...blast.twin, id: "another-twin" } });
   expect(p.filter().value).toBe("");
-  expect(p.text()).toContain(regression.detail);
+  expect(p.rows().join(" ")).toContain(regression.detail);
+  checkTotals();
+  expect(JSON.stringify(blast)).toBe(original);
 });
 
 it("separates unavailable, zero and row-limited cause counts in every panel", async () => {

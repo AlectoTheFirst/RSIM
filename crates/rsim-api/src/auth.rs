@@ -1296,6 +1296,13 @@ mod tests {
 
     #[test]
     fn gates() {
+        crate::cases::check!(
+            gates_case,
+            the_config_routes_need_the_scope_of_the_config_text,
+        );
+    }
+
+    fn gates_case() {
         assert_eq!(gate("GET", &[]), Gate::Open);
         assert_eq!(gate("POST", &["v1", "auth", "login"]), Gate::Open);
         assert_eq!(
@@ -1409,7 +1416,19 @@ mod tests {
             gate("GET", &["v1", "suites"]),
             Gate::Scope(SCOPE_TWIN_CLAIMS)
         );
-        assert_eq!(crate::github::ROUTES.len(), 5);
+        assert_eq!(
+            crate::github::ROUTES
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [
+                "listGithubSources",
+                "putGithubSource",
+                "deleteGithubSource",
+                "syncGithubSource",
+                "githubWebhook"
+            ]
+        );
         let want = |id: &str| match id {
             "listGithubSources" => Gate::AnyScope(&[SCOPE_ADMIN, SCOPE_WHATIF_READ]),
             "syncGithubSource" => Gate::AnyScope(&[SCOPE_ADMIN, SCOPE_WHATIF_WRITE]),
@@ -1421,7 +1440,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_config_routes_need_the_scope_of_the_config_text() {
         for rest in [&["config"][..], &["config", "sections"][..]] {
             let segs = [&["v1", "twins", "{twin}"][..], rest].concat();

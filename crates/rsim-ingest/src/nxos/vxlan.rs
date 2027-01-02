@@ -64,7 +64,10 @@ pub(super) struct Tunnel {
     /// The layer 3 VNI of each VRF.
     pub l3: BTreeMap<String, L3Vni>,
     observations: std::sync::Arc<BTreeMap<u32, rsim_functions::VniObservation>>,
-    /// Evidence for VNIs excluded from the receiving L3 table.
+    /// An inactive segment can still be selected by a collected remote MAC.
+    /// Keep its evidence for the failed unicast encapsulation only.
+    inactive_l2: BTreeMap<u16, u32>,
+    /// Evidence for VNIs excluded from the receiving table.
     inactive_l3: Vec<SourceSpan>,
     /// Rows grouped by tunnel address. A missing section affects all peers.
     peers: Result<BTreeMap<IpAddr, Peer>, String>,
@@ -390,7 +393,15 @@ pub(super) fn plan(
             let states: BTreeSet<bool> = reports.iter().filter_map(|r| r.up).collect();
             match (states.first(), states.last()) {
                 (Some(false), Some(false)) => {
-                    l.note(format!("VNI {vni}: collected state not up"));
+                    let why = format!("VNI {vni}: collected state not up");
+                    l.note(why.clone());
+                    observations.insert(
+                        vni,
+                        rsim_functions::VniObservation {
+                            spans: spans.clone(),
+                            unresolved: Some(why),
+                        },
+                    );
                     return false;
                 }
                 (Some(true), Some(true)) => {}
@@ -411,6 +422,7 @@ pub(super) fn plan(
         true
     };
     let mut inactive_l3 = Vec::new();
+    let mut inactive_l2 = BTreeMap::new();
     let mut l2 = BTreeMap::new();
     for m in n.members.iter().filter(|m| !m.l3) {
         let Some((vlan, seg_lines)) = by_vni.get(&m.vni) else {
@@ -419,6 +431,9 @@ pub(super) fn plan(
         };
         let mut vspans = vec![l.span(m.lines), l.span(*seg_lines)];
         if !active_vni(m.vni, &mut vspans, l) {
+            if rows.contains_key(&m.vni) {
+                inactive_l2.insert(*vlan, m.vni);
+            }
             inactive_l3.extend(vspans);
             continue;
         }
@@ -595,6 +610,7 @@ pub(super) fn plan(
         l3,
         observations: std::sync::Arc::new(observations),
         inactive_l3,
+        inactive_l2,
         peers,
         ir: st.nve_ir.clone(),
         partial_ir: st.partial_ir.clone(),
@@ -887,6 +903,11 @@ impl L<'_> {
                 let vnis: BTreeMap<Segment, u32> =
                     t.l2.iter()
                         .map(|(v, x)| (Segment::BridgeDomain(bd(*v)), x.vni))
+                        .chain(
+                            t.inactive_l2
+                                .iter()
+                                .map(|(v, vni)| (Segment::BridgeDomain(bd(*v)), *vni)),
+                        )
                         .collect();
                 let mut peers: BTreeSet<IpAddr> = col
                     .macs

@@ -566,14 +566,17 @@ mod tests {
         let folder = Folder::open(path.to_str().unwrap(), None).unwrap();
         create(&folder, "a");
         create(&folder, "b");
-        std::thread::scope(|s| {
-            s.spawn(|| {
-                let _ = folder.rename("a", "b", "ann");
-            });
-            s.spawn(|| {
-                let _ = folder.rename("b", "a", "ann");
-            });
+        let files = || ["a", "b"].map(|name| folder.read(name).unwrap().file);
+        let before = files();
+        let results = std::thread::scope(|s| {
+            let one = s.spawn(|| folder.rename("a", "b", "ann"));
+            let two = s.spawn(|| folder.rename("b", "a", "ann"));
+            [one.join().unwrap(), two.join().unwrap()]
         });
+        for result in results {
+            assert_eq!(result.unwrap_err().code, ErrorCode::ScenarioExists);
+        }
+        assert_eq!(files(), before);
         assert_eq!(folder.names().unwrap(), ["a", "b"]);
         std::fs::remove_dir_all(&path).unwrap();
     }

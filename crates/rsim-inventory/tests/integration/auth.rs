@@ -54,18 +54,25 @@ async fn parallel_setups_make_one_admin() {
     };
     let hash = password_hash();
     let mut tasks = Vec::new();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
     for i in 0..4 {
         let db = db.reopen();
         let hash = hash.clone();
+        let start = barrier.clone();
         tasks.push(tokio::spawn(async move {
             let (_, s) = new_secret("").unwrap();
+            start.wait().await;
             db.setup(&format!("admin{i}"), &hash, &s, "192.0.2.1").await
         }));
     }
     let mut ok = 0;
     for t in tasks {
-        if t.await.unwrap().is_ok() {
-            ok += 1;
+        match t.await.unwrap() {
+            Ok(principal) => {
+                assert_eq!(principal.tiers, [TIER_ADMIN]);
+                ok += 1;
+            }
+            Err(error) => assert_eq!(error, Error::Conflict("a user exists".into())),
         }
     }
     assert_eq!(ok, 1);
@@ -584,19 +591,27 @@ async fn parallel_attempts_do_not_pass_the_limit() {
         return;
     };
     let mut tasks = Vec::new();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(16));
     for _ in 0..16 {
         let db = db.reopen();
+        let start = barrier.clone();
         tasks.push(tokio::spawn(async move {
+            start.wait().await;
             db.begin_sign_in("admin", "198.51.100.9").await.unwrap()
         }));
     }
-    let mut go = 0;
+    let mut accepted = std::collections::BTreeSet::new();
+    let mut waits = 0;
     for t in tasks {
-        if matches!(t.await.unwrap(), Attempt::Go(_)) {
-            go += 1;
+        match t.await.unwrap() {
+            Attempt::Go(id) => assert!(accepted.insert(id)),
+            Attempt::Wait(seconds) => {
+                assert!((1..=900).contains(&seconds));
+                waits += 1;
+            }
         }
     }
-    assert_eq!(go, 5);
+    assert_eq!((accepted.len(), waits), (5, 11));
 }
 
 #[tokio::test]

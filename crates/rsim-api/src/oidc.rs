@@ -100,6 +100,9 @@ struct JwtHeader {
 #[derive(Debug)]
 enum JwtError {
     UnknownKid,
+    Signature,
+    Issuer,
+    Audience,
     Invalid,
 }
 
@@ -452,7 +455,9 @@ pub(crate) fn callback(
                 Err(_) => return Ok(redirect_error("auth_failed")),
             }
         }
-        Err(JwtError::Invalid) => return Ok(redirect_error("auth_failed")),
+        Err(JwtError::Invalid | JwtError::Signature | JwtError::Issuer | JwtError::Audience) => {
+            return Ok(redirect_error("auth_failed"));
+        }
     };
 
     let Some(subject) = claims
@@ -550,7 +555,7 @@ fn verify_jwt(
         .iter()
         .any(|jwk| verify_jwk_signature(&header.alg, jwk, signing_input.as_bytes(), &sig_bytes));
     if !verified {
-        return Err(JwtError::Invalid);
+        return Err(JwtError::Signature);
     }
 
     let payload_bytes = URL_SAFE_NO_PAD
@@ -565,8 +570,8 @@ fn verify_jwt(
     let Some(iss) = claims.get("iss").and_then(Value::as_str) else {
         return Err(JwtError::Invalid);
     };
-    if iss.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
-        return Err(JwtError::Invalid);
+    if iss != expected_issuer {
+        return Err(JwtError::Issuer);
     }
 
     let aud_ok = match claims.get("aud") {
@@ -587,7 +592,7 @@ fn verify_jwt(
         _ => false,
     };
     if !aud_ok {
-        return Err(JwtError::Invalid);
+        return Err(JwtError::Audience);
     }
 
     let Some(exp) = claims.get("exp").and_then(Value::as_i64) else {
@@ -776,6 +781,33 @@ mod tests {
 
     #[test]
     fn verify_jwt_es256_and_rejects_bad_tokens() {
+        // A fixed issuer example signed offline with Python cryptography.
+        // Only its public coordinates and the signed token are retained.
+        let token = "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLm5ldC9jb3JwIiwiYXVkIjoicnNpbS1jbGllbnQiLCJzdWIiOiJhY2NvdW50LTciLCJub25jZSI6ImZpeHR1cmUiLCJleHAiOjIwMDAsImdyb3VwcyI6WyJyZWFkZXJzIl19.m7J9kTX1Ab12I5b_33Jjm0CI8Y31M-ZSM03UKkWFBQ3Iv8Vqea5FTDLwDhlDJ_DziqEi4heC6rSclwzSW7zsLw";
+        let fixture:JwksDocument=serde_json::from_value(json!({"keys":[{
+            "kty":"EC","kid":"fixture","alg":"ES256","crv":"P-256",
+            "x":"6ybKqXMrStdrqVBtDd8-xcMWO8SFkPUFMUP4S_fGrhU","y":"4cx21jgzcy7ywK0onJoiopRQDFMJpApNOo3vcM4wL6k"
+        }]})).unwrap();
+        let verify =
+            |issuer, audience| verify_jwt(token, &fixture, issuer, audience, "fixture", 1500);
+        let issuer = "https://idp.example.net/corp";
+        let claims = verify(issuer, "rsim-client").unwrap();
+        assert_eq!(claims["sub"], "account-7");
+        assert_eq!(claims["groups"], json!(["readers"]));
+        for other in [
+            "https://idp.example.net/corp/",
+            "https://idp.example.net/other",
+        ] {
+            assert!(matches!(
+                verify(other, "rsim-client"),
+                Err(JwtError::Issuer)
+            ));
+        }
+        assert!(matches!(
+            verify(issuer, "rsim-client2"),
+            Err(JwtError::Audience)
+        ));
+
         let (kp, jwk) = test_ec_key_and_jwk("k1");
         let jwks = JwksDocument { keys: vec![jwk] };
         let header = json!({"alg": "ES256", "kid": "k1", "typ": "JWT"});
@@ -800,20 +832,21 @@ mod tests {
         assert_eq!(claims["sub"], "user-42");
 
         // Tampered signature fails.
-        let mut tampered = jwt.clone();
-        tampered.pop();
-        tampered.push(if jwt.ends_with('A') { 'B' } else { 'A' });
-        assert!(
+        let (body, sig) = jwt.rsplit_once('.').unwrap();
+        let mut sig = URL_SAFE_NO_PAD.decode(sig).unwrap();
+        sig[0] ^= 1;
+        let tampered = format!("{body}.{}", URL_SAFE_NO_PAD.encode(sig));
+        assert!(matches!(
             verify_jwt(
                 &tampered,
                 &jwks,
                 "https://idp.example.net",
                 "rsim-client",
                 "nonce-123",
-                1500,
-            )
-            .is_err()
-        );
+                1500
+            ),
+            Err(JwtError::Signature)
+        ));
 
         // Wrong nonce fails.
         assert!(

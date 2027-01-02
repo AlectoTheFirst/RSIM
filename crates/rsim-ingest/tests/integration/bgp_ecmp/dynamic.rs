@@ -36,6 +36,7 @@ fn dynamic_peers_survive_unrelated_loss_and_withdraw_individually() {
     let snapshot = estate::assemble_with(inputs.clone(), &tables);
     guard(&snapshot, false);
     let twin = snapshot.builder.build().unwrap();
+    gateway_packets(&twin, &[A, B], false);
     let base = estate::assemble_base(inputs.clone(), &tables, &twin).unwrap();
     for (change, best, hops) in [
         ("link-down edge:eth3", A, vec![A, B]),
@@ -404,23 +405,65 @@ fn the_ipv6_summary_of_one_peer_cannot_negotiate_ipv6_for_another() {
     let mut v: serde_json::Value = serde_json::from_slice(config).unwrap();
     v["protocols"]["bgp"]["peer-group"]["LAN"]["address-family"]["ipv6-unicast"] = json!({});
     *config = v.to_string().into_bytes();
-    let mut tables = summary();
-    let Section::Fresh(bytes, _) = tables.get_mut("edge").unwrap().get_mut(SESSIONS).unwrap()
-    else {
-        unreachable!()
-    };
-    let mut v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
-    v["default"]["ipv6Unicast"] = json!({"peers":{(A):{"remoteAs":64499,"state":"Established"}}});
-    *bytes = v.to_string().into_bytes();
-    let snapshot = estate::assemble_with(inputs, &tables);
-    guard(&snapshot, false);
-    let b = snapshot.bgp_routing.as_ref().unwrap();
-    assert!(
-        b.gaps
+    for (present, missing) in [(A, B), (B, A)] {
+        let mut tables = summary();
+        let Section::Fresh(bytes, _) = tables.get_mut("edge").unwrap().get_mut(SESSIONS).unwrap()
+        else {
+            unreachable!()
+        };
+        let mut summary: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        summary["default"]["ipv6Unicast"] =
+            json!({"peers":{(present):{"remoteAs":64499,"state":"Established"}}});
+        *bytes = summary.to_string().into_bytes();
+        let snapshot = estate::assemble_with(inputs.clone(), &tables);
+        guard(&snapshot, false);
+        let b = snapshot.bgp_routing.as_ref().unwrap();
+        let v6 = b
+            .gaps
             .values()
             .flatten()
-            .any(|g| g.contains(B) && g.contains("ipv6-unicast")),
-        "{:?}",
-        b.gaps
-    );
+            .filter(|g| g.contains("ipv6-unicast"))
+            .collect::<Vec<_>>();
+        assert_eq!(v6.len(), 1, "{:?}", b.gaps);
+        assert!(
+            v6[0].contains(missing) && !v6[0].contains(present),
+            "{v6:?}"
+        );
+        assert!(
+            !b.gaps
+                .values()
+                .flatten()
+                .any(|g| g.contains("ipv4-unicast"))
+        );
+        let process = b
+            .input
+            .processes
+            .iter()
+            .find(|p| p.device == "edge")
+            .unwrap();
+        for address in [present, missing] {
+            let neighbor = &process.neighbors[&ip(address)];
+            let fs = process.families(neighbor).unwrap();
+            assert!(fs.contains(&rsim_routing::bgp::Family::Ipv4Unicast));
+            assert!(fs.contains(&rsim_routing::bgp::Family::Ipv6Unicast));
+            let fact = snapshot.bgp["edge"]
+                .iter()
+                .find(|f| f.peer.to_string() == address)
+                .unwrap();
+            let families = fact
+                .sessions
+                .iter()
+                .filter(|s| s.established)
+                .map(|s| s.family.as_deref().unwrap())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(
+                families,
+                if address == present {
+                    BTreeSet::from(["ipv4-unicast", "ipv6-unicast"])
+                } else {
+                    BTreeSet::from(["ipv4-unicast"])
+                }
+            );
+        }
+    }
 }

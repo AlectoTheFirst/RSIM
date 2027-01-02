@@ -241,6 +241,9 @@ pub struct State {
     /// section `trunks`, if the section `vlans` is in the snapshot. An error
     /// is the reason why the section `vlans` is not read.
     pub vlan_ports: Option<Result<VlanPorts, String>>,
+    /// IOS-XE status evidence for the affected VLAN alone. A configured
+    /// VLAN omitted by the inventory has no observation row.
+    pub vlan_issues: BTreeMap<u16, (String, Option<SourceSpan>)>,
     /// The peer tunnel ends, if the section was collected. An error names a
     /// row that is not read.
     pub nve_peers: Option<Result<Vec<NvePeer>, String>>,
@@ -1427,6 +1430,23 @@ mod tests {
             assert_eq!(st.interfaces[n].admin_up, Some(true), "{n}");
             assert_eq!(st.interfaces[n].oper_up, Some(true), "{n}");
         }
+        let mut v: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let rows = &mut v["TABLE_interface"]["ROW_interface"];
+        rows[0]["admin_state"] = "down".into();
+        rows[1]["state"] = "down".into();
+        let sections = BTreeMap::from([(
+            "interfaces".to_owned(),
+            (v.to_string().into_bytes(), "s1/interfaces".to_owned()),
+        )]);
+        let st = read(&sections, &names);
+        for (port, admin, oper) in [
+            ("Ethernet1/1", false, true),
+            ("Ethernet1/2", true, false),
+            ("Vlan10", true, true),
+        ] {
+            let r = &st.interfaces[port];
+            assert_eq!((r.admin_up, r.oper_up), (Some(admin), Some(oper)), "{port}");
+        }
     }
 
     #[test]
@@ -1446,6 +1466,7 @@ mod tests {
         assert_eq!(Some(m), mac("00-00-5E-00-53-01"));
         assert_eq!(mac("0000.5e00.530"), None);
         assert_eq!(mac("0000.5e00.53zz"), None);
+        assert_eq!(m.0, [0, 0, 0x5e, 0, 0x53, 1]);
     }
 
     fn ir_peers_of(m: &IrPeers, vni: u32) -> Result<Vec<std::net::IpAddr>, String> {
@@ -1454,7 +1475,6 @@ mod tests {
             .map(|ps| ps.into_iter().map(|p| p.0).collect())
     }
 
-    #[test]
     fn the_ingress_replication_rows_read_under_the_table_key() {
         let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": [
             {"vni": "10010", "TABLE_peer": {"ROW_peer": [{"repl-ip": "192.0.2.2"}]}},
@@ -1470,6 +1490,13 @@ mod tests {
 
     #[test]
     fn incomplete_replication_rows_keep_every_readable_address_and_missing_ordinal() {
+        crate::cases::check!(
+            incomplete_replication_rows_keep_every_readable_address_and_missing_ordinal_case,
+            the_ingress_replication_rows_read_under_the_table_key,
+        );
+    }
+
+    fn incomplete_replication_rows_keep_every_readable_address_and_missing_ordinal_case() {
         let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": [
             {"vni": "10010", "TABLE_peer": {"ROW_peer": [{}, {"repl-ip":"192.0.2.2"}, {"repl-ip":"bad"}]}},
             {"vni": "10020", "TABLE_peer": {"ROW_peer": [{"repl-ip":"192.0.2.9"}]}},
@@ -1495,7 +1522,6 @@ mod tests {
         assert_eq!(ir_peers_of(&table.lists, 10030), Ok(vec![]));
     }
 
-    #[test]
     fn the_ingress_replication_rows_under_another_table_key_are_an_error() {
         let v = serde_json::json!({"TABLE_nve_vni_ingress_replication": {
         "ROW_nve_vni_ingress_replication": [
@@ -1510,7 +1536,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn an_empty_ingress_replication_table_has_no_vni() {
         let v = serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni_ingr_repl": []}});
         let m = nve_ir(&serde_json::to_vec(&v).unwrap(), "s1/nve_ir")
@@ -1530,6 +1555,14 @@ mod tests {
 
     #[test]
     fn an_ingress_replication_answer_of_another_schema_is_an_error() {
+        crate::cases::check!(
+            an_ingress_replication_answer_of_another_schema_is_an_error_case,
+            the_ingress_replication_rows_under_another_table_key_are_an_error,
+            an_empty_ingress_replication_table_has_no_vni,
+        );
+    }
+
+    fn an_ingress_replication_answer_of_another_schema_is_an_error_case() {
         for v in [
             serde_json::json!({"TABLE_nve_vni": {"ROW_nve_vni": [{"vni": "10010"}]}}),
             serde_json::json!({"TABLE_nve_vni_ingr_repl": {"ROW_nve_vni": []}}),
@@ -1572,6 +1605,13 @@ Interface        Role Sts Cost      Prio.Nbr Type
 
     #[test]
     fn a_spanning_tree_block_that_is_not_read_is_an_error() {
+        crate::cases::check!(
+            a_spanning_tree_block_that_is_not_read_is_an_error_case,
+            a_tree_block_with_another_header_is_an_error,
+        );
+    }
+
+    fn a_spanning_tree_block_that_is_not_read_is_an_error_case() {
         let names = crate::nxos::names::new(["Ethernet1/45", "Ethernet1/46"]);
         let good = format!(
             "VLAN0010\n{STP_HEAD}Eth1/45          Desg FWD 2         128.177  Edge P2p\n\n\
@@ -1595,7 +1635,6 @@ Interface        Role Sts Cost      Prio.Nbr Type
         assert!(stp(row.as_bytes(), "s1/spanning_tree", &names).is_err());
     }
 
-    #[test]
     fn a_tree_block_with_another_header_is_an_error() {
         let names = crate::nxos::names::new(["Ethernet1/45", "Ethernet1/46"]);
         for header in ["Vlan0020", "PVST 20"] {

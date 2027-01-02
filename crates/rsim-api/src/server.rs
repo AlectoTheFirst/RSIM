@@ -99,6 +99,8 @@ pub(crate) fn reserve_encoding(bytes: usize) -> Result<(), Response> {
             let token = CANCEL.with_borrow(Clone::clone);
             let take = state.limits.reserve_bytes(state.kind, bytes);
             #[cfg(test)]
+            let take = memory_tests::observe_page_wait(take);
+            #[cfg(test)]
             let start = Instant::now();
             let held = tokio::runtime::Handle::current().block_on(async {
                 if let Some(token) = token {
@@ -782,13 +784,19 @@ mod tests {
     async fn a_request_waits_for_a_permit_that_frees_inside_the_wait() {
         let limits = Arc::new(Limits::new(1, 1, Duration::from_secs(5)));
         let first = limits.admit(Pool::Queries).await.unwrap();
-        let waiting = tokio::spawn({
-            let limits = Arc::clone(&limits);
-            async move { limits.admit(Pool::Queries).await.map(|p| p.is_some()) }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut waiting = std::pin::pin!(limits.admit(Pool::Queries));
+        std::future::poll_fn(|cx| {
+            assert!(waiting.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        assert_eq!(limits.queries.available_permits(), 0);
         drop(first);
-        assert!(matches!(waiting.await.unwrap(), Ok(true)));
+        let permit = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(permit.is_some());
     }
 
     #[tokio::test]
@@ -808,8 +816,8 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "retry-after" && v == "1")
         );
-        let body = String::from_utf8(r.body).unwrap();
-        assert!(body.contains("too_many_queries"), "{body}");
+        let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(body["code"], "too_many_queries");
         assert!(limits.admit(Pool::Reads).await.unwrap().is_some());
     }
 
@@ -929,7 +937,9 @@ mod tests {
             Limits::new(1, 1, Duration::from_secs(5)).with_request(Duration::from_millis(50));
         let permit = limits.admit(Pool::Queries).await.unwrap();
         let (end, ended) = std::sync::mpsc::channel::<()>();
+        let (entered, started) = tokio::sync::oneshot::channel();
         let work = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
             let _ = ended.recv();
             drop(permit);
             Response {
@@ -938,6 +948,7 @@ mod tests {
                 body: Vec::new(),
             }
         });
+        started.await.unwrap();
         let r = limits.answer(work).await;
         assert_eq!(r.status, 503);
         assert!(
@@ -945,8 +956,8 @@ mod tests {
                 .iter()
                 .any(|(k, v)| k == "retry-after" && v == "1")
         );
-        let body = String::from_utf8(r.body).unwrap();
-        assert!(body.contains("time_limit"), "{body}");
+        let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(body["code"], "time_limit");
         assert_eq!(limits.queries.available_permits(), 0);
         drop(end);
         assert!(limits.admit(Pool::Queries).await.unwrap().is_some());

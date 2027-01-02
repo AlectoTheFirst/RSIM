@@ -8,7 +8,7 @@ Update the [classification table](../../../crates/rsim-ingest/src/iosxr/table.rs
 
 Keep interface abbreviations, state words, ACL options and gate scopes in the [profile](../../../crates/rsim-ingest/src/iosxr/profile.rs). An empty control plane has no local restriction. Keep residual control-plane children and LPTS local. A transit packet bypasses both.
 
-The [lowerer](../../../crates/rsim-ingest/src/iosxr/lower.rs) shares [ACL and QoS functions](../../../crates/rsim-ingest/src/nxos/lower.rs) with NX-OS. Keep an unreadable numbered `permit` or `deny` at its sequence position. Test a later, wider permit and an earlier match. An unsupported action such as `nexthop1` affects only packets that reach and match the entry. After explicit IPv6 ACL entries, permit ICMPv6 types 135 and 136 before the implicit deny.
+The [lowerer](../../../crates/rsim-ingest/src/iosxr/lower.rs) shares [ACL and QoS functions](../../../crates/rsim-ingest/src/nxos/lower.rs) with NX-OS. Keep an unreadable numbered `permit` or `deny` at its sequence position. An IPv4 destination `net-group` composed entirely of [host entries](https://www.cisco.com/c/en/us/td/docs/iosxr/ncs5xx/ipaddress/65x/b-ip-addresses-cg-65x-ncs540/b-ip-addresses-cg-65x-ncs540_chapter_00.pdf#page=27) resolves against those hosts. If membership is unread, an immediately following unconditional rule with the same action still decides admission. Test a later, wider permit and an earlier match. An unsupported action such as `nexthop1` affects only packets that reach and match the entry. After explicit IPv6 ACL entries, permit ICMPv6 types 135 and 136 before the implicit deny.
 
 ## Management Plane Protection
 
@@ -64,9 +64,9 @@ At `handoff/<port>`, match double tags before single tags and untagged traffic l
 
 Match each IPv4 HSRP or VRRP group to one state row for its interface and group number. An active or master group makes its virtual addresses local. Missing or conflicting state, an address mismatch or an unhandled group line such as VRRP `accept-mode` leaves ownership unknown. The [VRRP template](../../../crates/rsim-textfsm/templates/cisco_xr_show_vrrp.textfsm) uses a command reference example without device confirmation. Reject the section on a family mismatch and keep IPv6 rows out of IPv4 elections.
 
-Prefer the configured HSRP MAC. Otherwise use the group version, then the family version, then the profile default of 1. Preserve the source of the version. HSRP versions 1 and 2 allow group numbers 0 to 255 and 0 to 4095 respectively. VRRP uses IDs 1 to 255.
+Prefer the configured HSRP MAC. For `hsrp use-bia`, use the burned-in address observed on that interface. A current MAC alone cannot establish the BIA. Otherwise use the group version, then the family version, then the profile default of 1. Preserve the source of the version. HSRP versions 1 and 2 allow group numbers 0 to 255 and 0 to 4095 respectively. VRRP uses IDs 1 to 255.
 
-An unknown virtual MAC for an active or uncertain group affects its encapsulation. Keep sibling VLANs independent when the tag is known. If the sub-interface also lacks a known encapsulation, the whole port returns `Unknown`. An unhandled line outside the interfaces of `router hsrp` or `router vrrp` affects every group of that protocol. Report a gateway only when the active groups agree on one virtual MAC and ownership is known.
+VRRP state logging does not affect ownership. Match IPv6 VRRP link-local groups and their observed states separately. Their virtual MAC uses the IPv6 prefix from [RFC 9568 section 7.3](https://www.rfc-editor.org/rfc/rfc9568.html#section-7.3). An unknown virtual MAC for an active or uncertain group affects its encapsulation. Keep sibling VLANs independent when the tag is known. If the sub-interface also lacks a known encapsulation, the whole port returns `Unknown`. An unhandled line outside the interfaces of `router hsrp` or `router vrrp` affects every group of that protocol. Report a gateway only when the active groups agree on one virtual MAC and ownership is known.
 
 ## Tests
 

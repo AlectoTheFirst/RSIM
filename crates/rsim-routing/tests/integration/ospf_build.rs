@@ -16,6 +16,10 @@ use rsim_routing::ospf::{
     NextHop, OspfProfile, PathType, Reference, RouterLink, Version, compute,
 };
 
+#[path = "ospf_routers.rs"]
+mod ospf_routers;
+use ospf_routers::{iface, p2p, process, router, v2};
+
 const AREA1: AreaId = Ipv4Addr::new(0, 0, 0, 1);
 const AREA2: AreaId = Ipv4Addr::new(0, 0, 0, 2);
 
@@ -27,32 +31,6 @@ fn pfx(s: &str) -> Prefix {
     s.parse().unwrap()
 }
 
-fn iface(name: &str, area: AreaId, addr: &str, network: NetworkType) -> OspfInterface {
-    let (a, len) = addr.split_once('/').unwrap();
-    OspfInterface {
-        secondaries: Vec::new(),
-        name: name.to_string(),
-        area,
-        address: Some((a.parse::<IpAddr>().unwrap(), len.parse().unwrap())),
-        unnumbered: false,
-        cost: Some(10),
-        bandwidth_kbps: None,
-        network,
-        loopback: network == NetworkType::Loopback,
-        passive: false,
-        priority: 1,
-        mtu: None,
-        mtu_ignore: false,
-        mtu_cap: None,
-        up: true,
-        span: SourceSpan::line(name, 1),
-    }
-}
-
-fn p2p(name: &str, area: AreaId, addr: &str) -> OspfInterface {
-    iface(name, area, addr, NetworkType::PointToPoint)
-}
-
 fn lan(name: &str, area: AreaId, addr: &str) -> OspfInterface {
     iface(name, area, addr, NetworkType::Broadcast)
 }
@@ -61,64 +39,6 @@ fn lo(area: AreaId, addr: &str) -> OspfInterface {
     let mut f = iface("lo0", area, addr, NetworkType::Loopback);
     f.cost = None;
     f
-}
-
-fn process(version: Version, rid: Option<&str>, interfaces: Vec<OspfInterface>) -> Process {
-    let mut areas = BTreeMap::new();
-    for f in &interfaces {
-        areas.entry(f.area).or_insert(Area {
-            kind: AreaType::Normal,
-            no_summary: false,
-            default_cost: None,
-            span: SourceSpan::line("area", 1),
-        });
-    }
-    Process {
-        version,
-        vrf: "default".to_string(),
-        process: "1".to_string(),
-        router_id: rid.map(ip),
-        reference_bandwidth_mbps: None,
-        max_paths: None,
-        areas,
-        interfaces,
-        redistribute: Vec::new(),
-        default_originate: None,
-        passive_default: false,
-        unhandled: Vec::new(),
-        span: SourceSpan::line("process", 1),
-    }
-}
-
-/// A router whose collected database gives each loopback the cost 1 in
-/// OSPFv2 and 0 in OSPFv3.
-fn router(platform: Platform, processes: Vec<Process>) -> RouterInput {
-    let mut r = RouterInput::new(RouterConfig { processes }, platform);
-    for p in &r.config.processes {
-        let cost = match p.version {
-            Version::V2 => 1,
-            Version::V3 => 0,
-        };
-        let c = r
-            .collected
-            .entry((p.vrf.clone(), p.version, p.process.clone()))
-            .or_default();
-        for f in p
-            .interfaces
-            .iter()
-            .filter(|f| f.loopback || f.network == NetworkType::Loopback)
-        {
-            c.costs.insert(f.name.clone(), cost);
-        }
-    }
-    r
-}
-
-fn v2(rid: &str, interfaces: Vec<OspfInterface>) -> RouterInput {
-    router(
-        Platform::Iosxe,
-        vec![process(Version::V2, Some(rid), interfaces)],
-    )
 }
 
 fn twin(routers: Vec<(&str, RouterInput)>) -> Built {
@@ -184,6 +104,25 @@ fn route(c: &Calculation, prefix: &str) -> (PathType, u32, Vec<String>) {
         r.metric,
         r.next_hops.iter().map(|h| h.to_string()).collect(),
     )
+}
+
+fn peer_ids(d: &Database) -> Vec<Ipv4Addr> {
+    let mut ids = d.neighbors.iter().map(|n| n.router_id).collect::<Vec<_>>();
+    ids.sort();
+    ids
+}
+
+fn assert_export(d: &Database, kind: LsaType, adv: &str, prefix: &str, metric: u32, mt: u8) {
+    let rows = find(d, kind, adv)
+        .into_iter()
+        .filter(|l| matches!(l.body,Body::External{prefix:p,..} if p==pfx(prefix)))
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 1, "{prefix} from {adv}: {rows:?}");
+    assert!(
+        matches!(rows[0].body,Body::External{metric:m,metric_type:Some(t),..} if m==metric&&t==mt),
+        "{:?}",
+        rows[0]
+    );
 }
 
 fn kinds(built: &Built, device: &str) -> Vec<String> {
@@ -486,10 +425,24 @@ fn a_process_with_no_known_router_id_is_a_gap_of_each_route_of_the_processes_on_
         Some(ip("203.0.113.1"))
     );
     assert!(db(&built, "r2", Version::V2).gaps.is_empty());
+
+    assert_eq!(peer_ids(db(&built, "r1", Version::V2)), [ip("203.0.113.2")]);
+    assert_eq!(peer_ids(db(&built, "r2", Version::V2)), [ip("203.0.113.1")]);
+    assert_eq!(
+        route(&calc(&built, "r2", "203.0.113.2"), "203.0.113.1/32"),
+        (PathType::IntraArea, 11, vec!["192.0.2.1 on eth0".into()])
+    );
 }
 
 #[test]
 fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_platform() {
+    crate::cases::check!(
+        the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_platform_case,
+        a_redistribution_of_bgp_with_no_metric_on_nx_os_has_the_metric_1,
+    );
+}
+
+fn the_default_metrics_of_a_redistribution_and_of_the_default_route_of_each_platform_case() {
     for (platform, bgp, other) in [
         (Platform::Iosxe, Some(1), Some(20)),
         (Platform::Iosxr, Some(1), Some(20)),
@@ -682,7 +635,6 @@ fn xr_bgp_installation_controls_the_external_lsa_and_ospf_reimport() {
     }
 }
 
-#[test]
 fn a_redistribution_of_bgp_with_no_metric_on_nx_os_has_the_metric_1() {
     let mut r = router(
         Platform::Nxos,
@@ -749,7 +701,7 @@ fn a_redistribution_leaves_out_only_the_connected_subnets_of_the_ospf_interfaces
     let mut bgp = rsim_routing::ospf::build::BgpRoutes::default();
     bgp.routes.insert(pfx("192.0.2.1/32"), false);
     r.bgp.insert("default".to_string(), bgp);
-    let built = twin(vec![("r1", r)]);
+    let built = twin(vec![("r1", r.clone())]);
     let externals: Vec<(Prefix, u32)> = find(
         db(&built, "r1", Version::V2),
         LsaType::External,
@@ -770,6 +722,21 @@ fn a_redistribution_leaves_out_only_the_connected_subnets_of_the_ospf_interfaces
             (pfx("203.0.113.64/26"), 20),
         ]
     );
+
+    r.statics
+        .get_mut("default")
+        .unwrap()
+        .retain(|p| *p != pfx("192.0.2.0/30"));
+    let built = twin(vec![("r1", r)]);
+    let d = db(&built, "r1", Version::V2);
+    assert_eq!(find(d, LsaType::External, "203.0.113.1").len(), 3);
+    for (p, m) in [
+        ("192.0.2.1/32", 1),
+        ("198.51.100.1/32", 20),
+        ("203.0.113.64/26", 20),
+    ] {
+        assert_export(d, LsaType::External, "203.0.113.1", p, m, 2);
+    }
 }
 
 /// The network of an interface address with its prefix length.
@@ -780,7 +747,7 @@ fn subnet_of(address: &str) -> Prefix {
 
 /// r1 with a loopback of the subnet `subnet` and a redistribution of the
 /// connected routes, and r2 on a point-to-point link with r1.
-fn connected_loopback(platform: Platform, version: Version, subnet: &str) -> Built {
+fn connected_loopback(platform: Platform, version: Version, subnet: &str, export: bool) -> Built {
     let (a1, a2) = match version {
         Version::V2 => ("192.0.2.1/30", "192.0.2.2/30"),
         Version::V3 => ("2001:db8:12::1/64", "2001:db8:12::2/64"),
@@ -797,7 +764,9 @@ fn connected_loopback(platform: Platform, version: Version, subnet: &str) -> Bui
         vec![p2p("eth0", BACKBONE, a1), lo(BACKBONE, subnet)],
         "1",
     );
-    r1.config.processes[0].redistribute = vec![redistribute(Source::Connected, None, None)];
+    if export {
+        r1.config.processes[0].redistribute = vec![redistribute(Source::Connected, None, None)];
+    }
     r1.connected.insert("default".to_string(), vec![network]);
     let r2 = make("203.0.113.2", vec![p2p("eth0", BACKBONE, a2)], "2");
     twin(vec![("r1", r1), ("r2", r2)])
@@ -823,7 +792,35 @@ fn the_subnet_of_a_loopback_under_a_redistribution_of_connected_routes_follows_t
             (Version::V2, "198.51.100.1/24"),
             (Version::V3, "2001:db8:ffff::1/64"),
         ] {
-            let built = connected_loopback(platform, version, subnet);
+            let built = connected_loopback(platform, version, subnet, true);
+            let d = db(&built, "r2", version);
+            assert_eq!(d.gaps.len(), 1, "{platform:?} {:?}", d.gaps);
+            let g = &d.gaps[0];
+            assert_eq!(
+                (g.lsa_type, g.lsid, &g.reach),
+                (
+                    LsaType::External,
+                    ip("203.0.113.1"),
+                    &GapReach::Prefixes(vec![subnet_of(subnet)])
+                )
+            );
+            assert!(g.detail.contains("loopback") && g.detail.contains("connected"));
+            let c = compute(d, ip("203.0.113.2"), &OspfProfile::of(platform));
+            let (host, cost) = if version == Version::V2 {
+                ("198.51.100.1/32", 11)
+            } else {
+                ("2001:db8:ffff::1/128", 10)
+            };
+            assert_eq!(route(&c, host).1, cost);
+            let disabled = connected_loopback(platform, version, subnet, false);
+            let clean = compute(
+                db(&disabled, "r2", version),
+                ip("203.0.113.2"),
+                &OspfProfile::of(platform),
+            );
+            assert!(clean.gaps.is_empty());
+            assert!(clean.route(subnet_of(subnet)).is_none());
+            assert_eq!(clean.route(pfx(host)), c.route(pfx(host)));
             assert!(
                 gap_at_r2(&built, version, subnet),
                 "{platform:?} {version:?}"
@@ -834,12 +831,42 @@ fn the_subnet_of_a_loopback_under_a_redistribution_of_connected_routes_follows_t
             );
         }
     }
-    let frr = connected_loopback(Platform::FrrTraditional, Version::V2, "198.51.100.1/24");
+    let frr = connected_loopback(
+        Platform::FrrTraditional,
+        Version::V2,
+        "198.51.100.1/24",
+        true,
+    );
+    assert!(db(&frr, "r2", Version::V2).gaps.is_empty());
+    assert!(
+        find(
+            db(&frr, "r2", Version::V2),
+            LsaType::External,
+            "203.0.113.1"
+        )
+        .is_empty()
+    );
     assert!(!gap_at_r2(&frr, Version::V2, "198.51.100.1/24"));
     assert!(!external(&frr, Version::V2, "198.51.100.1/24"));
-    let frr = connected_loopback(Platform::FrrTraditional, Version::V3, "2001:db8:ffff::1/64");
+    let frr = connected_loopback(
+        Platform::FrrTraditional,
+        Version::V3,
+        "2001:db8:ffff::1/64",
+        true,
+    );
+    let d = db(&frr, "r2", Version::V3);
+    assert!(d.gaps.is_empty());
+    assert_eq!(find(d, LsaType::External, "203.0.113.1").len(), 1);
+    assert_export(
+        d,
+        LsaType::External,
+        "203.0.113.1",
+        "2001:db8:ffff::/64",
+        20,
+        2,
+    );
     assert!(external(&frr, Version::V3, "2001:db8:ffff::1/64"));
-    let host = connected_loopback(Platform::Iosxe, Version::V2, "198.51.100.1/32");
+    let host = connected_loopback(Platform::Iosxe, Version::V2, "198.51.100.1/32", true);
     assert!(!gap_at_r2(&host, Version::V2, "198.51.100.1/32"));
 }
 
@@ -891,9 +918,34 @@ fn an_frr_ospfv3_loopback_whose_configured_cost_differs_from_the_collected_cost_
         let r = c.route(lo_prefix).expect("the route of the loopback");
         assert_eq!((r.metric, r.unknown.clone()), (10, None), "{configured:?}");
     }
+    let agreed = make(Some(5), Some(5));
+    let c = compute(db(&agreed, "r2", Version::V3), ip("203.0.113.2"), &profile);
+    assert!(c.gaps.is_empty());
+    assert_eq!(route(&c, "2001:db8:ffff::1/128").1, 15);
     for (configured, collected) in [(Some(5), Some(0)), (None, Some(5)), (Some(5), None)] {
         let built = make(configured, collected);
         let c = compute(db(&built, "r2", Version::V3), ip("203.0.113.2"), &profile);
+        assert_eq!(c.router_costs[&(BACKBONE, ip("203.0.113.1"))], 10);
+        assert_eq!(c.gaps.len(), 1);
+        let g = &c.gaps[0];
+        assert_eq!(
+            (g.lsa_type, g.lsid, g.area, &g.reach),
+            (
+                LsaType::Router,
+                ip("203.0.113.1"),
+                Some(BACKBONE),
+                &GapReach::Prefixes(vec![lo_prefix])
+            )
+        );
+        let value = |v: Option<u32>| v.map_or("none".into(), |x| x.to_string());
+        assert!(
+            g.detail.contains("lo0")
+                && g.detail
+                    .contains(&format!("configured cost {}", value(configured)))
+                && g.detail
+                    .contains(&format!("collected cost {}", value(collected))),
+            "{g:?}"
+        );
         assert!(
             c.route(lo_prefix).map_or_else(
                 || c.absent_gap(lo_prefix).is_some(),
@@ -931,6 +983,13 @@ fn the_cost_is_the_configured_cost_else_the_reference_bandwidth_over_the_bandwid
 
 #[test]
 fn an_active_interface_with_no_cost_and_no_bandwidth_leaves_out_its_process() {
+    crate::cases::check!(
+        an_active_interface_with_no_cost_and_no_bandwidth_leaves_out_its_process_case,
+        a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix,
+    );
+}
+
+fn an_active_interface_with_no_cost_and_no_bandwidth_leaves_out_its_process_case() {
     let mut b = p2p("eth1", BACKBONE, "192.0.2.5/30");
     b.cost = None;
     let p = process(
@@ -941,9 +1000,12 @@ fn an_active_interface_with_no_cost_and_no_bandwidth_leaves_out_its_process() {
     let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
     assert!(db(&built, "r1", Version::V2).is_empty_lsas());
     assert_eq!(kinds(&built, "r1"), vec!["ospf-cost-unknown".to_string()]);
+
+    assert!(built.notes.iter().any(|(device, n)| device == "r1"
+        && n.detail.contains("eth1")
+        && n.detail.contains("bandwidth")));
 }
 
-#[test]
 fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
     let mut b = p2p("eth1", BACKBONE, "192.0.2.5/30");
     b.cost = None;
@@ -953,7 +1015,7 @@ fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
         Some("203.0.113.1"),
         vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), b],
     );
-    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    let built = twin(vec![("r1", router(Platform::Iosxe, vec![p.clone()]))]);
     let d = db(&built, "r1", Version::V2);
     let links = router_links(d, BACKBONE, "203.0.113.1");
     assert!(links.iter().all(|l| l.id != ip("192.0.2.4")), "{links:?}");
@@ -963,6 +1025,32 @@ fn a_passive_interface_with_no_cost_and_no_bandwidth_is_a_gap_of_its_prefix() {
             .any(|g| g.reach == GapReach::Prefixes(vec![pfx("192.0.2.4/30")])),
         "{:#?}",
         d.own_gaps
+    );
+
+    assert_eq!(
+        links,
+        [v2_link(LinkKind::Stub, "192.0.2.0", "255.255.255.252", 10)]
+    );
+    assert_eq!(d.own_gaps.len(), 1);
+    let g = &d.own_gaps[0];
+    assert_eq!(
+        (g.lsa_type, g.area, g.lsid),
+        (LsaType::Router, Some(BACKBONE), ip("203.0.113.1"))
+    );
+    assert!(
+        g.detail.contains("eth1") && g.detail.contains("bandwidth") && g.detail.contains("passive")
+    );
+    let mut p = p;
+    p.interfaces[1].bandwidth_kbps = Some(5000);
+    let fixed = twin(vec![("r1", router(Platform::Iosxe, vec![p]))]);
+    let d = db(&fixed, "r1", Version::V2);
+    assert!(d.own_gaps.is_empty());
+    assert_eq!(
+        router_links(d, BACKBONE, "203.0.113.1"),
+        [
+            v2_link(LinkKind::Stub, "192.0.2.0", "255.255.255.252", 10),
+            v2_link(LinkKind::Stub, "192.0.2.4", "255.255.255.252", 20)
+        ]
     );
 }
 
@@ -1052,6 +1140,42 @@ fn the_subnet_of_a_passive_interface_with_no_cost_and_no_bandwidth_is_no_route_o
     assert!(c.route(pfx("198.51.100.0/24")).is_none(), "{:#?}", c.routes);
     let c = calc(&built, "r2", "203.0.113.2");
     assert!(c.route(pfx("198.51.100.0/24")).is_none(), "{:#?}", c.routes);
+
+    for (dev, rid, peer) in [
+        ("r1", "203.0.113.1", "203.0.113.2"),
+        ("r2", "203.0.113.2", "203.0.113.1"),
+    ] {
+        let d = db(&built, dev, Version::V2);
+        assert_eq!(peer_ids(d), [ip(peer)]);
+        assert!(
+            router_links(d, BACKBONE, rid)
+                .iter()
+                .any(|l| l.kind == LinkKind::PointToPoint && l.id == ip(peer))
+        );
+        assert!(router_links(d, BACKBONE, "203.0.113.2").contains(&v2_link(
+            LinkKind::Stub,
+            "198.51.100.0",
+            "255.255.255.0",
+            10
+        )));
+    }
+    let remote = twin(vec![
+        (
+            "r1",
+            v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]),
+        ),
+        (
+            "r2",
+            v2(
+                "203.0.113.2",
+                side("192.0.2.2/30", "198.51.100.2/24", Some(10)),
+            ),
+        ),
+    ]);
+    assert_eq!(
+        route(&calc(&remote, "r1", "203.0.113.1"), "198.51.100.0/24"),
+        (PathType::IntraArea, 20, vec!["192.0.2.2 on eth0".into()])
+    );
 }
 
 #[test]
@@ -1349,53 +1473,71 @@ fn asbr_chain(area2: AreaType) -> Built {
 #[test]
 fn an_asbr_gives_external_lsas_and_the_area_border_routers_give_asbr_summaries() {
     let built = asbr_chain(AreaType::Normal);
-    let d1 = db(&built, "r1", Version::V2);
-    let ext: Vec<(Prefix, u32, Option<u8>)> = find(d1, LsaType::External, "203.0.113.4")
-        .into_iter()
-        .filter_map(|l| match l.body {
-            Body::External {
-                prefix,
-                metric,
-                metric_type,
-                ..
-            } => Some((prefix, metric, metric_type)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        ext,
-        vec![
-            (pfx("198.51.100.128/25"), 20, Some(2)),
-            (pfx("203.0.113.128/25"), 50, Some(1)),
-        ]
-    );
-    let asbr = find(d1, LsaType::AsbrSummary, "203.0.113.2");
-    assert_eq!(asbr.len(), 1);
-    assert_eq!(
-        asbr[0].body,
-        Body::AsbrSummary {
-            router: ip("203.0.113.4"),
-            metric: 20
-        }
-    );
-    let c = calc(&built, "r1", "203.0.113.1");
-    assert_eq!(route(&c, "198.51.100.128/25").0, PathType::External2);
-    assert_eq!(route(&c, "198.51.100.128/25").1, 20);
-    assert_eq!(
-        route(&c, "203.0.113.128/25"),
+    crate::cases::run(&[
         (
-            PathType::External1,
-            80,
-            vec!["192.0.2.2 on eth0".to_string()]
-        )
-    );
-    assert!(c.route(pfx("0.0.0.0/0")).is_none());
-    assert!(c.gaps.is_empty());
-    assert!(c.absent_gap(pfx("0.0.0.0/0")).is_none());
+            "an_asbr_gives_external_lsas_and_the_area_border_routers_give_asbr_summaries",
+            &|| {
+                let d1 = db(&built, "r1", Version::V2);
+                let ext: Vec<(Prefix, u32, Option<u8>)> =
+                    find(d1, LsaType::External, "203.0.113.4")
+                        .into_iter()
+                        .filter_map(|l| match l.body {
+                            Body::External {
+                                prefix,
+                                metric,
+                                metric_type,
+                                ..
+                            } => Some((prefix, metric, metric_type)),
+                            _ => None,
+                        })
+                        .collect();
+                assert_eq!(
+                    ext,
+                    vec![
+                        (pfx("198.51.100.128/25"), 20, Some(2)),
+                        (pfx("203.0.113.128/25"), 50, Some(1)),
+                    ]
+                );
+                let asbr = find(d1, LsaType::AsbrSummary, "203.0.113.2");
+                assert_eq!(asbr.len(), 1);
+                assert_eq!(
+                    asbr[0].body,
+                    Body::AsbrSummary {
+                        router: ip("203.0.113.4"),
+                        metric: 20
+                    }
+                );
+                let c = calc(&built, "r1", "203.0.113.1");
+                assert_eq!(route(&c, "198.51.100.128/25").0, PathType::External2);
+                assert_eq!(route(&c, "198.51.100.128/25").1, 20);
+                assert_eq!(
+                    route(&c, "203.0.113.128/25"),
+                    (
+                        PathType::External1,
+                        80,
+                        vec!["192.0.2.2 on eth0".to_string()]
+                    )
+                );
+                assert!(c.route(pfx("0.0.0.0/0")).is_none());
+                assert!(c.gaps.is_empty());
+                assert!(c.absent_gap(pfx("0.0.0.0/0")).is_none());
+            },
+        ),
+        ("independent rebuild", &|| {
+            assert_eq!(built, asbr_chain(AreaType::Normal));
+        }),
+    ]);
 }
 
 #[test]
 fn left_out_external_lsas_are_gaps_of_each_database_of_the_as() {
+    crate::cases::check!(
+        left_out_external_lsas_are_gaps_of_each_database_of_the_as_case,
+        the_database_of_the_router_that_leaves_out_its_external_lsas_has_the_gap_as_an_own_gap,
+    );
+}
+
+fn left_out_external_lsas_are_gaps_of_each_database_of_the_as_case() {
     let mut rs = asbr_routers(AreaType::Normal);
     let p = &mut rs[3].1.config.processes[0];
     p.redistribute[0].route_map = Some("ONLY".to_string());
@@ -1437,13 +1579,12 @@ fn left_out_external_lsas_are_gaps_of_each_database_of_the_as() {
     assert_eq!(route(&c, "203.0.113.4/32").0, PathType::InterArea);
 }
 
-#[test]
 fn the_database_of_the_router_that_leaves_out_its_external_lsas_has_the_gap_as_an_own_gap() {
     let mut rs = asbr_routers(AreaType::Normal);
     rs[3].1.config.processes[0]
         .redistribute
         .push(redistribute(Source::Bgp, None, None));
-    let built = twin(rs);
+    let built = twin(rs.clone());
     let d4 = db(&built, "r4", Version::V2);
     assert!(d4.gaps.is_empty(), "{:?}", d4.gaps);
     assert_eq!(d4.own_gaps.len(), 1);
@@ -1453,12 +1594,39 @@ fn the_database_of_the_router_that_leaves_out_its_external_lsas_has_the_gap_as_a
     for device in ["r1", "r2", "r3"] {
         let d = db(&built, device, Version::V2);
         assert!(d.own_gaps.is_empty(), "the own gaps of {device}");
-        assert_eq!(d.gaps.len(), 1, "the gaps of {device}");
+        assert_eq!(d.gaps, d4.own_gaps, "the gaps of {device}");
+    }
+
+    assert!(d4.own_gaps[0].detail.contains("bgp"));
+    rs[3].1.bgp.insert("default".into(), Default::default());
+    let repaired = twin(rs);
+    for dev in ["r1", "r2", "r3", "r4"] {
+        let d = db(&repaired, dev, Version::V2);
+        assert!(
+            d.own_gaps.is_empty() && d.gaps.is_empty(),
+            "{dev} {:?}",
+            d.gaps
+        );
+        assert_export(
+            d,
+            LsaType::External,
+            "203.0.113.4",
+            "198.51.100.128/25",
+            20,
+            2,
+        );
     }
 }
 
 #[test]
 fn default_information_originate_needs_always_or_a_default_route() {
+    crate::cases::check!(
+        default_information_originate_needs_always_or_a_default_route_case,
+        a_default_route_that_is_not_known_leaves_out_the_default_lsa_as_a_gap,
+    );
+}
+
+fn default_information_originate_needs_always_or_a_default_route_case() {
     let make = |always: bool, has_default: bool| {
         let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
         r.platform = Platform::Iosxr;
@@ -1516,7 +1684,6 @@ fn default_information_originate_needs_always_or_a_default_route() {
     assert!(kinds(&built, "r1").is_empty());
 }
 
-#[test]
 fn a_default_route_that_is_not_known_leaves_out_the_default_lsa_as_a_gap() {
     let make = |always: bool| {
         let mut r = v2("203.0.113.1", vec![p2p("eth0", BACKBONE, "192.0.2.1/30")]);
@@ -1530,7 +1697,19 @@ fn a_default_route_that_is_not_known_leaves_out_the_default_lsa_as_a_gap() {
         });
         r.default_route_unknown
             .insert(("default".to_string(), Version::V2));
-        twin(vec![("r1", r)])
+        twin(vec![
+            ("r1", r),
+            (
+                "r2",
+                v2(
+                    "203.0.113.2",
+                    vec![
+                        p2p("eth0", BACKBONE, "192.0.2.2/30"),
+                        lo(BACKBONE, "203.0.113.2/32"),
+                    ],
+                ),
+            ),
+        ])
     };
     let built = make(false);
     let d = db(&built, "r1", Version::V2);
@@ -1538,11 +1717,32 @@ fn a_default_route_that_is_not_known_leaves_out_the_default_lsa_as_a_gap() {
     assert_eq!(d.own_gaps.len(), 1, "{:?}", d.own_gaps);
     assert_eq!(d.own_gaps[0].lsa_type, LsaType::External);
     assert!(kinds(&built, "r1").contains(&"ospf-default-unknown".to_string()));
+    assert_eq!(
+        d.own_gaps[0].reach,
+        GapReach::Prefixes(vec![pfx("0.0.0.0/0")])
+    );
+    assert!(d.own_gaps[0].detail.contains("default route"));
+    assert_eq!(
+        route(&calc(&built, "r1", "203.0.113.1"), "203.0.113.2/32").1,
+        11
+    );
     // With `always`, the router originates the default route.
     let built = make(true);
     let d = db(&built, "r1", Version::V2);
     assert_eq!(find(d, LsaType::External, "203.0.113.1").len(), 1);
     assert!(d.own_gaps.is_empty(), "{:?}", d.own_gaps);
+
+    assert_eq!(
+        find(d, LsaType::External, "203.0.113.1")[0].body,
+        Body::External {
+            prefix: pfx("0.0.0.0/0"),
+            metric: 1,
+            metric_type: Some(2),
+            forwarding: None,
+            tag: Some(0),
+            p_bit: false
+        }
+    );
 }
 
 #[test]
@@ -1689,7 +1889,22 @@ fn a_mapped_nxos_default_keeps_its_gateway_when_the_tag_changes_reimport() {
         };
         let offer = redistribute_offer(&receiver, &policy, &RouteKey::unicast(prefix), &installed);
         match tag {
-            Some(42) => assert!(matches!(offer, Offer::Path(_))),
+            Some(42) => {
+                let Offer::Path(path) = offer else {
+                    panic!("expected tagged import: {offer:?}")
+                };
+                assert_eq!(path.origin, rsim_routing::bgp::BgpOrigin::Incomplete);
+                assert_eq!(
+                    (path.med, path.tag, path.next_hop),
+                    (Some(37), Some(42), Some(IpAddr::V4(ip("192.0.2.1"))))
+                );
+                for span in [
+                    SourceSpan::line("r2/config", 3),
+                    SourceSpan::line("r1/config", 5),
+                ] {
+                    assert!(path.spans.contains(&span), "{path:?}");
+                }
+            }
             Some(_) => assert_eq!(offer, Offer::None),
             None => assert!(
                 matches!(offer, Offer::Unknown(u) if u.reason == Reason::PolicyClauseNotEvaluated)
@@ -1761,6 +1976,46 @@ fn an_asbr_in_an_nssa_gives_nssa_lsas_with_a_forwarding_address_and_the_nssa_bor
         "the forwarding address of the NSSA LSA of a static route is not known"
     );
     assert!(c.absent_gap(pfx("203.0.113.128/25")).is_some());
+
+    let static_net = pfx("203.0.113.128/25");
+    let initial = c.absent_gap(static_net).unwrap();
+    assert_eq!(
+        (initial.lsa_type, initial.lsid, &initial.reach),
+        (
+            LsaType::External,
+            ip("203.0.113.3"),
+            &GapReach::Prefixes(vec![static_net])
+        )
+    );
+    assert!(initial.detail.contains("translation"));
+    let mut rs = asbr_routers(AreaType::Nssa);
+    rs[3]
+        .1
+        .static_gateways
+        .entry("default".into())
+        .or_default()
+        .insert(static_net, BTreeSet::from([IpAddr::V4(ip("192.0.2.9"))]));
+    let constrained = twin(rs);
+    let d3 = db(&constrained, "r3", Version::V2);
+    assert_export(
+        d3,
+        LsaType::NssaExternal,
+        "203.0.113.4",
+        "203.0.113.128/25",
+        50,
+        1,
+    );
+    let gaps = d3
+        .gaps
+        .iter()
+        .filter(|g| g.lsa_type == LsaType::NssaExternal)
+        .collect::<Vec<_>>();
+    assert_eq!(gaps.len(), 1, "{gaps:?}");
+    assert_eq!(gaps[0].reach, GapReach::Prefixes(vec![static_net]));
+    assert!(gaps[0].detail.contains("forwarding addresses"));
+    let c = calc(&constrained, "r1", "203.0.113.1");
+    assert_eq!(c.absent_gap(static_net), Some(initial));
+    assert_eq!(route(&c, "198.51.100.128/25").1, 20);
 }
 
 #[test]
@@ -1788,29 +2043,42 @@ fn the_nssa_border_router_with_the_highest_router_id_translates_and_a_border_asb
         .insert("default".to_string(), vec![pfx("198.51.100.0/25")]);
     rs.push(("r5", r5));
     let built = twin(rs);
-    let d4 = db(&built, "r4", Version::V2);
-    let own = find(d4, LsaType::NssaExternal, "203.0.113.5");
-    assert_eq!(own.len(), 1);
-    assert!(matches!(
-        own[0].body,
-        Body::External {
-            forwarding: None,
-            ..
-        }
-    ));
-    let d1 = db(&built, "r1", Version::V2);
-    assert!(find(d1, LsaType::External, "203.0.113.3").is_empty());
-    let prefixes: Vec<Prefix> = find(d1, LsaType::External, "203.0.113.5")
-        .into_iter()
-        .filter_map(|l| match l.body {
-            Body::External { prefix, .. } => Some(prefix),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        prefixes,
-        vec![pfx("198.51.100.0/25"), pfx("198.51.100.128/25")]
-    );
+    crate::cases::run(&[
+        (
+            "the_nssa_border_router_with_the_highest_router_id_translates_and_a_border_asbr_clears_the_p_bit",
+            &|| {
+                let d4 = db(&built, "r4", Version::V2);
+                let own = find(d4, LsaType::NssaExternal, "203.0.113.5");
+                assert_eq!(own.len(), 1);
+                assert!(matches!(
+                    own[0].body,
+                    Body::External {
+                        forwarding: None,
+                        ..
+                    }
+                ));
+                let d1 = db(&built, "r1", Version::V2);
+                assert!(find(d1, LsaType::External, "203.0.113.3").is_empty());
+                let prefixes: Vec<Prefix> = find(d1, LsaType::External, "203.0.113.5")
+                    .into_iter()
+                    .filter_map(|l| match l.body {
+                        Body::External { prefix, .. } => Some(prefix),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    prefixes,
+                    vec![pfx("198.51.100.0/25"), pfx("198.51.100.128/25")]
+                );
+            },
+        ),
+        ("backbone type 4", &|| {
+            let d2 = db(&built, "r2", Version::V2);
+            assert!(d2.iter_lsas().next().is_some());
+            let type4_from_r3 = find(d2, LsaType::AsbrSummary, "203.0.113.3");
+            assert!(type4_from_r3.iter().all(|l| l.area != Some(BACKBONE)));
+        }),
+    ]);
 }
 
 #[test]
@@ -1831,6 +2099,27 @@ fn a_gap_behind_an_area_border_router_is_a_gap_of_the_routers_of_the_other_areas
     assert!(c.route(pfx("203.0.113.4/32")).is_none());
     assert!(c.absent_gap(pfx("203.0.113.4/32")).is_some());
     assert!(c.route(pfx("192.0.2.4/30")).unwrap().unknown.is_some());
+
+    assert!(built.notes.iter().any(|(d, n)| d == "r4"
+        && n.kind == "ospf-unhandled-line"
+        && n.detail.contains("area 2 virtual-link")
+        && n.detail.contains("line 9")));
+    let g = d1
+        .gaps
+        .iter()
+        .find(|g| g.reach == GapReach::InterArea)
+        .unwrap();
+    assert_eq!((g.lsid, g.area), (ip("203.0.113.2"), Some(AREA1)));
+    assert_eq!(
+        route(&calc(&built, "r2", "203.0.113.2"), "203.0.113.1/32").1,
+        11
+    );
+    let clean = calc(&twin(chain(AreaType::Normal, false)), "r1", "203.0.113.1");
+    assert!(clean.gaps.is_empty());
+    assert_eq!(
+        route(&clean, "203.0.113.4/32"),
+        (PathType::InterArea, 31, vec!["192.0.2.2 on eth0".into()])
+    );
 }
 
 #[test]
@@ -1848,6 +2137,21 @@ fn an_active_interface_with_no_address_leaves_out_the_router_and_its_neighbours_
             .any(|g| g.lsa_type == LsaType::Router && g.lsid == ip("203.0.113.3"))
     );
     assert!(c.absent_gap(pfx("203.0.113.4/32")).is_some());
+    assert!(
+        built
+            .notes
+            .iter()
+            .any(|(d, n)| d == "r3" && n.kind == "ospf-no-address" && n.detail.contains("eth1"))
+    );
+    assert!(
+        c.gaps.iter().any(|g| g.lsa_type == LsaType::Router
+            && g.lsid == ip("203.0.113.3")
+            && g.area == Some(BACKBONE)
+            && g.reach == GapReach::FromCost(10)),
+        "{:?}",
+        c.gaps
+    );
+    assert_eq!(peer_ids(db(&built, "r1", Version::V2)), [ip("203.0.113.2")]);
     let c = calc(&built, "r1", "203.0.113.1");
     assert!(c.absent_gap(pfx("203.0.113.4/32")).is_some());
 
@@ -1865,6 +2169,45 @@ fn an_active_interface_with_no_address_leaves_out_the_router_and_its_neighbours_
     assert!(kinds(&built, "r1").contains(&"ospf-no-address".to_string()));
     let d = db(&built, "r1", Version::V3);
     assert!(d.iter_lsas().all(|l| l.adv_router != ip("203.0.113.1")));
+
+    assert!(
+        built.notes.iter().any(|(d, n)| d == "r1"
+            && n.detail.contains("eth0")
+            && n.detail.contains("global IPv6"))
+    );
+    let clean = twin(chain(AreaType::Normal, false));
+    assert_eq!(
+        route(&calc(&clean, "r1", "203.0.113.1"), "203.0.113.4/32").1,
+        31
+    );
+    let healthy = twin(vec![
+        (
+            "r1",
+            v3_router(
+                "203.0.113.1",
+                vec![
+                    p2p("eth0", BACKBONE, "2001:db8:12::1/64"),
+                    lo(BACKBONE, "2001:db8:ffff::1/128"),
+                ],
+                &[("eth0", "fe80::1")],
+            ),
+        ),
+        (
+            "r2",
+            v3_router(
+                "203.0.113.2",
+                vec![p2p("eth0", BACKBONE, "2001:db8:12::2/64")],
+                &[("eth0", "fe80::2")],
+            ),
+        ),
+    ]);
+    let c = compute(
+        db(&healthy, "r2", Version::V3),
+        ip("203.0.113.2"),
+        &OspfProfile::of(Platform::Iosxe),
+    );
+    assert!(c.gaps.is_empty());
+    assert_eq!(route(&c, "2001:db8:ffff::1/128").1, 10);
 }
 
 #[test]
@@ -1881,6 +2224,28 @@ fn a_process_with_an_unhandled_line_gives_no_lsa_and_its_neighbours_see_a_gap() 
     let c = calc(&built, "r1", "203.0.113.1");
     assert!(!c.gaps.is_empty());
     assert!(c.absent_gap(pfx("203.0.113.4/32")).is_some());
+
+    assert!(built.notes.iter().any(|(dev, n)| dev == "r2"
+        && n.kind == "ospf-unhandled-line"
+        && n.detail.contains("area 1 virtual-link")
+        && n.detail.contains("process line 9")));
+    assert!(
+        c.gaps.iter().any(|g| g.lsa_type == LsaType::Router
+            && g.area == Some(AREA1)
+            && g.lsid == ip("203.0.113.2")
+            && g.reach == GapReach::FromCost(10)),
+        "{:?}",
+        c.gaps
+    );
+    assert!(c.route(pfx("203.0.113.1/32")).is_none());
+    assert!(router_links(d1, AREA1, "203.0.113.1").contains(&v2_link(
+        LinkKind::Stub,
+        "203.0.113.1",
+        "255.255.255.255",
+        1
+    )));
+    let clean = calc(&twin(chain(AreaType::Normal, false)), "r1", "203.0.113.1");
+    assert_eq!(route(&clean, "203.0.113.4/32").1, 31);
 }
 
 #[test]
@@ -2035,13 +2400,6 @@ fn ospfv3_gives_router_link_intra_area_prefix_and_network_lsas_with_interface_id
     );
     let devices: BTreeSet<&str> = built.databases.keys().map(|k| k.0.as_str()).collect();
     assert_eq!(devices.len(), 3);
-}
-
-#[test]
-fn the_build_is_deterministic() {
-    let a = asbr_chain(AreaType::Normal);
-    let b = asbr_chain(AreaType::Normal);
-    assert_eq!(a, b);
 }
 
 #[test]
@@ -2276,7 +2634,7 @@ fn forwarding_addresses(db: &Database, adv: &str) -> BTreeSet<IpAddr> {
 
 /// The chain with r4 as an ASBR in the NSSA, r3 and r5 as NSSA border
 /// routers, and r6 between r4 and r5 with an unhandled line.
-fn nssa_translator_behind_gap() -> Built {
+fn nssa_translator_behind_gap(join: Option<bool>) -> Built {
     let mut rs = asbr_routers(AreaType::Nssa);
     rs[1].1.config.processes[0]
         .interfaces
@@ -2306,6 +2664,10 @@ fn nssa_translator_behind_gap() -> Built {
         ],
     );
     r5.areas.get_mut(&AREA2).unwrap().kind = AreaType::Nssa;
+    if let Some(linked) = join {
+        r6.unhandled.clear();
+        r6.interfaces[1].up = linked;
+    }
     rs.push(("r5", router(Platform::Iosxe, vec![r5])));
     rs.push(("r6", router(Platform::Iosxe, vec![r6])));
     twin(rs)
@@ -2313,32 +2675,62 @@ fn nssa_translator_behind_gap() -> Built {
 
 #[test]
 fn an_nssa_border_router_with_a_higher_router_id_behind_a_gap_makes_the_translator_not_known() {
-    let built = nssa_translator_behind_gap();
-    let d1 = db(&built, "r1", Version::V2);
-    assert!(find(d1, LsaType::External, "203.0.113.3").is_empty());
-    assert!(find(d1, LsaType::External, "203.0.113.5").is_empty());
-    assert!(d1.gaps.iter().any(|g| g.lsa_type == LsaType::External
-        && g.lsid == ip("203.0.113.5")
-        && g.reach == GapReach::External
-        && g.detail.contains("is not reached past a gap")));
-    let c = calc(&built, "r1", "203.0.113.1");
-    assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
-}
+    let built = nssa_translator_behind_gap(None);
+    crate::cases::run(&[
+        (
+            "an_nssa_border_router_with_a_higher_router_id_behind_a_gap_makes_the_translator_not_known",
+            &|| {
+                let d1 = db(&built, "r1", Version::V2);
+                assert!(find(d1, LsaType::External, "203.0.113.3").is_empty());
+                assert!(find(d1, LsaType::External, "203.0.113.5").is_empty());
+                assert!(d1.gaps.iter().any(|g| g.lsa_type == LsaType::External
+                    && g.lsid == ip("203.0.113.5")
+                    && g.reach == GapReach::External
+                    && g.detail.contains("is not reached past a gap")));
+                let c = calc(&built, "r1", "203.0.113.1");
+                assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
 
-#[test]
-fn the_nssa_border_router_behind_a_gap_has_the_gap_of_the_unknown_translator() {
-    let built = nssa_translator_behind_gap();
-    let d5 = db(&built, "r5", Version::V2);
-    let translator = |g: &rsim_routing::ospf::Gap| {
-        g.lsa_type == LsaType::External
-            && g.reach == GapReach::External
-            && g.detail.contains("the NSSA translator of area")
-    };
-    assert!(d5.gaps.iter().any(translator), "{:#?}", d5.gaps);
-    assert!(!d5.own_gaps.iter().any(translator), "{:#?}", d5.own_gaps);
-    let c = compute(d5, ip("203.0.113.5"), &OspfProfile::of(Platform::Iosxe));
-    assert!(c.gaps.iter().any(translator), "{:#?}", c.gaps);
-    assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
+                for (joined, winner, loser) in [
+                    (true, "203.0.113.5", "203.0.113.3"),
+                    (false, "203.0.113.3", "203.0.113.5"),
+                ] {
+                    let completed = nssa_translator_behind_gap(Some(joined));
+                    let d = db(&completed, "r1", Version::V2);
+                    assert!(find(d, LsaType::External, loser).is_empty());
+                    let rows = find(d, LsaType::External, winner);
+                    assert_eq!(rows.len(), 1, "{joined}: {rows:?} {:?}", d.gaps);
+                    assert_eq!(
+                        rows[0].body,
+                        Body::External {
+                            prefix: pfx("198.51.100.128/25"),
+                            metric: 20,
+                            metric_type: Some(2),
+                            forwarding: Some(IpAddr::V4(ip("203.0.113.4"))),
+                            tag: Some(0),
+                            p_bit: false
+                        }
+                    );
+                    let c = calc(&completed, "r1", "203.0.113.1");
+                    assert_eq!(route(&c, "198.51.100.128/25").1, 20);
+                    assert_eq!(route(&c, "192.0.2.4/30").1, 20);
+                    assert!(!c.gaps.iter().any(|g| g.reach == GapReach::External));
+                }
+            },
+        ),
+        ("r5 translator gap", &|| {
+            let d5 = db(&built, "r5", Version::V2);
+            let translator = |g: &rsim_routing::ospf::Gap| {
+                g.lsa_type == LsaType::External
+                    && g.reach == GapReach::External
+                    && g.detail.contains("the NSSA translator of area")
+            };
+            assert!(d5.gaps.iter().any(translator), "{:#?}", d5.gaps);
+            assert!(!d5.own_gaps.iter().any(translator), "{:#?}", d5.own_gaps);
+            let c = compute(d5, ip("203.0.113.5"), &OspfProfile::of(Platform::Iosxe));
+            assert!(c.gaps.iter().any(translator), "{:#?}", c.gaps);
+            assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
+        }),
+    ]);
 }
 
 #[test]
@@ -2352,7 +2744,7 @@ fn a_left_out_process_with_no_neighbour_is_a_gap_of_its_prefixes_in_its_areas_an
     ];
     r4.connected
         .insert("default".to_string(), vec![pfx("198.51.100.128/25")]);
-    let built = twin(rs);
+    let built = twin(rs.clone());
     assert!(kinds(&built, "r4").contains(&"ospf-no-address".to_string()));
     let d3 = db(&built, "r3", Version::V2);
     assert!(d3.gaps.iter().any(|g| g.lsa_type == LsaType::Router
@@ -2368,6 +2760,38 @@ fn a_left_out_process_with_no_neighbour_is_a_gap_of_its_prefixes_in_its_areas_an
         && g.reach == GapReach::External));
     let c = calc(&built, "r1", "203.0.113.1");
     assert!(c.absent_gap(pfx("203.0.113.4/32")).is_some());
+
+    assert_eq!(
+        route(&calc(&built, "r2", "203.0.113.2"), "203.0.113.1/32").1,
+        11
+    );
+    for inventory in [false, true] {
+        let mut fixed = rs.clone();
+        fixed[3].1.config.processes[0].interfaces[0].address =
+            Some((IpAddr::V4(ip("192.0.2.10")), 30));
+        if inventory {
+            fixed[3].1.bgp.insert("default".into(), Default::default());
+        }
+        let b = twin(fixed);
+        let c = calc(&b, "r1", "203.0.113.1");
+        assert_eq!(route(&c, "203.0.113.4/32").1, 31);
+        assert_eq!(
+            c.gaps
+                .iter()
+                .any(|g| g.reach == GapReach::External && g.lsid == ip("203.0.113.4")),
+            !inventory
+        );
+        assert_eq!(
+            c.route(pfx("198.51.100.128/25")).unwrap().unknown.is_none(),
+            inventory
+        );
+        assert!(
+            !db(&b, "r3", Version::V2)
+                .gaps
+                .iter()
+                .any(|g| g.lsa_type == LsaType::Router && g.lsid == ip("203.0.113.4"))
+        );
+    }
 }
 
 #[test]
@@ -2454,55 +2878,41 @@ fn the_nssa_default_route_is_not_translated() {
     });
     let built = twin(rs);
     let d4 = db(&built, "r4", Version::V2);
-    assert!(
-        find(d4, LsaType::NssaExternal, "203.0.113.4")
-            .iter()
-            .any(|l| matches!(l.body, Body::External { prefix, .. } if prefix == pfx("0.0.0.0/0")))
-    );
-    let d1 = db(&built, "r1", Version::V2);
-    assert!(
-        d1.iter_lsas().all(
-            |l| !matches!(l.body, Body::External { prefix, .. } if prefix == pfx("0.0.0.0/0"))
-        )
-    );
-    let c = calc(&built, "r1", "203.0.113.1");
-    assert!(c.route(pfx("0.0.0.0/0")).is_none());
-    assert!(c.absent_gap(pfx("0.0.0.0/0")).is_none());
-    assert!(c.absent_gap(pfx("203.0.113.128/25")).is_some());
-    let d3 = db(&built, "r3", Version::V2);
-    assert!(d3.gaps.iter().all(|g| !matches!(&g.reach,
+    crate::cases::run(&[
+        ("the_nssa_default_route_is_not_translated", &|| {
+            assert_export(d4, LsaType::NssaExternal, "203.0.113.4", "0.0.0.0/0", 1, 2);
+            let d1 = db(&built, "r1", Version::V2);
+            assert!(d1.iter_lsas().all(
+                |l| !matches!(l.body, Body::External { prefix, .. } if prefix == pfx("0.0.0.0/0"))
+            ));
+            let c = calc(&built, "r1", "203.0.113.1");
+            assert!(c.route(pfx("0.0.0.0/0")).is_none());
+            assert!(c.absent_gap(pfx("0.0.0.0/0")).is_none());
+            assert!(c.absent_gap(pfx("203.0.113.128/25")).is_some());
+            let d3 = db(&built, "r3", Version::V2);
+            assert!(d3.gaps.iter().all(|g| !matches!(&g.reach,
         GapReach::Prefixes(x) if x.contains(&pfx("0.0.0.0/0")))));
-}
-
-#[test]
-fn the_nssa_default_route_has_no_p_bit_and_no_forwarding_address() {
-    let mut rs = asbr_routers(AreaType::Nssa);
-    rs[3].1.config.processes[0].default_originate = Some(DefaultOriginate {
-        always: true,
-        metric: Some(1),
-        metric_type: None,
-        route_map: None,
-        span: SourceSpan::line("default", 1),
-    });
-    let built = twin(rs);
-    let d4 = db(&built, "r4", Version::V2);
-    let default: Vec<Body> = find(d4, LsaType::NssaExternal, "203.0.113.4")
+        }),
+        ("default P bit and forwarding address", &|| {
+            let default: Vec<Body> = find(d4, LsaType::NssaExternal, "203.0.113.4")
         .into_iter()
         .filter(|l| matches!(l.body, Body::External { prefix, .. } if prefix == pfx("0.0.0.0/0")))
         .map(|l| l.body.clone())
         .collect();
-    assert_eq!(default.len(), 1);
-    assert!(
-        matches!(
-            default[0],
-            Body::External {
-                p_bit: false,
-                forwarding: None,
-                ..
-            }
-        ),
-        "{default:#?}"
-    );
+            assert_eq!(default.len(), 1);
+            assert!(
+                matches!(
+                    default[0],
+                    Body::External {
+                        p_bit: false,
+                        forwarding: None,
+                        ..
+                    }
+                ),
+                "{default:#?}"
+            );
+        }),
+    ]);
 }
 
 #[test]
@@ -2532,22 +2942,24 @@ fn an_nssa_border_router_gives_the_gateway_on_an_nssa_segment_as_forwarding_addr
             _ => None,
         })
         .collect();
-    let gap = d4
-        .gaps
-        .iter()
-        .any(|g| matches!(&g.reach, GapReach::Prefixes(x) if x.contains(&pfx("198.51.100.0/24"))));
-    assert!(
-        gap || fa == [Some(IpAddr::V4(ip("192.0.2.11")))],
-        "{fa:?} {:#?}",
-        d4.gaps
+    assert_eq!(fa, [None]);
+    let [gap] = d4.gaps.as_slice() else {
+        panic!("{:?}", d4.gaps)
+    };
+    assert_eq!(
+        (gap.lsa_type, gap.area, gap.lsid, &gap.reach),
+        (
+            LsaType::NssaExternal,
+            Some(AREA2),
+            ip("203.0.113.3"),
+            &GapReach::Prefixes(vec![pfx("198.51.100.0/24")])
+        )
     );
+    assert!(gap.detail.contains("gateway") && gap.detail.contains("forwarding addresses"));
     let c = compute(d4, ip("203.0.113.4"), &OspfProfile::of(Platform::Iosxe));
-    assert!(c.route(pfx("198.51.100.0/24")).is_none_or(|r| {
-        r.unknown.is_some()
-            || r.next_hops
-                .iter()
-                .all(|h| h.gateway == IpAddr::V4(ip("192.0.2.11")))
-    }));
+    let r = c.route(pfx("198.51.100.0/24")).unwrap();
+    assert!(r.unknown.as_ref().is_some_and(|x| x.contains("gateway")));
+    assert_eq!(route(&c, "203.0.113.1/32").1, 31);
 }
 
 #[test]
@@ -2574,6 +2986,73 @@ fn the_nssa_forwarding_address_is_the_one_loopback_else_the_one_interface_of_the
             .costs
             .insert("lo0".to_string(), 1);
         let built = twin(rs);
+        let d = db(&built, "r4", Version::V2);
+        let eligible = if platform == Platform::FrrTraditional {
+            !loopback && !passive
+        } else {
+            loopback || !passive
+        };
+        let entries = find(d, LsaType::NssaExternal, "203.0.113.4");
+        let mut offered = vec![pfx("192.0.2.8/30"), pfx("198.51.100.128/25")];
+        if !loopback {
+            offered.push(pfx("203.0.113.4/32"));
+        }
+        offered.push(pfx("203.0.113.128/25"));
+        if eligible {
+            assert_export(
+                d,
+                LsaType::NssaExternal,
+                "203.0.113.4",
+                "192.0.2.8/30",
+                20,
+                2,
+            );
+            if !loopback {
+                assert_export(
+                    d,
+                    LsaType::NssaExternal,
+                    "203.0.113.4",
+                    "203.0.113.4/32",
+                    20,
+                    2,
+                );
+            }
+            assert_eq!(entries.len(), offered.len(), "{platform:?} {entries:?}");
+            assert_export(
+                d,
+                LsaType::NssaExternal,
+                "203.0.113.4",
+                "198.51.100.128/25",
+                20,
+                2,
+            );
+            assert_export(
+                d,
+                LsaType::NssaExternal,
+                "203.0.113.4",
+                "203.0.113.128/25",
+                50,
+                1,
+            );
+            assert!(entries.iter().all(|l| matches!(
+                l.body,
+                Body::External {
+                    p_bit: true,
+                    forwarding: Some(_),
+                    ..
+                }
+            )));
+        } else {
+            assert!(entries.is_empty());
+            assert!(
+                d.own_gaps
+                    .iter()
+                    .any(|g| g.lsa_type == LsaType::NssaExternal
+                        && matches!(&g.reach,GapReach::Prefixes(ps) if *ps==offered)),
+                "{:?}",
+                d.own_gaps
+            );
+        }
         (
             forwarding_addresses(db(&built, "r4", Version::V2), "203.0.113.4"),
             kinds(&built, "r4").contains(&"ospf-nssa-no-forwarding-address".to_string()),
@@ -2599,10 +3078,8 @@ fn the_nssa_forwarding_address_is_the_one_loopback_else_the_one_interface_of_the
         one("203.0.113.66")
     );
     assert_eq!(make(Platform::FrrTraditional, true, false), none);
-}
 
-#[test]
-fn an_asbr_with_no_address_in_the_nssa_is_a_gap_of_its_external_prefixes() {
+    // A disconnected ASBR cannot advertise even an uncertain external.
     let mut rs = asbr_routers(AreaType::Nssa);
     let p = &mut rs[3].1.config.processes[0];
     for f in &mut p.interfaces {
@@ -2612,6 +3089,31 @@ fn an_asbr_with_no_address_in_the_nssa_is_a_gap_of_its_external_prefixes() {
     p.redistribute[1].route_map = Some("ONLY".to_string());
     let built = twin(rs);
     assert!(kinds(&built, "r4").contains(&"ospf-nssa-no-forwarding-address".to_string()));
+
+    let d3 = db(&built, "r3", Version::V2);
+    assert!(find(d3, LsaType::NssaExternal, "203.0.113.4").is_empty());
+    assert!(
+        !d3.gaps
+            .iter()
+            .any(|g| g.lsa_type == LsaType::NssaExternal && g.lsid == ip("203.0.113.4"))
+    );
+    let remote = calc(&built, "r1", "203.0.113.1");
+    for prefix in ["198.51.100.128/25", "203.0.113.128/25"] {
+        assert!(remote.route(pfx(prefix)).is_none());
+        assert!(remote.absent_gap(pfx(prefix)).is_none());
+    }
+    // Keep an eligible point-to-point adjacency and introduce a second
+    // possible address. The loopback later removes just this ambiguity.
+    let mut rs = asbr_routers(AreaType::Nssa);
+    rs[2].1.config.processes[0].interfaces[1] = p2p("eth1", AREA2, "203.0.113.65/30");
+    let r4 = &mut rs[3].1;
+    r4.platform = Platform::Iosxe;
+    let mut passive = p2p("eth1", AREA2, "192.0.2.13/30");
+    passive.passive = true;
+    let p = &mut r4.config.processes[0];
+    p.interfaces = vec![p2p("eth0", AREA2, "203.0.113.66/30"), passive];
+    p.redistribute[1].route_map = Some("ONLY".to_string());
+    let built = twin(rs.clone());
     let d3 = db(&built, "r3", Version::V2);
     assert!(d3.gaps.iter().any(|g| g.lsa_type == LsaType::NssaExternal
         && g.lsid == ip("203.0.113.4")
@@ -2622,6 +3124,28 @@ fn an_asbr_with_no_address_in_the_nssa_is_a_gap_of_its_external_prefixes() {
     let c = calc(&built, "r1", "203.0.113.1");
     assert!(c.absent_gap(pfx("198.51.100.128/25")).is_some());
     assert!(c.absent_gap(pfx("203.0.113.128/25")).is_some());
+
+    let unaffected = pfx("203.0.113.65/32");
+    assert!(c.absent_gap(unaffected).is_none());
+    let r4 = &mut rs[3].1;
+    r4.config.processes[0]
+        .interfaces
+        .push(lo(AREA2, "203.0.113.4/32"));
+    r4.collected
+        .entry(("default".into(), Version::V2, "1".into()))
+        .or_default()
+        .costs
+        .insert("lo0".into(), 1);
+    let restored = twin(rs);
+    let observed = db(&restored, "r3", Version::V2);
+    assert_eq!(
+        forwarding_addresses(observed, "203.0.113.4"),
+        one("203.0.113.4").0
+    );
+    let healthy = calc(&restored, "r1", "203.0.113.1");
+    assert!(healthy.route(pfx("198.51.100.128/25")).is_some());
+    assert!(healthy.absent_gap(pfx("203.0.113.128/25")).is_some());
+    assert!(healthy.absent_gap(unaffected).is_none());
 }
 
 #[test]
@@ -2724,12 +3248,44 @@ fn loopback_in_backbone_without_adjacency_does_not_make_an_abr_or_nssa_translato
         .connected
         .insert("default".into(), vec![pfx("198.51.100.0/24")]);
     let built = twin(vec![
-        ("r1", router(Platform::Iosxe, vec![r1])),
-        ("r2", r2_in),
+        ("r1", router(Platform::Iosxe, vec![r1.clone()])),
+        ("r2", r2_in.clone()),
     ]);
     let d1 = db(&built, "r1", Version::V2);
     assert!(find(d1, LsaType::Summary, "203.0.113.1").is_empty());
     assert!(find(d1, LsaType::External, "203.0.113.1").is_empty());
+
+    assert_eq!(peer_ids(d1), [ip("203.0.113.2")]);
+    assert_export(
+        d1,
+        LsaType::NssaExternal,
+        "203.0.113.2",
+        "198.51.100.0/24",
+        20,
+        2,
+    );
+    r1.interfaces.push(p2p("eth1", BACKBONE, "192.0.2.5/30"));
+    let repaired = twin(vec![
+        ("r1", router(Platform::Iosxe, vec![r1])),
+        ("r2", r2_in),
+        (
+            "r3",
+            v2("203.0.113.3", vec![p2p("eth0", BACKBONE, "192.0.2.6/30")]),
+        ),
+    ]);
+    let d = db(&repaired, "r3", Version::V2);
+    assert_export(
+        d,
+        LsaType::External,
+        "203.0.113.1",
+        "198.51.100.0/24",
+        20,
+        2,
+    );
+    assert_eq!(
+        route(&calc(&repaired, "r3", "203.0.113.3"), "198.51.100.0/24").1,
+        20
+    );
 }
 
 #[test]
@@ -2753,7 +3309,11 @@ fn secondary_subnets_appear_in_abr_summaries_and_externals_own_with_validation()
     );
     let r0 = v2("203.0.113.10", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]);
     let r2 = v2("203.0.113.2", vec![p2p("eth0", AREA1, "192.0.2.6/30")]);
-    let built = twin(vec![("r0", r0), ("r1", r1), ("r2", r2)]);
+    let built = twin(vec![
+        ("r0", r0.clone()),
+        ("r1", r1.clone()),
+        ("r2", r2.clone()),
+    ]);
     let d0 = db(&built, "r0", Version::V2);
     assert!(find(d0, LsaType::Summary, "203.0.113.1").iter().any(|l| {
         matches!(l.body, Body::Summary { prefix, .. } if prefix == pfx("198.51.100.0/24"))
@@ -2767,6 +3327,19 @@ fn secondary_subnets_appear_in_abr_summaries_and_externals_own_with_validation()
         .collect();
     assert!(!ext_prefixes.contains(&pfx("198.51.100.0/24")));
     assert!(ext_prefixes.contains(&pfx("198.51.100.128/25")));
+
+    assert_eq!(ext_prefixes, [pfx("198.51.100.128/25")]);
+    r1.config.processes[0].interfaces[1].secondaries.truncate(1);
+    let clean = twin(vec![("r0", r0), ("r1", r1), ("r2", r2)]);
+    for dev in ["r0", "r1", "r2"] {
+        let d = db(&built, dev, Version::V2);
+        let e = db(&clean, dev, Version::V2);
+        assert_eq!(
+            d.iter_lsas().collect::<Vec<_>>(),
+            e.iter_lsas().collect::<Vec<_>>(),
+            "{dev}"
+        );
+    }
 }
 
 #[test]
@@ -2837,6 +3410,15 @@ fn forwarding(d: &Database) -> Vec<(Prefix, Option<IpAddr>)> {
 #[test]
 fn a_static_route_with_a_gateway_on_a_broadcast_ospf_network_of_ios_xe_has_the_gateway_as_forwarding_address()
  {
+    crate::cases::check!(
+    a_static_route_with_a_gateway_on_a_broadcast_ospf_network_of_ios_xe_has_the_gateway_as_forwarding_address_case,
+    a_static_route_with_a_gateway_on_a_point_to_point_ospf_link_of_ios_xe_has_no_forwarding_address,
+    a_static_route_with_a_gateway_on_an_ospf_network_of_nx_os_has_no_forwarding_address,
+    );
+}
+
+fn a_static_route_with_a_gateway_on_a_broadcast_ospf_network_of_ios_xe_has_the_gateway_as_forwarding_address_case()
+ {
     let d = with_static_gateway(Platform::Iosxe, lan("eth0", BACKBONE, "192.0.2.1/24"));
     assert_eq!(
         forwarding(&d),
@@ -2844,14 +3426,12 @@ fn a_static_route_with_a_gateway_on_a_broadcast_ospf_network_of_ios_xe_has_the_g
     );
 }
 
-#[test]
 fn a_static_route_with_a_gateway_on_a_point_to_point_ospf_link_of_ios_xe_has_no_forwarding_address()
 {
     let d = with_static_gateway(Platform::Iosxe, p2p("eth0", BACKBONE, "192.0.2.1/30"));
     assert_eq!(forwarding(&d), [(pfx("198.51.100.0/24"), None)]);
 }
 
-#[test]
 fn a_static_route_with_a_gateway_on_an_ospf_network_of_nx_os_has_no_forwarding_address() {
     let d = with_static_gateway(Platform::Nxos, lan("eth0", BACKBONE, "192.0.2.1/24"));
     assert_eq!(forwarding(&d), [(pfx("198.51.100.0/24"), None)]);
@@ -2874,7 +3454,14 @@ fn default_route_is_keyed_by_vrf_and_version() {
     });
     let mut r = router(Platform::Iosxe, vec![p3]);
     r.default_route.insert(("default".into(), Version::V2));
-    let built = twin(vec![("r1", r)]);
+    r.link_local
+        .insert("eth0".into(), "fe80::1".parse().unwrap());
+    let peer = v3_router(
+        "203.0.113.2",
+        vec![p2p("eth0", BACKBONE, "2001:db8:1::2/64")],
+        &[("eth0", "fe80::2")],
+    );
+    let built = twin(vec![("r1", r.clone()), ("r2", peer.clone())]);
     assert!(
         find(
             db(&built, "r1", Version::V3),
@@ -2883,36 +3470,14 @@ fn default_route_is_keyed_by_vrf_and_version() {
         )
         .is_empty()
     );
-}
 
-#[test]
-fn nssa_asbr_does_not_generate_type4_asbr_summary_into_other_areas() {
-    let mut rs = asbr_routers(AreaType::Nssa);
-    rs[1].1.config.processes[0]
-        .interfaces
-        .push(p2p("eth2", BACKBONE, "192.0.2.13/30"));
-    rs[3].1.config.processes[0]
-        .interfaces
-        .push(p2p("eth1", AREA2, "192.0.2.17/30"));
-    let mut r5 = process(
-        Version::V2,
-        Some("203.0.113.5"),
-        vec![
-            p2p("eth0", BACKBONE, "192.0.2.14/30"),
-            p2p("eth1", AREA2, "192.0.2.18/30"),
-        ],
-    );
-    r5.areas.get_mut(&AREA2).unwrap().kind = AreaType::Nssa;
-    r5.redistribute = vec![redistribute(Source::Connected, None, None)];
-    let mut r5_in = router(Platform::Iosxe, vec![r5]);
-    r5_in
-        .connected
-        .insert("default".into(), vec![pfx("198.51.100.0/25")]);
-    rs.push(("r5", r5_in));
-    let built = twin(rs);
-    let d2 = db(&built, "r2", Version::V2);
-    let type4_from_r3 = find(d2, LsaType::AsbrSummary, "203.0.113.3");
-    assert!(type4_from_r3.iter().all(|l| l.area != Some(BACKBONE)));
+    assert_eq!(peer_ids(db(&built, "r1", Version::V3)), [ip("203.0.113.2")]);
+    r.default_route.insert(("default".into(), Version::V3));
+    let built = twin(vec![("r1", r), ("r2", peer)]);
+    let d = db(&built, "r2", Version::V3);
+    assert_export(d, LsaType::External, "203.0.113.1", "::/0", 1, 2);
+    let c = compute(d, ip("203.0.113.2"), &OspfProfile::of(Platform::Iosxe));
+    assert_eq!(route(&c, "::/0").1, 1);
 }
 
 #[test]
@@ -2940,13 +3505,51 @@ fn translate_nssa_inspects_all_tied_type7_lsas() {
         .connected
         .insert("default".into(), vec![pfx("198.51.100.128/25")]);
     rs.push(("r5", r5_in));
-    let built = twin(rs);
+    let built = twin(rs.clone());
     let d1 = db(&built, "r1", Version::V2);
     assert!(d1.gaps.iter().any(|g| {
         g.lsa_type == LsaType::External
             && g.lsid == ip("203.0.113.9")
             && matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&pfx("198.51.100.128/25")))
     }));
+
+    let d = db(&built, "r3", Version::V2);
+    for speaker in ["203.0.113.4", "203.0.113.5"] {
+        assert_export(
+            d,
+            LsaType::NssaExternal,
+            speaker,
+            "198.51.100.128/25",
+            20,
+            2,
+        );
+    }
+    let g = d1
+        .gaps
+        .iter()
+        .find(|g| g.lsa_type == LsaType::External && g.lsid == ip("203.0.113.9"))
+        .unwrap();
+    assert_eq!(
+        g.reach,
+        GapReach::Prefixes(vec![pfx("198.51.100.128/25"), pfx("203.0.113.128/25")])
+    );
+    assert!(g.detail.contains("translation"));
+    rs[4].1.connected.clear();
+    let b = twin(rs);
+    let d = db(&b, "r1", Version::V2);
+    assert_export(
+        d,
+        LsaType::External,
+        "203.0.113.9",
+        "198.51.100.128/25",
+        20,
+        2,
+    );
+    assert!(find(d, LsaType::External, "203.0.113.5").is_empty());
+    assert_eq!(
+        route(&calc(&b, "r1", "203.0.113.1"), "198.51.100.128/25").1,
+        20
+    );
 }
 
 /// 2 routers with a point-to-point adjacency in 192.0.2.0/30 when `linked`,
@@ -2977,11 +3580,31 @@ fn neighbour_pair(linked: bool, seen: &[&str]) -> Built {
             vec![p2p("eth0", BACKBONE, far)],
         )],
     );
-    twin(vec![("r1", r1), ("r2", r2)])
+    twin(vec![
+        ("r1", r1),
+        ("r2", r2),
+        (
+            "r3",
+            v2(
+                "203.0.113.3",
+                vec![
+                    p2p("eth0", BACKBONE, "192.0.2.9/30"),
+                    lo(BACKBONE, "203.0.113.3/32"),
+                ],
+            ),
+        ),
+    ])
 }
 
 #[test]
 fn an_adjacency_that_the_collected_neighbours_do_not_hold_leaves_out_both_processes() {
+    crate::cases::check!(
+        an_adjacency_that_the_collected_neighbours_do_not_hold_leaves_out_both_processes_case,
+        a_collected_neighbour_with_no_adjacency_in_the_twin_leaves_out_both_processes,
+    );
+}
+
+fn an_adjacency_that_the_collected_neighbours_do_not_hold_leaves_out_both_processes_case() {
     let ok = neighbour_pair(true, &["203.0.113.2"]);
     assert!(ok.contradicted.is_empty());
     assert!(!db(&ok, "r1", Version::V2).is_empty_lsas());
@@ -2992,12 +3615,30 @@ fn an_adjacency_that_the_collected_neighbours_do_not_hold_leaves_out_both_proces
     assert!(kinds(&built, "r1").contains(&"ospf-adjacency-contradicted".to_string()));
 }
 
-#[test]
 fn a_collected_neighbour_with_no_adjacency_in_the_twin_leaves_out_both_processes() {
     assert!(neighbour_pair(false, &[]).contradicted.is_empty());
     let built = neighbour_pair(false, &["203.0.113.2"]);
     assert_eq!(built.contradicted.len(), 2);
     assert!(db(&built, "r2", Version::V2).is_empty_lsas());
+
+    let keys = ["r1", "r2"].map(|s| {
+        (
+            s.to_string(),
+            "default".to_string(),
+            Version::V2,
+            "1".to_string(),
+        )
+    });
+    assert_eq!(built.contradicted, BTreeSet::from(keys));
+    assert!(db(&built, "r1", Version::V2).is_empty_lsas());
+    let d = db(&built, "r3", Version::V2);
+    assert!(router_links(d, BACKBONE, "203.0.113.3").contains(&v2_link(
+        LinkKind::Stub,
+        "203.0.113.3",
+        "255.255.255.255",
+        1
+    )));
+    assert!(!kinds(&built, "r3").contains(&"ospf-adjacency-contradicted".to_string()));
 }
 
 #[test]
@@ -3035,6 +3676,69 @@ fn a_route_behind_a_router_with_an_interface_of_no_known_cost_is_unknown() {
         "{:#?}",
         c.routes
     );
+
+    assert_competing_costs();
+}
+
+// R2 has a direct link to R3 at cost 30. The cost of the other
+// path depends on the outgoing R1-to-R3 interface.
+fn assert_competing_costs() {
+    for (speed, expected) in [
+        (None, None),
+        (Some(10000), Some((21, "192.0.2.1 on eth0"))),
+        (Some(2500), Some((31, "192.0.2.10 on direct"))),
+    ] {
+        let mut b = p2p("eth1", BACKBONE, "192.0.2.5/30");
+        b.cost = None;
+        b.bandwidth_kbps = speed;
+        let mut direct = p2p("direct", BACKBONE, "192.0.2.9/30");
+        direct.cost = Some(30);
+        let built = twin(vec![
+            (
+                "r1",
+                v2(
+                    "203.0.113.1",
+                    vec![p2p("eth0", BACKBONE, "192.0.2.1/30"), b],
+                ),
+            ),
+            (
+                "r2",
+                v2(
+                    "203.0.113.2",
+                    vec![p2p("eth0", BACKBONE, "192.0.2.2/30"), direct],
+                ),
+            ),
+            (
+                "r3",
+                v2(
+                    "203.0.113.3",
+                    vec![
+                        p2p("eth0", BACKBONE, "192.0.2.6/30"),
+                        p2p("direct", BACKBONE, "192.0.2.10/30"),
+                        lo(BACKBONE, "203.0.113.3/32"),
+                    ],
+                ),
+            ),
+        ]);
+        let c = calc(&built, "r2", "203.0.113.2");
+        if let Some((cost, hop)) = expected {
+            assert!(c.gaps.is_empty(), "{:?}", c.gaps);
+            assert_eq!(
+                route(&c, "203.0.113.3/32"),
+                (PathType::IntraArea, cost, vec![hop.into()])
+            );
+        } else {
+            assert_eq!(kinds(&built, "r1"), ["ospf-cost-unknown"]);
+            let r = c.route(pfx("203.0.113.3/32")).unwrap();
+            assert!(
+                r.unknown
+                    .as_ref()
+                    .is_some_and(|x| x.contains("203.0.113.1")),
+                "{r:?}"
+            );
+            assert_eq!(r.metric, 31);
+        }
+    }
 }
 
 /// The routers of the OSPFv3 change tests: R1 and R2, R2 and R3 on
@@ -3229,7 +3933,32 @@ fn an_ospfv3_change_gives_the_routes_of_the_build_of_the_changed_configs() {
                 assert_eq!(delta.gaps, full.gaps, "{name} at {device}");
                 assert_eq!(delta.routes, full.routes, "{name} at {device}");
             } else {
-                assert!(!delta.gaps.is_empty(), "{name} at {device} has no gap");
+                sound(&delta, &full).unwrap_or_else(|e| panic!("{name} at {device}: {e}"));
+                let [gap] = delta.gaps.as_slice() else {
+                    panic!("{name} at {device}: {:?}", delta.gaps)
+                };
+                assert_eq!(
+                    (gap.lsa_type, gap.area),
+                    (LsaType::IntraAreaPrefix, Some(BACKBONE))
+                );
+                if *name == "a router leaves a network of 3 routers" {
+                    assert_eq!(gap.reach, GapReach::Prefixes(vec![segment_a]));
+                    for r in full.routes.iter().filter(|r| r.prefix != segment_a) {
+                        assert_eq!(delta.route(r.prefix), Some(r), "{device}");
+                    }
+                } else {
+                    assert_eq!(
+                        *name,
+                        "point-to-point cost with the prefixes of the database"
+                    );
+                    assert_eq!(gap.reach, GapReach::FromCost(0));
+                    assert!(
+                        gap.detail.contains("interface 1") && gap.detail.contains("203.0.113.1")
+                    );
+                    let (known, _) = v3_delta(&base, edited, device, rid, &cases[1].2);
+                    assert_eq!(known.routes, full.routes, "{device}");
+                    assert!(known.gaps.is_empty());
+                }
             }
         }
         assert!(differs, "{name} changes no route");
@@ -3287,18 +4016,30 @@ impl V3Scope {
             }
         }
         for r in &full.routes {
-            if self.prefixes.contains(&r.prefix)
-                || self.unknown_area_type
-                || !self.areas.is_empty()
-                || (self.summaries && r.path_type != PathType::IntraArea)
-            {
+            let scoped = delta.gaps.iter().any(|g| match &g.reach {
+                GapReach::Prefixes(ps) => ps.contains(&r.prefix),
+                GapReach::InterArea => {
+                    r.path_type != PathType::IntraArea || self.prefixes.contains(&r.prefix)
+                }
+                GapReach::External => {
+                    matches!(r.path_type, PathType::External1 | PathType::External2)
+                }
+                GapReach::FromCost(0) | GapReach::All => g.area == r.area,
+                _ => false,
+            });
+            if scoped {
                 continue;
             }
             if !delta
                 .route(r.prefix)
                 .is_some_and(|route| route.unknown.is_none())
             {
-                return Err(format!("{} lost a known route", r.prefix));
+                return Err(format!(
+                    "{} lost a known route at {}: {:?}, expected {r:?}",
+                    r.prefix,
+                    delta.router_id,
+                    delta.route(r.prefix)
+                ));
             }
         }
         Ok(())
@@ -3308,11 +4049,14 @@ impl V3Scope {
 /// The routes of `delta` that are known are the routes of `full`, and each
 /// prefix of `full` with no route in `delta` has a gap in `delta`.
 fn sound(delta: &Calculation, full: &Calculation) -> Result<(), String> {
+    for rows in [&delta.routes, &full.routes] {
+        if rows.iter().map(|r| r.prefix).collect::<BTreeSet<_>>().len() != rows.len() {
+            return Err("duplicate route".into());
+        }
+    }
     for r in delta.routes.iter().filter(|r| r.unknown.is_none()) {
-        let held = full
-            .route(r.prefix)
-            .map(|f| (f.path_type, f.metric, &f.next_hops));
-        if held != Some((r.path_type, r.metric, &r.next_hops)) {
+        let held = full.route(r.prefix);
+        if held != Some(r) {
             return Err(format!(
                 "{} is {r:?} and the build gives {held:?}",
                 r.prefix
@@ -3431,13 +4175,20 @@ fn an_ospfv3_change_of_a_prefix_an_area_or_an_adjacency_is_the_build_or_a_gap() 
     ));
     let profile = OspfProfile::of(Platform::Iosxe);
     for (name, base, edited, change) in &cases {
-        let mut checked = 0;
+        let mut checked = Vec::new();
+        let mut changed_rows = Vec::new();
         for (device, rid) in V3_DEVICES {
             let (changed, touched) = change(db(base, device, Version::V3));
+            let observed = db(base, device, Version::V3);
+            let before = compute(observed, ip(rid), &profile);
+            if before.routes != compute(db(edited, device, Version::V3), ip(rid), &profile).routes {
+                changed_rows.push(device);
+            }
+            assert_eq!(&changed == observed, !touched, "{name} at {device}");
             if !touched {
                 continue;
             }
-            checked += 1;
+            checked.push(device);
             let delta = compute(&changed, ip(rid), &profile);
             let full = compute(db(edited, device, Version::V3), ip(rid), &profile);
 
@@ -3473,7 +4224,13 @@ fn an_ospfv3_change_of_a_prefix_an_area_or_an_adjacency_is_the_build_or_a_gap() 
                 panic!("{name} at {device}: {e}\n{:#?}", delta.gaps);
             }
         }
-        assert!(checked > 0, "{name} changes no database");
+        let expected = if *name == "interface into an area with other routers" {
+            vec!["r3"]
+        } else {
+            V3_DEVICES.map(|(device, _)| device).to_vec()
+        };
+        assert_eq!(checked, expected, "{name}");
+        assert!(!changed_rows.is_empty(), "{name} changes no routes");
     }
 }
 
@@ -3614,6 +4371,32 @@ fn an_ospfv3_move_of_an_interface_whose_prefixes_are_all_on_another_interface_is
             } else {
                 ("r1", loopback_prefixes.to_vec())
             };
+            for host in ["2001:db8:ffff::4/128", "2001:db8:ffff::5/128"] {
+                if full.route(pfx(host)).is_some() {
+                    assert_eq!(
+                        delta.route(pfx(host)),
+                        full.route(pfx(host)),
+                        "{device} {name}"
+                    );
+                }
+            }
+            let mut known = db(base, device, Version::V3).clone();
+            known.area_types.insert(AREA1, AreaType::Normal);
+            let (restored, applied) = change(&known);
+            assert!(applied);
+            let resolved = compute(&restored, ip(rid), &profile);
+            assert!(
+                !resolved
+                    .gaps
+                    .iter()
+                    .any(|g| g.reach == GapReach::All || g.reach == GapReach::External)
+            );
+            V3Scope {
+                prefixes: prefixes.clone(),
+                ..V3Scope::area_move(false, false)
+            }
+            .check(&resolved, &full)
+            .unwrap();
             let scope = V3Scope {
                 prefixes,
                 ..V3Scope::area_move(device != origin, false)
@@ -3675,9 +4458,48 @@ fn an_ospfv3_move_of_a_loopback_of_another_router_with_no_known_prefixes_is_a_ga
         let full = compute(db(&edited, device, Version::V3), ip(rid), &profile);
 
         let scope = V3Scope {
-            areas: vec![BACKBONE, AREA1],
+            prefixes: vec![pfx("2001:db8:ffff::1/128"), pfx("2001:db8:12::/64")],
             ..V3Scope::area_move(true, true)
         };
+        let missing = delta
+            .gaps
+            .iter()
+            .filter(|g| g.lsa_type == LsaType::IntraAreaPrefix)
+            .collect::<Vec<_>>();
+        assert_eq!(missing.len(), 2, "{device} {:?}", delta.gaps);
+        assert_eq!(
+            missing.iter().map(|g| g.area).collect::<BTreeSet<_>>(),
+            BTreeSet::from([Some(BACKBONE), Some(AREA1)])
+        );
+        assert!(
+            missing
+                .iter()
+                .all(|g| g.detail.contains("interface 3") && g.detail.contains("203.0.113.1"))
+        );
+        for host in ["2001:db8:ffff::4/128", "2001:db8:ffff::5/128"] {
+            if full.route(pfx(host)).is_some() {
+                assert_eq!(delta.route(pfx(host)), full.route(pfx(host)), "{device}");
+            }
+        }
+        let mut known = db(&base, device, Version::V3).clone();
+        known.area_types.insert(AREA1, AreaType::Normal);
+        let moved = pfx("2001:db8:ffff::1/128");
+        let (mut repaired, touched) =
+            known.with_v3_interface_in_area(ip("203.0.113.1"), 3, Some(&[moved]), AREA1);
+        assert!(touched);
+        assert!(repaired.gaps.iter().all(|g| g.reach == GapReach::InterArea));
+        // Reinstall only the withdrawn summary from the origin. All other
+        // rows and the entire forwarding graph come from the edited database.
+        repaired.gaps.clear();
+        for l in db(&edited, device, Version::V3)
+            .iter_lsas()
+            .filter(|l| l.lsa_type == LsaType::Summary)
+        {
+            repaired.insert(l.clone());
+        }
+        let restored = compute(&repaired, ip(rid), &profile);
+        assert_eq!(restored.routes, full.routes, "{device}");
+        assert_eq!(restored.gaps, full.gaps);
         if let Err(e) = scope.check(&delta, &full) {
             panic!("at {device}: {e}\n{:#?}", delta.gaps);
         }
@@ -3741,6 +4563,28 @@ fn an_added_link_forms_its_adjacency_only_with_its_far_end() {
             built.notes
         );
     }
+
+    let d2 = db(&built, "r2", Version::V2);
+    let d3 = db(&built, "r3", Version::V2);
+    assert_eq!(peer_ids(d1), [ip("203.0.113.2")]);
+    assert_eq!(peer_ids(d2), [ip("203.0.113.1")]);
+    assert!(d3.neighbors.is_empty());
+    assert!(router_links(d2, BACKBONE, "203.0.113.2").contains(&v2_link(
+        LinkKind::PointToPoint,
+        "203.0.113.1",
+        "198.51.100.2",
+        10
+    )));
+    for d in [d1, d2] {
+        assert!(find(d, LsaType::Router, "203.0.113.3").is_empty());
+    }
+    assert_eq!(
+        d3.iter_lsas()
+            .filter(|l| l.lsa_type == LsaType::Router)
+            .map(|l| l.adv_router)
+            .collect::<Vec<_>>(),
+        [ip("203.0.113.3")]
+    );
 }
 
 #[test]
@@ -3885,6 +4729,13 @@ fn an_added_link_with_one_mtu_at_both_ends_forms_its_adjacency() {
 
 #[test]
 fn an_added_link_whose_end_with_the_smaller_mtu_has_no_mtu_ignore_forms_no_adjacency() {
+    crate::cases::check!(
+        an_added_link_whose_end_with_the_smaller_mtu_has_no_mtu_ignore_forms_no_adjacency_case,
+        an_added_link_whose_end_with_the_smaller_mtu_has_mtu_ignore_forms_its_adjacency,
+    );
+}
+
+fn an_added_link_whose_end_with_the_smaller_mtu_has_no_mtu_ignore_forms_no_adjacency_case() {
     for far_ignore in [false, true] {
         let built = twin(mtu_link((Some(1500), false), (Some(9000), far_ignore)));
         let d1 = db(&built, "r1", Version::V2);
@@ -3906,7 +4757,6 @@ fn an_added_link_whose_end_with_the_smaller_mtu_has_no_mtu_ignore_forms_no_adjac
     }
 }
 
-#[test]
 fn an_added_link_whose_end_with_the_smaller_mtu_has_mtu_ignore_forms_its_adjacency() {
     let built = twin(mtu_link((Some(1500), true), (Some(9000), false)));
     assert_eq!(
@@ -3975,6 +4825,13 @@ fn capped_link(cap: u32, far: u32) -> Vec<(&'static str, RouterInput)> {
 
 #[test]
 fn an_added_link_whose_end_has_an_mtu_cap_not_larger_than_the_collected_mtu_uses_the_cap() {
+    crate::cases::check!(
+    an_added_link_whose_end_has_an_mtu_cap_not_larger_than_the_collected_mtu_uses_the_cap_case,
+    an_added_link_whose_end_has_an_mtu_cap_larger_than_the_collected_mtu_is_a_gap_of_its_adjacency,
+    );
+}
+
+fn an_added_link_whose_end_has_an_mtu_cap_not_larger_than_the_collected_mtu_uses_the_cap_case() {
     let built = twin(capped_link(1400, 1400));
     assert_eq!(
         route(&calc(&built, "r1", "203.0.113.1"), "203.0.113.2/32"),
@@ -3998,7 +4855,6 @@ fn an_added_link_whose_end_has_an_mtu_cap_not_larger_than_the_collected_mtu_uses
     }
 }
 
-#[test]
 fn an_added_link_whose_end_has_an_mtu_cap_larger_than_the_collected_mtu_is_a_gap_of_its_adjacency()
 {
     let built = twin(capped_link(1600, 1500));
@@ -4012,6 +4868,31 @@ fn an_added_link_whose_end_has_an_mtu_cap_larger_than_the_collected_mtu_is_a_gap
         "{:#?}",
         db(&built, "r2", Version::V2).gaps
     );
+
+    let c = calc(&built, "r2", "203.0.113.2");
+    let host = pfx("203.0.113.1/32");
+    assert!(c.route(host).is_none());
+    assert_eq!(
+        c.absent_gap(host).unwrap().reach,
+        GapReach::Prefixes(vec![host])
+    );
+    for (mtu, match_peer) in [(1500, true), (1600, false)] {
+        let mut ends = capped_link(1600, 1500);
+        ends[0].1.config.processes[0]
+            .interfaces
+            .iter_mut()
+            .find(|i| i.name == "eth1")
+            .unwrap()
+            .mtu = Some(mtu);
+        let b = twin(ends);
+        let c = calc(&b, "r2", "203.0.113.2");
+        assert!(c.gaps.is_empty(), "{mtu}: {:?}", c.gaps);
+        if match_peer {
+            assert_eq!(route(&c, "203.0.113.1/32").1, 11);
+        } else {
+            assert!(c.route(host).is_none());
+        }
+    }
 }
 
 #[test]
@@ -4237,6 +5118,13 @@ fn unnumbered_chain() -> Built {
 
 #[test]
 fn an_unnumbered_link_gives_a_link_with_the_interface_index_and_no_stub_link() {
+    crate::cases::check!(
+        an_unnumbered_link_gives_a_link_with_the_interface_index_and_no_stub_link_case,
+        the_routes_over_unnumbered_links_go_to_the_source_address_of_the_neighbour,
+    );
+}
+
+fn an_unnumbered_link_gives_a_link_with_the_interface_index_and_no_stub_link_case() {
     let built = unnumbered_chain();
     for d in ["r1", "r2", "r3"] {
         assert_eq!(kinds(&built, d), Vec::<String>::new(), "{d}");
@@ -4272,7 +5160,6 @@ fn an_unnumbered_link_gives_a_link_with_the_interface_index_and_no_stub_link() {
     );
 }
 
-#[test]
 fn the_routes_over_unnumbered_links_go_to_the_source_address_of_the_neighbour() {
     let built = unnumbered_chain();
     let c = calc(&built, "r1", "203.0.113.1");
@@ -4382,6 +5269,20 @@ fn an_unnumbered_interface_with_no_unnumbered_far_end_has_no_neighbour() {
         vec![v2_link(LinkKind::Stub, "192.0.2.1", "255.255.255.255", 1)]
     );
     assert!(d1.neighbors.is_empty());
+
+    for port in ["eth0", "eth1"] {
+        assert_eq!(
+            built
+                .notes
+                .iter()
+                .filter(|(dev, n)| dev == "r1"
+                    && n.kind == "ospf-unnumbered-no-neighbour"
+                    && n.detail.contains(port))
+                .count(),
+            1,
+            "{port}"
+        );
+    }
 }
 
 #[test]
@@ -4396,6 +5297,9 @@ fn conditional_default_tracks_the_installed_bgp_route_each_round() {
         span: SourceSpan::line("default", 1),
     });
     let prefix = pfx("0.0.0.0/0");
+    router.config.processes[0]
+        .interfaces
+        .push(lo(BACKBONE, "203.0.113.1/32"));
     let peer = v2("192.0.2.2", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]);
     let mut routers = BTreeMap::from([("a".to_string(), router), ("b".to_string(), peer)]);
     for (installed, unknown) in [(true, false), (false, false), (false, true)] {
@@ -4410,6 +5314,24 @@ fn conditional_default_tracks_the_installed_bgp_route_each_round() {
         let built = build(&routers);
         let db = db(&built, "b", Version::V2);
         let external = find(db, LsaType::External, "192.0.2.1");
+        assert_eq!(db.gaps.len(), usize::from(unknown), "{:?}", db.gaps);
+        if unknown {
+            let g = &db.gaps[0];
+            assert_eq!(
+                (g.lsa_type, g.lsid, &g.reach),
+                (
+                    LsaType::External,
+                    ip("192.0.2.1"),
+                    &GapReach::Prefixes(vec![prefix])
+                )
+            );
+            assert!(g.detail.contains("BGP default"));
+        }
+        let c = compute(db, ip("192.0.2.2"), &OspfProfile::of(Platform::Iosxe));
+        assert_eq!(route(&c, "203.0.113.1/32").0, PathType::IntraArea);
+        if installed {
+            assert_export(db, LsaType::External, "192.0.2.1", "0.0.0.0/0", 10, 2);
+        }
         assert_eq!(external.len(), usize::from(installed));
         if installed {
             assert!(matches!(
@@ -4461,6 +5383,22 @@ fn conditional_default_depends_on_the_permitted_bgp_import_range() {
         let peer = v2("192.0.2.2", vec![p2p("eth0", BACKBONE, "192.0.2.2/30")]);
         let built = build(&BTreeMap::from([("a".into(), router), ("b".into(), peer)]));
         let peer_db = db(&built, "b", Version::V2);
+        assert_eq!(peer_db.gaps.len(), usize::from(gap), "{:?}", peer_db.gaps);
+        if gap {
+            let g = &peer_db.gaps[0];
+            assert_eq!(
+                (g.lsa_type, g.lsid, &g.reach),
+                (
+                    LsaType::External,
+                    ip("192.0.2.1"),
+                    &GapReach::Prefixes(vec![prefix])
+                )
+            );
+            assert!(g.detail.contains("received table not collected"), "{g:?}");
+        }
+        if always {
+            assert_export(peer_db, LsaType::External, "192.0.2.1", "0.0.0.0/0", 10, 2);
+        }
         assert_eq!(
             find(peer_db, LsaType::External, "192.0.2.1").len(),
             usize::from(always)
@@ -4481,7 +5419,10 @@ fn an_interface_with_no_island_on_a_subnet_with_islands_is_a_gap_of_its_adjacenc
     for (n, name) in [(1, "r1"), (2, "r2"), (3, "r3")] {
         let mut router = v2(
             &format!("203.0.113.{n}"),
-            vec![lan("eth0", BACKBONE, &format!("198.51.100.{n}/29"))],
+            vec![
+                lan("eth0", BACKBONE, &format!("198.51.100.{n}/29")),
+                lo(BACKBONE, &format!("203.0.113.{n}/32")),
+            ],
         );
         if n != 3 {
             router
@@ -4496,7 +5437,7 @@ fn an_interface_with_no_island_on_a_subnet_with_islands_is_a_gap_of_its_adjacenc
         assert!(database.neighbors.is_empty());
         assert!(database.gaps.is_empty(), "{:?}", database.gaps);
     }
-    let mixed = twin(routers);
+    let mixed = twin(routers.clone());
     for name in ["r1", "r2", "r3"] {
         let database = db(&mixed, name, Version::V2);
         assert!(database.neighbors.is_empty());
@@ -4509,6 +5450,44 @@ fn an_interface_with_no_island_on_a_subnet_with_islands_is_a_gap_of_its_adjacenc
             "{name}: {:?}",
             database.gaps
         );
+    }
+
+    for (dev, others) in [("r1", vec![1]), ("r2", vec![2]), ("r3", vec![1, 2])] {
+        let d = db(&mixed, dev, Version::V2);
+        let pairs = d
+            .gaps
+            .iter()
+            .map(|g| {
+                assert_eq!((g.lsa_type, g.area), (LsaType::Router, Some(BACKBONE)));
+                let GapReach::Adjacency(ends) = &g.reach else {
+                    panic!("{g:?}")
+                };
+                ends.clone()
+            })
+            .collect::<Vec<_>>();
+        let expected = others
+            .iter()
+            .map(|n| vec![(ip(&format!("203.0.113.{n}")), 10), (ip("203.0.113.3"), 10)])
+            .collect::<Vec<_>>();
+        assert_eq!(pairs, expected, "{dev}");
+    }
+    for (switch, peer, other) in [("sw1", "r1", "r2"), ("sw2", "r2", "r1")] {
+        let mut repaired = routers.clone();
+        repaired[2]
+            .1
+            .bridge_islands
+            .insert((Version::V2, "eth0".into()), (10, switch.into()));
+        let b = twin(repaired);
+        let rid = if peer == "r1" {
+            "203.0.113.1"
+        } else {
+            "203.0.113.2"
+        };
+        assert_eq!(peer_ids(db(&b, "r3", Version::V2)), [ip(rid)]);
+        assert_eq!(peer_ids(db(&b, peer, Version::V2)), [ip("203.0.113.3")]);
+        assert!(db(&b, other, Version::V2).neighbors.is_empty());
+        assert_eq!(route(&calc(&b, peer, rid), "203.0.113.3/32").1, 11);
+        assert!(find(db(&b, other, Version::V2), LsaType::Router, rid).is_empty());
     }
 }
 
@@ -4599,6 +5578,23 @@ fn a_contradicted_peer_is_absent_from_ospf_neighbors_on_both_sides() {
         route(&calc(&built, "b1", "203.0.113.3"), "198.51.100.4/32").1,
         11
     );
+
+    for dev in ["a1", "a2"] {
+        assert!(kinds(&built, dev).contains(&"ospf-adjacency-contradicted".to_string()));
+        assert!(built.contradicted.contains(&(
+            dev.into(),
+            "default".into(),
+            Version::V2,
+            "1".into()
+        )));
+    }
+    let clean = twin(repeated_transit(NetworkType::Broadcast, true, true));
+    assert!(clean.contradicted.is_empty());
+    assert_eq!(peer_ids(db(&clean, "a1", Version::V2)), [ip("203.0.113.2")]);
+    assert_eq!(
+        route(&calc(&clean, "a1", "203.0.113.1"), "198.51.100.2/32").1,
+        11
+    );
 }
 
 #[test]
@@ -4607,6 +5603,12 @@ fn a_shared_bridge_island_allows_distinct_local_vrf_names() {
         let mut a = v2("203.0.113.1", vec![lan("eth0", BACKBONE, "192.0.2.1/30")]);
         let mut b = v2("203.0.113.2", vec![lan("eth0", BACKBONE, "192.0.2.2/30")]);
         b.config.processes[0].vrf = "inside".into();
+        a.config.processes[0]
+            .interfaces
+            .push(lo(BACKBONE, "203.0.113.1/32"));
+        b.config.processes[0]
+            .interfaces
+            .push(lo(BACKBONE, "203.0.113.2/32"));
         a.bridge_islands
             .insert((Version::V2, "eth0".into()), (10, "sw1".into()));
         b.bridge_islands.insert(
@@ -4615,7 +5617,19 @@ fn a_shared_bridge_island_allows_distinct_local_vrf_names() {
         );
         let built = twin(vec![("a", a), ("b", b)]);
         let far = &built.databases[&("b".into(), "inside".into(), Version::V2, "1".into())];
-        for d in [db(&built, "a", Version::V2), far] {
+        for (d, rid, peer) in [
+            (db(&built, "a", Version::V2), "203.0.113.1", "203.0.113.2"),
+            (far, "203.0.113.2", "203.0.113.1"),
+        ] {
+            let c = compute(d, ip(rid), &OspfProfile::of(Platform::Iosxe));
+            assert!(c.gaps.is_empty());
+            let dst = format!("{peer}/32");
+            if same_island {
+                assert_eq!(peer_ids(d), [ip(peer)]);
+                assert_eq!(route(&c, &dst).1, 11);
+            } else {
+                assert!(c.route(pfx(&dst)).is_none());
+            }
             assert_eq!(d.neighbors.len(), usize::from(same_island));
         }
     }
@@ -4625,7 +5639,7 @@ fn a_shared_bridge_island_allows_distinct_local_vrf_names() {
 fn duplicate_ospf_router_ids_have_a_gap_only_in_the_colliding_area_instance() {
     let mut routers = repeated_transit(NetworkType::PointToPoint, true, false);
     routers[1].1.config.processes[0].router_id = Some(ip("203.0.113.1"));
-    let built = twin(routers);
+    let built = twin(routers.clone());
     for name in ["a1", "a2"] {
         let db = db(&built, name, Version::V2);
         assert!(
@@ -4637,10 +5651,37 @@ fn duplicate_ospf_router_ids_have_a_gap_only_in_the_colliding_area_instance() {
             built.notes
         );
         assert!(db.neighbors.is_empty());
+        let rows = db
+            .gaps
+            .iter()
+            .chain(&db.own_gaps)
+            .filter(|g| g.detail.contains("another process"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (rows[0].lsa_type, rows[0].lsid, rows[0].area, &rows[0].reach),
+            (
+                LsaType::Router,
+                ip("203.0.113.1"),
+                Some(BACKBONE),
+                &GapReach::All
+            )
+        );
     }
     assert_eq!(
         route(&calc(&built, "b1", "203.0.113.3"), "198.51.100.4/32").1,
         11
+    );
+
+    routers[1].1.config.processes[0].router_id = Some(ip("203.0.113.2"));
+    let b = twin(routers);
+    assert_eq!(
+        route(&calc(&b, "a1", "203.0.113.1"), "198.51.100.2/32").1,
+        11
+    );
+    assert_eq!(
+        calc(&b, "b1", "203.0.113.3"),
+        calc(&built, "b1", "203.0.113.3")
     );
 }
 
@@ -4651,7 +5692,7 @@ fn a_collected_ospf_neighbor_outside_the_model_has_an_area_gap() {
         ("default".into(), Version::V2, "1".into()),
         BTreeSet::from([ip("203.0.113.9")]),
     );
-    let built = twin(vec![("r", r)]);
+    let built = twin(vec![("r", r.clone())]);
     let d = db(&built, "r", Version::V2);
     assert!(d.neighbors.is_empty());
     assert!(
@@ -4664,6 +5705,37 @@ fn a_collected_ospf_neighbor_outside_the_model_has_an_area_gap() {
         calc(&built, "r", "203.0.113.1")
             .absent_gap(pfx("198.51.100.9/32"))
             .is_some()
+    );
+
+    let g = &d.gaps[0];
+    assert_eq!(
+        (g.lsa_type, g.lsid, g.area, &g.reach),
+        (
+            LsaType::Router,
+            ip("203.0.113.9"),
+            Some(BACKBONE),
+            &GapReach::FromCost(10)
+        )
+    );
+    assert!(g.detail.contains("no router process"));
+    let b = twin(vec![
+        ("r", r),
+        (
+            "peer",
+            v2(
+                "203.0.113.9",
+                vec![
+                    p2p("eth0", BACKBONE, "192.0.2.2/30"),
+                    lo(BACKBONE, "198.51.100.9/32"),
+                ],
+            ),
+        ),
+    ]);
+    let c = calc(&b, "r", "203.0.113.1");
+    assert!(c.gaps.is_empty());
+    assert_eq!(
+        route(&c, "198.51.100.9/32"),
+        (PathType::IntraArea, 11, vec!["192.0.2.2 on eth0".into()])
     );
 }
 
@@ -4691,6 +5763,18 @@ fn an_ospfv3_interface_with_no_global_address_keeps_the_process() {
         .unwrap();
     assert!(remote.unknown.is_none());
     assert_eq!(remote.next_hops[0].gateway.to_string(), "fe80::2");
+
+    assert_eq!(
+        (remote.known_type(), remote.known_metric()),
+        (Some(PathType::IntraArea), Some(10))
+    );
+    assert_eq!(
+        remote.next_hops,
+        [NextHop {
+            gateway: "fe80::2".parse().unwrap(),
+            interface: Some("eth0".into())
+        }]
+    );
 }
 
 #[test]
@@ -4774,9 +5858,18 @@ fn the_external_tag_changes_reimport_without_changing_the_ospf_next_hop() {
             let mut other = v2("203.0.113.2", vec![p2p("uplink", BACKBONE, "192.0.2.2/30")]);
             other.platform = platform;
             let built = twin(vec![("source", r), ("remote", other)]);
-            let calculation = calc(&built, "remote", "203.0.113.2");
+            let calculation = compute(
+                db(&built, "remote", Version::V2),
+                ip("203.0.113.2"),
+                &OspfProfile::of(platform),
+            );
             let route = calculation.route(prefix).unwrap();
             assert_eq!(route.tag, Some(expected));
+            let route_type = match route.known_type() {
+                Some(PathType::External2) => OspfRouteType::External2,
+                value => panic!("expected known external type 2 for {platform:?}: {value:?}"),
+            };
+            assert_eq!(route.spans, [SourceSpan::line("redistribute", 1)]);
             assert_eq!(route.next_hops.len(), 1);
             assert_eq!(route.next_hops[0].gateway.to_string(), "192.0.2.1");
             assert_eq!(route.metric, 37);
@@ -4807,7 +5900,7 @@ fn the_external_tag_changes_reimport_without_changing_the_ospf_next_hop() {
                 distance: Some(110),
                 source: IgpSource::Ospf {
                     process: "1".into(),
-                    route_type: OspfRouteType::External2,
+                    route_type,
                 },
                 metric: route.metric,
                 tag: route.tag,
@@ -4831,10 +5924,17 @@ fn the_external_tag_changes_reimport_without_changing_the_ospf_next_hop() {
             }
             let state = result.routes.route("remote", "default", &key);
             if expected == 65123 {
-                assert!(
-                    matches!(state.as_deref(), Some(RouteState::Selected(_))),
-                    "{platform:?} {state:?}"
-                );
+                let Some(RouteState::Selected(sel)) = state.as_deref() else {
+                    panic!("{platform:?} {state:?}")
+                };
+                assert_eq!(sel.best.med, Some(37));
+                assert_eq!(sel.best.next_hop, Some(IpAddr::V4(ip("192.0.2.1"))));
+                for span in [
+                    SourceSpan::line("reimport", 3),
+                    SourceSpan::line("redistribute", 1),
+                ] {
+                    assert!(sel.best.spans.contains(&span), "{:?}", sel.best.spans);
+                }
             } else {
                 assert!(state.is_none(), "{platform:?} {state:?}");
             }

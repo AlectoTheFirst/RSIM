@@ -278,7 +278,8 @@ mod tests {
                 let domain = &tables[0].domain;
                 let expected = count * addresses as usize;
                 assert_eq!(domain.len(), expected);
-                assert_eq!(Arc::strong_count(domain), count);
+                assert_eq!(tables.len(), count);
+                assert!(tables.iter().all(|t| Arc::ptr_eq(&t.domain, domain)));
                 assert!(
                     tables
                         .iter()

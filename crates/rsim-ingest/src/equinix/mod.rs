@@ -105,6 +105,22 @@ pub fn summary(account: &Account) -> Summaries {
         }
     }
     let low = lower(account, &profile(), &std::collections::BTreeMap::new());
+    // Every unbound Network Edge interface has a terminal, even when
+    // there is no circuit or link group connecting it to the account.
+    for d in &account.edge_devices {
+        if low.bound.contains_key(&d.uuid) {
+            continue;
+        }
+        let twin = edge::twin_device(&account.device, d);
+        let t = devices.entry(twin.clone()).or_default();
+        for iface in &d.interfaces {
+            t.entries.insert(
+                iface.name.clone(),
+                rsim_core::FunctionId::new(format!("{twin}/{}/in", iface.name)),
+            );
+            t.port_spans.insert(iface.name.clone(), d.span.clone());
+        }
+    }
     for (port, e) in &low.edge_ports {
         s.entries.insert(
             port.clone(),
@@ -127,16 +143,10 @@ pub fn summary(account: &Account) -> Summaries {
                 let twin = edge::twin_device(&account.device, d);
                 s.bindings.push(crate::links::Binding {
                     port: port.clone(),
-                    device: twin.clone(),
+                    device: twin,
                     far_port: e.interface.clone(),
                     span: d.span.clone(),
                 });
-                let t = devices.entry(twin.clone()).or_default();
-                t.entries.insert(
-                    e.interface.clone(),
-                    rsim_core::FunctionId::new(format!("{twin}/{}/in", e.interface)),
-                );
-                t.port_spans.insert(e.interface.clone(), d.span.clone());
             }
         }
     }

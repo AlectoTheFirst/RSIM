@@ -321,7 +321,6 @@ fn last(a: &Answer) -> (String, VerdictKind, String) {
     )
 }
 
-#[test]
 fn the_uplink_of_the_node_links_to_the_switch_port_of_its_guests() {
     let e = estate();
     assert_eq!(
@@ -342,11 +341,41 @@ fn a_guest_reaches_a_guest_of_its_bridge_domain_on_the_node() {
         "{:?}",
         path(&a, 0)
     );
+    assert_eq!(a.branch_count(), 1);
+    let reply = a.reply_of(0).expect("a reply");
+    assert_eq!(reply.branch_count(), 1);
+    assert_eq!(
+        reply.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint(
+            "vm-b-202-net0".into()
+        )))
+    );
+    assert!(path(reply, 0).iter().all(|f| f.starts_with(N)));
 }
 
 #[test]
 fn a_host_behind_the_switch_reaches_a_guest_and_the_reply_comes_back() {
     let t = twin();
+    spans::assert_spans(&t);
+    spans::assert_shared_files(&t, "site1/devices#row");
+    crate::binding_spans(
+        &t,
+        &[
+            (
+                "pve-lab/node/pve1/tap202i0/in",
+                "pve-lab/guest_config",
+                15,
+                15,
+            ),
+            (
+                "pve-lab/node/pve1/host/tap202i0",
+                "pve-lab/guest_interfaces",
+                6,
+                16,
+            ),
+            ("sw1/flood", "site1/devices#row", 1, 1),
+        ],
+    );
     let a = run(&t, "192.0.2.50", "192.0.2.31", true);
     assert_eq!(
         delivered(&a),
@@ -369,10 +398,23 @@ fn a_host_behind_the_switch_reaches_a_guest_and_the_reply_comes_back() {
         Some(format!("{N}/host/tap202i0"))
     );
     assert_eq!(r[0].verdict.kind(), VerdictKind::Deliver);
+    assert_eq!(a.branch_count(), 1);
+    assert_eq!(r.len(), 1);
+    assert_eq!(
+        r[0].verdict,
+        &Verdict::Deliver(Destination::Endpoint("h1-005351".into()))
+    );
 }
 
 #[test]
 fn a_guest_with_no_agent_has_the_address_of_its_sighting_and_reaches_the_switch() {
+    crate::cases::check!(
+        a_guest_with_no_agent_has_the_address_of_its_sighting_and_reaches_the_switch_case,
+        the_uplink_of_the_node_links_to_the_switch_port_of_its_guests,
+    );
+}
+
+fn a_guest_with_no_agent_has_the_address_of_its_sighting_and_reaches_the_switch_case() {
     let t = twin();
     let a = run(&t, "192.0.2.30", "192.0.2.50", false);
     let p = path(&a, 0);
@@ -387,6 +429,13 @@ fn a_guest_with_no_agent_has_the_address_of_its_sighting_and_reaches_the_switch(
 
 #[test]
 fn the_node_address_is_not_lowered() {
+    crate::cases::check!(
+        the_node_address_is_not_lowered_case,
+        an_address_behind_a_guest_that_is_not_its_address_is_unknown_at_its_port,
+    );
+}
+
+fn the_node_address_is_not_lowered_case() {
     let t = twin();
     let a = run(&t, "192.0.2.20", "192.0.2.31", false);
     assert_eq!(
@@ -399,7 +448,6 @@ fn the_node_address_is_not_lowered() {
     );
 }
 
-#[test]
 fn a_stopped_guest_drops_at_its_port() {
     let t = twin();
     let a = run(&t, "192.0.2.31", "192.0.2.33", false);
@@ -522,7 +570,6 @@ fn a_bgp_host_route_only_delivers_at_guests_with_an_observed_vip() {
     }
 }
 
-#[test]
 fn an_address_behind_a_guest_that_is_not_its_address_is_unknown_at_its_port() {
     let t = twin();
     let a = run(&t, "192.0.2.50", "192.0.2.170", false);
@@ -566,6 +613,13 @@ fn a_guest_reaches_a_guest_with_another_tag_through_the_router() {
 
 #[test]
 fn a_declared_mac_on_another_switch_port_keeps_the_link_and_its_guest_port_is_not_lowered() {
+    crate::cases::check!(
+        a_declared_mac_on_another_switch_port_keeps_the_link_and_its_guest_port_is_not_lowered_case,
+        a_stopped_guest_drops_at_its_port,
+    );
+}
+
+fn a_declared_mac_on_another_switch_port_keeps_the_link_and_its_guest_port_is_not_lowered_case() {
     let e = estate_with(true);
     assert_eq!(
         e.links.get(&(N.to_string(), "nic0".to_string())),
@@ -637,7 +691,50 @@ fn a_link_down_and_device_down_on_a_pve_node_affect_guest_reachability() {
 
     // Taking down the node uplink isolates guests from the switch while
     // local guests on the same bridge still reach each other.
-    let t = build(&format!("link-down {N}:nic0"));
+    let stop = |t: &Twin, src: &str, dst: &str, action: &str, terminal: &str| {
+        let a = run(t, src, dst, false);
+        assert_eq!(a.branch_count(), 1, "{action} {src} {:?}", last(&a));
+        let b = a.branches().next().unwrap();
+        assert_eq!(
+            b.verdict.kind(),
+            VerdictKind::Drop,
+            "{action} {src} {:?}",
+            last(&a)
+        );
+        let step = b.steps.last().unwrap();
+        assert_eq!(
+            step.function.as_str(),
+            terminal,
+            "{action} {src} {:?}",
+            last(&a)
+        );
+        if src == "192.0.2.50" {
+            assert!(
+                step.reason
+                    .detail
+                    .contains("destination MAC not a MAC of the router")
+            );
+            crate::assert_down_gate(t, &format!("{N}/nic0/in"), action);
+        } else {
+            assert!(
+                step.provenance
+                    .iter()
+                    .any(|s| s.file.as_ref() == format!("layer 1: {action}")),
+                "{src} {:?}",
+                step.provenance
+            );
+        }
+    };
+    let link = format!("link-down {N}:nic0");
+    let t = build(&link);
+    stop(&t, "192.0.2.50", "192.0.2.31", &link, "r1/handoff/eth0");
+    stop(
+        &t,
+        "192.0.2.31",
+        "192.0.2.50",
+        &link,
+        &format!("{N}/nic0/out"),
+    );
     assert_eq!(
         delivered(&run(&t, "192.0.2.31", "192.0.2.30", false)),
         BTreeSet::from(["vm-a-201-net0".to_string()])
@@ -660,20 +757,29 @@ fn a_link_down_and_device_down_on_a_pve_node_affect_guest_reachability() {
     );
 
     // Taking down the Proxmox VE node drops guest traffic and breaks reachability.
-    let t = build(&format!("device-down {N}"));
+    let off = format!("device-down {N}");
+    let t = build(&off);
+    stop(
+        &t,
+        "192.0.2.31",
+        "192.0.2.30",
+        &off,
+        &format!("{N}/tap202i0/check"),
+    );
+    stop(&t, "192.0.2.50", "192.0.2.31", &off, "r1/handoff/eth0");
+    stop(
+        &t,
+        "192.0.2.31",
+        "192.0.2.50",
+        &off,
+        &format!("{N}/tap202i0/check"),
+    );
     let a = run(&t, "192.0.2.31", "192.0.2.30", false);
     assert_eq!(last(&a).1, VerdictKind::Drop);
     assert!(delivered(&run(&t, "192.0.2.50", "192.0.2.31", false)).is_empty());
 }
 
 use rsim_test_support::spans;
-
-#[test]
-fn each_function_of_the_proxmox_cluster_has_a_source_span() {
-    let t = estate().builder.build().expect("the twin builds");
-    spans::assert_spans(&t);
-    spans::assert_shared_files(&t);
-}
 
 /// A node with isolated bridges and LXC guests. Each tuple gives the VMID,
 /// name, MAC and the remaining net0 options.
@@ -832,6 +938,21 @@ fn conflicting_guest_macs_are_ambiguous_only_on_their_bridge() {
                 .run(&Query::set(packets).without_reply())
                 .unwrap();
             assert_eq!(set.branches().count(), 2);
+            for b in set.branches() {
+                let dst = match b.verdict {
+                    Verdict::Deliver(Destination::Endpoint(id)) if id.as_str() == "d-104-net0" => {
+                        "192.0.2.40"
+                    }
+                    Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::AmbiguousOwner => {
+                        "192.0.2.20"
+                    }
+                    other => panic!("{other:?}"),
+                };
+                assert_eq!(
+                    b.packets.project_original().copy_to(&arena),
+                    one(dst).project_original()
+                );
+            }
             assert!(
                 set.branches()
                     .any(|b| b.verdict.kind() == VerdictKind::Unknown)
@@ -1137,12 +1258,34 @@ fn a_reused_bgp_next_hop_requires_a_neighbour_on_the_guest_segment() {
     assert!(next_hops(&assemble(isolated_mac), addr).is_empty());
 
     let mut gone = assemble(inputs("RED", true, false));
+    let fresh = assemble(inputs("RED", true, false));
+    for e in [&gone, &fresh] {
+        assert!(next_hops(e, addr).is_empty());
+        assert!(next_hops(e, "2001:db8::9").is_empty());
+    }
     gone.builder.share(t.shared_functions());
     let incremental = gone.builder.build().unwrap();
-    let fresh = assemble(inputs("RED", true, false))
-        .builder
-        .build()
-        .unwrap();
+    let fresh = fresh.builder.build().unwrap();
+    let outbound = |t: &Twin| {
+        let h = Header::request(ip("192.0.2.50"), ip(addr), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        Executor::new(t)
+            .run(&Query::path(t, &h).without_reply())
+            .unwrap()
+    };
+    let after = outbound(&fresh);
+    rsim_test_support::delta::same_path_without_replies(&after, &outbound(&incremental));
+    for b in after.branches() {
+        assert!(
+            !b.steps
+                .iter()
+                .any(|s| s.function.as_str() == format!("{N}/tap202i0/check"))
+        );
+        assert_ne!(b.verdict.kind(), VerdictKind::Deliver);
+    }
+    assert!(after.branch_count() > 0);
     for twin in [&incremental, &fresh] {
         assert!(!twin.attachments().iter().any(|a| a.address == ip(addr)));
         assert_eq!(
@@ -1250,10 +1393,20 @@ fn cloud_init_alone_cannot_select_a_guest_or_a_bgp_next_hop() {
         "{:?}",
         vm.addresses
     );
+    let fresh = assemble(inputs(false));
+    for e in [&withdrawn, &fresh] {
+        assert!(
+            e.guests
+                .iter()
+                .all(|g| !g.routed_destinations.iter().any(|a| a == addresses[2])),
+            "{:?}",
+            e.guests
+        );
+    }
     withdrawn.builder.share(observed.shared_functions());
     for t in [
         withdrawn.builder.build().unwrap(),
-        assemble(inputs(false)).builder.build().unwrap(),
+        fresh.builder.build().unwrap(),
     ] {
         for addr in addresses {
             assert!(

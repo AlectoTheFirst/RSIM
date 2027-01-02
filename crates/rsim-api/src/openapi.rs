@@ -677,6 +677,7 @@ pub fn document() -> Value {
                 "status": {"type": "integer"},
                 "detail": {"type": "string"},
                 "capacity": capacity,
+                "node_count": {"type": "integer", "minimum": 0, "description": "Node count of an oversized topology view"},
                 "code": {"type": "string"},
                 "rsim_json": {"type": "integer"}
             },

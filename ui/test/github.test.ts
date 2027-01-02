@@ -29,8 +29,9 @@ describe("Git sources", () => {
     const f = { ...githubFields(source), token: "t-1", webhookSecret: "" };
     const r = githubBody(f, true);
     expect(r.ok && r.body).toMatchObject({ repo: "example/network", token: "t-1", webhook_secret: null, poll_seconds: 0, include_prs: false });
-    const none = githubBody(f, false);
-    expect(none.ok && none.body.token).toBe(null);
+    const both = { ...f, webhookSecret: "hook" };
+    expect(githubBody(both, true)).toMatchObject({ ok: true, body: { token: "t-1", webhook_secret: "hook" } });
+    expect(githubBody(both, false)).toMatchObject({ ok: true, body: { token: null, webhook_secret: null } });
   });
 
   it("a field that is not valid gives its error", () => {

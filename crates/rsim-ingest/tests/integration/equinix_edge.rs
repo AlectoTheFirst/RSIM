@@ -301,6 +301,10 @@ fn without_the_network_edge_sections_a_vd_end_is_unknown() {
 fn a_device_link_group_is_a_bridge_domain_with_a_mac_lookup_and_a_flood() {
     let l = lowered(&BTreeMap::new());
     let ids = ids(&l);
+    let mut unique = ids.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), ids.len(), "{ids:#?}");
     for g in ["g-pair", "g-four"] {
         for f in ["mac", "unknown", "flood"] {
             assert!(
@@ -320,35 +324,35 @@ fn a_device_link_group_is_a_bridge_domain_with_a_mac_lookup_and_a_flood() {
         )),
         "{ids:#?}"
     );
-}
 
-#[test]
-fn a_device_link_group_whose_state_is_not_handled_is_unknown_at_each_member() {
-    let l = lowered(&BTreeMap::new());
-    let ids = ids(&l);
     let port = format!("ne-{FW}/3");
     assert!(ids.contains(&format!("{ACCT}/{port}/in")));
     assert!(!ids.contains(&format!("{ACCT}/{port}/ingress")));
     assert!(!ids.iter().any(|f| f.contains("link-group/g-pending/")));
-}
 
-#[test]
-fn a_member_of_a_group_and_a_circuit_makes_both_unknown() {
-    let l = lowered(&BTreeMap::new());
-    let ids = ids(&l);
     assert!(!ids.iter().any(|f| f.contains("link-group/g-shared/")));
     assert!(ids.contains(&format!("{ACCT}/ne-{RTR}/8/in")));
     assert!(ids.contains(&format!("{ACCT}/ne-{HUB}/4/in")));
-}
-
-#[test]
-fn each_function_of_the_account_has_its_own_id() {
-    let l = lowered(&BTreeMap::new());
-    let ids = ids(&l);
-    let mut unique = ids.clone();
-    unique.sort();
-    unique.dedup();
-    assert_eq!(unique.len(), ids.len(), "{ids:#?}");
+    let packet = frame_of("00:00:5e:00:53:34");
+    for (device, port, cause) in [
+        (
+            FW,
+            3,
+            "the state PROVISIONING of the device link group lab-pending is not handled",
+        ),
+        (RTR, 8, "more than one circuit or device link group"),
+        (HUB, 4, "more than one circuit or device link group"),
+    ] {
+        let id = format!("{ACCT}/ne-{device}/{port}/in");
+        let out = apply_lowered(&l, &id, &packet, &Context::default());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert!(
+            out[0].reason.detail.contains(cause),
+            "{id} {:?}",
+            out[0].reason
+        );
+    }
 }
 
 #[test]
@@ -370,6 +374,19 @@ fn a_network_edge_device_with_no_binding_is_a_twin_device_whose_ports_are_unknow
     );
     assert!(s.devices[&twin].entries.contains_key("eth0"));
     assert!(s.macs.is_empty());
+    let out = apply_lowered(
+        &l,
+        &format!("{twin}/eth0/in"),
+        &frame_of(FW_MAC),
+        &Context::default(),
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].outcome, Outcome::Unknown);
+    assert!(
+        out[0].reason.detail.contains("lab-fw is not collected"),
+        "{:?}",
+        out[0].reason
+    );
 }
 
 #[test]
@@ -541,6 +558,27 @@ fn each_path_of_the_network_edge_sections_is_classified() {
     ]));
     let cov = equinix::coverage::classify(&p);
     assert!(cov.unhandled.is_empty(), "{:#?}", cov.unhandled);
+    for (section, path) in [
+        ("edge_devices", &["*", "interfaces", "*", "macAddress"][..]),
+        ("edge_links", &["*", "linkDevices", "*", "interfaceId"][..]),
+        (
+            "edge_connections",
+            &["*", "operation", "operationalStatus"][..],
+        ),
+        ("bindings", &["*", "edge_device"][..]),
+    ] {
+        assert_eq!(
+            equinix::coverage::table(section).state(path),
+            rsim_ingest::coverage::State::Handled,
+            "{section}"
+        );
+        let p = Parsed::new(&sections(&[(section, json!([{"unexpected":1}]))]));
+        let cov = equinix::coverage::classify(&p);
+        assert_eq!(
+            cov.unhandled.keys().cloned().collect::<Vec<_>>(),
+            [format!("{section}/*/unexpected")]
+        );
+    }
 }
 
 /// The twin of the account alone.
@@ -587,19 +625,12 @@ fn outcome(b: &Branch) -> String {
 /// The branches after the functions `fs` in order, each on the forwarded
 /// packets and the context of the step before it.
 fn walk(t: &Twin, fs: &[String], input: PacketSet) -> Vec<Branch> {
-    let mut packets = input;
-    let mut ctx = Context::default();
-    let mut out = Vec::new();
-    for f in fs {
-        out = apply(t, f, &packets, &ctx);
-        let Some(b) = out
-            .iter()
-            .find(|b| matches!(b.outcome, Outcome::Forward(_)))
-        else {
-            break;
-        };
-        packets = b.packets.clone();
-        ctx = b.ctx.clone();
+    let mut out = apply(t, &fs[0], &input, &Context::default());
+    for pair in fs.windows(2) {
+        assert_eq!(out.len(), 1, "{:?} must have a single next hop", pair[0]);
+        let b = &out[0];
+        assert_eq!(outcome(b), pair[1], "{}: {:?}", pair[0], b.reason);
+        out = apply(t, &pair[1], &b.packets, &b.ctx);
     }
     out
 }
@@ -625,11 +656,46 @@ fn a_member_gate_passes_an_untagged_frame_and_makes_a_tagged_frame_unknown() {
         &Context::default(),
     );
     assert_eq!(tagged.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
+    assert!(
+        tagged[0].reason.detail.contains("tagged frames"),
+        "{:?}",
+        tagged[0].reason
+    );
 }
 
 #[test]
 fn a_frame_crosses_a_group_of_2_members_to_the_member_with_its_mac_or_by_the_flood() {
     let t = twin();
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            (
+                "equinix-lab/link-group/g-pair/mac",
+                "equinix-lab/edge_links@b1",
+                2,
+                19,
+            ),
+            (
+                "equinix-lab-ne-bbbbbbbb-0000-4000-8000-0000000000a1/GigabitEthernet6/in",
+                "equinix-lab/edge_devices@b1",
+                53,
+                88,
+            ),
+            (
+                "equinix-lab-ne-bbbbbbbb-0000-4000-8000-0000000000b1/GigabitEthernet0/2/in",
+                "equinix-lab/edge_devices@b1",
+                89,
+                121,
+            ),
+            (
+                "equinix-lab-ne-bbbbbbbb-0000-4000-8000-0000000000f1/eth0/in",
+                "equinix-lab/edge_devices@b1",
+                2,
+                52,
+            ),
+        ],
+    );
     let fs: Vec<String> = [
         format!("ne-{HUB}/2/in"),
         format!("ne-{HUB}/2/ingress"),
@@ -650,6 +716,12 @@ fn a_frame_crosses_a_group_of_2_members_to_the_member_with_its_mac_or_by_the_flo
         out.iter().map(outcome).collect::<Vec<_>>(),
         [format!("{ACCT}/link-group/g-pair/flood")]
     );
+    flood.push(outcome(&out[0]));
+    let copies = walk(&t, &flood, frame(&t, "00:00:5e:00:53:99", None));
+    assert_eq!(
+        copies.iter().map(outcome).collect::<Vec<_>>(),
+        [format!("{ACCT}/ne-{RTR}/6/out")]
+    );
 }
 
 #[test]
@@ -669,6 +741,17 @@ fn a_larger_group_drops_unicast_to_ingress_and_leaves_a_miss_unknown() {
     let own = walk(&t, &fs[..3], frame(&t, "00:00:5e:00:53:33", None));
     assert_eq!(own.iter().map(outcome).collect::<Vec<_>>(), ["Drop"]);
     assert_eq!(own[0].reason.code, rsim_core::ReasonCode::Denied);
+    assert!(
+        miss[0].reason.detail.contains("4 members"),
+        "{:?}",
+        miss[0].reason
+    );
+    assert!(
+        own[0].reason.detail.contains("ingress port")
+            && own[0].reason.detail.contains("00:00:5e:00:53:33"),
+        "{:?}",
+        own[0].reason
+    );
 }
 
 #[test]
@@ -682,7 +765,7 @@ fn a_broadcast_reaches_each_other_eligible_member() {
         format!("{ACCT}/link-group/g-four/flood"),
     ];
     let mac = "ff:ff:ff:ff:ff:ff";
-    let tagged = walk(&t, &fs, frame(&t, mac, Some(100)));
+    let tagged = walk(&t, &fs[..1], frame(&t, mac, Some(100)));
     assert_eq!(tagged.iter().map(outcome).collect::<Vec<_>>(), ["Unknown"]);
     let decision = walk(&t, &fs[..4], frame(&t, mac, None));
     assert_eq!(decision.len(), 1);
@@ -753,19 +836,12 @@ fn apply_lowered(l: &Lowered, f: &str, input: &PacketSet, ctx: &Context) -> Vec<
 
 /// The branches after the functions `fs` of a lowering in order.
 fn walk_lowered(l: &Lowered, fs: &[String], input: PacketSet) -> Vec<Branch> {
-    let mut packets = input;
-    let mut ctx = Context::default();
-    let mut out = Vec::new();
-    for f in fs {
-        out = apply_lowered(l, f, &packets, &ctx);
-        let Some(b) = out
-            .iter()
-            .find(|b| matches!(b.outcome, Outcome::Forward(_)))
-        else {
-            break;
-        };
-        packets = b.packets.clone();
-        ctx = b.ctx.clone();
+    let mut out = apply_lowered(l, &fs[0], &input, &Context::default());
+    for pair in fs.windows(2) {
+        assert_eq!(out.len(), 1, "{:?} must have a single next hop", pair[0]);
+        let b = &out[0];
+        assert_eq!(outcome(b), pair[1], "{}: {:?}", pair[0], b.reason);
+        out = apply_lowered(l, &pair[1], &b.packets, &b.ctx);
     }
     out
 }
@@ -828,6 +904,9 @@ fn an_incomplete_group_cannot_forward_as_a_pair() {
         ),
     ] {
         let mut members = vec![member(HUB, 2), member(RTR, 6)];
+        let incomplete = third
+            .as_ref()
+            .is_some_and(|v| v.get("interfaceId").is_none());
         members.extend(third);
         let links = json!([{"uuid":"g", "status":"PROVISIONED", "linkDevices":members}]);
         let account = account_of(edge_devices(), links, json!([]));
@@ -836,7 +915,22 @@ fn an_incomplete_group_cannot_forward_as_a_pair() {
             ("00:00:5e:00:53:99", unicast),
             ("ff:ff:ff:ff:ff:ff", broadcast),
         ] {
-            let out = walk_lowered(&l, &fs, frame_of(mac));
+            let end = if incomplete {
+                1
+            } else if expected == ["Unknown"] {
+                4
+            } else {
+                5
+            };
+            let out = walk_lowered(&l, &fs[..end], frame_of(mac));
+            if expected == ["Unknown"] {
+                let reason = if incomplete {
+                    "member 3 of the device link group g has no device or interface id"
+                } else {
+                    "3 members"
+                };
+                assert!(out[0].reason.detail.contains(reason), "{:?}", out[0].reason);
+            }
             assert_eq!(out.iter().map(outcome).collect::<Vec<_>>(), expected);
         }
     }
@@ -1215,11 +1309,6 @@ fn a_network_edge_device_whose_bindings_are_refused_has_the_reason_at_its_ports(
 use rsim_test_support::spans;
 
 #[test]
-fn each_function_of_the_network_edge_devices_has_a_source_span() {
-    spans::assert_spans(&twin());
-}
-
-#[test]
 fn a_unique_unicast_in_a_larger_group_uses_only_the_matching_member() {
     let dst = "00:00:5e:00:53:32";
     let fs = [
@@ -1251,6 +1340,7 @@ fn a_unique_unicast_in_a_larger_group_uses_only_the_matching_member() {
                 assert!(out[0].flood_copy.is_none());
                 if expected == &miss {
                     let end = apply_lowered(&l, &miss, &out[0].packets, &out[0].ctx);
+                    assert_eq!(end.len(), 1);
                     assert_eq!(end[0].outcome, Outcome::Unknown);
                 } else {
                     assert!(out[0].spans.iter().any(|s| s.file.contains("edge_devices")));

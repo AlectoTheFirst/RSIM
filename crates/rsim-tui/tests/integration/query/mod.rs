@@ -101,6 +101,22 @@ impl Transport for Golden {
     }
 
     fn post(&self, path: &str, query: &[(String, String)], body: &[u8]) -> Result<Reply, String> {
+        // Locally constructed fixtures use the same query reference as a server.
+        if matches!(
+            self.file["topology"].as_str(),
+            Some("wide-flood" | "edge-exits")
+        ) {
+            let qid = rsim_contract::qid::of(std::str::from_utf8(body).unwrap());
+            let reference = json!({"kind":"query_ref","qid":qid,"href":format!("{path}/{qid}")});
+            return Ok(Reply {
+                status: 303,
+                content_type: Some("application/json".into()),
+                retry_after: None,
+                body: Box::new(std::io::Cursor::new(
+                    serde_json::to_vec(&reference).unwrap(),
+                )),
+            });
+        }
         self.local.post(path, query, body)
     }
 }
@@ -147,13 +163,30 @@ fn is_full(j: &Job) -> bool {
 /// request of the full form gets no answer.
 fn run_brief(a: &mut App, api: &Api, jobs: Vec<Job>, brief: bool) {
     let mut queue: VecDeque<Job> = jobs.into();
+    let mut expected = None;
+    let mut reads = Vec::new();
     while let Some(j) = queue.pop_front() {
-        if brief && is_full(&j) {
-            continue;
+        if let Job::Json { path, query, .. } = &j {
+            assert_eq!(Some(path), expected.as_ref());
+            reads.push(query.iter().find(|(k, _)| k == "form").unwrap().1.clone());
+            if brief && is_full(&j) {
+                continue;
+            }
         }
-        let more = a.done(app::run(api, j));
-        queue.extend(more);
+        let response = app::run(api, j);
+        if expected.is_none() {
+            let app::Done::Json {
+                result: Ok(reference),
+                ..
+            } = &response
+            else {
+                panic!("{response:?}")
+            };
+            expected = Some(reference["href"].as_str().unwrap().to_string());
+        }
+        queue.extend(a.done(response));
     }
+    assert_eq!(reads, ["steps", "full"]);
 }
 
 /// The app with the query of a stored file on its twin, with the answers
@@ -162,20 +195,51 @@ fn opened_file(file: Value, motion: bool) -> (App, Api) {
     let brief = file["kind"].as_str().unwrap().ends_with("_brief");
     let twin = file["twin"]["id"].as_str().unwrap().to_string();
     let text = command(&file);
+    let mut request = file["query"].as_object().unwrap().clone();
+    request.retain(|_, v| !v.is_null());
+    request.remove("topology");
+    if request.contains_key("network.transport") {
+        request.remove("network.iana_number");
+    }
+    if file["kind"].as_str().unwrap().starts_with("set") {
+        request.insert("mode".into(), json!("set"));
+    }
+    let expected = Value::Object(request);
+    let qid = rsim_contract::qid::of(&expected.to_string());
     let api = Api::new(Arc::new(Golden {
         local: Local::new(),
         file,
     }));
-    let mut a = App::new(Options {
-        theme: Theme::new(Scheme::Dark, Depth::True),
-        motion,
-        instance: "http://127.0.0.1:8787".into(),
-        twin: Some(twin),
-    });
-    let jobs = a.start();
-    run(&mut a, &api, jobs);
+    let mut a = if matches!(twin.as_str(), "builtin.wide-flood" | "builtin.edge-exits") {
+        let (mut a, _) = started(motion);
+        a.chosen = Some(twin.clone());
+        a.pinned = Some(twin.clone());
+        a
+    } else {
+        let mut a = App::new(Options {
+            theme: Theme::new(Scheme::Dark, Depth::True),
+            motion,
+            instance: "http://127.0.0.1:8787".into(),
+            twin: Some(twin.clone()),
+        });
+        let jobs = a.start();
+        run(&mut a, &api, jobs);
+        a
+    };
     let jobs = a.command(&text);
+    let [
+        Job::Post {
+            path, body, query, ..
+        },
+    ] = jobs.as_slice()
+    else {
+        panic!("{jobs:?}")
+    };
+    assert_eq!(path, &format!("/v1/twins/{twin}/queries"));
+    assert!(query.is_empty());
+    assert_eq!(body, &expected, "{text}");
     run_brief(&mut a, &api, jobs, brief);
+    assert_eq!(a.query.as_ref().unwrap().qid.as_ref(), Some(&qid), "{text}");
     assert_eq!(a.error, None, "{text}");
     assert_eq!(a.screen, Screen::Query);
     (a, api)
@@ -190,6 +254,34 @@ fn key(a: &mut App, api: &Api, code: KeyCode) {
     press_run(a, api, code);
 }
 
+fn check_branches(name: &str, paths: &[AnswerPath], expected: &Value) {
+    let branches = expected["branches"].as_array().unwrap();
+    assert_eq!(paths.len(), branches.len(), "{name}");
+    for (path, branch) in paths.iter().zip(branches) {
+        assert_eq!(
+            path.index,
+            branch["index"].as_u64().unwrap() as usize,
+            "{name}"
+        );
+        assert_eq!(
+            path.verdict,
+            branch["verdict"]["kind"].as_str().unwrap(),
+            "{name}, path {}",
+            path.index
+        );
+        let steps = branch["steps"].as_array().unwrap();
+        assert_eq!(path.hops.len(), steps.len(), "{name}, path {}", path.index);
+        for (hop, step) in path.hops.iter().zip(steps) {
+            assert_eq!(
+                hop.index,
+                step["index"].as_u64().unwrap() as usize,
+                "{name}"
+            );
+            assert_eq!(hop.function, step["function"].as_str().unwrap(), "{name}");
+        }
+    }
+}
+
 #[test]
 fn each_stored_answer_shows_its_paths_and_the_hops_of_the_first_path() {
     let mut frames: Vec<(String, Buffer)> = Vec::new();
@@ -198,8 +290,36 @@ fn each_stored_answer_shows_its_paths_and_the_hops_of_the_first_path() {
         let (mut a, _) = opened(name, false);
         let q = a.query.as_ref().unwrap();
         let answer = q.answer.as_ref().unwrap();
-        let branches = file["answer"]["branches"].as_array().unwrap().len();
-        assert_eq!(answer.paths.len(), branches, "{name}");
+        check_branches(name, &answer.paths, &file["answer"]);
+        let replies = file["answer"]["replies"].as_array().unwrap();
+        assert_eq!(answer.replies.len(), replies.len(), "{name}");
+        for (reply, expected) in answer.replies.iter().zip(replies) {
+            assert_eq!(
+                reply.forward,
+                expected["forward_branch"].as_u64().unwrap() as usize,
+                "{name}"
+            );
+            assert_eq!(reply.ran, expected["ran"].as_bool().unwrap(), "{name}");
+            if reply.ran {
+                check_branches(
+                    &format!("{name}, reply to {}", reply.forward),
+                    &reply.paths,
+                    &expected["answer"],
+                );
+            } else {
+                assert!(reply.paths.is_empty(), "{name}");
+            }
+        }
+        // The same number of alternatives can mean one result or a path-dependent result.
+        if matches!(name, "leaf-spine" | "ecmp") {
+            assert_eq!(answer.paths.len(), 2, "{name}");
+            let kind = if name == "leaf-spine" {
+                "deliver"
+            } else {
+                "depends_on_path"
+            };
+            assert_eq!(q.outcomes(), [(kind.to_string(), 1)], "{name}");
+        }
         assert_eq!(answer.full, !name.contains('.'), "{name}");
         let steps = file["answer"]["branches"][0]["steps"].as_array().unwrap();
         let forward = q
@@ -225,6 +345,42 @@ fn the_path_list_has_a_row_for_each_path_of_a_reply() {
         .map(rsim_tui::answer::Answer::number)
         .collect();
     assert_eq!(numbers, ["1", "1.1", "1.2", "2", "2.1", "2.2"]);
+    let q = a.query.as_mut().unwrap();
+    for (selection, spine) in [
+        (0, "spine1"),
+        (1, "spine1"),
+        (2, "spine2"),
+        (4, "spine1"),
+        (5, "spine2"),
+    ] {
+        q.selected = selection;
+        let l = ladder(q).unwrap();
+        assert_eq!(l.lanes[0].label, "10.1.0.10");
+        assert_eq!(l.lanes[l.end.unwrap()].label, "host2");
+        let reply: Vec<_> = q
+            .hop_rows()
+            .iter()
+            .zip(&l.rungs)
+            .filter(|(row, _)| matches!(row, HopRow::Reply(_)))
+            .map(|(_, r)| r.as_ref().unwrap())
+            .collect();
+        assert_eq!(reply.first().unwrap().from, l.end);
+        assert_eq!(reply.last().unwrap().to, Some(0));
+        let mut chain = Vec::new();
+        let mut from = l.end;
+        for rung in reply {
+            assert_eq!(rung.from, from.filter(|lane| *lane != rung.lane));
+            chain.push(l.lanes[rung.lane].label.as_str());
+            from = Some(rung.lane);
+        }
+        chain.dedup();
+        assert_eq!(
+            chain,
+            ["leaf2", spine, "leaf1"],
+            "reply on selection {selection}"
+        );
+    }
+    q.selected = 0;
     key(&mut a, &api, KeyCode::Down);
     key(&mut a, &api, KeyCode::Down);
     let q = a.query.as_ref().unwrap();
@@ -322,6 +478,43 @@ fn the_step_panel_of_a_reply_step_reads_the_reply() {
     assert_eq!(p.error, None);
     assert!(p.entries.is_some());
     assert_eq!(p.title, "leaf1/out/eth9");
+
+    // Reverse path 2.1 has different owner, branch and step indexes.
+    let (mut a, api) = opened("leaf-spine", false);
+    for _ in 0..4 {
+        key(&mut a, &api, KeyCode::Down);
+    }
+    key(&mut a, &api, KeyCode::Enter);
+    let q = a.query.as_mut().unwrap();
+    q.hop = q
+        .hop_rows()
+        .iter()
+        .position(|row| *row == HopRow::Reply(9))
+        .unwrap();
+    let qid = q.qid.clone().unwrap();
+    let jobs = press(&mut a, KeyCode::Enter);
+    let [Job::Json { path, query, .. }] = jobs.as_slice() else {
+        panic!("{jobs:?}")
+    };
+    assert_eq!(
+        path,
+        &format!("/v1/twins/{TWIN}/queries/{qid}/branches/0/steps/9")
+    );
+    assert_eq!(
+        query,
+        &[
+            ("source_lines".into(), "true".into()),
+            ("reply_of".into(), "1".into())
+        ]
+    );
+    run(&mut a, &api, jobs);
+    let panel = a.query.as_ref().unwrap().step.as_ref().unwrap();
+    assert_eq!(panel.title, "spine1/route");
+    assert_eq!(panel.error, None);
+    assert!(panel.entries.as_ref().unwrap().iter().any(|e| matches!(e,
+        rsim_tui::answer::Entry::Field{label,value} if label=="reason" &&
+        value.text()=="192.0.2.1/32 in VRF default via 172.16.1.3 on eth1"
+    )));
 }
 
 /// The frames of the packet replay of path 1 of `leaf-spine` at 0, 300
@@ -354,6 +547,14 @@ fn the_replay_moves_the_mark_one_step_each_300_ms() {
 
 #[test]
 fn the_replay_goes_through_the_forward_path_and_the_reply_and_stops() {
+    crate::cases::check!(
+        the_replay_goes_through_the_forward_path_and_the_reply_and_stops_case,
+        the_first_step_key_puts_the_mark_on_the_first_step,
+        with_motion_off_the_replay_shows_its_end_state,
+    );
+}
+
+fn the_replay_goes_through_the_forward_path_and_the_reply_and_stops_case() {
     let (mut a, api) = opened("leaf-spine", true);
     key(&mut a, &api, KeyCode::Char('p'));
     let n = a.query.as_ref().unwrap().replay_rows().len();
@@ -381,7 +582,6 @@ fn the_replay_goes_through_the_forward_path_and_the_reply_and_stops() {
     assert!(!a.query.as_ref().unwrap().replay.as_ref().unwrap().playing);
 }
 
-#[test]
 fn the_first_step_key_puts_the_mark_on_the_first_step() {
     let (mut a, api) = opened("leaf-spine", false);
     key(&mut a, &api, KeyCode::Char('.'));
@@ -403,16 +603,40 @@ fn the_wheel_in_the_hop_list_reads_the_step_of_each_row() {
         modifiers: KeyModifiers::NONE,
     });
     assert_eq!(jobs.len(), 3);
-    run(&mut a, &api, jobs);
+    let qid = a.query.as_ref().unwrap().qid.as_ref().unwrap();
+    for (i, job) in jobs.iter().enumerate() {
+        let Job::Json { path, query, .. } = job else {
+            panic!("{job:?}")
+        };
+        assert_eq!(
+            path,
+            &format!("/v1/twins/{TWIN}/queries/{qid}/branches/0/steps/{}", i + 1)
+        );
+        assert_eq!(query, &[("source_lines".into(), "true".into())]);
+    }
+    let mut replies = jobs.into_iter().rev().map(|j| app::run(&api, j));
+    let last = replies.next().unwrap();
+    let app::Done::Json { result: Ok(v), .. } = &last else {
+        panic!("{last:?}")
+    };
+    let expected: StepOut = serde_json::from_value(v.clone()).unwrap();
+    assert_eq!(expected.trace_step.function, "leaf1/vxlan-encap");
+    assert_eq!(
+        expected.trace_step.reason.detail,
+        "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2, VRF tenant"
+    );
+    for reply in std::iter::once(last).chain(replies) {
+        assert!(a.done(reply).is_empty());
+        let q = a.query.as_ref().unwrap();
+        assert_eq!(q.hop, 3);
+        let p = q.step.as_ref().unwrap();
+        assert_eq!(p.row, 3);
+        assert_eq!(p.title, "leaf1/vxlan-encap");
+        assert_eq!(p.entries.as_ref().unwrap(), &step_entries(&expected));
+    }
     assert!(!a.loading());
-    let q = a.query.as_ref().unwrap();
-    assert_eq!(q.hop, 3);
-    let p = q.step.as_ref().unwrap();
-    assert_eq!(p.row, 3);
-    assert!(p.entries.is_some());
 }
 
-#[test]
 fn with_motion_off_the_replay_shows_its_end_state() {
     let (mut a, api) = opened("leaf-spine", false);
     key(&mut a, &api, KeyCode::Char('p'));
@@ -440,23 +664,79 @@ fn a_part_of_a_set_query_opens_the_hops_of_its_branch() {
 
 #[test]
 fn a_flood_copy_is_a_branch_of_the_line() {
-    let mut file = stored("leaf-spine");
-    for (b, index) in [(0, 0), (1, 1)] {
-        let s = &mut file["answer"]["branches"][b]["steps"][4];
-        s["alternative"] = Value::Null;
-        s["flood_copy"] =
-            json!({"flood": "leaf1/route", "port": "eth1", "index": index, "count": 2});
+    let input = rsim_cli::args::query(
+        json!({
+            "topology":"wide-flood","source.ip":"192.0.2.1","destination.ip":"192.0.2.3",
+            "network.transport":"tcp","source.port":40000,"destination.port":22,"reply":false,
+        })
+        .as_object()
+        .unwrap(),
+        &[],
+    )
+    .unwrap();
+    // Built-in models have no collected state. Supply the actual three-port switch.
+    let mut model = rsim_cli::model::load("chain").unwrap();
+    model.twin = rsim_topologies::wide_flood(3).build().unwrap();
+    model.identity = rsim_contract::twin::TwinJson::builtin("wide-flood").unwrap();
+    let out = rsim_cli::service::path(&input, &model).unwrap();
+    assert_eq!(out.answer.branches.len(), 2);
+    for (i, b) in out.answer.branches.iter().enumerate() {
+        let copy = b.steps.iter().find_map(|s| s.flood_copy.as_ref()).unwrap();
+        assert_eq!(copy.flood, "sw1/flood");
+        assert_eq!(copy.port, format!("port/{}", i + 2));
+        assert_eq!((copy.index, copy.count), (i as u32, 2));
+        assert_eq!(
+            b.steps.last().unwrap().function,
+            format!("sw1/port/{}/out", i + 2)
+        );
     }
+    let file = serde_json::to_value(&out).unwrap();
     let (mut a, _) = opened_file(file, false);
-    let q = a.query.as_ref().unwrap();
-    let (h, _) = q.hop_at(4).unwrap();
-    assert_eq!(h.copy, Some((0, 2)));
-    assert_eq!(h.kind_text(), "copy 1 of 2");
+    let paths = &a.query.as_ref().unwrap().answer.as_ref().unwrap().paths;
+    for (i, label) in ["copy 1 of 2", "copy 2 of 2"].into_iter().enumerate() {
+        let hop = paths[i]
+            .hops
+            .iter()
+            .find(|h| h.function == "sw1/flood")
+            .unwrap();
+        assert_eq!(hop.copy, Some((i as u32, 2)));
+        assert_eq!(hop.choice, None);
+        assert_eq!(hop.kind_text(), label);
+    }
+    assert_eq!(paths[0].verdict, "unknown");
+    assert_eq!(paths[1].verdict, "deliver");
+    assert_eq!(paths[1].place.as_deref(), Some("h3"));
+    assert_eq!(
+        a.query.as_ref().unwrap().outcomes(),
+        [("deliver".into(), 1)]
+    );
+    let (control, _) = opened("leaf-spine", false);
+    for (index, path) in control
+        .query
+        .as_ref()
+        .unwrap()
+        .answer
+        .as_ref()
+        .unwrap()
+        .paths
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(path.hops[4].copy, None);
+        assert_eq!(path.hops[4].choice, Some((index as u32, 2)));
+    }
     check("query-flood", &draw(&mut a, 140, 30));
 }
 
 #[test]
 fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_form() {
+    crate::cases::check!(
+        esc_goes_back_from_the_hops_to_the_paths_and_to_the_form_case,
+        esc_on_the_paths_closes_an_open_step_panel_first,
+    );
+}
+
+fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_form_case() {
     let (mut a, api) = opened("mini-enterprise", false);
     key(&mut a, &api, KeyCode::Enter);
     key(&mut a, &api, KeyCode::Enter);
@@ -470,7 +750,6 @@ fn esc_goes_back_from_the_hops_to_the_paths_and_to_the_form() {
     assert!(a.form.open && a.form.active);
 }
 
-#[test]
 fn esc_on_the_paths_closes_an_open_step_panel_first() {
     let (mut a, api) = opened("mini-enterprise", false);
     key(&mut a, &api, KeyCode::Enter);
@@ -540,14 +819,6 @@ fn up_on_the_command_line_shows_the_command_before() {
     assert_eq!(a.line.as_ref().unwrap().1.text, "x");
 }
 
-#[test]
-fn the_key_list_scrolls_to_its_last_row() {
-    let (mut a, api) = started(false);
-    key(&mut a, &api, KeyCode::Char('?'));
-    key(&mut a, &api, KeyCode::End);
-    check("keys-end", &draw(&mut a, 100, 40));
-}
-
 fn core_hop(index: usize, function: &str, outcome: &str) -> Hop {
     Hop {
         index,
@@ -614,30 +885,22 @@ fn the_ladder_of_an_exit_has_a_lane_for_the_source_the_device_and_the_exit() {
 }
 
 #[test]
-fn the_ladder_of_a_reply_goes_back_to_the_lane_of_the_source() {
-    let (a, _) = opened("leaf-spine", false);
-    let q = a.query.as_ref().unwrap();
-    let l = ladder(q).unwrap();
-    assert_eq!(l.lanes[0].label, q.body["source.ip"].as_str().unwrap());
-    let rows = q.hop_rows();
-    let last = rows
-        .iter()
-        .rposition(|r| matches!(r, HopRow::Reply(_)))
-        .unwrap();
-    let r = l.rungs[last].as_ref().unwrap();
-    assert_eq!(r.to, Some(0));
-    let first = rows
-        .iter()
-        .position(|r| matches!(r, HopRow::Reply(_)))
-        .unwrap();
-    assert!(l.rungs[first].as_ref().unwrap().from.is_some());
-}
-
-#[test]
 fn candidate_summary_survives_listing_limits() {
-    let mut file = stored("set-mini-enterprise");
-    let mut answer = stored("ecmp")["answer"].take();
-    answer["mode"] = json!("set");
+    // Execute the matching set first, then model uncollected candidate
+    // selection on the two paths that actually deliver and drop.
+    let input = rsim_cli::args::set_query(json!({
+        "topology":"ecmp","source.ip":"10.1.0.10/32","destination.ip":"10.4.0.10/32",
+        "network.transport":"tcp","source.port":"40000","destination.port":"22","unstated":"defaults"
+    }).as_object().unwrap(),&[]).unwrap();
+    let model = rsim_cli::model::load("ecmp").unwrap();
+    let mut file = serde_json::to_value(rsim_cli::service::set(&input, &model).unwrap()).unwrap();
+    let mut answer = file["answer"].take();
+    assert_eq!(answer["mode"], "set");
+    assert_eq!(answer["branches"].as_array().unwrap().len(), 2);
+    assert_eq!(answer["branches"][0]["verdict"]["kind"], "deliver");
+    assert_eq!(answer["branches"][1]["verdict"]["kind"], "drop");
+    assert_eq!(answer["replies"].as_array().unwrap().len(), 1);
+    assert_eq!(answer["replies"][0]["forward_branch"], 0);
     let result = json!({
         "kind": "same",
         "verdict_kind": "unknown",
@@ -658,6 +921,11 @@ fn candidate_summary_survives_listing_limits() {
         }
     }
     let reply = &mut answer["replies"][0]["answer"];
+    assert_eq!(reply["mode"], "set");
+    assert_eq!(
+        reply["input"]["members"][0]["original"]["source.ip"]["known"],
+        "10.4.0.10"
+    );
     reply["summary"][0]["result"] = result;
     reply["branches"] = json!([]);
     reply["branches_cut"] = json!({"listed": 0, "total": 2});
@@ -668,12 +936,41 @@ fn candidate_summary_survives_listing_limits() {
         }
         file["answer"] = answer.clone();
         let brief = serde_json::from_slice::<SetBriefOut>(&body(&file, "steps")).unwrap();
+        let short = Answer::from_brief(&brief.answer);
+        let (brief_app, _) = opened_file(serde_json::to_value(&brief).unwrap(), false);
+        assert_eq!(
+            brief_app.query.as_ref().unwrap().answer.as_ref().unwrap(),
+            &short
+        );
         let (mut app, api) = opened_file(file.clone(), false);
         let q = app.query.as_ref().unwrap();
-        assert_eq!(
-            Answer::from_brief(&brief.answer).results,
-            q.answer.as_ref().unwrap().results
-        );
+        assert_eq!(short.results, q.answer.as_ref().unwrap().results);
+        assert_eq!(q.body["source.ip"], "10.1.0.10/32");
+        assert_eq!(q.body["destination.ip"], "10.4.0.10/32");
+        assert_eq!(q.body["mode"], "set");
+        for view in [&short, q.answer.as_ref().unwrap()] {
+            assert_eq!(
+                view.paths
+                    .iter()
+                    .map(|p| p.verdict.as_str())
+                    .collect::<Vec<_>>(),
+                ["deliver", "drop"][..listed]
+            );
+            assert_eq!(view.results.len(), 2);
+            let forward = &view.results[0];
+            assert_eq!(forward.listed, listed);
+            assert_eq!(
+                forward.cut.map(|c| (c.listed, c.total)),
+                (listed == 1).then_some((1, 2))
+            );
+            assert_eq!(forward.detail, "The candidates end differently");
+            assert!(forward.originals[0].contains("source.ip 10.1.0.10"));
+            assert!(forward.originals[0].contains("destination.ip 10.4.0.10"));
+            let reply = &view.results[1];
+            assert_eq!(reply.cut.map(|c| (c.listed, c.total)), Some((0, 2)));
+            assert!(reply.originals[0].contains("source.ip 10.4.0.10"));
+            assert!(reply.originals[0].contains("destination.ip 10.1.0.10"));
+        }
         assert_eq!(q.outcomes(), [("unknown".to_string(), 1)]);
         assert_eq!(q.path_rows().len(), listed);
         assert!(
@@ -705,115 +1002,212 @@ fn candidate_summary_survives_listing_limits() {
     }
 }
 
-#[test]
-fn equal_results_and_path_dependence_remain_distinct() {
-    for (name, kind) in [("leaf-spine", "deliver"), ("ecmp", "depends_on_path")] {
-        let (app, _) = opened(name, false);
-        let q = app.query.as_ref().unwrap();
-        assert_eq!(q.outcomes(), [(kind.to_string(), 1)]);
-        assert_eq!(q.answer.as_ref().unwrap().paths.len(), 2);
-    }
-}
-
+/// A complete set with 21 direct requests and a separate WireGuard
+/// exit. Keep the original branch order interleaved with the two groups.
 fn grouped_exit() -> Value {
-    let mut file = stored("set-mini-enterprise");
-    let a = &mut file["answer"];
-    let mut template = a["branches"][1].clone();
-    template["verdict"] = json!({
-        "kind": "exit", "reason": {"code": "exited", "detail": "edge wan"}
-    });
-    let mut direct = Vec::new();
+    let mut sources = Vec::new();
+    let mut ingress = Vec::new();
     let mut members = Vec::new();
     let mut branches = Vec::new();
+    let mut direct = Vec::new();
+    let delay = json!({"known_ns":0,"lower_bound":false,"missing":[]});
+    let verdict = json!({"kind":"exit","reason":{"code":"exited","detail":"edge wan"}});
     for i in 0..22 {
-        let mut b = template.clone();
-        let mut h = a["input"]["members"][0]["original"].clone();
-        h["source.ip"] = if i == 7 {
-            json!({"in": ["192.0.2.43/32", "192.0.2.44/31"]})
+        let tunnel = i == 7;
+        let ip = if tunnel {
+            sources.extend(["192.0.2.43/32".to_string(), "192.0.2.44/31".to_string()]);
+            json!({"in":["192.0.2.43/32","192.0.2.44/31"]})
         } else {
             direct.push(i);
-            json!({"known": format!("192.0.2.{}", 10 + i)})
+            let address = format!("192.0.2.{}", 10 + i);
+            sources.push(format!("{address}/32"));
+            json!({"known":address})
         };
-        let member = json!({"original": h, "current": h});
-        members.push(member.clone());
-        b["index"] = json!(i);
-        b["packets"] = json!({"members": [member]});
-        let mut access = b["steps"][0].clone();
-        access["function"] = json!(format!("sw/in/{i}"));
-        let mut steps = vec![access];
-        if i == 7 {
-            let mut tunnel = b["steps"][1].clone();
-            tunnel["function"] = json!("edge/wireguard/wg0");
-            steps.push(tunnel);
+        let original = json!({
+            "source.mac":{"in":[["00:00:00:00:00:00","ff:ff:ff:ff:ff:ff"]]},
+            "destination.mac":{"in":[["00:00:00:00:00:00","ff:ff:ff:ff:ff:ff"]]},
+            "network.vlan.id":"absent","l2_priority":"absent",
+            "source.ip":ip,"destination.ip":{"known":"203.0.113.8"},
+            "network.iana_number":{"known":17},"source.port":{"known":40000},"destination.port":{"known":53},
+            "dscp":{"known":0},"ecn":{"known":0},"fragment":{"known":"unfragmented"},
+            "tcp_flags":"absent","icmp_type":"absent","icmp_code":"absent","mpls_tc":"absent","encap":[]
+        });
+        let mut current = original.clone();
+        current["source.mac"] = json!("original");
+        current["destination.mac"] = json!("original");
+        if tunnel {
+            current["source.ip"] = json!("original");
         }
-        let mut exit = b["steps"][2].clone();
-        exit["index"] = json!(steps.len());
-        exit["function"] = json!("edge/out/wan");
-        steps.push(exit);
-        b["steps"] = json!(steps);
-        branches.push(b);
+        let member = json!({"original":original,"current":current});
+        members.push(member.clone());
+        let packets = json!({"members":[member]});
+        let access = format!("sw/in/{i}");
+        ingress.push(
+            json!({"packets":packets,"found":true,"device":"sw","interface":i.to_string(),
+            "function":access,"resolved_by":"attachment","host_confirmed":true,"provenance":[]}),
+        );
+        let step = |index: usize,
+                    function: &str,
+                    kind: &str,
+                    input: &Value,
+                    output: &Value,
+                    next: Option<&str>,
+                    reason: Value| {
+            json!({"index":index,"function":function,"device":function.split('/').next().unwrap(),
+              "kind":kind,"input":input,"output":output,
+              "outcome":{"kind":if next.is_some() {"forward"}else{"exit"},"next":next},
+              "reason":reason,"provenance":[],"delay":delay,
+              "qos":{"dscp":{"value":{"known":0}},"ecn":{"value":{"known":0}},"traffic_class":"unset","drop_precedence":"unset","queue":"unset"},
+              "rib_guard":"not_applicable"})
+        };
+        let mut exiting = packets.clone();
+        let (function, kind, reason) = if tunnel {
+            let outer = &mut exiting["members"][0]["current"];
+            outer["inner"] = current;
+            outer["source.ip"] = json!({"known":"198.51.100.1"});
+            outer["destination.ip"] = json!({"known":"198.51.100.2"});
+            outer["source.port"] = json!({"known":51820});
+            outer["destination.port"] = json!({"known":51820});
+            outer["encap"] = json!([{"kind":"wireguard","src":{"known":"198.51.100.1"},"dst":{"known":"198.51.100.2"}}]);
+            (
+                "edge/wireguard/wg0",
+                "encapsulation",
+                json!({"code":"encapsulated","detail":"WireGuard wg0"}),
+            )
+        } else {
+            (
+                "spine1/route",
+                "route_lookup",
+                json!({"code":"routed","detail":"203.0.113.0/24 via edge"}),
+            )
+        };
+        let steps = [
+            step(
+                0,
+                &access,
+                "ingress",
+                &packets,
+                &packets,
+                Some(function),
+                json!({"code":"passed","detail":format!("enter sw on {i}")}),
+            ),
+            step(
+                1,
+                function,
+                kind,
+                &packets,
+                &exiting,
+                Some("edge/out/wan"),
+                reason,
+            ),
+            step(
+                2,
+                "edge/out/wan",
+                "egress",
+                &exiting,
+                &exiting,
+                None,
+                verdict["reason"].clone(),
+            ),
+        ];
+        branches.push(
+            json!({"index":i,"verdict":verdict,"packets":exiting,"delay":delay,"steps":steps}),
+        );
     }
-    a["branches"] = json!(branches);
-    a["replies"] = json!([]);
-    a["input"] = json!({"members": members});
-    a["summary"] = json!([{
-        "packets": a["input"],
-        "result": {"kind": "same", "verdict_kind": "exit", "verdict": template["verdict"]}
-    }]);
+    let input = json!({"members":members});
     let tunnel = members.remove(7);
-    a["forwarding_groups"] = json!([
-        {"branches": direct, "packets": {"members": members}, "tunnels": []},
-        {"branches": [7], "packets": {"members": [tunnel]}, "tunnels": ["edge/wireguard/wg0"]}
-    ]);
-    file
+    let query = rsim_cli::args::set_query(
+        json!({"topology":"edge-exits","source.ip":sources.join(","),
+        "destination.ip":"203.0.113.8/32","network.transport":"udp","source.port":"40000",
+        "destination.port":"53","reply":false,"unstated":"defaults"})
+        .as_object()
+        .unwrap(),
+        &[],
+    )
+    .unwrap()
+    .echo();
+    json!({"rsim_json":2,"kind":"set_answer","topology":"edge-exits",
+      "twin":rsim_contract::twin::TwinJson::builtin("edge-exits").unwrap(),"query":query,
+      "answer":{"mode":"set","input":input,"ingress":ingress,"branches":branches,"replies":[],
+        "summary":[{"packets":input,"result":{"kind":"same","verdict_kind":"exit","verdict":verdict}}],
+        "forwarding_groups":[
+          {"branches":direct,"packets":{"members":members},"tunnels":[]},
+          {"branches":[7],"packets":{"members":[tunnel]},"tunnels":["edge/wireguard/wg0"]}]}})
+}
+
+pub(super) fn grouped_trace() -> (App, Api) {
+    opened_file(grouped_exit(), false)
 }
 
 #[test]
 fn forwarding_groups_open_the_original_paths_in_both_forms() {
     let file = grouped_exit();
     let brief = serde_json::from_slice::<SetBriefOut>(&body(&file, "steps")).unwrap();
-    let (mut app, api) = opened_file(file, false);
-    let q = app.query.as_ref().unwrap();
-    assert_eq!(q.group_rows().len(), 2);
-    assert_eq!(q.group_rows(), Answer::from_brief(&brief.answer).groups);
-    assert_eq!(q.outcomes(), [("exit".to_string(), 1)]);
-    assert!(q.selected_path().is_none());
-    let screen = frame_text(&draw(&mut app, 140, 40));
-    assert!(screen.contains("direct"));
-    assert!(screen.contains("edge/wireguard/wg0"));
-    key(&mut app, &api, KeyCode::Enter);
-    for _ in 0..7 {
+    for data in [file.clone(), serde_json::to_value(&brief).unwrap()] {
+        let (mut app, api) = opened_file(data, false);
+        let q = app.query.as_ref().unwrap();
+        assert_eq!(q.group_rows().len(), 2);
+        assert_eq!(q.group_rows(), Answer::from_brief(&brief.answer).groups);
+        assert_eq!(
+            q.group_rows()[0].branches,
+            (0..22).filter(|i| *i != 7).collect::<Vec<_>>()
+        );
+        assert_eq!(q.group_rows()[1].branches, [7]);
+        assert_eq!(q.group_rows()[0].originals.len(), 21);
+        assert_eq!(q.group_rows()[1].originals.len(), 1);
+        assert_eq!(q.outcomes(), [("exit".to_string(), 1)]);
+        assert!(q.selected_path().is_none());
+        let screen = frame_text(&draw(&mut app, 140, 40));
+        assert!(screen.contains("direct"));
+        assert!(screen.contains("edge/wireguard/wg0"));
+        key(&mut app, &api, KeyCode::Enter);
+        for _ in 0..7 {
+            key(&mut app, &api, KeyCode::Down);
+        }
+        let q = app.query.as_ref().unwrap();
+        assert_eq!(q.path_rows().len(), 21);
+        assert_eq!(q.selected_path().unwrap().forward, 8);
+        assert_eq!(q.hop_at(0).unwrap().0.function, "sw/in/8");
+        assert!(frame_text(&draw(&mut app, 140, 40)).contains("192.0.2.18"));
+        key(&mut app, &api, KeyCode::Char('o'));
+        assert!(app.query.as_ref().unwrap().selected_result().is_some());
+        key(&mut app, &api, KeyCode::Esc);
+        let q = app.query.as_ref().unwrap();
+        assert_eq!(q.selected_path().unwrap().forward, 8);
+        key(&mut app, &api, KeyCode::Esc);
         key(&mut app, &api, KeyCode::Down);
+        let group = app.query.as_ref().unwrap().selected_group().unwrap();
+        assert!(group.originals[0].contains("192.0.2.44/31"));
+        key(&mut app, &api, KeyCode::Enter);
+        let q = app.query.as_ref().unwrap();
+        assert_eq!(q.selected_path().unwrap().forward, 7);
+        assert_eq!(q.hop_at(1).unwrap().0.function, "edge/wireguard/wg0");
+        assert_eq!(q.hop_at(2).unwrap().0.outcome, "exit");
     }
-    let q = app.query.as_ref().unwrap();
-    assert_eq!(q.path_rows().len(), 21);
-    assert_eq!(q.selected_path().unwrap().forward, 8);
-    assert_eq!(q.hop_at(0).unwrap().0.function, "sw/in/8");
-    assert!(frame_text(&draw(&mut app, 140, 40)).contains("192.0.2.18"));
-    key(&mut app, &api, KeyCode::Char('o'));
-    assert!(app.query.as_ref().unwrap().selected_result().is_some());
-    key(&mut app, &api, KeyCode::Esc);
-    let q = app.query.as_ref().unwrap();
-    assert_eq!(q.selected_path().unwrap().forward, 8);
-    key(&mut app, &api, KeyCode::Esc);
-    key(&mut app, &api, KeyCode::Down);
-    let group = app.query.as_ref().unwrap().selected_group().unwrap();
-    assert!(group.originals[0].contains("192.0.2.44/31"));
-    key(&mut app, &api, KeyCode::Enter);
-    let q = app.query.as_ref().unwrap();
-    assert_eq!(q.selected_path().unwrap().forward, 7);
-    assert_eq!(q.hop_at(1).unwrap().0.function, "edge/wireguard/wg0");
-}
-
-#[test]
-fn forwarding_groups_require_a_complete_listing() {
-    let mut file = grouped_exit();
-    file["answer"]["branches_cut"] = json!({"listed": 22, "total": 25});
-    let (app, _) = opened_file(file, false);
-    let q = app.query.as_ref().unwrap();
-    assert!(q.group_rows().is_empty());
-    assert_eq!(q.path_rows().len(), 22);
-    assert_eq!(q.result_rows()[0].listing(), "22 of 25 paths listed");
+    for case in ["cut", "duplicate", "omitted"] {
+        let mut malformed = file.clone();
+        let answer = &mut malformed["answer"];
+        match case {
+            "cut" => answer["branches_cut"] = json!({"listed":22,"total":25}),
+            "duplicate" => answer["forwarding_groups"][1]["branches"] = json!([7, 8]),
+            _ => {
+                answer["forwarding_groups"][0]["branches"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+        }
+        let brief: Value = serde_json::from_slice(&body(&malformed, "steps")).unwrap();
+        for data in [malformed, brief] {
+            let (app, _) = opened_file(data, false);
+            let q = app.query.as_ref().unwrap();
+            assert!(q.group_rows().is_empty(), "{case}");
+            assert_eq!(q.path_rows().len(), 22, "{case}");
+            if case == "cut" {
+                assert_eq!(q.result_rows()[0].listing(), "22 of 25 paths listed");
+            }
+        }
+    }
 }
 
 #[test]

@@ -84,6 +84,25 @@ fn the_coverage_shares_of_the_fixtures() {
             &doc,
             &iosxe::table(&RouteTables::uniform(true, Default::default())),
         );
+        let t = iosxe::table(&RouteTables::uniform(true, Default::default()));
+        let (host, interface, access, unsupported) = if config == ROUTER {
+            (
+                "hostname edge1",
+                "interface GigabitEthernet0/0/1.100",
+                "vrf forwarding RED",
+                "zone-member security INSIDE",
+            )
+        } else {
+            (
+                "hostname acc1",
+                "interface GigabitEthernet1/0/1",
+                "switchport access vlan 10",
+                "switchport voice vlan 20",
+            )
+        };
+        assert_eq!(t.state(&[host]), State::Irrelevant);
+        assert_eq!(t.state(&[interface, access]), State::Handled);
+        assert_eq!(t.state(&[interface, unsupported]), State::Unhandled);
         assert_eq!(cov.lines[&State::Handled], handled);
         assert_eq!(cov.lines[&State::Irrelevant], irrelevant);
         assert_eq!(cov.lines[&State::Unhandled], unhandled);
@@ -411,7 +430,34 @@ fn the_lines_of_a_banner_are_not_stanzas_of_their_own() {
 #[test]
 fn the_mask_hides_each_fake_secret_of_the_fixtures() {
     for config in [ROUTER, SWITCH] {
-        for line in String::from_utf8_lossy(config).lines() {
+        let text = String::from_utf8_lossy(config);
+        let lines: Vec<_> = text.lines().map(iosxe::mask).collect();
+        assert_eq!(
+            lines[14],
+            if config == ROUTER {
+                "hostname edge1"
+            } else {
+                "hostname acc1"
+            }
+        );
+        assert_eq!(
+            lines[if config == ROUTER { 45 } else { 25 }],
+            "enable secret <secret>"
+        );
+        assert!(lines.iter().any(|l| l == "snmp-server community <secret>"));
+        assert_eq!(
+            if config == ROUTER {
+                &lines[130]
+            } else {
+                &lines[73]
+            },
+            if config == ROUTER {
+                "ip address 192.0.2.2 255.255.255.192"
+            } else {
+                "switchport access vlan 10"
+            }
+        );
+        for line in text.lines() {
             no_secret(&iosxe::mask(line));
         }
     }
@@ -460,6 +506,47 @@ fn no_secret_reaches_the_reports() {
             no_secret(line);
         }
     }
+    let probe=b"interface GigabitEthernet1/0/1\n unsupported password FAKEKEYSTRING\n standby 1 ip password FAKEKEYSTRING\n!\nip nat inside source key FAKEISAKMPKEY\nip access-list extended LEAK\n 10 invalid password FAKEKEYSTRING\n!\n";
+    let doc = iosxe::read_text(probe);
+    let table = iosxe::table(&RouteTables::uniform(false, Default::default()));
+    let cfg = iosxe::read(&doc, &table);
+    let cov = classify(&doc, &table);
+    assert!(
+        cov.unhandled
+            .contains_key("interface */unsupported password <secret>"),
+        "{:?}",
+        cov.unhandled
+    );
+    assert!(
+        cfg.interfaces[0]
+            .unhandled
+            .iter()
+            .any(|s| s == "unsupported password <secret>")
+    );
+    assert_eq!(
+        cfg.acls["LEAK"].unreadable,
+        ["10 invalid password <secret>"]
+    );
+    assert_eq!(
+        cfg.interfaces[0].fhrp[0].unhandled,
+        ["standby 1 ip password <secret>"]
+    );
+    assert!(
+        matches!(&cfg.nat_rules[0].kind,NatKind::Other(line) if line=="ip nat inside source key <secret>")
+    );
+    let e = assemble(vec![Input::Iosxe {
+        name: "probe".into(),
+        file: "probe/config".into(),
+        config: probe.to_vec(),
+        collected: Collected::default(),
+        sections: Default::default(),
+    }]);
+    assert!(
+        e.coverage["probe"]
+            .unhandled
+            .contains_key("interface */unsupported password <secret>")
+    );
+    no_secret(&format!("{:?} {:?} {:?}", e.coverage, e.unread, e.notes));
 }
 
 #[test]
@@ -469,6 +556,14 @@ fn each_handled_line_is_read() {
         for rib in [true, false] {
             let table = iosxe::table(&RouteTables::uniform(rib, iosxe::dynamic_vrfs(&doc)));
             let cfg = iosxe::read(&doc, &table);
+            let expected: &[u32] = if config == ROUTER {
+                &[108, 109, 127, 129, 130, 131, 138, 265, 269, 270]
+            } else {
+                &[51, 54, 62, 64, 74, 75, 99, 100, 110]
+            };
+            for line in expected {
+                assert!(cfg.read.contains(line), "{line} {:?}", cfg.read);
+            }
             assert_eq!(iosxe::unread(&doc, &table, &cfg.read), Vec::<String>::new());
         }
     }
@@ -494,6 +589,15 @@ fn without_sections_the_estate_gives_the_coverage_and_a_twin() {
     assert!(e.notes["edge1"].iter().any(|n| n
         == "no route table section, each route lookup unknown, static routes of the config not lowered"));
     e.builder.build().expect("the twin builds");
+    assert!(
+        e.coverage["edge1"]
+            .unhandled
+            .contains_key("router bgp */address-family ipv4 vrf * ../redistribute connected")
+    );
+    crate::no_rib(Input::Iosxe{
+        name:"r1".into(),file:"r1/config".into(),config:b"hostname r1\ninterface GigabitEthernet0/0/0\n ip address 192.0.2.1 255.255.255.0\n!\nip route 0.0.0.0 0.0.0.0 192.0.2.254\n".to_vec(),
+        collected:Collected::default(),sections:Default::default()
+    },"GigabitEthernet0/0/0");
 }
 
 #[test]
@@ -903,6 +1007,17 @@ fn an_allowed_vlan_add_line_with_no_list_before_it_keeps_each_vlan() {
         "{:?}",
         i.allowed
     );
+    assert_eq!(i.allowed.as_deref(), Some(&[(1, 4094)][..]));
+    let doc=iosxe::read_text(b"interface GigabitEthernet1/0/7\n switchport mode trunk\n switchport trunk allowed vlan add 10\n switchport trunk allowed vlan remove 10\n!\n");
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, Default::default())),
+    );
+    assert_eq!(
+        cfg.interfaces[0].allowed.as_deref(),
+        Some(&[(1, 9), (11, 4094)][..])
+    );
+    assert!(cfg.interfaces[0].unhandled.is_empty());
 }
 
 #[test]
@@ -916,6 +1031,27 @@ fn the_bandwidth_of_an_interface_is_the_bw_field_in_kbit() {
     )]);
     let b = iosxe::interface_bandwidths(&sections);
     assert_eq!(b.get("Loopback0"), Some(&1_000_000));
+    let mut expected = BTreeMap::from([
+        ("Loopback0".into(), 1_000_000),
+        ("GigabitEthernet0".into(), 1_000_000),
+        ("Tunnel10".into(), 1_000_000),
+        ("GigabitEthernet0/0/1.100".into(), 1_000_000),
+        ("GigabitEthernet0/0/1.200".into(), 1_000_000),
+    ]);
+    for p in 0..=7 {
+        expected.insert(format!("GigabitEthernet0/0/{p}"), 1_000_000);
+    }
+    assert_eq!(b, expected);
+    let mut changed = sections;
+    let bytes = &mut changed.get_mut("interfaces").unwrap().0;
+    let text = String::from_utf8(bytes.clone())
+        .unwrap()
+        .replacen("BW 1000000 Kbit/sec", "BW 777 Kbit/sec", 1)
+        .replacen("BW 1000000 Kbit/sec", "BW 1000 Mbit/sec", 1);
+    *bytes = text.into_bytes();
+    expected.insert("Loopback0".into(), 777);
+    expected.remove("GigabitEthernet0/0/0");
+    assert_eq!(iosxe::interface_bandwidths(&changed), expected);
 }
 
 #[test]

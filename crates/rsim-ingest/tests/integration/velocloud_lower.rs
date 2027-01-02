@@ -186,6 +186,34 @@ fn has(f: &[String], name: &str) {
     assert!(f.iter().any(|x| x == name), "{name} is not in {f:?}");
 }
 
+fn two_transports(a: &Answer, selector: &str) {
+    assert_eq!(a.branch_count(), 2);
+    for (branch, transport) in a.branches().zip(["public", "private/MPLS-A"]) {
+        let choice = branch
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == selector)
+            .unwrap()
+            .alternative
+            .as_ref()
+            .unwrap();
+        assert_eq!(choice.kind, AlternativeKind::Candidate);
+        assert_eq!((choice.index, choice.count), (branch.index as u32, 2));
+        let routes = branch
+            .steps
+            .iter()
+            .map(|s| s.function.as_str())
+            .filter(|f| f.contains("/transport/") && f.ends_with("/route"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            routes,
+            [format!("{STORE}/transport/{transport}/route")],
+            "{:?} {routes:?}",
+            branch.verdict
+        );
+    }
+}
+
 fn code(v: &Verdict) -> Option<ReasonCode> {
     match v {
         Verdict::Drop(r) | Verdict::Unknown(r) => Some(r.code),
@@ -201,9 +229,9 @@ fn detail(v: &Verdict) -> &str {
 }
 
 #[test]
-fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
+fn each_route_table_retains_its_routes_after_compaction() {
     let t = twin(&base());
-    let mut routes = 0;
+    let mut counts = [0; 2];
     for f in t.functions() {
         let any: &dyn std::any::Any = f.as_ref();
         let lookup = any
@@ -214,12 +242,13 @@ fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
             });
         if let Some(rl) = lookup {
             for (vrf, fib) in &rl.tables {
-                assert_eq!(fib.spare_capacity(), 0, "{} {vrf}", rl.meta.id);
-                routes += fib.len();
+                assert!(!fib.is_empty(), "{} {vrf}", rl.meta.id);
+                counts[usize::from(any.is::<rsim_functions::TransportLookup>())] += fib.len();
+                crate::compact_routes(fib);
             }
         }
     }
-    assert!(routes > 0);
+    assert!(counts.iter().all(|n| *n > 0), "{counts:?}");
 }
 
 #[test]
@@ -298,6 +327,19 @@ fn candidates_with_the_same_result_give_that_result() {
     assert_eq!(a.branches().count(), 2);
     let v = a.verdict().expect("one result");
     assert!(matches!(v, Verdict::Deliver(_)), "{v:?}");
+    two_transports(&a, SELECT);
+    for branch in a.branches() {
+        assert_eq!(
+            branch.verdict,
+            &Verdict::Deliver(rsim_core::Destination::Device(rsim_core::DeviceId::new(
+                HUB
+            )))
+        );
+        assert_eq!(
+            branch.steps.last().unwrap().function.as_str(),
+            format!("{HUB}/deliver")
+        );
+    }
 }
 
 #[test]
@@ -383,6 +425,23 @@ fn candidates_with_different_results_are_unknown() {
     let v = a.verdict().expect("one result");
     assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
     assert_eq!(code(v), Some(ReasonCode::SelectionNotCollected));
+    two_transports(&a, SELECT);
+    assert_eq!(b[0].verdict.kind(), VerdictKind::Unknown);
+    assert!(
+        detail(b[0].verdict).contains("2 links with the address"),
+        "{:?}",
+        b[0].verdict
+    );
+    assert_eq!(
+        b[0].steps.last().unwrap().function.as_str(),
+        format!("{STORE}/transport/public/route")
+    );
+    assert_eq!(
+        b[1].verdict,
+        &Verdict::Deliver(rsim_core::Destination::Device(rsim_core::DeviceId::new(
+            HUB
+        )))
+    );
 }
 
 #[test]
@@ -518,6 +577,30 @@ fn an_unread_port_group_bounds_the_deny_before_the_allow() {
 #[test]
 fn the_firewall_of_the_branch_drops_the_packets_of_a_rule() {
     let t = twin(&base());
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            (
+                "vco-orch1-ent-1/edge/e-br/in/GE1",
+                "vco-orch1-ent-1/edge_modules@b1",
+                6,
+                22,
+            ),
+            (
+                "vco-orch1-ent-1/edge/e-hub/in/GE1",
+                "vco-orch1-ent-1/edge_modules@b1",
+                155,
+                171,
+            ),
+            (
+                "vco-orch1-ent-1/edge/e-br/firewall/1",
+                "vco-orch1-ent-1/edges@b1",
+                2,
+                322,
+            ),
+        ],
+    );
     let a = run(&t, "10.20.20.10");
     let v = a.verdict().expect("one result");
     assert!(matches!(v, Verdict::Drop(_)), "{v:?}");
@@ -579,6 +662,18 @@ fn the_business_policy_sends_the_packets_of_a_backhaul_rule_to_the_hub() {
         assert!(at(&format!("{BR}/policy/1")) < at(BACKHAUL));
         assert!(at(BACKHAUL) < at(&format!("{HUB}/vcmp/decap")));
         assert!(at(&format!("{HUB}/vcmp/decap")) < at(&format!("{HUB}/policy/1")));
+    }
+    two_transports(&a, BACKHAUL);
+    for branch in a.branches() {
+        assert_eq!(
+            branch
+                .steps
+                .iter()
+                .filter(|s| s.function.as_str().ends_with("/vcmp/decap"))
+                .map(|s| s.function.as_str())
+                .collect::<Vec<_>>(),
+            [format!("{HUB}/vcmp/decap")]
+        );
     }
 }
 
@@ -648,12 +743,29 @@ fn the_route_order_of_2_prefixes_of_the_administration_guide() {
     }
     let t = twin(&m);
     let a = run(&t, "10.50.1.1");
+    assert_eq!(a.branch_count(), 1);
+    let chosen = a.branches().next().unwrap();
+    let next = chosen.steps.last().unwrap();
+    assert!(next.reason.detail.contains("10.9.9.2"), "{:?}", next.reason);
     let f = functions(&a, 0);
     has(&f, &format!("{BR}/nexthop"));
     assert!(!f.iter().any(|x| x == SELECT), "{f:?}");
     let a = run(&t, "10.60.1.1");
     let f = functions(&a, 0);
     has(&f, SELECT);
+    two_transports(&a, SELECT);
+    for b in a.branches() {
+        assert!(
+            b.steps
+                .iter()
+                .any(|s| s.function.as_str() == format!("{HUB}/vcmp/decap"))
+        );
+        assert!(
+            !b.steps
+                .iter()
+                .any(|s| s.function.as_str() == format!("{BR}/nexthop"))
+        );
+    }
 }
 
 #[test]
@@ -704,29 +816,57 @@ fn a_hub_of_a_cluster_with_no_sdwan_peers_data_is_unknown() {
     second_hub(&mut m);
     m.remove("sdwan_peers");
     backhaul_to_the_cluster(&mut m);
-    let t = twin(&m);
-    let a = run(&t, "198.51.100.200");
-    let v = a.verdict().expect("one result");
-    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
-    assert_eq!(code(v), Some(ReasonCode::NotCollected));
-    assert!(
-        detail(v).ends_with("hub of cluster cl-dc not collected"),
-        "{v:?}"
-    );
-    let f = functions(&a, 0);
-    let last = f.last().map(String::as_str).unwrap_or_default();
-    assert!(last.starts_with(&format!("{BR}/unknown/1/")), "{f:?}");
+    let explicit = cluster_with_no_peers_data(HaSetting::None)
+        .builder
+        .build()
+        .expect("the twin builds");
+    for t in [twin(&m), explicit] {
+        let a = run(&t, "198.51.100.200");
+        let v = a.verdict().expect("one result");
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        assert_eq!(code(v), Some(ReasonCode::NotCollected));
+        assert!(
+            detail(v).ends_with("hub of cluster cl-dc not collected"),
+            "{v:?}"
+        );
+        let f = functions(&a, 0);
+        let last = f.last().map(String::as_str).unwrap_or_default();
+        assert!(last.starts_with(&format!("{BR}/unknown/1/")), "{f:?}");
+    }
 }
 
 /// The estate of the backhaul rule to the cluster `cl-dc` of 2 hubs with no
 /// `sdwan_peers` data, where the store device has the HA setting `ha`.
 fn cluster_with_no_peers_data(ha: HaSetting) -> Estate {
+    cluster_order(ha, false)
+}
+
+fn cluster_order(ha: HaSetting, reverse: bool) -> Estate {
     let mut m = base();
     open_firewall(&mut m);
     no_lan_bgp(&mut m);
     second_hub(&mut m);
     m.remove("sdwan_peers");
     backhaul_to_the_cluster(&mut m);
+    if reverse {
+        let links = serde_json::to_string(&m["edges"][1]["links"])
+            .unwrap()
+            .replace("l-hub-", "l-hub2-")
+            .replace("172.16.9.2", "172.16.9.3")
+            .replace("203.0.113.2", "203.0.113.3");
+        let modules = serde_json::to_string(&m["edge_modules"]["e-hub"])
+            .unwrap()
+            .replace("l-hub-", "l-hub2-");
+        m.get_mut("edges").unwrap()[2]["links"] = serde_json::from_str(&links).unwrap();
+        m.get_mut("edge_modules").unwrap()["e-hub2"] = serde_json::from_str(&modules).unwrap();
+        m.get_mut("edges")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .swap(1, 2);
+        m.get_mut("edge_modules").unwrap()["e-br"]["controlPlane"]["data"]["segments"][0]["vpn"]["dataCenterEdges"].as_array_mut().unwrap().reverse();
+        sync_state(&mut m);
+    }
     assemble(vec![
         input(STORE, &m),
         Input::Ha {
@@ -734,22 +874,6 @@ fn cluster_with_no_peers_data(ha: HaSetting) -> Estate {
             ha,
         },
     ])
-}
-
-#[test]
-fn the_ha_setting_none_makes_the_packets_to_a_cluster_with_no_peers_data_unknown() {
-    let t = cluster_with_no_peers_data(HaSetting::None)
-        .builder
-        .build()
-        .expect("the twin builds");
-    let a = run(&t, "198.51.100.200");
-    let v = a.verdict().expect("one result");
-    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
-    assert_eq!(code(v), Some(ReasonCode::NotCollected));
-    assert!(
-        detail(v).ends_with("hub of cluster cl-dc not collected"),
-        "{v:?}"
-    );
 }
 
 #[test]
@@ -771,27 +895,63 @@ fn the_ha_setting_all_selects_among_the_hubs_of_a_cluster_with_no_peers_data() {
         f.last().map(String::as_str),
         Some(format!("{BR}/sdwan/select/1/cl-dc/backhaul").as_str())
     );
+    let t = cluster_order(HaSetting::All, true).builder.build().unwrap();
+    let selector = format!("{BR}/sdwan/select/1/cl-dc/backhaul");
+    let f = t.function(&rsim_core::FunctionId::new(&selector)).unwrap();
+    let any: &dyn std::any::Any = f.as_ref();
+    let select = any.downcast_ref::<rsim_functions::OverlaySelect>().unwrap();
+    let mut inventory = select
+        .tunnels
+        .iter()
+        .map(|link| link.far_link.as_str())
+        .collect::<Vec<_>>();
+    inventory.sort_unstable();
+    assert_eq!(
+        inventory,
+        [
+            "e-hub2:l-hub2-dia",
+            "e-hub2:l-hub2-mpls",
+            "e-hub:l-hub-dia",
+            "e-hub:l-hub-mpls"
+        ]
+    );
+    let a = run(&t, "198.51.100.200");
+    assert_eq!(a.branch_count(), 1);
+    assert!(detail(a.verdict().unwrap()).ends_with("tunnel state to cl-dc not collected"));
 }
 
 #[test]
 fn the_ha_setting_one_selects_the_first_hub_of_a_cluster_with_no_peers_data() {
-    let e = cluster_with_no_peers_data(HaSetting::One);
-    assert!(
-        e.notes[BR].contains(&"cluster cl-dc: hub e-hub assumed".to_string()),
-        "{:#?}",
-        e.notes
-    );
-    let t = e.builder.build().expect("the twin builds");
-    let a = run(&t, "198.51.100.200");
-    let v = a.verdict().expect("one result");
-    assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
-    assert_eq!(code(v), Some(ReasonCode::NotCollected));
-    assert!(
-        detail(v).ends_with("tunnel state to e-hub not collected"),
-        "{v:?}"
-    );
-    let f = functions(&a, 0);
-    assert_eq!(f.last().map(String::as_str), Some(BACKHAUL));
+    for reverse in [false, true] {
+        let e = cluster_order(HaSetting::One, reverse);
+        assert!(
+            e.notes[BR].contains(&"cluster cl-dc: hub e-hub assumed".to_string()),
+            "{:#?}",
+            e.notes
+        );
+        let t = e.builder.build().expect("the twin builds");
+        let a = run(&t, "198.51.100.200");
+        let v = a.verdict().expect("one result");
+        assert!(matches!(v, Verdict::Unknown(_)), "{v:?}");
+        assert_eq!(code(v), Some(ReasonCode::NotCollected));
+        assert!(
+            detail(v).ends_with("tunnel state to e-hub not collected"),
+            "{v:?}"
+        );
+        let f = functions(&a, 0);
+        assert_eq!(f.last().map(String::as_str), Some(BACKHAUL));
+        assert_eq!(a.branch_count(), 1);
+        let chosen = a.branches().next().unwrap();
+        let matched = chosen
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == format!("{BR}/policy/1"))
+            .unwrap();
+        assert_eq!(
+            matched.assumption.as_deref(),
+            Some("cluster cl-dc: hub e-hub assumed")
+        );
+    }
 }
 
 #[test]
@@ -808,6 +968,18 @@ fn the_hub_of_a_cluster_with_a_path_in_sdwan_peers_is_the_far_end() {
         let f = functions(&a, i);
         has(&f, BACKHAUL);
         has(&f, &format!("{HUB}/vcmp/decap"));
+    }
+    two_transports(&a, BACKHAUL);
+    for branch in a.branches() {
+        assert_eq!(
+            branch
+                .steps
+                .iter()
+                .filter(|s| s.function.as_str().ends_with("/vcmp/decap"))
+                .map(|s| s.function.as_str())
+                .collect::<Vec<_>>(),
+            [format!("{HUB}/vcmp/decap")]
+        );
     }
 }
 
@@ -853,6 +1025,26 @@ fn each_edge_has_its_coverage_and_the_same_sections_give_the_same_twin() {
     for dst in ["10.20.20.10", "10.50.1.1", "198.51.100.200"] {
         let a = run(&t1, dst);
         let b = run(&t2, dst);
+        assert_eq!(a.branch_count(), 1);
+        let v = a.verdict().unwrap();
+        assert_eq!(v.kind(), VerdictKind::Unknown);
+        assert_eq!(code(v), Some(ReasonCode::NotCollected));
+        assert!(
+            detail(v).ends_with("lan learned routes not collected"),
+            "{dst} {v:?}"
+        );
+        assert_eq!(
+            a.branches()
+                .next()
+                .unwrap()
+                .steps
+                .last()
+                .unwrap()
+                .function
+                .as_str(),
+            format!("{BR}/route")
+        );
+        delta::same_path(&a, &b);
         assert_eq!(format!("{:?}", a.verdict()), format!("{:?}", b.verdict()));
         assert_eq!(a.branches().count(), b.branches().count());
         for i in 0..a.branches().count() {
@@ -1024,6 +1216,24 @@ fn a_host_behind_an_estate_switch_reaches_a_host_behind_the_hub_through_the_bran
             .any(|n| n.ends_with("an address of a device of the twin, not an endpoint")),
         "{notes:#?}"
     );
+    two_transports(&a, SELECT);
+    for branch in a.branches() {
+        assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
+        assert_eq!(code(branch.verdict), Some(ReasonCode::IncompleteTable));
+        assert_eq!(
+            branch.steps.last().unwrap().function.as_str(),
+            format!("{HUB}/nexthop")
+        );
+        assert!(
+            branch
+                .steps
+                .iter()
+                .flat_map(|s| s.provenance.iter())
+                .any(|s| s.file.starts_with("sw1/mac_table")),
+            "{:?}",
+            branch.steps
+        );
+    }
 }
 
 #[test]
@@ -1195,11 +1405,6 @@ fn a_link_down_and_device_down_on_a_velocloud_edge_update_wan_and_lan_forwarding
 use rsim_test_support::spans;
 
 #[test]
-fn each_function_of_the_velocloud_edges_has_a_source_span() {
-    spans::assert_spans(&twin(&base()));
-}
-
-#[test]
 fn each_vrf_of_an_edge_has_the_reason_of_its_route_table_in_unguarded() {
     let e = estate(&base());
     assert!(!e.unguarded.is_empty());
@@ -1210,6 +1415,22 @@ fn each_vrf_of_an_edge_has_the_reason_of_its_route_table_in_unguarded() {
             assert_eq!(why, rsim_ingest::route_tables::TABLE_NOT_COLLECTED);
         }
     }
+    let expected = ["Global Segment", "corp", "wan"]
+        .into_iter()
+        .map(|v| {
+            (
+                v.to_string(),
+                rsim_ingest::route_tables::TABLE_NOT_COLLECTED.to_string(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        e.unguarded,
+        BTreeMap::from([
+            (BR.to_string(), expected.clone()),
+            (HUB.to_string(), expected)
+        ])
+    );
 }
 
 fn direct_sections(nat_direct: bool) -> BTreeMap<String, Value> {
@@ -1301,21 +1522,23 @@ fn internet_nat_stops_only_the_remaining_matching_packets() {
 
 #[test]
 fn an_outbound_mapping_uses_the_bound_interface_and_segment() {
-    for (enabled, direct, segment, expected) in [
-        (true, false, 1, Some("203.0.113.10")),
-        (false, true, 1, Some("198.51.100.2")),
-        (true, true, 0, Some("198.51.100.2")),
-        (true, true, 1, None),
+    for (enabled, direct, segment, interface, expected) in [
+        (true, false, 1, "GE2", Some("203.0.113.10")),
+        (false, true, 1, "GE2", Some("198.51.100.2")),
+        (true, true, 0, "GE2", Some("198.51.100.2")),
+        (true, true, 1, "GE2", None),
+        (true, true, 1, "GE1", Some("198.51.100.2")),
     ] {
         let mut m = direct_sections(direct);
         branch_module(&mut m, 3)["inbound"] = json!([{
             "ruleLogicalId":"outside", "match":{"dip":"203.0.113.10"},
-            "action":{"type":"one_to_one_nat","interface":"GE2","segmentId":segment,
+            "action":{"type":"one_to_one_nat","interface":interface,"segmentId":segment,
               "nat":{"lan_ip":"10.10.10.20","outbound":enabled}}
         }]);
         sync_state(&mut m);
         let t = twin(&m);
         let a = run(&t, "198.51.100.200");
+        assert_eq!(a.branch_count(), 1);
         let b = a.branches().next().unwrap();
         let nat = b
             .steps
@@ -1327,7 +1550,17 @@ fn an_outbound_mapping_uses_the_bound_interface_and_segment() {
                 nat.output.witness().unwrap().current.src_ip,
                 rsim_core::FieldValue::Known(ip(address))
             );
-            assert_eq!(b.verdict.kind(), VerdictKind::Exit);
+            assert_eq!(
+                b.verdict,
+                &Verdict::Exit(ExitPoint {
+                    device: BR.into(),
+                    interface: "GE2".into()
+                })
+            );
+            assert_eq!(
+                b.packets.witness().unwrap().current.src_ip,
+                rsim_core::FieldValue::Known(ip(address))
+            );
         } else {
             assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
             assert!(nat.reason.detail.contains("outside"));
@@ -1339,7 +1572,14 @@ fn an_outbound_mapping_uses_the_bound_interface_and_segment() {
 fn a_linked_wan_return_uses_the_direct_binding_before_inbound_rules() {
     for inbound in [false, true] {
         let mut m = direct_sections(true);
-        if !inbound {
+        if inbound {
+            branch_module(&mut m, 3)["inbound"] = json!([{
+                "ruleLogicalId":"published", "match":{"dip":"198.51.100.2"},
+                "action":{"type":"one_to_one_nat","interface":"GE2","segmentId":1,
+                          "nat":{"lan_ip":"10.10.10.99","outbound":false}}
+            }]);
+            sync_state(&mut m);
+        } else {
             m.get_mut("profiles").unwrap()[0]["modules"][3]["data"]["inbound"] = json!([]);
         }
         let peer = Input::Vyos {
@@ -1407,6 +1647,30 @@ fn a_linked_wan_return_uses_the_direct_binding_before_inbound_rules() {
         let path = functions(reply, 0);
         has(&path, &format!("{BR}/in/GE2"));
         has(&path, &format!("{BR}/wan/return"));
+        assert_eq!(a.branch_count(), 1);
+        assert_eq!(reply.branch_count(), 1);
+        assert!(!path.iter().any(|name| name.ends_with("/inbound/dnat")));
+        if inbound {
+            let new = Header::request(ip("198.51.100.1"), ip("198.51.100.2"), PROTO_TCP)
+                .with_src_port(443)
+                .with_dst_port(40000)
+                .with_tcp_flags(2)
+                .untagged();
+            let fresh = Executor::new(&t)
+                .run(&Query::path(&t, &new).with_ingress(BR, "GE2"))
+                .unwrap();
+            assert_eq!(fresh.branch_count(), 1);
+            let chosen = fresh.branches().next().unwrap();
+            let dnat = chosen
+                .steps
+                .iter()
+                .find(|s| s.function.as_str().ends_with("/inbound/dnat"))
+                .unwrap_or_else(|| panic!("{:?}", functions(&fresh, 0)));
+            assert_eq!(
+                dnat.output.witness().unwrap().current.dst_ip,
+                rsim_core::FieldValue::Known(ip("10.10.10.99"))
+            );
+        }
         let b = reply.branches().next().unwrap();
         let lookup = b
             .steps
@@ -1498,7 +1762,21 @@ fn an_unread_direct_nat_address_stops_only_the_remaining_match() {
     for dst in ["198.51.100.200", "198.51.100.202", "198.51.100.201"] {
         let a = run(&t, dst);
         let b = a.branches().next().unwrap();
+        assert_eq!(a.branch_count(), 1);
+        let tuple = b.packets.witness().unwrap().original;
+        assert_eq!(
+            tuple.src_ip,
+            rsim_core::FieldValue::Known(ip("10.10.10.20"))
+        );
+        assert_eq!(tuple.dst_ip, rsim_core::FieldValue::Known(ip(dst)));
+        assert_eq!(tuple.src_port, rsim_core::FieldValue::Known(40000));
+        assert_eq!(tuple.dst_port, rsim_core::FieldValue::Known(443));
         if dst.ends_with(".201") {
+            assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+            assert_eq!(
+                b.steps.last().unwrap().function.as_str(),
+                format!("{BR}/policy/1")
+            );
             assert_eq!(
                 code(b.verdict),
                 Some(ReasonCode::UnhandledStanza),
@@ -1594,6 +1872,11 @@ fn a_missing_fixed_link_only_affects_matching_traffic() {
             edge_rules(&mut m, json!(rules));
             let a = run(&twin(&m), "10.20.20.1");
             if dst == "10.20.20.1" && !first {
+                assert_eq!(a.branch_count(), 1);
+                let b = a.branches().next().unwrap();
+                assert_eq!(b.steps.last().unwrap().function.as_str(), SELECT);
+                assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+                assert!(detail(b.verdict).contains("bad-pin"), "{:?}", b.verdict);
                 assert_eq!(
                     code(a.verdict().unwrap()),
                     Some(ReasonCode::UnhandledStanza)
@@ -1604,7 +1887,14 @@ fn a_missing_fixed_link_only_affects_matching_traffic() {
                     "{id} {dst} {first} {:?}",
                     a.verdict()
                 );
-                assert_eq!(a.branches().count(), 2);
+                two_transports(&a, SELECT);
+                if first {
+                    assert!(a.branches().all(|b| {
+                        b.steps.iter().any(|s| {
+                            s.function.as_str() == SELECT && s.reason.detail.contains("earlier")
+                        })
+                    }));
+                }
             }
         }
     }
@@ -1830,15 +2120,30 @@ fn a_dead_count_covering_the_entire_inventory_proves_the_outage() {
 fn a_direct_rule_requires_a_readable_overlay_table() {
     let mut m = direct_sections(true);
     m.insert("route_table".into(), json!({"subnets":"unreadable"}));
-    assert!(matches!(
-        run(&twin(&m), "198.51.100.200").verdict(),
-        Some(Verdict::Unknown(_))
-    ));
+    let missing = run(&twin(&m), "198.51.100.200");
+    assert_eq!(missing.branch_count(), 1);
+    let b = missing.branches().next().unwrap();
+    assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+    assert_eq!(code(b.verdict), Some(ReasonCode::NotCollected));
+    assert!(
+        detail(b.verdict).contains("overlay route table not collected"),
+        "{:?}",
+        b.verdict
+    );
+    assert_eq!(
+        b.steps.last().unwrap().function.as_str(),
+        format!("{BR}/route")
+    );
     m.insert("route_table".into(), json!({"subnets":[]}));
-    assert!(matches!(
-        run(&twin(&m), "198.51.100.200").verdict(),
-        Some(Verdict::Exit(_))
-    ));
+    let empty = run(&twin(&m), "198.51.100.200");
+    assert_eq!(empty.branch_count(), 1);
+    assert_eq!(
+        empty.verdict(),
+        Some(&Verdict::Exit(ExitPoint {
+            device: BR.into(),
+            interface: "GE2".into()
+        }))
+    );
 }
 
 #[test]
@@ -1880,10 +2185,33 @@ fn only_the_permitted_port_reaches_the_inbound_translation() {
             .iter()
             .find(|s| s.function.as_str().ends_with("/inbound/dnat"))
             .unwrap();
+        assert_eq!(a.branch_count(), 1);
         if port == 22 {
+            let pair = b.packets.witness().unwrap();
+            assert_eq!(pair.original.dst_ip, pair.current.dst_ip);
+            assert_eq!(
+                pair.current.dst_ip,
+                rsim_core::FieldValue::Known(ip("203.0.113.10"))
+            );
+            assert_eq!(pair.current.dst_port, rsim_core::FieldValue::Known(22));
+            assert_eq!(b.steps.last().unwrap().function, step.function);
             assert_eq!(b.verdict.kind(), VerdictKind::Drop);
             assert_eq!(step.reason.code, rsim_core::ReasonCode::Denied);
         } else {
+            let next = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == format!("{BR}/route"))
+                .unwrap_or_else(|| panic!("{:?}", functions(&a, 0)));
+            assert!(
+                next.reason.detail.contains("Global Segment"),
+                "{:?}",
+                next.reason
+            );
+            assert_eq!(
+                next.output.witness().unwrap().current.dst_ip,
+                rsim_core::FieldValue::Known(ip("10.10.10.20"))
+            );
             assert_eq!(
                 step.output.witness().unwrap().current.dst_ip,
                 rsim_core::FieldValue::Known(ip("10.10.10.20"))
@@ -2042,6 +2370,25 @@ fn absent_edge_access_data_affects_only_management_queries() {
     for (port, expected) in [(80, VerdictKind::Unknown), (443, VerdictKind::Deliver)] {
         let a = wan_service(&t, "198.51.100.201", PROTO_TCP, port);
         assert_eq!(a.verdict().map(Verdict::kind), Some(expected));
+        assert_eq!(a.branch_count(), 1);
+        let b = a.branches().next().unwrap();
+        if port == 80 {
+            assert_eq!(code(b.verdict), Some(ReasonCode::UnhandledStanza));
+            assert_eq!(
+                b.steps.last().unwrap().function.as_str(),
+                format!("{BR}/edge-access")
+            );
+            assert!(
+                detail(b.verdict).contains("localUi access not collected"),
+                "{:?}",
+                b.verdict
+            );
+        } else {
+            assert_eq!(
+                b.verdict,
+                &Verdict::Deliver(rsim_core::Destination::Device(BR.into()))
+            );
+        }
     }
 }
 
@@ -2061,7 +2408,31 @@ fn a_skipped_device_blocks_only_its_known_gateway() {
         ]);
         let t = e.builder.build().unwrap();
         let a = run(&t, "198.51.100.200");
-        assert_eq!(a.branches().next().unwrap().verdict.kind(), expected);
+        assert_eq!(a.branch_count(), 1);
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.verdict.kind(), expected);
+        if expected == VerdictKind::Exit {
+            assert_eq!(
+                b.verdict,
+                &Verdict::Exit(ExitPoint {
+                    device: BR.into(),
+                    interface: "GE2".into()
+                })
+            );
+        } else {
+            assert_eq!(code(b.verdict), Some(ReasonCode::NotCollected));
+            assert!(
+                detail(b.verdict).contains(
+                    "gateway 198.51.100.1 of link l-br-dia is an address of the twin with no link"
+                ),
+                "{:?}",
+                b.verdict
+            );
+            assert_eq!(
+                b.steps.last().unwrap().function.as_str(),
+                format!("{BR}/wan/unknown/GE2")
+            );
+        }
     }
 }
 
@@ -2149,11 +2520,37 @@ fn edge_access_applies_to_a_packet_from_the_overlay() {
     }
 }
 
-fn published_service(interface: Option<&str>, bounded: bool) -> Twin {
-    publish_on_segment(interface, bounded, 0, true, "203.0.113.10", None)
+fn published_reply(reply: &Answer, outside: &str, remote: &str, complete: bool) {
+    use rsim_core::FieldValue::Known;
+    assert_eq!(reply.branch_count(), 1);
+    let branch = reply.branches().next().unwrap();
+    let pair = branch.packets.witness().unwrap();
+    assert_eq!(pair.current.src_ip, Known(ip(outside)));
+    assert_eq!(pair.current.src_port, Known(443));
+    assert_eq!(pair.current.dst_ip, Known(ip(remote)));
+    assert_eq!(pair.current.dst_port, Known(40000));
+    if complete {
+        assert_eq!(
+            branch.verdict,
+            &Verdict::Exit(ExitPoint {
+                device: BR.into(),
+                interface: "GE2".into()
+            }),
+            "{:?}",
+            functions(reply, 0)
+        );
+    } else {
+        assert_eq!(branch.verdict.kind(), VerdictKind::Unknown);
+        assert!(detail(branch.verdict).contains("lan learned routes not collected"));
+        assert_eq!(
+            branch.steps.last().unwrap().function.as_str(),
+            format!("{BR}/route")
+        );
+    }
 }
 
 fn publish_on_segment(
+    mut m: BTreeMap<String, Value>,
     interface: Option<&str>,
     bounded: bool,
     segment: u32,
@@ -2161,7 +2558,6 @@ fn publish_on_segment(
     outside: &str,
     remote: Option<&str>,
 ) -> Twin {
-    let mut m = direct_sections(true);
     branch_module(&mut m, 0)["lan"]["networks"][0]["segmentId"] = json!(segment);
     let links = branch_module(&mut m, 0)["routedInterfaces"]
         .as_array_mut()
@@ -2227,7 +2623,15 @@ fn an_alternate_wan_address_forwards_only_the_published_service() {
         (None, false, 443, VerdictKind::Unknown),
         (Some("GE1"), false, 443, VerdictKind::Drop),
     ] {
-        let t = published_service(iface, bounded);
+        let t = publish_on_segment(
+            direct_sections(true),
+            iface,
+            bounded,
+            0,
+            true,
+            "203.0.113.10",
+            None,
+        );
         let h = Header::request(ip("198.51.100.200"), ip("203.0.113.10"), PROTO_TCP)
             .with_src_port(40000)
             .with_dst_port(port)
@@ -2236,6 +2640,7 @@ fn an_alternate_wan_address_forwards_only_the_published_service() {
         let a = Executor::new(&t)
             .run(&Query::path(&t, &h).with_ingress(BR, "GE2"))
             .unwrap();
+        assert_eq!(a.branch_count(), 1);
         let b = a.branches().next().unwrap();
         assert_eq!(
             b.verdict.kind(),
@@ -2261,6 +2666,28 @@ fn an_alternate_wan_address_forwards_only_the_published_service() {
                 let rsim_engine::ReplyResult::Ran(reply) = &a.replies[0].result else {
                     panic!("no return flow")
                 };
+                published_reply(reply, "203.0.113.10", "198.51.100.200", false);
+                let mut m = direct_sections(true);
+                m.get_mut("profiles").unwrap()[0]["modules"][0]["data"]["segments"][0]["bgp"]["neighbors"] =
+                    json!([]);
+                let rules = branch_module(&mut m, 1)["segments"].as_array_mut().unwrap();
+                let mut direct = rules[0].clone();
+                direct["segment"] = json!({"segmentId":0,"name":"Global Segment","type":"REGULAR"});
+                rules.push(direct);
+                let t = publish_on_segment(m, iface, bounded, 0, true, "203.0.113.10", None);
+                let complete = Executor::new(&t)
+                    .run(&Query::path(&t, &h).with_ingress(BR, "GE2"))
+                    .unwrap();
+                assert_eq!(complete.branch_count(), 1);
+                assert_eq!(complete.verdict(), a.verdict());
+                published_reply(
+                    complete
+                        .reply_of(0)
+                        .expect("return from the published host"),
+                    "203.0.113.10",
+                    "198.51.100.200",
+                    true,
+                );
                 let return_path = reply.branches().next().unwrap();
                 assert!(
                     return_path
@@ -2514,6 +2941,29 @@ fn two_static_routes_of_one_prefix_with_different_costs_do_not_share_the_load() 
             let a = run(&t, "10.50.1.1");
             let branches: Vec<_> = a.branches().collect();
             assert_eq!(branches.len(), if cost == 0 { 2 } else { 1 });
+            let mut selected = Vec::new();
+            for branch in &branches {
+                let next = branch
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == format!("{BR}/nexthop"))
+                    .unwrap();
+                let gateways = ["10.9.9.2", "10.9.9.3"]
+                    .into_iter()
+                    .filter(|ip| next.reason.detail.contains(ip))
+                    .collect::<Vec<_>>();
+                assert_eq!(gateways.len(), 1, "{:?}", next.reason);
+                selected.push(gateways[0]);
+            }
+            selected.sort_unstable();
+            assert_eq!(
+                selected,
+                if cost == 0 {
+                    vec!["10.9.9.2", "10.9.9.3"]
+                } else {
+                    vec!["10.9.9.2"]
+                }
+            );
             assert!(
                 branches
                     .iter()
@@ -2744,7 +3194,15 @@ fn the_inbound_rule_selects_its_lan_segment_and_restricts_the_remote_client() {
     let client = "192.0.2.100";
     for outside in ["198.51.100.3", "198.51.100.2"] {
         for enabled in [true, false] {
-            let t = publish_on_segment(Some("GE2"), false, 1, enabled, outside, Some(client));
+            let t = publish_on_segment(
+                direct_sections(true),
+                Some("GE2"),
+                false,
+                1,
+                enabled,
+                outside,
+                Some(client),
+            );
             for remote in [client, "192.0.2.101"] {
                 let h = Header::request(ip(remote), ip(outside), PROTO_TCP)
                     .with_src_port(40000)
@@ -2754,6 +3212,7 @@ fn the_inbound_rule_selects_its_lan_segment_and_restricts_the_remote_client() {
                 let a = Executor::new(&t)
                     .run(&Query::path(&t, &h).with_ingress(BR, "GE2"))
                     .unwrap();
+                assert_eq!(a.branch_count(), 1);
                 let b = a.branches().next().unwrap();
                 let translated = b.steps.iter().any(|step| {
                     step.output.witness().is_some_and(|p| {
@@ -2784,6 +3243,7 @@ fn the_inbound_rule_selects_its_lan_segment_and_restricts_the_remote_client() {
                             .any(|s| s.function.as_str() == format!("{BR}/inbound/vrf/1"))
                     );
                     let reply = a.reply_of(0).expect("reply from the LAN endpoint");
+                    published_reply(reply, outside, client, true);
                     assert!(reply.branches().all(|branch| branch.steps.iter().any(|s| {
                         s.output.witness().is_some_and(|p| {
                             p.current.src_ip == Known(ip(outside))
@@ -2904,8 +3364,16 @@ fn stored_settings_need_their_own_snapshot_listing() {
             listing.edge_signature(id).unwrap(),
             module.as_object().unwrap(),
         );
+        // Independent BLAKE3 of the canonical compact JSON. The branch
+        // includes the referenced hub tuple for edge 2 in cluster 31.
+        let frozen = match id {
+            "e-br" => "8e12982b2adbeb1cb06e0e2eb1830106cdc39cbaa20d50eaf68c4228440c899c",
+            "e-hub" => "b5ef58f7d5d7fd5457c955b513730e4338c041c0a07bc35bdf2af312aae3564b",
+            _ => unreachable!(),
+        };
+        assert_eq!(signature, frozen, "{id}");
         module["_freshness"] =
-            json!({"signature":signature,"key":"scope","observed_at_ms":10,"stale":false});
+            json!({"signature":frozen,"key":"scope","observed_at_ms":10,"stale":false});
     }
     let stored = |m: &BTreeMap<String, Value>, complete| {
         let Input::Velocloud { name, sections } = input(STORE, m) else {
@@ -2920,9 +3388,24 @@ fn stored_settings_need_their_own_snapshot_listing() {
         .build()
         .unwrap()
     };
-    for damage in ["none", "different edge", "unsigned", "partial", "none"] {
+    for damage in [
+        "none",
+        "referenced hub",
+        "different edge",
+        "unsigned",
+        "partial",
+        "none",
+    ] {
         let mut changed = m.clone();
         match damage {
+            "referenced hub" => {
+                // Refresh the hub's own module. Only the branch's
+                // reference to the old numeric ID is now stale.
+                changed.get_mut("edges").unwrap()[1]["id"] = json!(22);
+                changed.get_mut("edge_modules").unwrap()["e-hub"]["_freshness"]["signature"] =
+                    json!("2a2352f90fea243e14109c10df8df3b898a8d9aed28e0a8bb150074b45c5de96");
+                sync_state(&mut changed);
+            }
             "different edge" => {
                 changed.get_mut("edges").unwrap()[0]["serialNumber"] = json!("replacement");
                 sync_state(&mut changed);

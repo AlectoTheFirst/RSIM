@@ -173,6 +173,8 @@ mod tests {
         assert_eq!(judge(Refuted, Confirmed), SuiteResult::Fail);
         assert_eq!(judge(Unknown, Confirmed), SuiteResult::Fail);
         assert_eq!(judge(Confirmed, Unknown), SuiteResult::Unknown);
+        assert_eq!(judge(Refuted, Unknown), SuiteResult::Unknown);
+        assert_eq!(judge(Unknown, Refuted), SuiteResult::Fail);
         let all = |r: &[SuiteResult]| combine(r.iter().copied());
         assert_eq!(all(&[]), SuiteResult::Pass);
         assert_eq!(
@@ -192,6 +194,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.assertions[0].expected(), ClaimResult::Confirmed);
+        assert_eq!(
+            s.assertions,
+            [Assertion {
+                name: "mtu".into(),
+                claim: "path-mtu".into(),
+                min: Some(1500),
+                devices: None,
+                query: None,
+                expect: None
+            }]
+        );
+        let mut invalid = serde_json::to_value(&s).unwrap();
+        invalid["more"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<SuiteFile>(invalid).is_err());
         assert!(
             serde_json::from_str::<SuiteFile>(
                 r#"{"rsim_suite":1,"name":"core","assertions":[],"more":1}"#

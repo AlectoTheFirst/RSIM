@@ -6,6 +6,13 @@ const dist = new URL('../dist/', import.meta.url);
 const files = readdirSync(dist, { recursive: true }).filter((file) => file.endsWith('.html'));
 const routes = new Set(files.filter((file) => file !== '404.html').map(route));
 
+const guides = readdirSync(new URL('../src/content/docs/rsim/', import.meta.url), { recursive: true })
+  .filter((file) => /\.mdx?$/.test(file))
+  .map((file) => '/RSIM/rsim/' + file.replace(/\.mdx?$/, '') + '/');
+assert(files.includes('index.html'), 'Missing documentation homepage');
+assert(guides.length > 0, 'No guide sources');
+assert.deepEqual(new Set([...routes].filter((path) => path.startsWith('/RSIM/rsim/') && !path.startsWith('/RSIM/rsim/api-reference/'))), new Set(guides));
+
 function route(file) {
   return '/RSIM/' + file.replace(/index\.html$/, '');
 }

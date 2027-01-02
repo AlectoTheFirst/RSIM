@@ -1037,20 +1037,51 @@ mod tests {
                 ..Rewrite::default()
             })
         };
-        let s = to(22, 80).union(&to(23, 81)).encapsulate(&o).done;
-        let m = s.describe();
-        assert_eq!(m.len(), 2);
-        for (member, (from, to)) in m.iter().zip([(22, 80), (23, 81)]) {
-            assert_eq!(
-                member.original.get(HeaderField::DstPort).single(),
-                Some(from)
-            );
-            assert_eq!(
-                member.current.get(HeaderField::DstPort).single(),
-                Some(4789)
-            );
-            let i = member.current.inner.as_deref().unwrap();
-            assert_eq!(i.get(HeaderField::DstPort).single(), Some(to));
+        let vxlan = Encap::Vxlan {
+            src: vtep("198.51.100.1"),
+            dst: vtep("198.51.100.2"),
+            vni: 50001,
+        };
+        for encap in [o.encap[0].clone(), vxlan] {
+            o.encap = vec![encap];
+            let s = to(22, 80).union(&to(23, 81)).encapsulate(&o).done;
+            let m = s.describe();
+            assert_eq!(m.len(), 2);
+            for (member, (from, to)) in m.iter().zip([(22, 80), (23, 81)]) {
+                assert_eq!(
+                    member.original.get(HeaderField::DstPort).single(),
+                    Some(from)
+                );
+                assert_eq!(
+                    member.current.get(HeaderField::DstPort).single(),
+                    Some(4789)
+                );
+                let i = member.current.inner.as_deref().unwrap();
+                assert_eq!(i.get(HeaderField::DstPort).single(), Some(to));
+                let original = PacketSet::single(&a, &h().with_dst_port(from as u16)).describe();
+                assert_eq!(member.original, original[0].original);
+                let mut plain = o.clone();
+                plain.encap.clear();
+                assert_eq!(
+                    member.current.fields,
+                    PacketSet::single(&a, &plain).describe()[0].original.fields
+                );
+                let encap = member.current.encap.as_ref().unwrap();
+                assert_eq!(
+                    encap.endpoints(),
+                    (
+                        Values::Prefixes(vec!["198.51.100.1/32".parse().unwrap()]),
+                        Values::Prefixes(vec!["198.51.100.2/32".parse().unwrap()])
+                    )
+                );
+                if matches!(o.encap[0], Encap::Vxlan { .. }) {
+                    assert_eq!(encap.kind, bits::ENCAP_VXLAN);
+                    assert_eq!(encap.vni.single(), Some(50001));
+                } else {
+                    assert_eq!(encap.kind, bits::ENCAP_GRE);
+                }
+            }
+            assert_eq!(a.fault(), None);
         }
     }
 
@@ -1074,6 +1105,16 @@ mod tests {
         // (MSB 0) precedes src_port 40000 (MSB 1).
         assert_eq!(m[0].original.get(HeaderField::DstPort).single(), Some(80));
         assert_eq!(m[1].original.get(HeaderField::DstPort).single(), Some(22));
+        let ports: std::collections::BTreeSet<_> = m
+            .iter()
+            .map(|member| {
+                (
+                    member.original.get(HeaderField::SrcPort).single().unwrap(),
+                    member.original.get(HeaderField::DstPort).single().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ports, [(40000, 22), (1, 80)].into());
     }
 
     #[test]
@@ -1136,10 +1177,28 @@ mod description_limits {
         let exact = crossed.try_describe_bounded(2).unwrap().unwrap();
         assert_eq!(exact.len(), 2);
         assert_eq!(exact, crossed.describe());
+        for (src, dst) in [
+            ("192.0.2.0/32", "198.51.100.1/32"),
+            ("192.0.2.1/32", "198.51.100.0/32"),
+        ] {
+            assert!(exact.iter().any(|m| m.original.get(HeaderField::DstIp)
+                == &Values::Prefixes(vec![src.parse().unwrap()])
+                && m.current.get(HeaderField::DstIp)
+                    == &Values::Prefixes(vec![dst.parse().unwrap()])));
+        }
         let translated = host("192.0.2.0")
             .union(&host("192.0.2.1"))
             .rewrite_prefix(AddrField::Dst, "198.51.100.0/31".parse().unwrap());
+        assert_eq!(
+            translated,
+            map(host("192.0.2.0"), "198.51.100.0").union(&map(host("192.0.2.1"), "198.51.100.1"))
+        );
+        assert!(translated.intersect(&crossed).is_empty());
         let members = translated.try_describe_bounded(1).unwrap().unwrap();
+        assert_eq!(
+            members[0].original.get(HeaderField::DstIp),
+            &Values::Prefixes(vec!["192.0.2.0/31".parse().unwrap()])
+        );
         assert_eq!(members.len(), 1);
         assert_eq!(
             members[0].current.get(HeaderField::DstIp),

@@ -1,5 +1,6 @@
 // The setting `import_sites` of an Infrahub group or device in the settings
 // of the Inventory page.
+import { checkCases } from "./cases";
 import { describe, expect, it } from "vitest";
 import { type Device, type Group, type Vendors, SETTING_FIELDS, deviceBody, deviceDraft, draftOrigin, groupBody, groupDraft, inherited, parseSetting, usedSetting, visibleSetting } from "../src/inventory/model";
 
@@ -41,19 +42,20 @@ describe("the setting import_sites", () => {
     expect(parseSetting(FIELD, "yes")).toEqual({ ok: false, problem: { title: "Import sites not known", detail: "off, on" } });
   });
 
-  it("writes on into the settings of a group and keeps the other settings", () => {
-    expect(groupDraft(GROUP).import_sites).toBe("");
-    expect(groupBody(GROUP, { ...groupDraft(GROUP), import_sites: "on" })).toEqual({
-      ok: true,
-      body: { name: "g-infrahub", vendor: "infrahub", settings: { credential: "cred-a", import_sites: "on" } },
-    });
-  });
-
-  it("removes the setting of a group for an empty text", () => {
-    const on: Group = { ...GROUP, settings: { ...GROUP.settings, import_sites: "on" } };
-    expect(groupDraft(on).import_sites).toBe("on");
-    expect(groupBody(on, { ...groupDraft(on), import_sites: "" })).toEqual({ ok: true, body: GROUP });
-  });
+  it("writes on into the settings of a group and keeps the other settings", checkCases([
+    ["writes on into the settings of a group and keeps the other settings", () => {
+      expect(groupDraft(GROUP).import_sites).toBe("");
+      expect(groupBody(GROUP, { ...groupDraft(GROUP), import_sites: "on" })).toEqual({
+        ok: true,
+        body: { name: "g-infrahub", vendor: "infrahub", settings: { credential: "cred-a", import_sites: "on" } },
+      });
+    }],
+    ["removes the setting of a group for an empty text", () => {
+      const on: Group = { ...GROUP, settings: { ...GROUP.settings, import_sites: "on" } };
+      expect(groupDraft(on).import_sites).toBe("on");
+      expect(groupBody(on, { ...groupDraft(on), import_sites: "" })).toEqual({ ok: true, body: GROUP });
+    }],
+  ]));
 
   it("writes the setting of a device, which has the origin device", () => {
     expect(deviceBody(DEVICE, { ...deviceDraft(DEVICE), import_sites: "on" })).toEqual({ ok: true, body: { ...DEVICE, settings: { import_sites: "on" } } });

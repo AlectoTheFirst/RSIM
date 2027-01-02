@@ -93,11 +93,22 @@ fn report(name: &str, a: &Answer, case: Case, replies: bool) {
     if replies {
         assert_eq!(work.associations, 4);
         assert_eq!(a.replies.len(), 4);
-        for (i, reply) in a.replies.iter().enumerate() {
-            let ReplyResult::Ran(a) = &reply.result else {
-                unreachable!()
+        let mut categories = [0; 2];
+        for branch in a
+            .branches()
+            .filter(|b| matches!(b.verdict, Verdict::Deliver(_)))
+        {
+            let Some(ReplyResult::Ran(a)) = a.reply_for(&branch) else {
+                panic!("missing reply for {:?}", branch.end)
             };
-            if i < 2 {
+            let requests = branch.packets.project_original();
+            let guest = requests.in_prefix(rsim_core::AddrField::Src, &pfx("172.31.10.20/32"));
+            let known_guest = !guest.is_empty();
+            if known_guest {
+                assert_eq!(guest, requests);
+            }
+            categories[usize::from(known_guest)] += 1;
+            if !known_guest {
                 assert_eq!(kinds(a), [Some(Drop), Some(Deliver)]);
                 assert!(
                     matches!(a.summary[0].summary.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoNeighbour)
@@ -117,6 +128,7 @@ fn report(name: &str, a: &Answer, case: Case, replies: bool) {
                 );
             }
         }
+        assert_eq!(categories, [2, 2]);
     }
     let members: usize = a.summary.iter().map(|p| p.packets.describe().len()).sum();
     eprintln!(

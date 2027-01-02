@@ -1,12 +1,14 @@
 /// <reference types="node" />
 // The deciding step of a path, the line in the place of a missing reply, the
 // session of a reply, the endpoint picker and the rule of the keys of a view.
+import { type ComponentChildren, isValidElement, toChildArray } from "preact";
+import { AclWarning } from "../src/ladder/Trace";
+import { checkCases } from "./cases";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { Answer, Branch, PathAnswer } from "../src/api/types";
 import { autoStep, decidingStep, ingressHint, ladder, ladderOf, rowKeyOfStep } from "../src/ladder/layout";
 import { aclChecks, forwardPaths, replyPaths, replyState, sessionText } from "../src/ladder/paths";
-import { keyForElement, keyPlace } from "../src/tables/model";
 import {
   type EndpointRow,
   PICKER_CLOSED,
@@ -91,9 +93,14 @@ describe("deciding step", () => {
 });
 
 describe("reply of a forward path", () => {
-  it("is no reply for a path that does not deliver and has no reply", () => {
-    expect(replyState(golden("routing-loop").answer, 0, true)).toEqual({ kind: "no_reply" });
-  });
+  it("is no reply for a path that does not deliver and has no reply", checkCases([
+    ["is no reply for a path that does not deliver and has no reply", () => {
+      expect(replyState(golden("routing-loop").answer, 0, true)).toEqual({ kind: "no_reply" });
+    }],
+    ["is nothing for a query with no reply", () => {
+      expect(replyState(golden("routing-loop").answer, 0, false)).toEqual({ kind: "none" });
+    }],
+  ]));
 
   it("is the paths of the reply of that forward path", () => {
     const a = golden("leaf-spine-no-route").answer;
@@ -102,27 +109,24 @@ describe("reply of a forward path", () => {
     expect(r.kind === "paths" && r.paths.map((p) => p.number)).toEqual(["2.1", "2.2"]);
   });
 
-  it("is nothing for a query with no reply", () => {
-    expect(replyState(golden("routing-loop").answer, 0, false)).toEqual({ kind: "none" });
-  });
-
   it("gives the reason of a reply that did not run", () => {
     const a = golden("mini-enterprise").answer;
     const x = { ...a, replies: [{ forward_branch: 0, ran: false, not_run_reason: "the forward path does not deliver", answer: null }] };
     expect(replyState(x, 0, true)).toEqual({ kind: "not_run", reason: "the forward path does not deliver" });
   });
 
-  it("gives the session number in the reply fact of a reply through a session", () => {
-    const p = replyPaths(golden("edge-dnat").answer, 0)[0]!;
-    expect(p.session).toBe(0);
-    expect(sessionText(p)).toBe(", session 0");
-  });
-
-  it("gives no session in the reply fact of a reply through no session", () => {
-    const p = replyPaths(golden("leaf-spine").answer, 0)[0]!;
-    expect(p.session).toBeNull();
-    expect(sessionText(p)).toBeNull();
-  });
+  it("gives the session number in the reply fact of a reply through a session", checkCases([
+    ["gives the session number in the reply fact of a reply through a session", () => {
+      const p = replyPaths(golden("edge-dnat").answer, 0)[0]!;
+      expect(p.session).toBe(0);
+      expect(sessionText(p)).toBe(", session 0");
+    }],
+    ["gives no session in the reply fact of a reply through no session", () => {
+      const p = replyPaths(golden("leaf-spine").answer, 0)[0]!;
+      expect(p.session).toBeNull();
+      expect(sessionText(p)).toBeNull();
+    }],
+  ]));
 });
 
 describe("ingress hint", () => {
@@ -190,21 +194,32 @@ describe("endpoint picker", () => {
     expect([...placesByHost(att)]).toEqual([["web-01", ["sw1/eth3", "sw2/eth4"]]]);
   });
 
-  it("moves through the list with the arrows, chooses with Enter and closes with Escape", () => {
-    let s = { open: true, active: -1 };
-    let r = pickerKey(s, "ArrowDown", 3);
-    expect(r).toEqual({ state: { open: true, active: 0 }, action: "none", handled: true });
-    s = r.state;
-    s = pickerKey(s, "ArrowDown", 3).state;
-    s = pickerKey(s, "ArrowDown", 3).state;
-    s = pickerKey(s, "ArrowDown", 3).state;
-    expect(s.active).toBe(2);
-    s = pickerKey(s, "ArrowUp", 3).state;
-    expect(s.active).toBe(1);
-    r = pickerKey(s, "Enter", 3);
-    expect(r).toEqual({ state: PICKER_CLOSED, action: "choose", handled: true });
-    expect(pickerKey(s, "Escape", 3)).toEqual({ state: PICKER_CLOSED, action: "none", handled: true });
-  });
+  it("moves through the list with the arrows, chooses with Enter and closes with Escape", checkCases([
+    ["moves through the list with the arrows, chooses with Enter and closes with Escape", () => {
+      let s = { open: true, active: -1 };
+      let r = pickerKey(s, "ArrowDown", 3);
+      expect(r).toEqual({ state: { open: true, active: 0 }, action: "none", handled: true });
+      s = r.state;
+      s = pickerKey(s, "ArrowDown", 3).state;
+      s = pickerKey(s, "ArrowDown", 3).state;
+      s = pickerKey(s, "ArrowDown", 3).state;
+      expect(s.active).toBe(2);
+      s = pickerKey(s, "ArrowUp", 3).state;
+      expect(s.active).toBe(1);
+      r = pickerKey(s, "Enter", 3);
+      expect(r).toEqual({ state: PICKER_CLOSED, action: "choose", handled: true });
+      expect(pickerKey(s, "Escape", 3)).toEqual({ state: PICKER_CLOSED, action: "none", handled: true });
+    }],
+    ["move down and up, choose with Enter and close with Escape, as in the endpoint picker", () => {
+      let s = pickerKey(PICKER_CLOSED, "ArrowDown", 3).state;
+      expect(s).toEqual({ open: true, active: 0 });
+      s = pickerKey(s, "ArrowDown", 3).state;
+      expect(s.active).toBe(1);
+      const enter = pickerKey(s, "Enter", 3);
+      expect(enter.action).toBe("choose");
+      expect(pickerKey({ open: true, active: 0 }, "Escape", 3).state).toEqual(PICKER_CLOSED);
+    }],
+  ]));
 
   it("leaves Enter with no active proposal, Escape of a closed list and other keys to the field", () => {
     expect(pickerKey({ open: true, active: -1 }, "Enter", 3).handled).toBe(false);
@@ -213,30 +228,6 @@ describe("endpoint picker", () => {
     expect(pickerKey({ open: true, active: 0 }, "a", 3).handled).toBe(false);
     expect(pickerKey(PICKER_CLOSED, "ArrowUp", 3).handled).toBe(false);
     expect(pickerKey(PICKER_CLOSED, "ArrowDown", 3).state).toEqual({ open: true, active: 0 });
-  });
-});
-
-describe("keys of a view", () => {
-  it("leaves each key to a text field", () => {
-    for (const tagName of ["INPUT", "SELECT", "TEXTAREA"]) {
-      for (const key of ["j", "Enter", " ", "Escape", "/"]) expect(keyForElement(keyPlace({ tagName }), key)).toBe(true);
-    }
-    expect(keyForElement(keyPlace({ tagName: "DIV", isContentEditable: true }), "j")).toBe(true);
-  });
-
-  it("leaves Enter and Space to a button, a link or a summary, and gives the other keys to the view", () => {
-    for (const tagName of ["BUTTON", "A", "SUMMARY"]) {
-      expect(keyForElement(keyPlace({ tagName }), "Enter")).toBe(true);
-      expect(keyForElement(keyPlace({ tagName }), " ")).toBe(true);
-      expect(keyForElement(keyPlace({ tagName }), "j")).toBe(false);
-      expect(keyForElement(keyPlace({ tagName }), "Escape")).toBe(false);
-    }
-  });
-
-  it("gives each key to the view with no focused control", () => {
-    expect(keyPlace(null)).toBe("page");
-    expect(keyForElement(keyPlace({ tagName: "DIV" }), "Enter")).toBe(false);
-    expect(keyForElement(keyPlace({ tagName: "BODY" }), "j")).toBe(false);
   });
 });
 
@@ -258,7 +249,11 @@ describe("the ladder of a path and its reply", () => {
     const f = ladder(a, "function", fwd);
     const r = ladder(a, "function", rep);
     const both = ladderOf(a, "function", [fwd, rep]);
-    expect(both.rows.map((x) => [x.key, x.dir])).toEqual([...f.rows, ...r.rows].map((x) => [x.key, x.dir]));
+    expect(both.rows.map((x) => [x.key, x.dir, x.steps[0]!.index, x.lane])).toEqual([
+      ...Array.from({ length: 21 }, (_, i) => ["f.0." + i, "forward", i, i < 12 ? 0 : i < 15 ? 1 : 2]),
+      ...Array.from({ length: 21 }, (_, i) => ["r0.0." + i, "reply", i, i < 6 ? 2 : i < 9 ? 1 : 0]),
+    ]);
+    expect(both.lanes.map((l) => l.device)).toEqual(["fra01-fgt-01", "fra01-ips-01", "fra01-core-01"]);
     expect(new Set(both.rows.map((x) => x.key)).size).toBe(both.rows.length);
     const names = both.lanes.map((l) => l.device);
     for (const l of [...f.lanes, ...r.lanes]) expect(names).toContain(l.device);
@@ -289,11 +284,27 @@ it("identifies each ACL check on the request, its reply or an unlisted return", 
     device: "r1", family: "ipv4", list: "RETURN", interface: "eth0", direction: "in",
     rule: 10, fields: ["action"], unread: false, configured: "permit", observed: "deny", provenance: [],
   };
-  const reply = { ...clean, replies: [], acl_validation: [check] };
+  const finding = (list: string, line: number, direction: string) => ({
+    ...check, list, direction, rule: line, provenance: [{ file: "r1/config", first_line: line, last_line: line }],
+  });
+  const request = finding("REQUEST", 10, "in");
+  const unseen = { ...finding("UNLISTED", 30, "out"), unlisted_reply: 2 };
+  const reverse = { ...finding("RETURN", 20, "out"), configured: "deny", observed: "permit" };
+  const reply = { ...clean.replies[0]!.answer!, replies: [], acl_validation: [reverse] };
   const answer = {
-    ...clean, acl_validation: [check, { ...check, unlisted_reply: 2 }],
+    ...clean, acl_validation: [request, unseen], branches: [{ ...clean.branches[0]!, index: 7 }],
     replies: [{ ...clean.replies[0]!, forward_branch: 7, answer: reply }],
   };
-  expect(aclChecks(answer).map((c) => c.leg)).toEqual(["Request", "Unlisted reply 2", "Reply of branch 7"]);
-  expect(aclChecks({ ...answer, acl_validation: [] })).toEqual([{ check, leg: "Reply of branch 7" }]);
+  expect(aclChecks(answer)).toEqual([
+    { check: request, leg: "Request" }, { check: unseen, leg: "Unlisted reply 2" }, { check: reverse, leg: "Reply of branch 7" },
+  ]);
+  expect(aclChecks({ ...answer, acl_validation: [] })).toEqual([{ check: reverse, leg: "Reply of branch 7" }]);
+  function text(children: ComponentChildren): string {
+    return toChildArray(children).map((child) => isValidElement(child) ? text(child.props.children) : String(child)).join("");
+  }
+  expect(aclChecks(answer).map((item) => [item.check.provenance[0]?.first_line, text(AclWarning(item))])).toEqual([
+    [10, "IPv4 ACL REQUESTRequest. r1 eth0 in. Configured permit. Observed deny. Check action."],
+    [30, "IPv4 ACL UNLISTEDUnlisted reply 2. r1 eth0 out. Configured permit. Observed deny. Check action."],
+    [20, "IPv4 ACL RETURNReply of branch 7. r1 eth0 out. Configured deny. Observed permit. Check action."],
+  ]);
 });

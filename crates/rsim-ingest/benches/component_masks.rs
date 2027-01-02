@@ -12,6 +12,8 @@ use std::time::Instant;
 
 #[path = "../../rsim-test-support/benches/support/capped.rs"]
 mod capped;
+#[path = "support/mask_routes.rs"]
+mod mask_routes;
 #[path = "../../rsim-test-support/benches/support/run.rs"]
 mod run;
 
@@ -73,7 +75,10 @@ fn main() {
                     println!(
                         "prefixes={prefixes} processes={processes} sample={sample} shared={shared} {cost}"
                     );
-                    assert!(tables.iter().all(|(t, _)| t.routes.len() == prefixes + 3));
+                    assert_eq!(tables.len(), processes);
+                    for (owner, (table, _)) in tables.iter().enumerate() {
+                        mask_routes::check(table, prefixes, owner);
+                    }
                     if let Some((expected, retained)) = &reference {
                         assert!(expected == &tables);
                         if count {

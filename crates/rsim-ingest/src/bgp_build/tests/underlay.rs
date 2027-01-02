@@ -76,6 +76,13 @@ fn fabric() -> (BgpInput, Tables, Components) {
 
 #[test]
 fn a_bgp_learned_tunnel_resolves_before_installing_individual_hosts() {
+    crate::cases::check!(
+        a_bgp_learned_tunnel_resolves_before_installing_individual_hosts_case,
+        a_missing_underlay_or_a_gateway_through_a_host_requires_the_full_solve,
+    );
+}
+
+fn a_bgp_learned_tunnel_resolves_before_installing_individual_hosts_case() {
     let (input, mut tables, comps) = fabric();
     let mut full = RoundBudget::default();
     let first = full
@@ -105,18 +112,30 @@ fn a_bgp_learned_tunnel_resolves_before_installing_individual_hosts() {
         final_result,
         full.compute(&input, &view, &ROUND_EVENTS, None).unwrap()
     );
-    assert_eq!(
-        remote_macs(&final_result, &input.processes)["edge"].len(),
-        4
-    );
-    assert_eq!(
-        overlay_candidates(&final_result, &input.processes)[&("edge".into(), "tenant".into())]
-            .len(),
-        4
-    );
+    let macs = remote_macs(&final_result, &input.processes);
+    let paths = overlay_candidates(&final_result, &input.processes);
+    let tenant = &paths[&("edge".into(), "tenant".into())];
+    assert_eq!(tenant.len(), 4);
+    assert_eq!(macs["edge"].len(), 4);
+    for i in 1..=4 {
+        let span = SourceSpan::line("arp", u32::from(i));
+        let m = macs["edge"]
+            .iter()
+            .find(|m| m.mac == [2, 0, 0, 0, 0, i])
+            .unwrap();
+        assert_eq!(m.vni, 10042);
+        assert_eq!(m.tunnel_end, Ok(ip("203.0.113.1")));
+        assert_eq!(m.route_targets, ["65100:42".parse().unwrap()].into());
+        assert!(m.spans.contains(&span));
+        let path = tenant
+            .iter()
+            .find(|r| r.prefix == pfx(&format!("198.51.100.{i}/32")))
+            .unwrap();
+        assert_eq!(path.tunnel_ends, [ip("203.0.113.1")]);
+        assert!(path.spans.contains(&span));
+    }
 }
 
-#[test]
 fn a_missing_underlay_or_a_gateway_through_a_host_requires_the_full_solve() {
     let (mut input, mut tables, comps) = fabric();
     let edge = ("edge".into(), ROUTING_DEFAULT.into());

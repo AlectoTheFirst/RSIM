@@ -55,3 +55,7 @@ pub use table::{
 
 pub mod transport;
 pub mod velocloud;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

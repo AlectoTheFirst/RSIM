@@ -78,7 +78,14 @@ mod tests {
             for ports in [1, 32, 256] {
                 let attachments: Vec<_> = (0..ports).map(|_| domains.attachment(10)).collect();
                 let table = &attachments[0].domain;
-                assert_eq!(Arc::strong_count(table), ports + 1);
+                assert_eq!(attachments.len(), ports);
+                assert!(attachments.iter().all(|a| Arc::ptr_eq(&a.domain, table)));
+                let other = domains.attachment(20);
+                assert!(!Arc::ptr_eq(&other.domain, table));
+                assert_eq!(other.domain.len(), 1);
+                let red = other.domain.get(&prefix(0)).unwrap();
+                assert_eq!(red.len(), 1);
+                assert_eq!((red[0].mac, red[0].spans.clone()), claim(9));
                 assert!(attachments.iter().all(|t| t.evidence.is_empty()));
                 assert_eq!(table.len(), owners.len());
                 for (p, claims) in &owners {

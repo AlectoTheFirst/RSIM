@@ -863,6 +863,34 @@ Total number of prefixes 3
 
     #[test]
     fn random_tables_read_back_as_they_are_printed() {
+        let printed = "     Network          Next Hop            Metric LocPrf Weight Path\n *>   10.0.0.0/8       192.0.2.1                0             0 64501 i\n *>   2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:FFFF/128\n                       2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:2\n                                                0             0 64501 64502 ?\n";
+        let rows = path_rows(printed);
+        assert_eq!(rows.len(), 2);
+        for (row, (net, hop, path, origin, lines)) in rows.iter().zip([
+            ("10.0.0.0/8", "192.0.2.1", "64501", 'i', (2, 2)),
+            (
+                "2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:FFFF/128",
+                "2001:DB8:AAAA:BBBB:CCCC:DDDD:EEEE:2",
+                "64501 64502",
+                '?',
+                (3, 5),
+            ),
+        ]) {
+            assert_eq!(
+                (
+                    row.network.as_str(),
+                    row.next_hop.as_str(),
+                    row.as_path.as_str(),
+                    row.origin,
+                    row.lines
+                ),
+                (net, hop, path, origin, lines)
+            );
+            assert_eq!(
+                (row.metric, row.local_pref, row.weight),
+                (Some(0), None, Some(0))
+            );
+        }
         let mut r = Lcg(0x5eed);
         for _ in 0..200 {
             let mut want: Vec<Want> = Vec::new();

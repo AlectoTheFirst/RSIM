@@ -1,64 +1,64 @@
-  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.wide-flood   
 ╭ Query ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --source.port 40000 --destination.port 22                  │
+│ path --source.ip 192.0.2.1 --destination.ip 192.0.2.3 --network.transport tcp --source.port 40000 --destination.port 22 --no-reply       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Paths ───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│   Path  Outcome  Devices             Place  Reason                                                                                       │
-│   1     deliver  leaf1 spine1 leaf2  host2                                                                                               │
-│   1.1   deliver  leaf2 spine1 leaf1  host1                                                                                               │
-│   1.2   deliver  leaf2 spine2 leaf1  host1                                                                                               │
-│   2     deliver  leaf1 spine2 leaf2  host2                                                                                               │
-│   2.1   deliver  leaf2 spine1 leaf1  host1                                                                                               │
-│   2.2   deliver  leaf2 spine2 leaf1  host1                                                                                               │
+│   Path  Outcome    Devices  Place  Reason                                                                                                │
+│   1     ╎unknown╎  sw1             no known host or link on port port/2                                                                  │
+│   2     deliver    sw1      h3                                                                                                           │
+│ Forward summary   deliver   2 paths                                                                                                      │
 │                                                                                                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭ Path 1 ──────────────────────────────────────────────────────────────────────────────────────────╮╭ Packet at step 0 ────────────────────╮
-│ 10.1.0.10  leaf1  spine1  leaf2  host2    Step  Device  Function           Kind           Outcom ││ source.mac         00:00:00:00:00:00 │
-│ ◆─────────▶●                              0     leaf1   leaf1/in/eth9                     forwar┃││ destination.mac    00:00:00:00:00:00 │
-│            ●                              1     leaf1   leaf1/vrf                         forwar┃││ source.ip          10.1.0.10         │
-│            ●                              2     leaf1   leaf1/route                       forwar┃││ destination.ip     10.2.0.10         │
-│            ●                              3     leaf1   leaf1/vxlan-encap  encapsulation  forwar│││ network.transport  tcp               │
-│            ●┤                             4     leaf1   leaf1/route        copy 1 of 2    forwar│││ dscp               0                 │
-│            ●                              5     leaf1   leaf1/nexthop                     forwar│││ ecn                0                 │
-│            ●                              6     leaf1   leaf1/out/eth1                    forwar│││ fragment           unfragmented      │
-│            ╰─────▶●                       7     spine1  spine1/in/eth1                    forwar│││ source.port        40000             │
-│                   ●                       8     spine1  spine1/vrf                        forwar│││ destination.port   22                │
-│                   ●                       9     spine1  spine1/route                      forwar│││ tcp_flags          SYN               │
-│                   ●                       10    spine1  spine1/nexthop                    forwar│││                                      │
+│ 192.0.2.1  sw1    Step  Device  Function         Kind         Outcome    Reason                  ││ source.mac         00:00:5e:00:53:01 │
+│ ◆─────────▶●      0     sw1     sw1/host/port/1               forward    from 00:00:5e:00:53:01  ││ destination.mac    00:00:5e:00:53:03 │
+│            ●      1     sw1     sw1/port/1/in                 forward    port port/1 untagged, b ││ source.ip          192.0.2.1         │
+│            ●      2     sw1     sw1/mac                       forward    broadcast or unknown MA ││ destination.ip     192.0.2.3         │
+│            ●┤     3     sw1     sw1/flood        copy 1 of 2  forward    flood copy to port port ││ network.transport  tcp               │
+│            ●      4     sw1     sw1/port/2/out                ╎unknown╎  no known host or link o ││ dscp               0                 │
+│                                                                                                  ││ ecn                0                 │
+│                                                                                                  ││ fragment           unfragmented      │
+│                                                                                                  ││ source.port        40000             │
+│                                                                                                  ││ destination.port   22                │
+│                                                                                                  ││ tcp_flags          SYN               │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
+│                                                                                                  ││                                      │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯╰──────────────────────────────────────╯
- Enter open   Tab region   p replay   e edit query   r run again   Esc form   : command   ? keys   q quit                                   
+ Enter open   Tab region   p replay   e edit query   r run again   o outcome   Esc form   : command   ? keys   q quit                       
                                                                                                                                             
 --
 abcbdddddbaaeaffffffffaaaeaffffffaaaeaffffffaaaeafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 ghhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiiiiiiiiiiiiig
+gijjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjjiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
 khhhhhhhkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
-kiiihhhhiihhhhhhhiihhhhhhhiiiiiiiiiiiiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
-kbbblbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
-kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
-kiiipppiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
-kaaaraaaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
-kiiipppiiiqqqqqqqiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
-kaaannnaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
+kiiihhhhiihhhhhhhiiiihhhhhhhiihhhhhiihhhhhhiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
+kbbblbbbbbmmmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbik
+kaaanaaaaaoooooooaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaik
+kipppppppppppppppppppppppppppppppppppiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiik
 kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk
 ghhhhhhhhgggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggghhhhhhhhhhhhhhhhhhggggggggggggggggggggg
-gihhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiiiiiiiihhhhiiiiiiiiiiihhhhhhiggissssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gbllllllllllllbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbtbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbttttttuggisssssssssssssssiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffuggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssssuggissssssssssssssiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffgggisssssssssssssssssiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiivviiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssssgggissssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffgggisssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssssgggissssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaarrrrrrrraaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffgggisssssssssssiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssssgggissssssssssssssssiiiiiiiiiiiiiiiiiiiiig
-gaaaaaaaaaaaaaaaaaaaraaaaaaaaaaaaaaaaaaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaffffffgggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
-giiiiiiiiiiiiiiiiiiiviiiiiiiiiiiiiiiiiiiiiiissiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiissssssgggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+gihhhhhhhhhhhhhhiiiihhhhiihhhhhhiihhhhhhhhiiiiiiiiihhhhiiiiiiiiihhhhhhhiiiihhhhhhiiiiiiiiiiiiiiiiiiggiqqqqqqqqqqiiiiiiiiirrrrrrrrrrrrrrrrrig
+gbllllllllllllbbbbbbmbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbmmmmmmmbbbbbbbbbbbbbbbbbbbbbbbbbbbiggiqqqqqqqqqqqqqqqiiiirrrrrrrrrrrrrrrrrig
+gaaaaaaaaaaaanaaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaiggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiitiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiggissssssssssssssiiiiiiiiiiiiiiiiiiiiiiig
+gaaaaaaaaaaaannaaaaafaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafffffffaaaaaaaaaaaaaaaaaaaaaaaaaaaiggisssssssssssssssssiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiitiiiiiisiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiggissssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggisssiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggissssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggisssssssssssiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggissssssssssssssssiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggisssssssssiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
+giiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiggiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiiig
 gggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggggg
-wxxxxxwyyyywwwxxxwyyyyyywwwxwyyyyyywwwxwyyyyyyyyyywwwxwyyyyyyyyywwwxxxwyyyywwwxwyyyyyyywwwxwyyyywwwxwyyyywwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
-wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww
+uvvvvvuwwwwuuuvvvuwwwwwwuuuvuwwwwwwuuuvuwwwwwwwwwwuuuvuwwwwwwwwwuuuvuwwwwwwwuuuvvvuwwwwuuuvuwwwwwwwuuuvuwwwwuuuvuwwwwuuuuuuuuuuuuuuuuuuuuuuu
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
 --
 a fg=Rgb(232, 236, 240) bg=Rgb(29, 36, 45) modifier=NONE
 b fg=Rgb(232, 236, 240) bg=Rgb(30, 43, 74) modifier=NONE
@@ -72,16 +72,14 @@ i fg=Rgb(232, 236, 240) bg=Rgb(22, 27, 34) modifier=NONE
 j fg=Rgb(240, 206, 78) bg=Rgb(22, 27, 34) modifier=NONE
 k fg=Rgb(53, 101, 224) bg=Rgb(22, 27, 34) modifier=NONE
 l fg=Rgb(95, 208, 216) bg=Rgb(30, 43, 74) modifier=NONE
-m fg=Rgb(185, 227, 106) bg=Rgb(30, 43, 74) modifier=NONE
-n fg=Rgb(201, 160, 245) bg=Rgb(29, 36, 45) modifier=NONE
+m fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
+n fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
 o fg=Rgb(185, 227, 106) bg=Rgb(29, 36, 45) modifier=NONE
-p fg=Rgb(201, 160, 245) bg=Rgb(22, 27, 34) modifier=NONE
-q fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
-r fg=Rgb(95, 208, 216) bg=Rgb(29, 36, 45) modifier=NONE
+p fg=Rgb(185, 227, 106) bg=Rgb(22, 27, 34) modifier=NONE
+q fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=BOLD
+r fg=Rgb(143, 180, 255) bg=Rgb(22, 27, 34) modifier=NONE
 s fg=Rgb(154, 164, 176) bg=Rgb(22, 27, 34) modifier=NONE
-t fg=Rgb(154, 164, 176) bg=Rgb(30, 43, 74) modifier=NONE
-u fg=Rgb(110, 121, 135) bg=Rgb(22, 27, 34) modifier=NONE
-v fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
-w fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
-x fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
-y fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE
+t fg=Rgb(95, 208, 216) bg=Rgb(22, 27, 34) modifier=NONE
+u fg=Rgb(232, 236, 240) bg=Rgb(15, 19, 24) modifier=NONE
+v fg=Rgb(143, 180, 255) bg=Rgb(15, 19, 24) modifier=BOLD
+w fg=Rgb(154, 164, 176) bg=Rgb(15, 19, 24) modifier=NONE

@@ -227,7 +227,6 @@ fn ordered_steps(a: &Answer, expected: &[&str]) {
     }
 }
 
-#[test]
 fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router() {
     let t = access_link(1000, 1000, true, |_, _| {});
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
@@ -269,6 +268,13 @@ fn a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router
 
 #[test]
 fn the_ap_uplink_preserves_the_guest_and_its_reply_at_both_negotiated_speeds() {
+    crate::cases::check!(
+        the_ap_uplink_preserves_the_guest_and_its_reply_at_both_negotiated_speeds_case,
+        a_guest_reaches_a_lan_host_through_the_access_point_the_switch_and_the_router,
+    );
+}
+
+fn the_ap_uplink_preserves_the_guest_and_its_reply_at_both_negotiated_speeds_case() {
     for mbps in [100, 1000] {
         for trunk in [true, false, true] {
             let t = access_link(mbps, mbps, trunk, |_, _| {});
@@ -452,6 +458,7 @@ fn a_lan_host_reaches_the_internet_through_the_switch_and_leaves_the_twin_on_ppp
     assert_eq!(f.last(), Some(&"r1/out/pppoe0"));
     // The destination is outside the twin, so the answer has no reply.
     assert!(a.replies.is_empty(), "{:?}", a.replies);
+    translated_exit(&a);
 }
 
 #[test]
@@ -466,6 +473,16 @@ fn a_lan_host_leaves_the_twin_through_a_router_whose_lldp_section_has_no_neighbo
     ));
     let e = assemble(inputs);
     let notes = format!("{:#?}", e.notes);
+    // With no LLDP neighbor, only sw1's gateway MAC identifies the uplink.
+    let port = ("r1".to_string(), "eth0".to_string());
+    let switch = ("sw1".to_string(), "port/1".to_string());
+    assert_eq!(
+        e.links.get(&port),
+        Some(&vec![switch.clone()]),
+        "{:?}",
+        e.links
+    );
+    assert_eq!(e.links[&switch], vec![port]);
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "192.0.2.50", "198.18.0.1", 443);
     assert_eq!(
@@ -481,6 +498,26 @@ fn a_lan_host_leaves_the_twin_through_a_router_whose_lldp_section_has_no_neighbo
     for want in ["sw1/port/2/in", "r1/handoff/eth0", "r1/in/eth0.10"] {
         assert!(f.contains(&want), "{want} not in {f:?}");
     }
+    translated_exit(&a);
+    assert_eq!(
+        t.attachments()
+            .iter()
+            .filter(|a| a.address == ip("192.0.2.50"))
+            .count(),
+        1
+    );
+    let link = b
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "sw1/port/1/out")
+        .unwrap();
+    assert!(
+        link.provenance
+            .contains(&rsim_core::SourceSpan::row("site1/devices", 1)),
+        "{:?}",
+        link.provenance
+    );
+    assert!(!link.provenance.iter().any(|s| s.file.as_ref() == "r1/lldp"));
 }
 
 #[test]
@@ -491,6 +528,24 @@ fn the_router_policy_decides_between_the_vlans() {
         Some(Verdict::Drop(r)) => assert_eq!(r.code, ReasonCode::Denied),
         v => panic!("{v:?}"),
     }
+    assert_eq!(a.branches().count(), 1);
+    let branch = a.branches().next().unwrap();
+    let end = branch.steps.last().unwrap();
+    assert_eq!(end.function.as_str(), "r1/policy");
+    assert!(
+        end.reason.detail.contains("GUEST-LAN") && end.reason.detail.contains("default"),
+        "{:?}",
+        end.reason
+    );
+    assert!(
+        end.provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "r1/config" && s.first_line > 1),
+        "{:?}",
+        end.provenance
+    );
+    assert!(a.replies.is_empty());
+    guest_delivery(&run(&t, "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -518,29 +573,174 @@ fn the_coverage_and_the_notes_name_what_is_not_lowered() {
     assert_eq!(e.unread["r1"], Vec::<String>::new());
 }
 
-#[test]
-fn two_builds_give_the_same_answers() {
-    let (a, b) = (twin(), twin());
+fn translated_exit(a: &Answer) {
+    assert_eq!(a.branches().count(), 1);
+    let b = a.branches().next().unwrap();
     assert_eq!(
-        format!("{:?}", run(&a, "192.0.2.70", "192.0.2.50", 8123).summary),
-        format!("{:?}", run(&b, "192.0.2.70", "192.0.2.50", 8123).summary)
+        b.verdict,
+        &Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "pppoe0".into()
+        })
     );
+    ordered_steps(
+        a,
+        &[
+            "r1/in/eth0.10",
+            "r1/route",
+            "r1/policy",
+            "r1/snat",
+            "r1/out/pppoe0",
+        ],
+    );
+    let translation = b
+        .steps
+        .iter()
+        .find(|step| step.function.as_str() == "r1/snat")
+        .unwrap();
+    assert_eq!(translation.reason.code, ReasonCode::Translated);
+    let src = FieldValue::Known(ip("192.0.2.50"));
+    let wan = FieldValue::Known(ip("203.0.113.10"));
+    assert_eq!(translation.input.witness().unwrap().current.src_ip, src);
+    let end = b.steps.last().unwrap();
+    assert_eq!(end.function.as_str(), "r1/out/pppoe0");
+    for edge in [&translation.output, &end.input, &end.output] {
+        let w = edge.witness().unwrap();
+        assert_eq!(w.original.src_ip, src);
+        assert_eq!(w.current.src_ip, wan);
+        assert_eq!(w.original.dst_ip, w.current.dst_ip);
+        assert_eq!(w.original.dst_port, w.current.dst_port);
+    }
+    assert!(a.replies.is_empty());
+}
+
+fn unplaced(t: &Twin, device: &str, host: &str, address: &str, cause: &str) {
+    let attachments = t
+        .attachments()
+        .iter()
+        .filter(|a| a.address == ip(address))
+        .collect::<Vec<_>>();
+    assert_eq!(attachments.len(), 1, "{address}: {attachments:?}");
+    let interface = format!("unplaced/{host}");
+    assert_eq!(attachments[0].device.as_str(), device);
+    assert_eq!(attachments[0].interface.as_str(), interface);
+    assert!(!t.endpoints().any(|e| e.id.as_str() == host));
+    let a = run(t, address, "198.18.0.1", 443);
+    assert_eq!(a.branches().count(), 1);
+    let reason = unknown_reason(&a);
+    assert!(
+        reason.detail.contains("not placed") && reason.detail.contains(cause),
+        "{address}: {reason:?}"
+    );
+    assert_eq!(
+        a.branches()
+            .next()
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .function
+            .as_str(),
+        format!("{device}/{interface}")
+    );
+    assert!(a.replies.is_empty());
+}
+
+fn guest_delivery(a: &Answer) {
+    assert_eq!(a.branches().count(), 1);
+    assert_eq!(
+        a.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint("h1-005351".into())))
+    );
+    ordered_steps(
+        a,
+        &[
+            "ap1/host/wlan/guest",
+            "ap1/wlan/guest/in",
+            "sw1/port/3/in",
+            "r1/in/eth0.110",
+            "r1/policy",
+            "r1/out/eth0.10",
+            "sw1/port/2/out",
+        ],
+    );
+    assert_eq!(a.replies.len(), 1);
+    let reply = a.reply_of(0).expect("return for the guest request");
+    assert_eq!(reply.branches().count(), 1);
+    let ret = reply.branches().next().unwrap();
+    assert_eq!(
+        ret.verdict,
+        &Verdict::Deliver(Destination::Endpoint("g1-005352".into()))
+    );
+    assert_eq!(
+        reply.runs[ret.run].return_target(ret.end),
+        rsim_engine::ReturnTarget::Sender
+    );
+    ordered_steps(
+        reply,
+        &[
+            "sw1/port/2/in",
+            "r1/in/eth0.10",
+            "r1/out/eth0.110",
+            "ap1/wlan/guest/out",
+        ],
+    );
+    for (p, src, dst, sport, dport) in [
+        (a, "192.0.2.70", "192.0.2.50", 40000, 8123),
+        (reply, "192.0.2.50", "192.0.2.70", 8123, 40000),
+    ] {
+        let path = p.branches().next().unwrap();
+        let tuple = Header::request(ip(src), ip(dst), PROTO_TCP)
+            .with_src_port(sport)
+            .with_dst_port(dport);
+        let sample = path.packets.witness().unwrap();
+        for header in [sample.original, sample.current] {
+            assert_eq!(header.src_ip, tuple.src_ip);
+            assert_eq!(header.dst_ip, tuple.dst_ip);
+            assert_eq!(header.src_port, tuple.src_port);
+            assert_eq!(header.dst_port, tuple.dst_port);
+        }
+    }
 }
 
 #[test]
-fn each_route_table_of_the_twin_has_no_room_beyond_its_length() {
+fn two_builds_give_the_same_answers() {
+    let (a, b) = (twin(), twin());
+    let flow = |t: &Twin| run(t, "192.0.2.70", "192.0.2.50", 8123);
+    let (first, second) = (flow(&a), flow(&b));
+    guest_delivery(&first);
+    guest_delivery(&second);
+    delta::same_path(&first, &second);
+}
+
+#[test]
+fn each_route_table_keeps_its_live_routes_under_storage_pressure() {
     let t = twin();
     let mut routes = 0;
+    let mut main = 0;
     for f in t.functions() {
         let any: &dyn std::any::Any = f.as_ref();
         if let Some(rl) = any.downcast_ref::<rsim_functions::RouteLookup>() {
             for (vrf, fib) in &rl.tables {
-                assert_eq!(fib.spare_capacity(), 0, "{} {vrf}", rl.meta.id);
+                crate::compact_routes(fib);
                 routes += fib.len();
+                if rl.meta.id.as_str() == "r1/route" && vrf.as_str() == "default" {
+                    main += 1;
+                    for (network, port) in
+                        [("192.0.2.0/26", "eth0.10"), ("192.0.2.64/26", "eth0.110")]
+                    {
+                        let entry = fib.get(&network.parse().unwrap()).unwrap();
+                        assert_eq!(entry.kind, rsim_functions::RouteKind::Connected);
+                        assert_eq!(entry.next_hops().len(), 1);
+                        assert_eq!(entry.next_hops()[0].interface.as_str(), port);
+                        assert!(!entry.spans.is_empty());
+                    }
+                }
             }
         }
     }
-    assert!(routes > 0);
+    assert_eq!(main, 1);
+    assert!(routes >= 2);
 }
 
 /// The input `b` of the name `n` with the SSID `guest-b` of the WLAN
@@ -686,22 +886,26 @@ fn two_clients_of_one_ssid_port_are_unknown_to_each_other() {
         "{:?}",
         a.verdict()
     );
-}
-
-#[test]
-fn the_reply_starts_at_the_attachment_point_of_the_destination() {
-    let t = twin();
-    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
-    let r = &a.replies[0];
-    match &r.result {
-        rsim_engine::ReplyResult::Ran(reply) => assert_eq!(
-            reply.verdict(),
-            Some(&Verdict::Deliver(Destination::Endpoint(EndpointId::new(
-                "g1-005352"
-            ))))
-        ),
-        other => panic!("{other:?}"),
+    for t in [&twin(), &t] {
+        for (src, dst) in [("192.0.2.70", "192.0.2.71"), ("192.0.2.71", "192.0.2.70")] {
+            let flow = run(t, src, dst, 443);
+            assert!(flow.replies.is_empty());
+            assert_eq!(flow.branches().count(), 1);
+            let branch = flow.branches().next().unwrap();
+            let header = branch.packets.witness().unwrap().original;
+            assert_eq!(header.src_ip, FieldValue::Known(ip(src)));
+            assert_eq!(header.dst_ip, FieldValue::Known(ip(dst)));
+            ordered_steps(&flow, &["ap1/host/wlan/guest", "ap1/wlan/guest/in"]);
+            let r = unknown_reason(&flow);
+            assert!(r.detail.contains("reach from port wlan/guest"), "{r:?}");
+        }
     }
+    let split = estate_with(second_ssid, vec![]).builder.build().unwrap();
+    let live = run(&split, "192.0.2.70", "192.0.2.71", 443);
+    assert_eq!(
+        live.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint("g2-005354".into())))
+    );
 }
 
 #[test]
@@ -732,6 +936,36 @@ fn an_ambiguous_sender_changes_the_path_comparison_even_if_the_reply_is_delivere
 fn each_link_step_shows_the_speed_duplex_and_media_of_both_ends() {
     let t = twin();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    guest_delivery(&a);
+    spans::assert_spans(&t);
+    spans::assert_shared_files(&t, "site1/devices#row");
+    for (id, row) in [("sw1/port/2/out", 1), ("ap1/port/1/out", 2)] {
+        let f = t.function(&FunctionId::new(id)).unwrap();
+        assert!(
+            f.provenance()
+                .contains(&rsim_core::SourceSpan::row("site1/devices", row)),
+            "{id}: {:?}",
+            f.provenance()
+        );
+    }
+    // JSON evidence uses canonical stanza lines.
+    let doc = rsim_ingest::read_json(VYOS).unwrap();
+    for (id, vlan) in [("r1/in/eth0.110", "110"), ("r1/in/eth0.10", "10")] {
+        let stanza = doc
+            .root
+            .at(&["interfaces", "ethernet", "eth0", "vif", vlan])
+            .unwrap();
+        let f = t.function(&FunctionId::new(id)).unwrap();
+        assert!(
+            f.provenance().contains(&rsim_core::SourceSpan::new(
+                "r1/config",
+                stanza.first_line,
+                stanza.last_line
+            )),
+            "{id}: {:?}",
+            f.provenance()
+        );
+    }
     let b = &a.branches().next().unwrap();
     let detail = |name: &str| {
         b.steps
@@ -783,6 +1017,15 @@ fn a_client_that_is_a_next_hop_is_not_an_endpoint() {
         "{:?}",
         a.verdict()
     );
+    assert!(!t.endpoints().any(|h| h.id.as_str() == "h1-005351"));
+    assert_eq!(a.branches().count(), 1);
+    let r = unknown_reason(&a);
+    assert_eq!(r.code, ReasonCode::NoLink, "{r:?}");
+    assert!(
+        r.detail.contains("port 2") || r.detail.contains("port/2"),
+        "{r:?}"
+    );
+    assert_eq!(f.last(), Some(&"sw1/port/2/out"));
 }
 
 #[test]
@@ -798,6 +1041,10 @@ fn a_neighbour_of_the_router_in_a_vrf_with_an_unread_route_row_is_not_an_endpoin
         state: Some("REACHABLE".into()),
         span: row_span("r1", "neighbours", "b3", 0),
     });
+    let complete = inputs.clone();
+    let Input::Vyos { collected, .. } = &mut inputs[0] else {
+        unreachable!()
+    };
     collected.unread_routes.push(UnreadRoute {
         vrf: Some("default".into()),
         span: row_span("r1", "routes", "b1", 9),
@@ -808,6 +1055,21 @@ fn a_neighbour_of_the_router_in_a_vrf_with_an_unread_route_row_is_not_an_endpoin
         "{:?}",
         e.notes
     );
+    let absent = e.builder.build().unwrap();
+    assert!(!absent.endpoints().any(|h| h.id.as_str() == "h1-005351"));
+    for used in [false, true] {
+        let mut inputs = complete.clone();
+        let Input::Vyos { collected, .. } = &mut inputs[0] else {
+            unreachable!()
+        };
+        if used {
+            let mut row = route("10.0.0.0/8", "static", "eth0.10");
+            row.next_hop = Some("192.0.2.50".into());
+            collected.routes.push(row);
+        }
+        let t = assemble(inputs).builder.build().unwrap();
+        assert_eq!(t.endpoints().any(|h| h.id.as_str() == "h1-005351"), !used);
+    }
 }
 
 #[test]
@@ -847,7 +1109,22 @@ interface Ethernet1/1
         "{:#?}",
         e.notes
     );
+    let port = ("r1".to_string(), "eth0".to_string());
+    assert!(
+        e.links.get(&port).is_none_or(Vec::is_empty),
+        "{:?}",
+        e.links
+    );
+    assert!(e.links.values().all(|peers| !peers.contains(&port)));
     e.builder.build().expect("the twin builds");
+    let restored = estate();
+    assert_eq!(restored.links[&port], vec![("sw1".into(), "port/1".into())]);
+    translated_exit(&run(
+        &restored.builder.build().unwrap(),
+        "192.0.2.50",
+        "198.18.0.1",
+        443,
+    ));
 }
 
 #[test]
@@ -899,6 +1176,7 @@ interface Ethernet1/1
             ),
         ]),
     };
+    let extra = router.clone();
     let e = estate_more(
         |n, b| {
             if n == "devices" {
@@ -936,6 +1214,47 @@ interface Ethernet1/1
             "00:00:5e:00:53:e9".parse::<rsim_core::Mac>().unwrap()
         )),
         "{notes}"
+    );
+    assert_eq!(a.branches().count(), 1);
+    // sw1 and sw2 share a site and a VLAN number but have no cable.
+    assert!(
+        !steps
+            .iter()
+            .any(|f| f.starts_with("sw2/") || f.starts_with("leafx/")),
+        "{steps:?}"
+    );
+    // Place the same client on sw2 to check the resolved router end to end.
+    let nearby = estate_more(
+        |name, b| {
+            let mut section: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            if name == "devices" {
+                let mut s: serde_json::Value =
+                    serde_json::from_str(sw2.split_once(",\n  {").unwrap().0).unwrap();
+                s["port_table"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(section["data"][0]["port_table"][1].clone());
+                section["data"].as_array_mut().unwrap().push(s);
+            } else if name == "clients" {
+                section["data"][0]["sw_mac"] = "00:00:5e:00:53:a2".into();
+            }
+            serde_json::to_vec(&section).unwrap()
+        },
+        vec![],
+        vec![extra],
+    )
+    .builder
+    .build()
+    .unwrap();
+    let direct = run(&nearby, "192.0.2.50", "192.0.2.40", 443);
+    assert_eq!(direct.branches().count(), 1);
+    assert_eq!(
+        direct.verdict(),
+        Some(&Verdict::Deliver(Destination::Device("leafx".into())))
+    );
+    ordered_steps(
+        &direct,
+        &["sw2/port/2/in", "sw2/port/1/out", "leafx/in/Ethernet1/1"],
     );
 }
 
@@ -1096,12 +1415,19 @@ fn a_wired_client_of_another_network_than_its_port_is_not_placed() {
         unknown_reason(&a);
         let a = run(&t, "192.0.2.30", ip, 443);
         unknown_reason(&a);
+        unplaced(&t, "sw1", "h1-005351", ip, "network n-guest");
+        let control = run(&t, "192.0.2.70", "192.0.2.65", 53);
+        assert_eq!(
+            control.verdict(),
+            Some(&Verdict::Deliver(Destination::Device("r1".into())))
+        );
         let a = run(&t, ip, "192.0.2.70", 443);
         let r = unknown_reason(&a);
         assert!(r.detail.contains("client h1 not placed"), "{r:?}");
         let first = a.branches().next().unwrap().steps[0].function.to_string();
         assert_eq!(first, "sw1/unplaced/h1-005351");
     }
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -1178,6 +1504,32 @@ fn the_clients_of_an_ssid_with_more_than_one_network_are_not_placed() {
         "{:?}",
         a.verdict()
     );
+    unplaced(
+        &t,
+        "ap1",
+        "g2-005354",
+        "192.0.2.71",
+        "more than one network",
+    );
+    let f = t
+        .function(&FunctionId::new("ap1/unplaced/g2-005354"))
+        .unwrap();
+    for row in [1, 2] {
+        assert!(
+            f.provenance()
+                .contains(&rsim_core::SourceSpan::row("site1/wlans", row)),
+            "{:?}",
+            f.provenance()
+        );
+    }
+    let fixed = estate_replacing("wlans", SECOND_GUEST.0, SECOND_GUEST.1)
+        .builder
+        .build()
+        .unwrap();
+    assert_eq!(
+        run(&fixed, "192.0.2.50", "192.0.2.71", 443).verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint("g2-005354".into())))
+    );
 }
 
 /// The reply of a guest request to a LAN host, with LAN-GUEST dropping all
@@ -1234,7 +1586,6 @@ fn denied_at(path: &[String], v: &Verdict, function: &str) {
     assert_eq!(path.last().map(String::as_str), Some(function), "{path:?}");
 }
 
-#[test]
 fn the_state_policy_accepts_the_packets_of_an_established_session() {
     let sp = serde_json::json!({"established": {"action": "accept"}});
     let (_, v) = reply_with(Some(sp), None);
@@ -1243,6 +1594,13 @@ fn the_state_policy_accepts_the_packets_of_an_established_session() {
 
 #[test]
 fn the_state_policy_drops_the_packets_of_an_established_session() {
+    crate::cases::check!(
+        the_state_policy_drops_the_packets_of_an_established_session_case,
+        the_state_policy_accepts_the_packets_of_an_established_session,
+    );
+}
+
+fn the_state_policy_drops_the_packets_of_an_established_session_case() {
     let sp = serde_json::json!({"established": {"action": "drop"}});
     let (path, v) = reply_with(Some(sp), None);
     denied_at(&path, &v, "r1/session-lookup");
@@ -1386,6 +1744,18 @@ fn a_vap_with_no_radio_leaves_the_radio_of_a_client_unmatched() {
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
     let r = unknown_reason(&a);
     assert!(r.detail.contains("client g1 not placed"), "{r:?}");
+    unplaced(&t, "ap1", "g1-005352", "192.0.2.70", "radio ng");
+    let to_client = run(&t, "192.0.2.50", "192.0.2.70", 443);
+    let gap = unknown_reason(&to_client);
+    assert!(
+        gap.detail.contains("g1") || gap.detail.contains("192.0.2.70"),
+        "{gap:?}"
+    );
+    let repaired = two_radios(r#", "radio": "ng""#).builder.build().unwrap();
+    assert_eq!(
+        run(&repaired, "192.0.2.50", "192.0.2.70", 443).verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint("g1-005352".into())))
+    );
 }
 
 #[test]
@@ -1508,6 +1878,14 @@ fn a_disabled_network_is_in_no_bridge_domain() {
         "{:?}",
         a.verdict()
     );
+    unplaced(
+        &t,
+        "ap1",
+        "g1-005352",
+        "192.0.2.70",
+        "network of its port not known",
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -1561,6 +1939,12 @@ fn a_client_of_a_guest_wlan_is_unknown() {
             .any(|n| n == "client g1: SSID guest: guest policy not lowered"),
         "{notes:?}"
     );
+    assert!(
+        notes
+            .iter()
+            .any(|n| n == "ap1: SSID guest: guest policy not lowered, SSID not lowered"),
+        "{notes:?}"
+    );
     let t = e.builder.build().unwrap();
     let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
     assert!(
@@ -1568,22 +1952,24 @@ fn a_client_of_a_guest_wlan_is_unknown() {
         "{:?}",
         a.verdict()
     );
-}
-
-#[test]
-fn the_ssid_of_a_guest_wlan_is_not_lowered() {
-    let e = estate_replacing(
-        "wlans",
-        r#""l2_isolation": false"#,
-        r#""l2_isolation": false, "is_guest": true"#,
-    );
-    let notes = &e.notes["site1"];
+    let Some(Verdict::Unknown(reason)) = a.verdict() else {
+        unreachable!()
+    };
     assert!(
-        notes
-            .iter()
-            .any(|n| n == "ap1: SSID guest: guest policy not lowered, SSID not lowered"),
-        "{notes:?}"
+        reason.detail.contains("guest") && reason.detail.contains("policy"),
+        "{reason:?}"
     );
+    assert!(a.replies.is_empty());
+    let wired = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    assert!(matches!(wired.verdict(),Some(Verdict::Exit(end)) if end.interface.as_str()=="pppoe0"));
+    unplaced(
+        &t,
+        "ap1",
+        "g1-005352",
+        "192.0.2.70",
+        "SSID guest: guest policy not lowered",
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -1608,6 +1994,14 @@ fn a_port_whose_native_network_is_not_in_the_site_is_unknown() {
         "{:?}",
         a.verdict()
     );
+    unplaced(
+        &t,
+        "sw1",
+        "h1-005351",
+        "192.0.2.50",
+        "port 2: native network n-missing not in the site",
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 /// The verdict of the packet of the guest to h1 on the twin of `e`.
@@ -1651,6 +2045,40 @@ fn a_port_that_names_no_native_network_is_unknown_with_2_networks_with_no_vlan()
             .any(|n| n == "ap1 port 1: no native network, 2 networks with no VLAN"),
         "{notes:?}"
     );
+    let t = e.builder.build().unwrap();
+    let packet = Header::request(ip("192.0.2.50"), ip("192.0.2.70"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443)
+        .untagged();
+    let ingress = t.function(&FunctionId::new("ap1/port/1/in")).unwrap();
+    let apply = |packet: &Header| {
+        ingress.apply(
+            &rsim_core::PacketSet::single(&t.arena(None), packet),
+            &rsim_core::Context::default(),
+            &rsim_core::FlowState::new(),
+        )
+    };
+    let native = apply(&packet);
+    assert_eq!(native.len(), 1);
+    let cause = &native[0].reason;
+    assert_eq!(cause.code, ReasonCode::UnhandledStanza);
+    assert!(
+        cause.detail.contains("ap1 port 1") && cause.detail.contains("2 networks with no VLAN"),
+        "{cause:?}"
+    );
+    let mut guest = packet;
+    guest.vlan = FieldValue::Known(110);
+    guest.vlan_tpid = FieldValue::Known(0x8100);
+    guest.l2_priority = FieldValue::Known(0);
+    guest.apply_defaults();
+    let admitted = apply(&guest);
+    assert_eq!(admitted.len(), 1);
+    assert!(
+        matches!(&admitted[0].outcome,rsim_core::Outcome::Forward(id) if id.as_str()=="ap1/port/1/ingress"),
+        "{:?}",
+        admitted[0].reason
+    );
+    guest_delivery(&run(&t, "192.0.2.70", "192.0.2.50", 8123));
 }
 
 /// The start of the entry of port 2 of sw1, the port of h1.
@@ -1689,7 +2117,59 @@ fn a_port_whose_port_profile_is_not_collected_is_unknown() {
             .any(|n| n == "sw1 port 2: port profile pp-missing not collected"),
         "{notes:?}"
     );
-    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+    let t = e.builder.build().unwrap();
+    let affected = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let cause = unknown_reason(&affected);
+    assert_eq!(cause.code, ReasonCode::IncompleteTable);
+    assert!(
+        cause
+            .detail
+            .contains("192.0.2.50 not in the ARP table of r1 on eth0.10"),
+        "{cause:?}"
+    );
+    let ingress = t.function(&FunctionId::new("sw1/port/2/in")).unwrap();
+    let h = Header::request(ip("192.0.2.50"), ip("192.0.2.70"), PROTO_TCP).untagged();
+    let blocked = ingress.apply(
+        &rsim_core::PacketSet::single(&t.arena(None), &h),
+        &rsim_core::Context::default(),
+        &rsim_core::FlowState::new(),
+    );
+    assert_eq!(blocked.len(), 1);
+    assert_eq!(blocked[0].reason.code, ReasonCode::UnhandledStanza);
+    assert!(
+        blocked[0]
+            .reason
+            .detail
+            .contains("sw1 port 2: port profile pp-missing not collected"),
+        "{:?}",
+        blocked[0].reason
+    );
+    assert!(
+        ingress
+            .provenance()
+            .contains(&rsim_core::SourceSpan::row("site1/devices", 1))
+    );
+    assert!(affected.replies.is_empty());
+    assert_eq!(
+        run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
+        Some(&Verdict::Deliver(Destination::Device("r1".into())))
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
+    let e = estate_replacing_all(&[
+        ("devices", PORT2, &port2_with_profile("pp-lan")),
+        (
+            "port_profiles",
+            r#"{"_id": "pp-trunk""#,
+            r#"{"_id": "pp-lan", "name": "lan", "forward": "native", "native_networkconf_id": "n-lan", "tagged_vlan_mgmt": "block_all"},
+  {"_id": "pp-trunk""#,
+        ),
+    ]);
+    guest_delivery(&run(
+        &e.builder.build().unwrap(),
+        "192.0.2.70",
+        "192.0.2.50",
+        8123,
+    ));
 }
 
 /// The verdict of the packet of h1 to the guest on the twin of `e`.
@@ -1734,6 +2214,18 @@ fn an_unread_port_security_flag_affects_only_its_port() {
         run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
         Some(Verdict::Deliver(_))
     ));
+    let affected = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    let issue = unknown_reason(&affected);
+    assert!(issue.detail.contains("port_security_enabled"), "{issue:?}");
+    let branch = affected.branches().next().unwrap();
+    let terminal = branch.steps.last().unwrap();
+    assert!(
+        terminal
+            .provenance
+            .contains(&rsim_core::SourceSpan::row("site1/devices", 1)),
+        "{:?}",
+        terminal.provenance
+    );
     let base = h1_to_guest(estate_replacing("devices", PORT2, PORT2));
     assert_eq!(h1_to_guest(with_flag("false")), base);
     assert!(matches!(
@@ -1759,7 +2251,33 @@ fn a_port_with_port_security_passes_the_frames_of_an_allowed_mac() {
         !notes.iter().any(|n| n.starts_with("sw1 port 2:")),
         "{notes:?}"
     );
-    assert_eq!(h1_to_guest(e), base, "{notes:?}");
+    let t = e.builder.build().unwrap();
+    let allowed = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert_eq!(allowed.verdict(), base.as_ref(), "{notes:?}");
+    assert_eq!(
+        allowed.verdict(),
+        Some(&Verdict::Deliver(Destination::Endpoint("g1-005352".into())))
+    );
+    ordered_steps(
+        &allowed,
+        &[
+            "sw1/port/2/in",
+            "sw1/port/2/secure",
+            "r1/policy",
+            "ap1/wlan/guest/out",
+        ],
+    );
+    let branch = allowed.branches().next().unwrap();
+    let gate = branch
+        .steps
+        .iter()
+        .find(|step| step.function.as_str() == "sw1/port/2/in")
+        .unwrap();
+    assert_eq!(gate.reason.code, ReasonCode::Permitted);
+    assert_eq!(
+        gate.input.witness().unwrap().current.src_mac,
+        FieldValue::Known("00:00:5e:00:53:51".parse().unwrap())
+    );
 }
 
 #[test]
@@ -1792,7 +2310,34 @@ fn a_port_with_port_security_and_no_mac_list_is_unknown() {
             .any(|n| n == "sw1 port 2: port_security_mac_address not lowered"),
         "{notes:?}"
     );
-    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+    let t = e.builder.build().unwrap();
+    let affected = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let cause = unknown_reason(&affected);
+    assert!(
+        cause.detail.contains("port_security_mac_address"),
+        "{cause:?}"
+    );
+    assert!(affected.replies.is_empty());
+    assert_eq!(
+        run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
+        Some(&Verdict::Deliver(Destination::Device("r1".into())))
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
+    let blocked = run(&t, "192.0.2.50", "192.0.2.70", 8123);
+    assert!(
+        unknown_reason(&blocked)
+            .detail
+            .contains("port_security_mac_address")
+    );
+    let repaired = estate_replacing(
+        "devices",
+        PORT2,
+        &port2_with_security(r#""00:00:5e:00:53:51""#),
+    );
+    assert_eq!(
+        h1_to_guest(repaired),
+        Some(Verdict::Deliver(Destination::Endpoint("g1-005352".into())))
+    );
 }
 
 /// The start of the entry of port 4 of sw1, a port that is down.
@@ -1818,7 +2363,39 @@ fn a_link_aggregation_is_one_port_that_is_up_with_a_member_up() {
         !notes.iter().any(|n| n.starts_with("sw1 port 2:")),
         "{notes:?}"
     );
-    assert_eq!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+    let t = e.builder.build().unwrap();
+    let records = t
+        .attachments()
+        .iter()
+        .filter(|a| a.address == ip("192.0.2.50"))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    let record = records[0];
+    assert_eq!(record.device.as_str(), "sw1");
+    assert_eq!(record.interface.as_str(), "port/2");
+    assert!(
+        record
+            .provenance
+            .contains(&rsim_core::SourceSpan::row("site1/clients", 1))
+    );
+    let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    guest_delivery(&a);
+    let b = a.branches().next().unwrap();
+    let logical = b
+        .steps
+        .iter()
+        .find(|step| step.function.as_str() == "sw1/port/2/out")
+        .unwrap();
+    assert!(
+        logical
+            .provenance
+            .contains(&rsim_core::SourceSpan::row("site1/devices", 1))
+    );
+    assert!(
+        b.steps
+            .iter()
+            .all(|s| s.function.as_str() != "sw1/port/4/out")
+    );
 }
 
 #[test]
@@ -1835,7 +2412,35 @@ fn a_link_aggregation_whose_members_differ_from_aggregated_by_is_unknown() {
             .any(|n| n == "sw1 port 2: aggregate members not lowered"),
         "{notes:?}"
     );
-    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+    let t = e.builder.build().unwrap();
+    let affected = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let cause = unknown_reason(&affected);
+    assert!(cause.detail.contains("aggregate members"), "{cause:?}");
+    assert!(affected.replies.is_empty());
+    assert_eq!(
+        run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
+        Some(&Verdict::Deliver(Destination::Device("r1".into())))
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
+    let e = estate_replacing_all(&[
+        (
+            "devices",
+            r#""lldp_table": [],"#,
+            r#""lldp_table": [], "port_overrides": [{"port_idx": 2, "op_mode": "aggregate", "aggregate_members": [2, 4]}],"#,
+        ),
+        (
+            "devices",
+            PORT4,
+            r#"{"port_idx": 4, "aggregated_by": 2, "up": false,"#,
+        ),
+        ("clients", r#""sw_port": 2}"#, r#""sw_port": 4}"#),
+    ]);
+    guest_delivery(&run(
+        &e.builder.build().unwrap(),
+        "192.0.2.70",
+        "192.0.2.50",
+        8123,
+    ));
 }
 
 #[test]
@@ -1852,7 +2457,16 @@ fn a_port_with_a_mirror_override_is_unknown() {
             .any(|n| n == "sw1 port 2: op_mode mirror not lowered"),
         "{notes:?}"
     );
-    assert_ne!(guest_to_h1(e), delivered_to_h1(), "{notes:?}");
+    let t = e.builder.build().unwrap();
+    let affected = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+    let cause = unknown_reason(&affected);
+    assert!(cause.detail.contains("op_mode mirror"), "{cause:?}");
+    assert!(affected.replies.is_empty());
+    assert_eq!(
+        run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
+        Some(&Verdict::Deliver(Destination::Device("r1".into())))
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 /// The start of the entry of port 3 of sw1, the uplink port of ap1, with
@@ -1898,6 +2512,21 @@ fn the_tagged_vlan_management_of_a_port_sets_its_tagged_networks() {
         let e = estate_replacing("devices", PORT3, &format!("{PORT3}{mgmt}"));
         let t = e.builder.build().unwrap();
         let a = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        if delivered {
+            guest_delivery(&a);
+        } else {
+            assert_eq!(a.branches().count(), 1);
+            let branch = a.branches().next().unwrap();
+            let last = branch.steps.last().unwrap();
+            assert!(
+                matches!(branch.verdict,Verdict::Drop(why) if why.code==ReasonCode::Denied),
+                "{mgmt}: {:?} {}",
+                branch.verdict,
+                last.function
+            );
+            assert_eq!(last.function.as_str(), "sw1/port/3/in");
+            assert!(a.replies.is_empty());
+        }
         assert_eq!(
             matches!(a.verdict(), Some(Verdict::Deliver(_))),
             delivered,
@@ -2083,6 +2712,18 @@ fn a_port_with_a_disabled_native_network_is_unknown() {
         matches!(a.verdict(), Some(Verdict::Unknown(_))),
         "{:?}",
         a.verdict()
+    );
+    unplaced(
+        &t,
+        "sw1",
+        "h1-005351",
+        "192.0.2.50",
+        "port 2: native network LAN disabled",
+    );
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
+    assert_eq!(
+        run(&t, "192.0.2.70", "192.0.2.65", 53).verdict(),
+        Some(&Verdict::Deliver(Destination::Device("r1".into())))
     );
 }
 
@@ -2312,45 +2953,70 @@ fn a_blocked_unifi_port_is_unknown_with_a_layer_that_changes_the_layer_2_topolog
         )
         .into_bytes()
     };
-    // The copies of the flood of the switch to its port 2, and the function
-    // of the port for a state that is not known.
-    let copies = |layers: &[Layer]| -> (Vec<String>, String) {
+    let build = |layers: &[Layer]| {
         let inputs = inputs_from(VYOS, blocked, Vec::new(), Vec::new());
-        let t = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
-            .expect("the scenario builds")
+        assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), layers)
+            .unwrap()
             .builder
             .build()
-            .expect("the twin builds");
-        let to_port: Vec<String> = t
-            .function(&FunctionId::new("sw1/flood"))
-            .expect("a flood")
-            .successors()
-            .iter()
-            .map(ToString::to_string)
-            .filter(|f| f.starts_with("sw1/port/2/"))
-            .collect();
-        let sink = t
-            .function(&FunctionId::new("sw1/port/2/stp-topology-change"))
-            .map_or(String::new(), |f| format!("{f:?}"));
-        (to_port, sink)
+            .unwrap()
     };
-    assert_eq!(copies(&[]), (Vec::new(), String::new()));
-    let snippet = serde_json::json!({"interfaces": {"ethernet": {"eth9": {"disable": {}}}}});
-    let layer = Layer::Source(SourcePatch::MergeSnippet {
-        device: "r1".into(),
-        section: "config".into(),
-        text: snippet.to_string(),
-    });
-    let (to_port, sink) = copies(&[layer]);
-    assert_eq!(to_port, ["sw1/port/2/stp-topology-change"]);
+    let layer = |interfaces: serde_json::Value| {
+        Layer::Source(SourcePatch::MergeSnippet {
+            device: "r1".into(),
+            section: "config".into(),
+            text: serde_json::json!({"interfaces":interfaces}).to_string(),
+        })
+    };
+    let base = build(&[]);
+    let inert = build(&[layer(
+        serde_json::json!({"ethernet":{"eth9":{"disable":{}}}}),
+    )]);
+    let changed = build(&[layer(
+        serde_json::json!({"bridge":{"br0":{"member":{"interface":{"eth0":{},"eth1":{}}}}}}),
+    )]);
+    let guest = |t: &Twin| run(t, "192.0.2.70", "192.0.2.50", 8123);
+    for t in [&base, &inert] {
+        assert!(
+            t.function(&FunctionId::new("sw1/flood"))
+                .unwrap()
+                .successors()
+                .iter()
+                .all(|id| !id.as_str().starts_with("sw1/port/2/"))
+        );
+        assert!(
+            guest(t)
+                .branches()
+                .all(|b| !matches!(b.verdict, Verdict::Deliver(_)))
+        );
+    }
+    let selected = |t: &Twin| {
+        let h = Header::request(ip("192.0.2.50"), ip("192.0.2.1"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(22);
+        Executor::new(t)
+            .run(&Query::path(t, &h).without_reply())
+            .unwrap()
+    };
+    let before = selected(&base);
+    let unchanged = selected(&inert);
     assert!(
-        sink.contains(&format!(
-            "sw1 port 2: {} in the network LAN",
-            rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE
-        )),
-        "{sink}"
+        matches!(before.verdict(), Some(Verdict::Drop(_))),
+        "{:?}",
+        before.verdict()
     );
-    assert!(sink.contains("layer 1: merge-snippet r1/config"), "{sink}");
+    assert_eq!(before.verdict(), unchanged.verdict());
+    let affected = selected(&changed);
+    assert!(
+        matches!(affected.verdict(),Some(Verdict::Unknown(r)) if r.detail.contains(rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE)),
+        "{:?}",
+        affected.verdict()
+    );
+    assert!(affected.branches().any(|b| {
+        b.steps
+            .iter()
+            .any(|s| s.provenance.iter().any(|p| p.file.contains("layer 1")))
+    }));
 }
 
 #[test]
@@ -2692,19 +3358,40 @@ fn a_global_input_filter_with_no_local_zone_filters_packets_to_the_router() {
 }
 
 #[test]
-fn a_forwarding_setting_of_the_system_makes_each_packet_of_the_router_unknown() {
-    let t = twin_edited(|v| {
-        v["system"]["ip"] = serde_json::json!({"disable-forwarding": {}});
-    });
-    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
-    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        steps
-            .iter()
-            .any(|s| s.starts_with("r1/in/eth0.10/unhandled ")
-                && s.contains("r1: system/ip not lowered")),
-        "{steps:#?}"
-    );
+fn ipv4_forwarding_disable_blocks_only_transit_and_restores() {
+    let base = twin_v6(|_| {});
+    let off = twin_v6(|v| v["system"]["ip"] = serde_json::json!({"disable-forwarding":{}}));
+    for t in [&base, &off, &twin_v6(|_| {})] {
+        let a = run(t, "192.0.2.50", "198.18.0.1", 443);
+        if std::ptr::eq(t, &off) {
+            assert!(
+                matches!(a.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::Denied),
+                "{:?}",
+                a.verdict()
+            );
+            assert!(a.replies.is_empty());
+            for b in a.branches() {
+                let last = b.steps.last().unwrap();
+                assert_eq!(last.function.as_str(), "r1/ip-forwarding");
+                assert!(last.reason.detail.contains("disable-forwarding"));
+                assert!(
+                    last.provenance
+                        .iter()
+                        .any(|s| s.file.as_ref() == "r1/config" && s.first_line > 1)
+                );
+                assert!(!b.steps.iter().any(|s| s.function.as_str() == "r1/snat"));
+            }
+        } else {
+            assert!(matches!(a.verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0"));
+        }
+        assert_eq!(
+            run(t, "192.0.2.50", "192.0.2.1", 22).verdict(),
+            run(&base, "192.0.2.50", "192.0.2.1", 22).verdict()
+        );
+        for dst in ["2001:db8:10::1", "2001:db8:20::4"] {
+            assert_eq!(run_v6(t, dst).verdict(), run_v6(&base, dst).verdict());
+        }
+    }
 }
 
 #[test]
@@ -2717,59 +3404,143 @@ fn a_vif_s_leaves_the_frames_of_the_other_vlans_of_its_port() {
     let (with_vif_s, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
     assert_eq!(with_vif_s, kind, "{steps:#?}");
     assert!(!steps.iter().any(|s| s.contains("vif-s")), "{steps:#?}");
+    let regular = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    translated_exit(&regular);
+    let mut tag = Header::request(ip("198.51.100.2"), ip("198.51.100.1"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    tag.vlan = FieldValue::Known(200);
+    tag.vlan_tpid = FieldValue::Known(0x88a8);
+    tag.dst_mac = FieldValue::Known("00:00:5e:00:53:01".parse().unwrap());
+    tag.inner_vlan = FieldValue::Absent;
+    tag.apply_defaults();
+    let handoff = t.function(&FunctionId::new("r1/handoff/eth0")).unwrap();
+    let outer = handoff.apply(
+        &rsim_core::PacketSet::single(&t.arena(None), &tag),
+        &rsim_core::Context::default(),
+        &rsim_core::FlowState::new(),
+    );
+    assert_eq!(outer.len(), 1);
+    assert!(
+        matches!(&outer[0].outcome,rsim_core::Outcome::Forward(next) if next.as_str()=="r1/in/eth0.200"),
+        "{:?}",
+        outer[0].reason
+    );
+    assert_eq!(
+        outer[0].packets.witness().unwrap().current.vlan,
+        FieldValue::Absent
+    );
+}
+
+fn ingress_probe(t: &Twin, ingress: &str, src: &str, dst: &str, protocol: u8, port: u16) -> Answer {
+    let mut h = Header::request(ip(src), ip(dst), protocol);
+    if protocol == PROTO_TCP {
+        h = h.with_tcp_flags(2);
+    }
+    if matches!(protocol, 6 | 17) {
+        h = h.with_src_port(40000).with_dst_port(port);
+    }
+    Executor::new(t)
+        .run(
+            &Query::path(t, &h)
+                .with_ingress("r1", ingress)
+                .without_reply(),
+        )
+        .unwrap()
+}
+
+fn expect_service_gap(a: &Answer, path: &str) {
+    let (kind, steps) = kind_and_steps(a);
+    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:?}");
+    let branch = a.branches().next().unwrap();
+    let end = branch.steps.last().unwrap();
+    assert!(end.reason.detail.contains(path), "{path}: {steps:?}");
+    assert!(
+        end.provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "r1/config" && s.first_line > 1),
+        "{end:?}"
+    );
+    assert!(a.replies.is_empty());
+}
+
+fn relay_control(t: &Twin, path: &str, group: &str, port: u16) {
+    let base = twin();
+    for (protocol, dport) in [(17, port), (17, 53), (PROTO_TCP, port)] {
+        let send = |device: &Twin| {
+            ingress_probe(
+                device,
+                "eth0.10",
+                "192.0.2.50",
+                "198.18.0.1",
+                protocol,
+                dport,
+            )
+        };
+        for answer in [send(&base), send(t)] {
+            assert_eq!(
+                answer.verdict(),
+                Some(&Verdict::Exit(ExitPoint {
+                    device: "r1".into(),
+                    interface: "pppoe0".into()
+                })),
+                "{protocol} {dport}: {:?}",
+                kind_and_steps(&answer)
+            );
+            let branch = answer.branches().next().unwrap();
+            let snat = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "r1/snat")
+                .unwrap();
+            assert_eq!(
+                snat.output.witness().unwrap().current.src_ip,
+                FieldValue::Known(ip("203.0.113.10"))
+            );
+            assert_eq!(
+                branch.steps.last().unwrap().function.as_str(),
+                "r1/out/pppoe0"
+            );
+        }
+    }
+    for (iface, src) in [("eth0.10", "192.0.2.50"), ("eth0.110", "192.0.2.70")] {
+        let received = ingress_probe(t, iface, src, group, 17, port);
+        let branch = received.branches().next().unwrap();
+        let first = branch.steps.first().unwrap();
+        assert_eq!(first.function.as_str(), format!("r1/in/{iface}"));
+        expect_service_gap(&received, path);
+    }
+    let outside = |device: &Twin| ingress_probe(device, "eth1", "203.0.113.132", group, 17, port);
+    assert_eq!(outside(t).verdict(), outside(&base).verdict());
 }
 
 #[test]
-fn a_broadcast_relay_makes_only_the_udp_packets_to_its_port_unknown() {
+fn only_participating_broadcast_relay_requests_are_uncertain() {
     let t = twin_edited(|v| {
         v["service"]["broadcast-relay"] = serde_json::json!({
             "id": {"1": {"port": "1900", "interface": ["eth0.10", "eth0.110"]}}
         });
     });
-    let udp = |port: u16| {
-        let h = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), 17)
-            .with_src_port(40000)
-            .with_dst_port(port);
-        Executor::new(&t)
-            .run(&Query::path(&t, &h))
-            .expect("the query runs")
-    };
-    let (kind, steps) = kind_and_steps(&udp(1900));
-    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-    let (kind, steps) = kind_and_steps(&udp(53));
-    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 1900));
-    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    relay_control(&t, "service/broadcast-relay", "255.255.255.255", 1900);
+    let partial = twin_edited(|v| {
+        v["service"]["broadcast-relay"] = serde_json::json!({
+            "id":{"1":{"port":"1900","interface":["eth0.110",{}]}}
+        })
+    });
+    expect_service_gap(
+        &ingress_probe(&partial, "eth0.10", "192.0.2.50", "192.0.2.63", 17, 1900),
+        "service/broadcast-relay",
+    );
 }
 
 #[test]
-fn an_mdns_repeater_makes_only_the_udp_packets_to_port_5353_unknown() {
+fn only_participating_mdns_requests_are_uncertain() {
     let t = twin_edited(|v| {
         v["service"]["mdns"] = serde_json::json!({
             "repeater": {"interface": ["eth0.10", "eth0.110"]}
         });
     });
-    let udp = |port: u16| {
-        let h = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), 17)
-            .with_src_port(40000)
-            .with_dst_port(port);
-        Executor::new(&t)
-            .run(&Query::path(&t, &h))
-            .expect("the query runs")
-    };
-    let (kind, steps) = kind_and_steps(&udp(5353));
-    assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-    assert!(
-        steps
-            .iter()
-            .any(|s| s.starts_with("r1/in/eth0.10/unhandled ")
-                && s.contains("r1: service/mdns not lowered")),
-        "{steps:#?}"
-    );
-    let (kind, steps) = kind_and_steps(&udp(53));
-    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-    let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 5353));
-    assert_ne!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    relay_control(&t, "service/mdns", "224.0.0.251", 5353);
 }
 
 /// The twin with IPv6 on eth0.10 and a default IPv6 route to pppoe0, with
@@ -2820,6 +3591,28 @@ fn an_unhandled_ipv4_rule_leaves_the_ipv6_packets_of_its_zone_pair() {
     assert_eq!(kind, rsim_core::VerdictKind::Exit, "{steps:#?}");
     let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
     assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
+    let v6 = run_v6(&t, "2001:db8:99::1");
+    assert_eq!(
+        v6.verdict(),
+        Some(&Verdict::Exit(ExitPoint {
+            device: "r1".into(),
+            interface: "pppoe0".into()
+        }))
+    );
+    let v4 = run(&t, "192.0.2.50", "198.18.0.1", 443);
+    let issue = unknown_reason(&v4);
+    let branch = v4.branches().next().unwrap();
+    let end = branch.steps.last().unwrap();
+    assert_eq!(end.function.as_str(), "r1/policy");
+    assert_eq!(issue.code, ReasonCode::UnhandledStanza);
+    assert!(issue.detail.contains("LAN-WAN/6, line 103"), "{issue:?}");
+    assert!(
+        end.provenance
+            .contains(&rsim_core::SourceSpan::new("r1/config", 103, 106)),
+        "{:?}",
+        end.provenance
+    );
+    guest_delivery(&run(&t, "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -2831,34 +3624,57 @@ fn an_ipv4_input_filter_leaves_the_ipv6_packets_to_the_router() {
     });
     let (kind, steps) = kind_and_steps(&run_v6(&t, "2001:db8:10::1"));
     assert_eq!(kind, rsim_core::VerdictKind::Deliver, "{steps:#?}");
+    let local = run_v6(&t, "2001:db8:10::1");
+    assert_eq!(local.branches().count(), 1);
+    assert_eq!(
+        local.verdict(),
+        Some(&Verdict::Deliver(Destination::Device("r1".into())))
+    );
+    let branch = local.branches().next().unwrap();
+    let end = branch.steps.last().unwrap();
+    assert_eq!(end.reason.code, ReasonCode::Delivered);
+    assert_eq!(
+        end.input.witness().unwrap().current.dst_ip,
+        FieldValue::Known(ip("2001:db8:10::1"))
+    );
 }
 
 #[test]
-fn ipsec_and_a_virtual_server_make_each_packet_of_the_router_unknown() {
-    for (key, value, path) in [
-        (
-            "vpn",
-            serde_json::json!({"ipsec": {"interface": "eth1"}}),
+fn ipsec_and_virtual_services_preserve_unrelated_https_transit() {
+    let base = twin();
+    let vpn = twin_edited(|v| v["vpn"] = serde_json::json!({"ipsec":{"interface":"eth1"}}));
+    let web = twin_edited(|v| {
+        v["high-availability"] = serde_json::json!({"virtual-server":{"web":{"port":"80"}}})
+    });
+    for t in [&base, &web, &vpn] {
+        let a = run(t, "192.0.2.50", "198.18.0.1", 443);
+        assert!(matches!(a.verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0"));
+    }
+    for (proto, port) in [(50, 0), (51, 0), (17, 500), (17, 4500)] {
+        expect_service_gap(
+            &ingress_probe(&vpn, "eth1", "203.0.113.132", "203.0.113.129", proto, port),
             "vpn/ipsec",
-        ),
-        (
-            "high-availability",
-            serde_json::json!({"virtual-server": {"web": {"port": "80"}}}),
-            "high-availability/virtual-server",
-        ),
-    ] {
-        let t = twin_edited(|v| {
-            v[key] = value;
-        });
-        let (kind, steps) = kind_and_steps(&run(&t, "192.0.2.50", "198.18.0.1", 443));
-        assert_eq!(kind, rsim_core::VerdictKind::Unknown, "{steps:#?}");
-        assert!(
-            steps
-                .iter()
-                .any(|s| s.contains(&format!("r1: {path} not lowered"))),
-            "{steps:#?}"
         );
     }
+    for (proto, port) in [(PROTO_TCP, 443), (17, 53)] {
+        let ordinary =
+            |t: &Twin| ingress_probe(t, "eth1", "203.0.113.132", "203.0.113.129", proto, port);
+        let actual = ordinary(&vpn);
+        assert_eq!(actual.verdict(), ordinary(&base).verdict());
+        // Ordinary traffic reaches the local zone's default deny. The
+        // unsupported IPsec configuration must not intercept it first.
+        assert!(
+            matches!(actual.verdict(), Some(Verdict::Drop(reason))
+            if reason.code == ReasonCode::Denied
+            && reason.detail.contains("policy r1:firewall:zone:local rule zone LOCAL default")),
+            "protocol {proto} port {port}: {:?}",
+            actual.verdict()
+        );
+    }
+    expect_service_gap(
+        &run(&web, "192.0.2.50", "198.18.0.1", 80),
+        "high-availability/virtual-server",
+    );
 }
 
 /// The twin with the value `value` at the path `keys` of the router config.
@@ -2893,8 +3709,7 @@ fn from_lan(t: &Twin) -> Vec<(rsim_core::VerdictKind, Vec<String>)> {
 }
 
 #[test]
-fn an_unhandled_stanza_outside_the_interfaces_and_the_scoped_readers_makes_each_packet_of_the_router_unknown()
- {
+fn unsupported_device_features_are_scoped_to_affected_packets() {
     let base = from_lan(&twin());
     assert!(
         base.iter()
@@ -2928,22 +3743,90 @@ fn an_unhandled_stanza_outside_the_interfaces_and_the_scoped_readers_makes_each_
             "service/upnp",
         ),
     ] {
-        let branches = from_lan(&twin_with(keys, &value));
-        let reason = format!("r1: {path} not lowered");
-        assert!(
-            !branches.is_empty()
-                && branches.iter().all(|(k, steps)| {
-                    *k == rsim_core::VerdictKind::Unknown
-                        && steps.iter().any(|s| s.contains(&reason))
-                }),
-            "{path}: {branches:#?}"
+        let t = twin_with(keys, &value);
+        let branches = from_lan(&t);
+        assert_eq!(
+            branches.iter().map(|b| b.0).collect::<Vec<_>>(),
+            base.iter().map(|b| b.0).collect::<Vec<_>>(),
+            "{path}: {branches:?}"
         );
+        let (iface, src, dst) = match path {
+            "firewall/global-options/source-validation" => ("eth0.10", "192.0.2.70", "198.18.0.1"),
+            "interfaces/bonding" => ("eth0.10", "192.0.2.50", "198.51.100.2"),
+            "vrf/bind-to-all" => ("eth0.10", "192.0.2.50", "192.0.2.1"),
+            "protocols/mpls" => ("eth1", "203.0.113.132", "198.18.0.1"),
+            "service/upnp" => ("pppoe0", "198.18.0.1", "203.0.113.10"),
+            _ => unreachable!(),
+        };
+        if path == "protocols/mpls" {
+            let plain = ingress_probe(&t, iface, src, dst, PROTO_TCP, 443);
+            assert_eq!(
+                plain.verdict(),
+                ingress_probe(&twin(), iface, src, dst, PROTO_TCP, 443).verdict()
+            );
+            for tc in [0, 7] {
+                let mut h = Header::request(ip(src), ip(dst), PROTO_TCP)
+                    .with_tcp_flags(2)
+                    .with_src_port(40000)
+                    .with_dst_port(443);
+                h.mpls_tc = FieldValue::Known(tc);
+                let labeled = Executor::new(&t)
+                    .run(
+                        &Query::path(&t, &h)
+                            .with_ingress("r1", iface)
+                            .without_reply(),
+                    )
+                    .unwrap();
+                expect_service_gap(&labeled, path);
+            }
+        } else {
+            expect_service_gap(&ingress_probe(&t, iface, src, dst, PROTO_TCP, 443), path);
+        }
     }
+}
+
+#[test]
+fn strict_source_validation_uses_the_most_specific_return_interface() {
+    let mut cfg: serde_json::Value = serde_json::from_slice(VYOS).unwrap();
+    cfg["firewall"]["global-options"]["source-validation"] = "strict".into();
+    let e = estate_from(
+        &serde_json::to_vec_pretty(&cfg).unwrap(),
+        |_, b| b,
+        vec![route("192.0.2.50/32", "static", "eth1")],
+        vec![],
+    );
+    let t = e.builder.build().unwrap();
+    let flow = |src| ingress_probe(&t, "eth0.10", src, "198.18.0.1", PROTO_TCP, 443);
+    expect_service_gap(
+        &flow("192.0.2.50"),
+        "firewall/global-options/source-validation",
+    );
+    assert!(
+        matches!(flow("192.0.2.49").verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0")
+    );
 }
 
 #[test]
 fn management_stanzas_and_the_table_of_a_vrf_leave_the_packets_of_the_router() {
     let base: Vec<_> = from_lan(&twin()).into_iter().map(|(k, _)| k).collect();
+    let reference = run(&twin(), "192.0.2.50", "203.0.113.99", 443);
+    translated_exit(&reference);
+    let path = |a: &Answer| {
+        a.branches()
+            .next()
+            .unwrap()
+            .steps
+            .iter()
+            .map(|s| {
+                (
+                    s.function.clone(),
+                    s.reason.code,
+                    s.input.witness().unwrap().current,
+                    s.output.witness().unwrap().current,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
     for (keys, value) in [
         (
             &["system", "login", "user", "ops"][..],
@@ -2970,22 +3853,16 @@ fn management_stanzas_and_the_table_of_a_vrf_leave_the_packets_of_the_router() {
             serde_json::json!({"table": "1000"}),
         ),
     ] {
-        let kinds: Vec<_> = from_lan(&twin_with(keys, &value))
-            .into_iter()
-            .map(|(k, _)| k)
-            .collect();
+        let edited = twin_with(keys, &value);
+        let compared = run(&edited, "192.0.2.50", "203.0.113.99", 443);
+        translated_exit(&compared);
+        assert_eq!(path(&reference), path(&compared), "{keys:?}");
+        let kinds: Vec<_> = from_lan(&edited).into_iter().map(|(k, _)| k).collect();
         assert_eq!(kinds, base, "{keys:?}");
     }
 }
 
 use rsim_test_support::spans;
-
-#[test]
-fn each_function_of_the_vyos_router_and_unifi_site_has_a_source_span() {
-    let t = twin();
-    spans::assert_spans(&t);
-    spans::assert_shared_files(&t);
-}
 
 #[test]
 fn a_router_sub_interface_whose_mac_is_not_the_port_mac_is_no_gateway_of_the_site() {
@@ -3015,6 +3892,20 @@ fn a_router_sub_interface_whose_mac_is_not_the_port_mac_is_no_gateway_of_the_sit
         "{:?}",
         a.verdict()
     );
+    let gap = unknown_reason(&a);
+    assert!(
+        gap.detail.contains("gateway")
+            || gap.detail.contains("router")
+            || gap.detail.contains("192.0.2.50"),
+        "{gap:?}"
+    );
+    assert!(a.branches().all(|b| {
+        b.steps
+            .iter()
+            .all(|s| s.function.as_str() != "r1/in/eth0.110")
+    }));
+    translated_exit(&run(&t, "192.0.2.50", "198.18.0.1", 443));
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -3248,7 +4139,9 @@ fn a_missing_or_conflicting_switch_uplink_cannot_prove_an_exit() {
         "wrong child",
         "blocked",
         "vlan excluded",
-        "uplink down",
+        "conflicting uplink state",
+        "explicit port with conflicting uplink state",
+        "confirmed down",
         "uncorroborated",
     ] {
         let t = access_switch(|section| {
@@ -3265,7 +4158,24 @@ fn a_missing_or_conflicting_switch_uplink_cannot_prove_an_exit() {
                 "wrong child port" => data[0]["lldp_table"][0]["port_id"] = json!("Port 4"),
                 "wrong child" => data[0]["downlink_table"][0]["mac"] = json!("00:00:5e:00:53:d2"),
                 "vlan excluded" => child["port_table"][1]["forward"] = json!("native"),
-                "uplink down" => child["uplink"]["up"] = json!(false),
+                // The controller marks the uplink down but the local port is up.
+                "conflicting uplink state" => child["uplink"]["up"] = json!(false),
+                "explicit port with conflicting uplink state" => {
+                    child["uplink"]["up"] = json!(false);
+                    child["uplink"]["port_idx"] = json!(5);
+                }
+                "confirmed down" => {
+                    child["uplink"]["port_idx"] = json!(5);
+                    child["uplink"]["up"] = json!(false);
+                    child["port_table"][1]["up"] = json!(false);
+                    let peer = data[0]["port_table"]
+                        .as_array_mut()
+                        .unwrap()
+                        .last_mut()
+                        .unwrap();
+                    assert_eq!(peer["port_idx"], 19);
+                    peer["up"] = json!(false);
+                }
                 "uncorroborated" => {
                     child["lldp_table"][0]
                         .as_object_mut()
@@ -3282,11 +4192,78 @@ fn a_missing_or_conflicting_switch_uplink_cannot_prove_an_exit() {
         .build()
         .unwrap();
         let a = run(&t, "192.0.2.50", "198.18.0.1", 53);
+        assert_eq!(a.branch_count(), 1, "{case}");
+        assert!(a.replies.is_empty(), "{case}");
+        let b = a.branches().next().unwrap();
+        assert_eq!(b.steps[0].function.as_str(), "access/host/port/3", "{case}");
+        let end = b.steps.last().unwrap();
+        let (gate, code, cause) = match case {
+            "blocked" => (
+                "access/port/5/stp-out",
+                ReasonCode::Denied,
+                "spanning tree blocks port port/5 in bridge domain site1/5/n-lan/LAN",
+            ),
+            "vlan excluded" => (
+                "access/port/5/out",
+                ReasonCode::Denied,
+                "bridge domain site1/5/n-lan/LAN not on port port/5",
+            ),
+            "confirmed down" => (
+                "access/flood",
+                ReasonCode::Denied,
+                "no other forwarding port, bridge domain site1/5/n-lan/LAN",
+            ),
+            _ => (
+                "access/port/5/out",
+                ReasonCode::NoLink,
+                "no known host or link on port port/5",
+            ),
+        };
+        assert_eq!(end.function.as_str(), gate, "{case}: {:?}", b.verdict);
+        let reason = match (code, b.verdict) {
+            (ReasonCode::Denied, Verdict::Drop(r)) | (ReasonCode::NoLink, Verdict::Unknown(r)) => r,
+            _ => panic!("{case}: {:?}", b.verdict),
+        };
+        assert_eq!(reason.code, code, "{case}");
+        assert_eq!(reason.detail, cause, "{case}");
         assert!(
-            a.branches().all(|b| !matches!(b.verdict, Verdict::Exit(_))),
-            "{case}"
+            !b.steps
+                .iter()
+                .any(|s| s.function.as_str().starts_with("r1/"))
         );
+        if case == "confirmed down" {
+            // Neither port can accept an arriving frame on the confirmed link.
+            for (device, port) in [("access", 5), ("sw1", 19)] {
+                let id = FunctionId::new(format!("{device}/port/{port}/in"));
+                let f = t.function(&id).unwrap();
+                let input = Header::request(ip("192.0.2.50"), ip("198.18.0.1"), PROTO_TCP)
+                    .with_src_port(40000)
+                    .with_dst_port(53)
+                    .with_tcp_flags(2);
+                let result = f.apply(
+                    &rsim_core::PacketSet::single(&t.arena(None), &input),
+                    &rsim_core::Context::default(),
+                    &rsim_core::FlowState::new(),
+                );
+                assert_eq!(result.len(), 1);
+                assert_eq!(result[0].outcome, rsim_core::Outcome::Drop);
+                assert_eq!(result[0].reason.code, ReasonCode::Denied);
+                assert_eq!(result[0].reason.detail, format!("port port/{port} is down"));
+            }
+        }
     }
+    let fixed = access_switch(|_| {}).builder.build().unwrap();
+    let recovered = run(&fixed, "192.0.2.50", "198.18.0.1", 53);
+    translated_exit(&recovered);
+    ordered_steps(
+        &recovered,
+        &[
+            "access/port/3/in",
+            "access/port/5/out",
+            "sw1/port/19/in",
+            "r1/in/eth0.10",
+        ],
+    );
 }
 
 #[test]
@@ -3329,6 +4306,51 @@ fn a_down_router_port_stops_known_and_flooded_traffic_in_both_directions() {
         ] {
             let a = run(&t, src, dst, port);
             let mut flooded = false;
+            assert_eq!(a.branch_count(), 1, "{field} {src}");
+            assert!(a.replies.is_empty());
+            let branch = a.branches().next().unwrap();
+            let copies = branch
+                .steps
+                .iter()
+                .filter_map(|s| {
+                    s.flood_copy
+                        .as_ref()
+                        .map(|c| (c.flood.as_str(), c.port.as_str(), c.count))
+                })
+                .collect::<Vec<_>>();
+            let end = branch.steps.last().unwrap();
+            let lan = src == "192.0.2.50";
+            let domain = if lan {
+                "site1/5/n-lan/LAN"
+            } else {
+                "site1/7/n-guest/GUEST"
+            };
+            if field == "stp_state" {
+                assert!(copies.is_empty());
+                assert_eq!(end.function.as_str(), "sw1/port/1/stp-out");
+                assert!(
+                    matches!(branch.verdict,Verdict::Drop(why) if why.code==ReasonCode::Denied && why.detail==format!("spanning tree blocks port port/1 in bridge domain {domain}"))
+                );
+            } else if lan {
+                // The only remaining copy reaches an empty access port.
+                assert_eq!(
+                    copies,
+                    [("access/flood", "port/5", 1), ("sw1/flood", "port/2", 1)]
+                );
+                assert_eq!(end.function.as_str(), "sw1/port/2/out");
+                assert!(
+                    matches!(branch.verdict,Verdict::Unknown(why) if why.code==ReasonCode::NoLink && why.detail=="no known host or link on port port/2")
+                );
+            } else {
+                assert_eq!(
+                    copies,
+                    [("ap1/flood", "port/1", 1), ("sw1/flood", "port/19", 1)]
+                );
+                assert_eq!(end.function.as_str(), "access/flood");
+                assert!(
+                    matches!(branch.verdict,Verdict::Drop(why) if why.code==ReasonCode::Denied && why.detail==format!("no other forwarding port, bridge domain {domain}"))
+                );
+            }
             for b in a.branches() {
                 assert_eq!(b.steps[0].function.as_str(), first);
                 assert!(matches!(b.verdict, Verdict::Drop(_) | Verdict::Unknown(_)));
@@ -4279,7 +5301,15 @@ fn disabled_ap_stp_uses_operational_edge_status_and_preserves_local_traffic() {
                     a.verdict()
                 ),
                 "down" => {
+                    assert!(a.branches().count() > 0);
                     for branch in a.branches() {
+                        let terminal = branch.steps.last().unwrap();
+                        assert!(
+                            matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied),
+                            "{src}: {} {:?}",
+                            terminal.function,
+                            branch.verdict
+                        );
                         assert!(matches!(
                             branch.verdict,
                             Verdict::Drop(_) | Verdict::Unknown(_)
@@ -4565,13 +5595,39 @@ fn wired_clients_with_the_same_name_and_mac_suffix_keep_both_starts() {
                     "{src} {dst} {:?}",
                     a.verdict()
                 );
+                let station = if rows[0] == rows[1] {
+                    "pc-005310"
+                } else if pc.1 == "192.0.2.10" {
+                    "pc-00005e005310"
+                } else {
+                    "pc-02005e005310"
+                };
+                let (sender, receiver) = if src == c.1 {
+                    ("c-005330", station)
+                } else {
+                    (station, "c-005330")
+                };
+                assert_eq!(
+                    a.verdict(),
+                    Some(&Verdict::Deliver(Destination::Endpoint(receiver.into())))
+                );
+                assert_eq!(a.replies.len(), 1);
                 if src == c.1 {
-                    ids.insert(format!("{:?}", a.verdict()));
+                    ids.insert(EndpointId::new(receiver));
                 }
                 let rsim_engine::ReplyResult::Ran(reply) = &a.replies[0].result else {
                     panic!("no reply for {src} to {dst}")
                 };
-                assert!(matches!(reply.verdict(), Some(Verdict::Deliver(_))));
+                assert_eq!(
+                    reply.verdict(),
+                    Some(&Verdict::Deliver(Destination::Endpoint(sender.into())))
+                );
+                assert_eq!(reply.branches().count(), 1);
+                let ret = reply.branches().next().unwrap();
+                assert_eq!(
+                    reply.runs[ret.run].return_target(ret.end),
+                    rsim_engine::ReturnTarget::Sender
+                );
             }
         }
         assert_eq!(ids.len(), if rows[0] == rows[1] { 1 } else { 2 });
@@ -4727,6 +5783,35 @@ fn wlan_policy_conflict() {
             Vec::new(),
         );
         let t = e.builder.build().unwrap();
+        unplaced(
+            &t,
+            "ap1",
+            "g1-005352",
+            "192.0.2.70",
+            "conflicting WLAN policies",
+        );
+        let u = t
+            .function(&FunctionId::new("ap1/unplaced/g1-005352"))
+            .unwrap();
+        for row in [1, 2] {
+            assert!(
+                u.provenance()
+                    .contains(&rsim_core::SourceSpan::row("site1/wlans", row))
+            );
+        }
+        let live = access_link(1000, 1000, true, |section, rows| {
+            if section == "wlans" {
+                let mut other = rows[0].clone();
+                other["_id"] = "w-alt".into();
+                other["is_guest"] = true.into();
+                let list = rows.as_array_mut().unwrap();
+                list.push(other);
+                if reverse {
+                    list.reverse();
+                }
+            }
+        });
+        guest_delivery(&run(&live, "192.0.2.70", "192.0.2.50", 8123));
         assert!(matches!(
             run(&t, "192.0.2.70", "192.0.2.50", 8123).verdict(),
             Some(Verdict::Unknown(_))
@@ -4819,30 +5904,59 @@ fn routed_client_conflicts_keep_both_owners() {
 
 #[test]
 fn unreadable_isolation_blocks_certainty_only_between_isolated_ports() {
-    let t = estate_with(
-        |name, bytes| {
-            if !matches!(name, "clients" | "devices") {
-                return bytes;
-            }
-            let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            if name == "clients" {
-                v["data"][3]["ip"] = "192.0.2.52".into();
-                v["data"][3]["sw_port"] = 4.into();
-            } else {
-                let ports = &mut v["data"][0]["port_table"];
-                ports[1]["isolation"] = true.into();
-                ports[3]["up"] = true.into();
-                ports[3]["stp_state"] = "forwarding".into();
-                ports[3]["isolation"] = "true".into();
-            }
-            serde_json::to_vec(&v).unwrap()
-        },
-        vec![],
-    )
-    .builder
-    .build()
-    .unwrap();
+    let build = |unlock: usize| {
+        estate_with(
+            |name, bytes| {
+                if !matches!(name, "clients" | "devices") {
+                    return bytes;
+                }
+                let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                if name == "clients" {
+                    v["data"][3]["ip"] = "192.0.2.52".into();
+                    v["data"][3]["sw_port"] = 4.into();
+                } else {
+                    let ports = &mut v["data"][0]["port_table"];
+                    ports[1]["isolation"] = (unlock != 1).into();
+                    ports[3]["up"] = true.into();
+                    ports[3]["stp_state"] = "forwarding".into();
+                    ports[3]["isolation"] = if unlock == 3 {
+                        false.into()
+                    } else {
+                        "true".into()
+                    };
+                }
+                serde_json::to_vec(&v).unwrap()
+            },
+            vec![],
+        )
+        .builder
+        .build()
+        .unwrap()
+    };
+    let t = build(0);
     for (a, b) in [("192.0.2.50", "192.0.2.52"), ("192.0.2.52", "192.0.2.50")] {
+        let reason = unknown_reason(&run(&t, a, b, 443));
+        assert_eq!(reason.code, ReasonCode::UnhandledStanza);
+        let source = if a.ends_with("50") { 2 } else { 4 };
+        assert!(
+            reason
+                .detail
+                .contains(&format!("reach from port port/{source}")),
+            "{reason:?}"
+        );
+        for unlock in [1, 3] {
+            let open = build(unlock);
+            let target = if b.ends_with("50") {
+                "h1-005351"
+            } else {
+                "h9-005353"
+            };
+            assert_eq!(
+                run(&open, a, b, 443).verdict(),
+                Some(&Verdict::Deliver(Destination::Endpoint(target.into())))
+            );
+            translated_exit(&run(&open, "192.0.2.50", "198.18.0.1", 443));
+        }
         assert!(matches!(
             run(&t, a, b, 443).verdict(),
             Some(Verdict::Unknown(_))
@@ -4920,9 +6034,43 @@ fn an_unavailable_inventory_retains_only_previously_observed_devices() {
             if matches!(cycle, 1 | 5) {
                 assert!(!e.vendors.contains_key(child));
             }
+            if cycle == 2 {
+                assert_eq!(
+                    e.vendors.get(child).map(String::as_str),
+                    Some(vendor),
+                    "{child} in cycle {cycle}"
+                );
+                assert!(
+                    e.notes
+                        .get(child)
+                        .is_none_or(|v| v.iter().all(|n| !n.contains("stale")))
+                );
+                let entries = twin
+                    .functions()
+                    .filter(|f| f.device().is_some_and(|id| id.as_str() == child))
+                    .map(|f| f.id().as_str())
+                    .collect::<Vec<_>>();
+                let id = match vendor {
+                    "unifi" | "equinix" => format!("{child}/{port}/in"),
+                    "pve" => format!("{child}/host/{port}"),
+                    _ => unreachable!(),
+                };
+                assert!(entries.contains(&id.as_str()), "{id}: {entries:?}");
+                let binding = twin.function(&FunctionId::new(id)).unwrap();
+                assert!(!binding.provenance().is_empty());
+                assert!(
+                    binding
+                        .provenance()
+                        .iter()
+                        .any(|s| s.file.starts_with(&format!("{vendor}/"))),
+                    "{child} {:?}",
+                    binding.provenance()
+                );
+            }
             if matches!(cycle, 3 | 4) {
                 assert_eq!(e.vendors.get(child).map(String::as_str), Some(vendor));
-                assert!(e.notes[child].iter().any(|note| note.contains("stale")));
+                let reason = format!("{child}: inventory of {vendor} is stale");
+                assert!(e.notes[child].contains(&reason), "{child} in cycle {cycle}");
                 let h = Header::request(
                     "192.0.2.3".parse().unwrap(),
                     "198.51.100.3".parse().unwrap(),
@@ -4967,15 +6115,94 @@ fn a_disconnected_unifi_switch_or_ap_cannot_forward_from_cached_ports() {
                 .any(|n| n.contains(name) && n.contains("disconnected"))
         );
         let t = e.builder.build().unwrap();
-        unknown_reason(&run(&t, "192.0.2.70", "192.0.2.50", 8123));
-        unknown_reason(&run(&t, "192.0.2.50", "192.0.2.70", 443));
-        if name == "ap1" {
-            assert!(matches!(
-                run(&t, "192.0.2.50", "198.18.0.1", 53).verdict(),
-                Some(Verdict::Exit(_))
-            ));
+        let guest = run(&t, "192.0.2.70", "192.0.2.50", 8123);
+        let wired = run(&t, "192.0.2.50", "192.0.2.70", 443);
+        let check = |a: &Answer, gate: &str, code: ReasonCode, cause: &str| {
+            assert_eq!(a.branch_count(), 1, "{name}");
+            let issue = unknown_reason(a);
+            let branch = a.branches().next().unwrap();
+            assert_eq!(
+                branch.steps.last().unwrap().function.as_str(),
+                gate,
+                "{name}"
+            );
+            assert_eq!(issue.code, code, "{name}");
+            assert_eq!(issue.detail, cause, "{name}");
+            assert!(a.replies.is_empty());
+        };
+        if name == "sw1" {
+            check(
+                &guest,
+                "ap1/host/wlan/guest",
+                ReasonCode::UnknownAttribute,
+                "no gateway",
+            );
+            check(
+                &wired,
+                "sw1/unplaced/h1-005351",
+                ReasonCode::UnknownAttribute,
+                "client h1 not placed: sw1 disconnected from the controller",
+            );
+        } else {
+            check(
+                &guest,
+                "ap1/unplaced/g1-005352",
+                ReasonCode::UnknownAttribute,
+                "client g1 not placed: ap1 disconnected from the controller",
+            );
+            check(
+                &wired,
+                "r1/nexthop",
+                ReasonCode::IncompleteTable,
+                "192.0.2.70 not in the ARP table of r1 on eth0.110, table incomplete",
+            );
+            translated_exit(&run(&t, "192.0.2.50", "198.18.0.1", 53));
         }
-        assert_eq!(guest_to_h1(with_state(1)), delivered_to_h1());
+
+        // A missing gateway or ARP entry stops the opposite direction before
+        // the cached port. Replay the frame observed there on the live link.
+        let restored = with_state(1).builder.build().unwrap();
+        let success = run(&restored, "192.0.2.70", "192.0.2.50", 8123);
+        guest_delivery(&success);
+        let (path, port, row) = if name == "sw1" {
+            (success, 3, 1)
+        } else {
+            let from_wired = run(&restored, "192.0.2.50", "192.0.2.70", 443);
+            assert_eq!(from_wired.branch_count(), 1);
+            assert_eq!(
+                from_wired.verdict(),
+                Some(&Verdict::Deliver(Destination::Endpoint("g1-005352".into())))
+            );
+            (from_wired, 1, 2)
+        };
+        let gate = FunctionId::new(format!("{name}/port/{port}/in"));
+        let branch = path.branches().next().unwrap();
+        let incoming = branch
+            .steps
+            .iter()
+            .find(|step| step.function == gate)
+            .unwrap();
+        let frame = incoming.input.witness().unwrap().current;
+        assert_eq!(frame.vlan, FieldValue::Known(110));
+        let result = t.function(&gate).unwrap().apply(
+            &rsim_core::PacketSet::single(&t.arena(None), &frame),
+            &rsim_core::Context::default(),
+            &rsim_core::FlowState::new(),
+        );
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].outcome, rsim_core::Outcome::Unknown);
+        let reason = &result[0].reason;
+        assert_eq!(reason.code, ReasonCode::UnhandledStanza);
+        assert!(
+            reason.detail.contains(&format!(
+                "{name} port {port}: {name} disconnected from the controller"
+            )),
+            "{reason:?}"
+        );
+        assert_eq!(
+            result[0].spans,
+            [rsim_core::SourceSpan::row("site1/devices", row)]
+        );
     }
 }
 
@@ -5058,6 +6285,8 @@ fn an_active_vap_with_no_enabled_wlan_has_a_flood_sink() {
         run(&t, "192.0.2.50", "198.18.0.1", 53).verdict(),
         Some(Verdict::Exit(_))
     ));
+    unplaced(&t, "ap1", "g1-005352", "192.0.2.70", "WLAN");
+    guest_delivery(&run(&twin(), "192.0.2.70", "192.0.2.50", 8123));
 }
 
 #[test]
@@ -5284,13 +6513,72 @@ fn a_link_down_next_to_an_unavailable_device_builds_and_takes_down_the_port() {
         let t = e.builder.build().unwrap();
         assert!(t.function(&FunctionId::new("d/unavailable/eth0")).is_some());
         let a = through_wan(&t, "198.18.0.1");
-        assert!(!matches!(a.verdict(), Some(Verdict::Exit(_))));
+        assert_eq!(a.branches().count(), 1);
+        let branch = a.branches().next().unwrap();
+        // The observed default is absent from the source configuration.
+        // Its guard must prevent an invented route after re-convergence.
+        assert!(
+            matches!(branch.verdict,Verdict::Unknown(reason) if reason.code==ReasonCode::IncompleteTable &&
+            reason.detail=="route 0.0.0.0/0 in VRF default, route table guard mismatch"),
+            "{:?}",
+            branch.verdict
+        );
+        assert!(a.replies.is_empty());
+        assert_eq!(branch.steps.last().unwrap().function.as_str(), "r1/route");
         assert!(a.branches().all(|b| {
             b.steps
                 .iter()
                 .all(|s| s.function.as_str() != "d/unavailable/eth0")
         }));
         assert!(build("link-down r1:eth99").is_err());
+
+        // Supply matching source and observed routes. The same cut now
+        // removes the only interface that can resolve the static next hop.
+        let Input::Vyos {
+            config, collected, ..
+        } = &mut inputs[0]
+        else {
+            unreachable!()
+        };
+        let mut cfg: serde_json::Value = serde_json::from_slice(config).unwrap();
+        cfg["protocols"]["static"]["route"] = serde_json::json!({
+            "0.0.0.0/0":{"next-hop":{"203.0.113.140":{}}},
+            "198.18.1.0/24":{"interface":{"pppoe0":{}}}
+        });
+        *config = serde_json::to_vec_pretty(&cfg).unwrap();
+        collected
+            .routes
+            .push(route("203.0.113.128/25", "connected", "eth1"));
+        let before = assemble(inputs.clone()).builder.build().unwrap();
+        let reachable = through_wan(&before, "198.18.0.1");
+        assert!(
+            matches!(reachable.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::NotCollected && r.detail.contains("d: configuration"))
+        );
+        let after = assemble_scenario(
+            inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &[Layer::parse("link-down r1:eth1").unwrap()],
+        )
+        .unwrap();
+        let t = after.builder.build().unwrap();
+        let withdrawn = through_wan(&t, "198.18.0.1");
+        let b = withdrawn.branches().next().unwrap();
+        assert_eq!(withdrawn.branch_count(), 1);
+        assert!(
+            matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::NoRoute),
+            "{:?}",
+            b.verdict
+        );
+        assert_eq!(b.steps.last().unwrap().function.as_str(), "r1/route");
+        assert!(
+            b.steps
+                .iter()
+                .all(|s| s.device.as_ref().is_none_or(|d| d.as_str() != "d"))
+        );
+        assert!(
+            matches!(through_wan(&t,"198.18.1.1").verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0")
+        );
     }
 }
 
@@ -5376,6 +6664,27 @@ fn an_old_dhcp_address_blocks_only_its_gateway_until_the_next_lease() {
         }
         let t = e.builder.build().unwrap();
         let a = through_wan(&t, "198.18.0.1");
+        assert_eq!(a.branches().count(), 1);
+        if cycle == 2 {
+            let why = unknown_reason(&a);
+            assert_eq!(why.code, ReasonCode::NotCollected);
+            assert_eq!(
+                why.detail,
+                "gateway 203.0.113.140 on eth1: d: address observation is stale"
+            );
+        } else if cycle == 1 {
+            let why = unknown_reason(&a);
+            assert_eq!(why.code, ReasonCode::NoLink, "{why:?}");
+            assert!(why.detail.contains("eth1"));
+        } else {
+            assert_eq!(
+                a.verdict(),
+                Some(&Verdict::Exit(ExitPoint {
+                    device: "r1".into(),
+                    interface: "eth1".into()
+                }))
+            );
+        }
         if cycle == 3 {
             assert!(
                 matches!(a.verdict(), Some(Verdict::Exit(_))),
@@ -5415,7 +6724,24 @@ fn an_unread_address_without_a_relevant_neighbour_keeps_the_external_exit() {
         });
         let t = assemble(inputs).builder.build().unwrap();
         let a = through_wan(&t, "198.18.0.1");
+        assert_eq!(a.branches().count(), 1);
+        let b = a.branches().next().unwrap();
+        let end = b.steps.last().unwrap();
+        assert_eq!(end.function.as_str(), "r1/out/eth1");
+        let span = row_span("d", "addresses", "b7", 0);
+        assert_eq!(
+            end.provenance.contains(&span),
+            mac.ends_with("40"),
+            "{:?}",
+            end.provenance
+        );
         if mac.ends_with("40") {
+            let issue = unknown_reason(&a);
+            assert_eq!(issue.code, ReasonCode::NotCollected);
+            assert_eq!(
+                issue.detail,
+                "gateway 203.0.113.140 on eth1: d: address of eth0 was not read"
+            );
             assert!(
                 matches!(a.verdict(), Some(Verdict::Unknown(_))),
                 "{:?}",

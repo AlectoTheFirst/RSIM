@@ -469,6 +469,24 @@ mod tests {
             (&["/x/*"], &["/x", "/other"]),
             (&[], &["2/k", "3/k", "/x/*/k", "/x/*/k/*", "/y"]),
         ];
+        // A separate byte oracle for each mask. The duplicate k keeps its
+        // final value. A selected scalar at a container position becomes null.
+        let full=b"{\n  \"a\": [],\n  \"x\": [\n    null,\n    {\n      \"k\": 0,\n      \"other\": 2\n    },\n    1,\n    {\n      \"k\": \"x\"\n    }\n  ],\n  \"z\": {}\n}\n";
+        let fixed: [&[u8];6]=[
+            full,full,
+            b"{\n  \"a\": [],\n  \"x\": [\n    null,\n    {\n      \"k\": 0\n    },\n    null,\n    {\n      \"k\": \"x\"\n    }\n  ],\n  \"z\": {}\n}\n",
+            b"{\n  \"x\": [\n    {\n      \"other\": 2\n    },\n    null,\n    {\n      \"k\": \"x\"\n    }\n  ]\n}\n",
+            b"{\n  \"x\": []\n}\n",
+            b"{\n  \"x\": [\n    null,\n    {\n      \"k\": 0\n    },\n    null,\n    {\n      \"k\": \"x\"\n    }\n  ]\n}\n",
+        ];
+        assert_eq!(masks.len(), fixed.len());
+        for (&(volatile, keep), bytes) in masks.iter().zip(fixed) {
+            let mut out = Vec::new();
+            write_change_json(inputs[0], volatile, keep, &mut out).unwrap();
+            assert_eq!(out, bytes, "{volatile:?} {keep:?}");
+            assert_eq!(historical(inputs[0], volatile, keep).unwrap(), bytes);
+        }
+
         for &input in inputs {
             for &(volatile, keep) in masks {
                 let expected = historical(input, volatile, keep);
@@ -594,6 +612,13 @@ mod tests {
 
     #[test]
     fn volatile_json_fields_do_not_change_the_hash() {
+        crate::cases::check!(
+            volatile_json_fields_do_not_change_the_hash_case,
+            volatile_text_lines_do_not_change_the_hash,
+        );
+    }
+
+    fn volatile_json_fields_do_not_change_the_hash_case() {
         let keys = Keys::new([1; 32], [2; 32]);
         let vol = ["/data/*/uptime", "/meta/time"];
         let a =
@@ -620,7 +645,6 @@ mod tests {
         assert!(!glob("ab*ba", "aba"));
     }
 
-    #[test]
     fn volatile_text_lines_do_not_change_the_hash() {
         let keys = Keys::new([1; 32], [2; 32]);
         let a = b"Version: VyOS 1.4.0\r\nUptime: 1 day\n";

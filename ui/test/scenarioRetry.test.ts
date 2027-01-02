@@ -1,6 +1,6 @@
 // A named add can commit even when the answer never reaches the editor.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BUSY_RETRIES, addDraftLayer, addScenarioLayer } from "../src/api/client";
+import { addDraftLayer, addScenarioLayer } from "../src/api/client";
 import { type ToastNote, dismiss, subscribe } from "../src/page/notes";
 import { type ScenarioOut, sessionOf } from "../src/whatif/model";
 import { addLayerNoted } from "../src/whatif/ops";
@@ -48,6 +48,7 @@ describe("a named layer add", () => {
     expect(key(1)).toBe(key(0));
     expect(key(2)).toBeTruthy();
     expect(key(2)).not.toBe(key(0));
+    expect(request.mock.calls).toMatchObject(Array(3).fill([path, { method: "POST", body: JSON.stringify(layer) }]));
   });
 
   it.each([
@@ -74,11 +75,11 @@ describe("a named layer add", () => {
   });
 
   it.each([
-    Response.json({ code: "no_receipt" }, { status: 409 }),
-    Response.json({ code: "invalid_body" }, { status: 422 }),
-    Response.json({ ...receipt, scenario: "another" }, { status: 201 }),
-    Response.json({ ...receipt, revision: "" }, { status: 201 }),
-  ])("asks the user to check the layers when a receipt cannot confirm the write", async (lookup) => {
+    ["no receipt", Response.json({ code: "no_receipt" }, { status: 409 })],
+    ["invalid body", Response.json({ code: "invalid_body" }, { status: 422 })],
+    ["wrong scenario", Response.json({ ...receipt, scenario: "another" }, { status: 201 })],
+    ["empty revision", Response.json({ ...receipt, revision: "" }, { status: 201 })],
+  ])("asks the user to check the layers after receipt lookup reports %s", async (_, lookup) => {
     request.mockRejectedValueOnce(new TypeError("disconnected")).mockResolvedValueOnce(lookup);
     await expect(addScenarioLayer("failover", layer)).rejects.toThrow("Reopen failover and check its layers before adding this one again");
     expect(request).toHaveBeenCalledTimes(2);
@@ -86,9 +87,9 @@ describe("a named layer add", () => {
   });
 
   it.each([
-    Response.json({ code: "resource_limit" }, { status: 503 }),
-    Response.json({ ...saved, revision: "r3" }),
-  ])("closes the editor with the saved revision if the head is unavailable or has moved", async (head) => {
+    ["is unavailable", Response.json({ code: "resource_limit" }, { status: 503 })],
+    ["has advanced to r3", Response.json({ ...saved, revision: "r3" })],
+  ])("closes the editor with the saved revision if the head %s", async (_, head) => {
     request
       .mockRejectedValueOnce(new TypeError("disconnected"))
       .mockResolvedValueOnce(Response.json(receipt, { status: 201 }))
@@ -121,7 +122,9 @@ describe("a named layer add", () => {
     const refused = expect(addScenarioLayer("failover", layer)).rejects.toMatchObject({ code: "too_many_queries" });
     await vi.runAllTimersAsync();
     await refused;
-    expect(request).toHaveBeenCalledTimes(BUSY_RETRIES + 1);
+    expect(request.mock.calls).toMatchObject(Array(4).fill([path, { method: "POST", body: JSON.stringify(layer) }]));
+    expect(key(0)).toBeTruthy();
+    expect([key(1), key(2), key(3)]).toEqual(Array(3).fill(key(0)));
   });
 
   it("leaves a private draft on its existing write path", async () => {

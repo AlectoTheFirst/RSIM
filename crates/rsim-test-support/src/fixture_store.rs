@@ -175,11 +175,41 @@ pub fn write_mac_estate(dir: &Path, devices: usize, rows: usize) {
 
 #[allow(clippy::disallowed_methods)]
 fn write_with(dir: &Path, l2: bool, failed: Option<&str>, hop: bool) {
+    write_vyos(dir, l2, failed, hop, &fixture("vyos/r1-config.json"), &[]);
+}
+
+/// Keep the same topology and observations while varying only the router config.
+pub fn write_vyos_config(dir: &Path, config: &[u8]) {
+    write_vyos(dir, false, None, false, config, &[]);
+}
+
+/// Keep independent observations of each interface while the links read
+/// succeeds, fails and recovers. Speeds do not carry the MTU.
+pub fn write_mtu_snapshot(dir: &Path, stale: bool) {
+    write_vyos(
+        dir,
+        false,
+        stale.then_some("links"),
+        false,
+        &fixture("vyos/r1-config.json"),
+        &["eth0", "eth0.10", "eth0.110"],
+    );
+}
+
+#[allow(clippy::disallowed_methods)]
+fn write_vyos(
+    dir: &Path,
+    l2: bool,
+    failed: Option<&str>,
+    hop: bool,
+    config: &[u8],
+    speed_ports: &[&str],
+) {
     std::fs::create_dir_all(dir).unwrap();
     let store = Store::open(dir.join("store"), keys(dir)).unwrap();
     let put = |b: &[u8]| store.put_blob(b).unwrap();
 
-    let config = put(&fixture("vyos/r1-config.json"));
+    let config = put(config);
     let routes = if hop {
         put(b"routes with next hop")
     } else {
@@ -315,6 +345,16 @@ fn write_with(dir: &Path, l2: bool, failed: Option<&str>, hop: bool) {
         other_names: Vec::new(),
         ha: rsim_store::HaSetting::None,
     };
+    if !speed_ports.is_empty() {
+        let speeds = put(b"link speeds");
+        r1.sections
+            .push(entry("link_speeds", speeds, Class::Observation));
+        let rows = speed_ports
+            .iter()
+            .map(|name| vec![s(name), Cell::U64(1000), s("full")])
+            .collect();
+        r1.tables.insert("link_speeds".into(), vec![(speeds, rows)]);
+    }
     if let Some(name) = failed {
         r1.sections
             .iter_mut()
@@ -445,9 +485,53 @@ fn triangle_updates(
     change: Option<(&str, &str)>,
     lldp_name: Option<(&str, bool)>,
 ) -> Vec<DeviceUpdate> {
+    triangle_rows(store, triangle::devices(false), change, lldp_name)
+}
+
+/// An independent snapshot of the triangle with the r1-to-r2 cost raised
+/// to 100. Its observed routes follow the surviving cost-20 path via r3.
+#[allow(clippy::disallowed_methods)]
+pub fn write_repriced_triangle(dir: &Path) {
+    let mut devices = triangle::devices(true);
+    let r1 = devices.iter_mut().find(|d| d.name == "r1").unwrap();
+    r1.config = r1.config.replacen("ip ospf cost 10", "ip ospf cost 100", 1);
+    assert_eq!(r1.config.matches("ip ospf cost 100").count(), 1);
+    r1.routes.retain(|(network, _, _, port)| {
+        !(network == "198.51.100.8/30" && port.as_deref() == Some("Ethernet1/1"))
+    });
+    // From r3 the r1-r2 network costs 20 via r2 and 110 via r1.
+    devices
+        .iter_mut()
+        .find(|d| d.name == "r3")
+        .unwrap()
+        .routes
+        .retain(|(network, _, _, port)| {
+            !(network == "198.51.100.0/30" && port.as_deref() == Some("Ethernet1/1"))
+        });
+    write_triangle_devices(dir, devices);
+}
+
+/// Write a triangle with the supplied per-device configuration and observations.
+#[allow(clippy::disallowed_methods)]
+pub fn write_triangle_devices(dir: &Path, devices: Vec<triangle::Device>) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut cycle = store.begin(TIME).unwrap();
+    for update in triangle_rows(&store, devices, None, None) {
+        cycle.add(update).unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
+}
+
+fn triangle_rows(
+    store: &Store,
+    devices: Vec<triangle::Device>,
+    change: Option<(&str, &str)>,
+    lldp_name: Option<(&str, bool)>,
+) -> Vec<DeviceUpdate> {
     let opt = |v: &Option<String>| v.as_deref().map_or(Cell::Null, s);
     let mut updates = Vec::new();
-    for mut d in triangle::devices(false) {
+    for mut d in devices {
         if let Some((_, extra)) = change.filter(|(name, _)| *name == d.name) {
             d.config.push_str(extra);
         }
@@ -532,6 +616,42 @@ fn triangle_updates(
         });
     }
     updates
+}
+
+/// A known, established external session on r1, with r4 independently
+/// absent or present. The OSPF triangle is identical in both snapshots.
+#[allow(clippy::disallowed_methods)]
+pub fn write_peer_scope(dir: &Path, with_r4: bool) {
+    std::fs::create_dir_all(dir).unwrap();
+    let store = Store::open(dir.join("store"), keys(dir)).unwrap();
+    let mut devices = triangle::devices(false);
+    if with_r4 {
+        devices.push(triangle::Device {
+            name: "r4".into(),
+            config: "hostname r4\n".into(),
+            lldp: "{}".into(),
+            routes: vec![],
+            links: vec![],
+            arp: vec![],
+        });
+    }
+    for device in &mut devices {
+        if matches!(device.name.as_str(), "r1" | "r4") {
+            let n = if device.name == "r1" { 1 } else { 4 };
+            device.config.push_str(&format!("feature bgp\nrouter bgp 64500\n  router-id 192.0.2.{n}\n  neighbor 192.0.2.254\n    remote-as 64501\n    address-family ipv4 unicast\n"));
+        }
+    }
+    let session=store.put_blob(br#"{"TABLE_vrf":{"ROW_vrf":[{"vrf-name-out":"default","TABLE_neighbor":{"ROW_neighbor":[{"neighbor-id":"192.0.2.254","state":"Established","remoteas":"64501"}]}}]}}"#).unwrap();
+    let mut cycle = store.begin(TIME).unwrap();
+    for mut update in triangle_rows(&store, devices, None, None) {
+        if matches!(update.device.as_str(), "r1" | "r4") {
+            update
+                .sections
+                .push(entry("bgp_sessions", session, Class::Observation));
+        }
+        cycle.add(update).unwrap();
+    }
+    cycle.prepare().unwrap().unwrap().publish().unwrap();
 }
 
 /// Fresh observations with one unread section and one unresolved ACL

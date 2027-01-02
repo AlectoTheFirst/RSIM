@@ -27,3 +27,7 @@ pub mod theme;
 pub mod topology;
 pub mod trace;
 pub mod view;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

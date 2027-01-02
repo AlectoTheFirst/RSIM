@@ -102,7 +102,7 @@ impl WorkBudget<false> {
 /// A `network` statement of the prefix of a class, with the count of its
 /// spans.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct PecNetwork {
+pub(super) struct PecNetwork {
     proc_idx: usize,
     policy: Option<String>,
     has_route: super::super::propagate::NetworkRoute,

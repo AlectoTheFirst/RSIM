@@ -25,6 +25,61 @@ fn main() {
         let a = Request::Path(&args).execute(&left).unwrap();
         let b = Request::Path(&args).execute(&right).unwrap();
         let id = &left.identity;
+        if stages == 5 {
+            let original = a.full().unwrap();
+            let mut changed = b.full().unwrap();
+            let rsim_contract::json::FullResult::Path(path) = &mut changed else {
+                unreachable!()
+            };
+            let branch = &mut path.answer.branches[7];
+            let end = branch.steps.last_mut().unwrap();
+            assert_eq!(end.function, "s5");
+            for target in [
+                &mut branch.verdict.destination,
+                &mut end.outcome.destination,
+            ] {
+                assert_eq!(
+                    target
+                        .as_mut()
+                        .unwrap()
+                        .endpoint
+                        .replace("other".into())
+                        .as_deref(),
+                    Some("host")
+                );
+            }
+            let compact = rsim_cli::json::compact(changed.clone()).unwrap();
+            let direct = a.compact().unwrap();
+            for (x, y, cx, cy, old, new) in [
+                (&original, &changed, &direct, &compact, "host", "other"),
+                (&changed, &original, &compact, &direct, "other", "host"),
+            ] {
+                let full = diff::query("fan", "q", id, id, x.answer(), y.answer());
+                let short = diff::compact_query("fan", "q", id, id, cx, cy).unwrap();
+                assert_eq!(
+                    serde_json::to_value(&full).unwrap(),
+                    serde_json::to_value(&short).unwrap()
+                );
+                assert_eq!(full.diff.branches.len(), 1);
+                let change = &full.diff.branches[0];
+                assert_eq!(change.first_step, Some(10));
+                for (side, endpoint) in [
+                    (change.before.as_ref().unwrap(), old),
+                    (&change.branch, new),
+                ] {
+                    assert_eq!(side.index, 7);
+                    assert_eq!(
+                        side.verdict
+                            .destination
+                            .as_ref()
+                            .unwrap()
+                            .endpoint
+                            .as_deref(),
+                        Some(endpoint)
+                    );
+                }
+            }
+        }
         let base = capped::reset_peak();
         let expected = {
             let x = a.full().unwrap();

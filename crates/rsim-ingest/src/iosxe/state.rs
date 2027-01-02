@@ -968,6 +968,13 @@ mod tests {
 
     #[test]
     fn the_table_of_each_line() {
+        crate::cases::check!(
+            the_table_of_each_line_case,
+            a_table_with_no_header_is_the_global_table,
+        );
+    }
+
+    fn the_table_of_each_line_case() {
         let text = "Codes: L - local\n       C - connected\n\nGateway of last resort is not set\n\nC  192.0.2.0/24 is directly connected, Gi1\n\nRouting Table: RED\nCodes: L - local\n\nC  192.0.2.0/24 is directly connected, Gi2\nCodes: L - local\nC  192.0.2.0/24 is directly connected, Gi3\nRouting Table:RED\nC  192.0.2.0/24 is directly connected, Gi4\n";
         let t = tables(text);
         let d = Some(DEFAULT_VRF.to_string());
@@ -981,7 +988,6 @@ mod tests {
         assert_eq!(t[14], None, "a VRF header of another form");
     }
 
-    #[test]
     fn a_table_with_no_header_is_the_global_table() {
         let t = tables("S*  0.0.0.0/0 [1/0] via 192.0.2.1\nRouting Table: RED\n");
         assert_eq!(t[0].as_deref(), Some(DEFAULT_VRF));

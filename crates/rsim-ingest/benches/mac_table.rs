@@ -295,8 +295,9 @@ fn counts(words: impl IntoIterator<Item = String>) -> String {
         .join(", ")
 }
 
-/// The count of the entries of the MAC lookup `mac` in the VLAN.
-fn mac_entries(t: &Twin) -> usize {
+/// Verify all generated owners and individual lookup decisions outside timing.
+fn mac_entries(t: &Twin, rows: usize) -> usize {
+    use rsim_core::{Attr, NetFunction, PortId};
     let id = FunctionId::new(format!("{DEVICE}/mac"));
     let f = t
         .function(&id)
@@ -305,9 +306,51 @@ fn mac_entries(t: &Twin) -> usize {
     let f = f
         .downcast_ref::<MacLookup>()
         .unwrap_or_else(|| panic!("{id} is no MAC lookup"));
-    f.tables
-        .entries(&BridgeDomainId::new(format!("{DEVICE}/vlan{VLAN}")))
-        .len()
+    let bd = BridgeDomainId::new(format!("{DEVICE}/vlan{VLAN}"));
+    let entries = f.tables.entries(&bd);
+    assert_eq!(entries.len(), rows + 1);
+    let (svi, owner) = &entries[0];
+    assert_eq!(*svi, SVI_MAC.parse::<Mac>().unwrap());
+    assert_eq!(owner.port, PortId::new("svi/Vlan300"));
+    for (r, (mac, entry)) in entries.iter().skip(1).enumerate() {
+        let [a, b, c, d] = (r as u32).to_be_bytes();
+        assert_eq!(*mac, Mac([2, 0, a, b, c, d]));
+        assert_eq!(
+            entry.port,
+            PortId::new(format!("Ethernet3/{}", r % PORTS + 1))
+        );
+        assert_eq!(entry.spans, [row_span(DEVICE, "mac_table", "b1", r as u64)]);
+    }
+    let ctx = Context {
+        bridge_domain: Attr::Known(bd),
+        ingress_port: Attr::Known(PortId::new(INGRESS)),
+        ..Context::default()
+    };
+    for r in [0, rows / 2, rows - 1] {
+        let input = PacketSet::from_spec(
+            &t.arena(None),
+            &SetSpec {
+                dst_mac: Some(vec![mac_of(r)]),
+                ..SetSpec::default()
+            },
+        )
+        .set_vlan(None);
+        let out = f.apply(&input, &ctx, &FlowState::default());
+        let target = r % PORTS + 1;
+        assert_eq!(out.len(), 1, "row {r}");
+        assert_eq!(out[0].packets, input);
+        assert_eq!(
+            out[0].outcome,
+            if target == 1 {
+                Outcome::Drop
+            } else {
+                Outcome::Forward(FunctionId::new(format!(
+                    "{DEVICE}/port/Ethernet3/{target}/out"
+                )))
+            }
+        );
+    }
+    entries.len()
 }
 
 /// The answer of the path query from `ingress` to `dst`. The benchmark
@@ -418,6 +461,7 @@ fn run_walk(t: &Twin, name: &str, runs: usize) {
 fn main() {
     // `cargo bench` passes `--bench`; there are no options to parse.
     let rows = env("RSIM_MAC_ROWS", 50_000);
+    assert!(rows > 0, "a destination row is required");
     let runs = env("RSIM_MAC_RUNS", 11).max(1);
     out(format!(
         "1 NX-OS switch, {rows} MAC rows in VLAN {VLAN} on {PORTS} ports"
@@ -461,7 +505,7 @@ fn main() {
     ));
     out(format!(
         "MAC entries of {DEVICE}/mac in VLAN {VLAN}: {}, endpoints {}",
-        mac_entries(&twin),
+        mac_entries(&twin, rows),
         twin.endpoints().count()
     ));
 

@@ -136,6 +136,8 @@ The server keeps up to 64 MiB of long query text. It removes the oldest entries 
 
 For a topology view, use singular query keys and comma-separated lists, as in `GET /v1/twins/store/topology?device=leaf1,leaf2&layer=physical`. If any device name is unknown, the request returns HTTP 422 with `invalid_filter`. An unsupported query key such as `devices` returns HTTP 422 with `invalid_query`. The [MCP tool](/RSIM/rsim/mcp/#tools) uses plural array arguments.
 
+Views with more than 2,000 nodes return HTTP 422 with `invalid_filter`. The problem includes the size of the rejected view in `node_count`. Narrow the selection with `device` or `around`.
+
 Repeat `around` to see several neighbourhoods together. For example, `?around=leaf1&around=leaf2&hops=1` selects both leaves and every device within one physical hop of either. The graph includes links between the two neighbourhoods. A `device` filter further restricts the result.
 
 ### Read site labels

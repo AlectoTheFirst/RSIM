@@ -49,6 +49,16 @@ pub fn secret_key(key: &str, snmp: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    const VENDOR_WORDS: &[&str] = &[
+        "authkey",
+        "passphrase",
+        "password",
+        "psk",
+        "radiussecret",
+        "secret",
+        "token",
+        "wepkey",
+    ];
     use super::*;
     use crate::mask::{check, json_lines};
     use rsim_store::Format;
@@ -77,6 +87,14 @@ mod tests {
         assert!(!text.contains("FAKE"), "{text}");
         assert!(text.contains("kept-fingerprint"), "{text}");
         assert!(text.contains("192.0.2.10"), "{text}");
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(got["data"][0]["x_fingerprint"], "kept-fingerprint");
+        assert_eq!(
+            got["data"][0]["auth_servers"][0],
+            json!({"ip":"192.0.2.10","port":1812,"x_secret":"<secret>"})
+        );
+        assert_eq!(got["data"][1]["name"], "admin");
+        assert_eq!(got["data"][1]["x_authkey"], "<secret>");
     }
 
     /// A networkconf answer with the files of the VPN clients.
@@ -122,14 +140,10 @@ mod tests {
     fn every_listed_place_of_a_unifi_section_is_masked() {
         let mut v = vpn_clients();
         let mut listed = serde_json::Map::new();
-        for (i, w) in crate::mask::SECRET_KEYS.iter().enumerate() {
+        for (i, w) in check::KEYS.iter().enumerate() {
             listed.insert(w.to_string(), json!(format!("FAKEK{i}")));
         }
-        for (i, w) in crate::mask::SECRET_WORDS
-            .iter()
-            .chain(SECRET_WORDS)
-            .enumerate()
-        {
+        for (i, w) in check::WORDS.iter().chain(VENDOR_WORDS).enumerate() {
             listed.insert(format!("my_{w}_x"), json!([format!("FAKEW{i}")]));
         }
         for (i, k) in [
@@ -204,12 +218,16 @@ mod tests {
 
     #[test]
     fn each_word_of_the_unifi_list_is_masked() {
-        for w in SECRET_WORDS {
+        for w in VENDOR_WORDS {
             let v = json!({"a": {format!("my_{w}"): "FAKESECRET", *w: "FAKESECRET"}});
             let text = json_lines(v.to_string().as_bytes(), &MASK)
                 .unwrap()
                 .join("\n");
-            assert!(!text.contains("FAKESECRET"), "{w}: {text}");
+            let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                got,
+                json!({"a": {format!("my_{w}"): "<secret>", *w: "<secret>"}})
+            );
         }
     }
 }

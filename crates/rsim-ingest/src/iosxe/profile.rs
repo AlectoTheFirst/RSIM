@@ -111,12 +111,10 @@ pub(super) fn peer_policy_order(sequence: u32) -> u32 {
 /// - `acl_default`: a packet that matches no entry of an IPv4 access list
 ///   is denied. The chapter "IP Access List Overview" of the IOS XE security
 ///   configuration guide gives the implicit deny.
-/// - `snat_port`: the source port of a dynamic NAT rule with no `overload`
-///   is unknown. The chapter "Configuring Network Address Translation" of
-///   the "IP Addressing Services Configuration Guide, Cisco IOS XE 17.17.x
-///   (Catalyst 9300 Switches)"
-///   (<https://www.cisco.com/c/en/us/td/docs/switches/lan/catalyst9300/software/release/17-17/configuration_guide/ip/b_1717_ip_9300_cg/configuring_network_address_translation.html>)
-///   states the port only for a translation with ports.
+/// - `snat_port`: a successful Basic NAT binding changes only the
+///   address (RFC 3022 sections 2.1 and 4.1). Only `overload` requests PAT.
+///   See IOS XE 17.x, Configuring Dynamic Translation of Inside Source
+///   Addresses and Overloading of Inside Global Addresses.
 /// - The order of the ACLs, the route lookup and the NAT: the Cisco document
 ///   "Understand the NAT Order of Operation", sections "Inside-to-Outside"
 ///   and "Outside-to-Inside"
@@ -128,7 +126,7 @@ pub fn profile() -> VendorProfile {
         acl_default: RuleAction::Deny,
         firewall_default: RuleAction::Deny,
         unzoned_interface: UnzonedInterface::Unknown,
-        snat_port: PortTranslation::Allocate,
+        snat_port: PortTranslation::Preserve,
         intra_zone_default: None,
         default_vrf: Some(VrfId::new(DEFAULT_VRF)),
         processing_delay_ns: None,
@@ -869,6 +867,13 @@ mod tests {
 
     #[test]
     fn a_trunk_keeps_a_frame_with_the_tag_of_the_native_vlan_unknown() {
+        crate::cases::check!(
+            a_trunk_keeps_a_frame_with_the_tag_of_the_native_vlan_unknown_case,
+            an_access_port_keeps_a_frame_with_the_tag_of_its_vlan_unknown,
+        );
+    }
+
+    fn a_trunk_keeps_a_frame_with_the_tag_of_the_native_vlan_unknown_case() {
         assert!(matches!(
             super::port_tags(true, Some(1)).native_tagged,
             TagAction::Unknown(_)
@@ -883,7 +888,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn an_access_port_keeps_a_frame_with_the_tag_of_its_vlan_unknown() {
         assert!(matches!(
             super::port_tags(false, Some(10)).native_tagged,

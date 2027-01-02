@@ -133,10 +133,16 @@ fn scope(command: &str) {
 
 #[test]
 fn multihop_edit_preserves_the_unrelated_family() {
+    crate::cases::check!(
+        multihop_edit_preserves_the_unrelated_family_case,
+        ttl_security_edit_preserves_the_unrelated_family,
+    );
+}
+
+fn multihop_edit_preserves_the_unrelated_family_case() {
     scope("ebgp-multihop 5");
 }
 
-#[test]
 fn ttl_security_edit_preserves_the_unrelated_family() {
     scope("ttl-security hops 1");
 }

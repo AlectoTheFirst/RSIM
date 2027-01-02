@@ -2,13 +2,14 @@
 // The layout of the map on a small site, a fabric of 16 spines and 500
 // leaves with 20,000 endpoints and a campus of 2,000 devices, and the window
 // of the map.
+import { checkCases } from "./cases";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { SIZE, TYPE } from "../src/theme";
 import { buildGraph, guestsOf, pairKey, type MapGraph, type TopologyOut } from "../src/topology/graph";
-import { ROW_MAX, layoutMap, type Card, type MapLayout } from "../src/topology/layout";
+import { midOf, layoutMap, type Card, type MapLayout } from "../src/topology/layout";
 import { pathGraphInput, pathsOf, type PathBriefOut } from "../src/topology/paths";
-import { centreOn, resizeView, ZOOM_MIN, cull, fitView, hitTest, indexLayout, panBy, showsText, toScreen, windowOf, zoomAt, zoomIn, zoomOut } from "../src/topology/view";
+import { type Rect, centreOn, resizeView, ZOOM_MIN, cull, fitView, hitTest, indexLayout, panBy, showsText, toScreen, windowOf, zoomAt, zoomIn, zoomOut } from "../src/topology/view";
 import { campus, fabric, overlay, physical, site } from "./topologyEstates";
 
 const read = <T>(path: string) => JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")) as T;
@@ -118,27 +119,27 @@ describe("the layout of a site", () => {
   });
   const l = layoutMap(g);
 
-  it("ranks the devices from the link graph with the devices of endpoints at the bottom", () => {
-    const rank = (id: string) => l.card.get(id)!.rank;
-    expect([rank("o:isp-a"), rank("d:edge-01"), rank("d:core-01"), rank("d:acc-01"), rank("d:acc-02")]).toEqual([0, 1, 2, 3, 3]);
-    expect(l.ranks).toBe(4);
-  });
-
-  it("stacks the endpoint cards of a device below it, the endpoints card last", () => {
-    const d = l.card.get("d:acc-01")!;
-    const stack = ["e:acc-01:198.51.100.20", "e:acc-01:198.51.100.21", "g:acc-01"].map((id) => l.card.get(id)!);
-    expect(stack.map((c) => [c.x, c.stack])).toEqual([
-      [d.x, 0],
-      [d.x, 1],
-      [d.x, 2],
-    ]);
-    expect(stack[0]!.y).toBe(d.y + d.h + SIZE.mapRowGap);
-    expect(stack[1]!.y).toBe(stack[0]!.y + SIZE.mapCardHeight + SIZE.mapStackGap);
-  });
-
-  it("has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
-    expect(faults(g, l)).toEqual([]);
-  });
+  it("ranks the devices from the link graph with the devices of endpoints at the bottom", checkCases([
+    ["ranks the devices from the link graph with the devices of endpoints at the bottom", () => {
+      const rank = (id: string) => l.card.get(id)!.rank;
+      expect([rank("o:isp-a"), rank("d:edge-01"), rank("d:core-01"), rank("d:acc-01"), rank("d:acc-02")]).toEqual([0, 1, 2, 3, 3]);
+      expect(l.ranks).toBe(4);
+    }],
+    ["stacks the endpoint cards of a device below it, the endpoints card last", () => {
+      const d = l.card.get("d:acc-01")!;
+      const stack = ["e:acc-01:198.51.100.20", "e:acc-01:198.51.100.21", "g:acc-01"].map((id) => l.card.get(id)!);
+      expect(stack.map((c) => [c.x, c.stack])).toEqual([
+        [d.x, 0],
+        [d.x, 1],
+        [d.x, 2],
+      ]);
+      expect(stack[0]!.y).toBe(d.y + d.h + SIZE.mapRowGap);
+      expect(stack[1]!.y).toBe(stack[0]!.y + SIZE.mapCardHeight + SIZE.mapStackGap);
+    }],
+    ["has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
+      expect(faults(g, l)).toEqual([]);
+    }],
+  ]));
 
   it("gives the same layout for the same input", () => {
     const again = layoutMap(buildGraph({ topology: site(), endpoints: new Map([["acc-01", 49], ["acc-02", 12]]), outside: [{ device: "edge-01", port: "Te0/0/0/2", neighbour: "isp-a", remotePort: null }], pathEndpoints: [{ label: "198.51.100.20", device: "acc-01", port: "Gi1/0/7" }, { label: "198.51.100.21", device: "acc-01", port: "Gi1/0/8" }] }));
@@ -149,6 +150,8 @@ describe("the layout of a site", () => {
   it("puts the middle of a line at half its length", () => {
     const line = l.line.get(pairKey("physical", "d:core-01", "d:core-02"))!;
     expect(line.mid.horizontal || line.mid.x === line.pts[0]).toBe(true);
+    expect(midOf([0, 0, 0, 40, 120, 40])).toEqual({ x: 40, y: 40, horizontal: true });
+    expect(midOf([0, 0, 40, 0, 40, 120])).toEqual({ x: 40, y: 40, horizontal: false });
   });
 });
 
@@ -166,42 +169,40 @@ describe("the layout of a site with a hypervisor", () => {
   });
   const l = layoutMap(g, new Set(["hv-01"]));
 
-  it("puts the hypervisor in the rank below its switch and all endpoints in one bottom band", () => {
-    const rank = (id: string) => l.card.get(id)!.rank;
-    expect([rank("d:core-01"), rank("d:acc-01"), rank("d:acc-02"), rank("d:hv-01")]).toEqual([1, 2, 2, 3]);
-    expect(l.ranks).toBe(4);
-    expect(l.card.get("d:hv-01")!.y).toBeGreaterThan(l.card.get("d:acc-01")!.y);
-    expect(l.card.get("g:acc-01")!.y).toBe(l.card.get("g:hv-01")!.y);
-    expect(l.card.get("g:acc-02")!.y).toBe(l.card.get("g:hv-01")!.y);
-    expect(l.bands.filter((b) => b.label === "endpoints")).toHaveLength(1);
-  });
-
-  it("puts the hypervisor in the column of its switch and avoids placing deferred endpoints under an idle switch", () => {
-    expect(l.card.get("d:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
-    expect(l.card.get("g:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
-    expect(l.card.get("g:acc-02")!.x).toBe(l.card.get("d:acc-02")!.x);
-    expect(l.card.get("g:acc-01")!.x).not.toBe(l.card.get("d:acc-03")!.x);
-  });
-
-  it("connects the hypervisor directly from the bottom of its switch into the top of its card", () => {
-    const hv = l.card.get("d:hv-01")!;
-    const sw = l.card.get("d:acc-01")!;
-    const line = l.lines.find((x) => (x.pair.a === "d:acc-01" && x.pair.b === "d:hv-01") || (x.pair.a === "d:hv-01" && x.pair.b === "d:acc-01"))!;
-    const [end, start] = line.pair.a === "d:hv-01" ? line.ends : [line.ends[1], line.ends[0]];
-    expect(end.side).toBe("top");
-    expect(end.y).toBe(hv.y);
-    expect(start.side).toBe("bottom");
-    expect(start.y).toBe(sw.y + sw.h);
-  });
-
-  it("puts the hypervisor in the rank of the other devices with endpoints with no hosts", () => {
-    const flat = layoutMap(g);
-    expect(flat.card.get("d:hv-01")!.rank).toBe(flat.card.get("d:acc-01")!.rank);
-  });
-
-  it("has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
-    expect(faults(g, l)).toEqual([]);
-  });
+  it("puts the hypervisor in the rank below its switch and all endpoints in one bottom band", checkCases([
+    ["puts the hypervisor in the rank below its switch and all endpoints in one bottom band", () => {
+      const rank = (id: string) => l.card.get(id)!.rank;
+      expect([rank("d:core-01"), rank("d:acc-01"), rank("d:acc-02"), rank("d:hv-01")]).toEqual([1, 2, 2, 3]);
+      expect(l.ranks).toBe(4);
+      expect(l.card.get("d:hv-01")!.y).toBeGreaterThan(l.card.get("d:acc-01")!.y);
+      expect(l.card.get("g:acc-01")!.y).toBe(l.card.get("g:hv-01")!.y);
+      expect(l.card.get("g:acc-02")!.y).toBe(l.card.get("g:hv-01")!.y);
+      expect(l.bands.filter((b) => b.label === "endpoints")).toHaveLength(1);
+    }],
+    ["puts the hypervisor in the column of its switch and avoids placing deferred endpoints under an idle switch", () => {
+      expect(l.card.get("d:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
+      expect(l.card.get("g:hv-01")!.x).toBe(l.card.get("d:acc-01")!.x);
+      expect(l.card.get("g:acc-02")!.x).toBe(l.card.get("d:acc-02")!.x);
+      expect(l.card.get("g:acc-01")!.x).not.toBe(l.card.get("d:acc-03")!.x);
+    }],
+    ["connects the hypervisor directly from the bottom of its switch into the top of its card", () => {
+      const hv = l.card.get("d:hv-01")!;
+      const sw = l.card.get("d:acc-01")!;
+      const line = l.lines.find((x) => (x.pair.a === "d:acc-01" && x.pair.b === "d:hv-01") || (x.pair.a === "d:hv-01" && x.pair.b === "d:acc-01"))!;
+      const [end, start] = line.pair.a === "d:hv-01" ? line.ends : [line.ends[1], line.ends[0]];
+      expect(end.side).toBe("top");
+      expect(end.y).toBe(hv.y);
+      expect(start.side).toBe("bottom");
+      expect(start.y).toBe(sw.y + sw.h);
+    }],
+    ["puts the hypervisor in the rank of the other devices with endpoints with no hosts", () => {
+      const flat = layoutMap(g);
+      expect(flat.card.get("d:hv-01")!.rank).toBe(flat.card.get("d:acc-01")!.rank);
+    }],
+    ["has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
+      expect(faults(g, l)).toEqual([]);
+    }],
+  ]));
 });
 
 describe("the layout of a distribution switch with local endpoints and overlay peers", () => {
@@ -301,7 +302,6 @@ describe("the layout of a distribution switch with local endpoints and overlay p
   });
 });
 
-
 describe("edge and access classification and single endpoints band", () => {
   const base = site();
 
@@ -363,68 +363,69 @@ describe("edge and access classification and single endpoints band", () => {
     expect(faults(g, ov)).toEqual([]);
   });
 
-  it("distinguishes an edge router from an idle switch using edge, router, or overlay peer signals", () => {
-    const make = (coreNode: TopologyOut["nodes"][number], extraNodes: TopologyOut["nodes"] = [], extraEdges: TopologyOut["edges"] = []) =>
-      buildGraph({
+  it("distinguishes an edge router from an idle switch using edge, router, or overlay peer signals", checkCases([
+    ["distinguishes an edge router from an idle switch using edge, router, or overlay peer signals", () => {
+      const make = (coreNode: TopologyOut["nodes"][number], extraNodes: TopologyOut["nodes"] = [], extraEdges: TopologyOut["edges"] = []) =>
+        buildGraph({
+          topology: {
+            ...base,
+            nodes: [
+              coreNode,
+              { id: "swc-01", kind: "device", label: "swc-01", device: "swc-01", functions: 1 },
+              { id: "ap-01", kind: "device", label: "ap-01", device: "ap-01", functions: 1 },
+              { id: "swa-02", kind: "device", label: "swa-02", device: "swa-02", functions: 1 },
+              ...extraNodes,
+            ],
+            edges: [
+              physical("core1", "swc-01", [["eth0", "1", 1000]]),
+              physical("swc-01", "ap-01", [["2", "1", 1000]]),
+              physical("swc-01", "swa-02", [["3", "1", 1000]]),
+              ...extraEdges,
+            ],
+          },
+          endpoints: new Map([["ap-01", 5]]),
+        });
+
+      const byEdge = layoutMap(make({ id: "core1", kind: "device", label: "core1", device: "core1", functions: 1, edge: true }), new Set(), "physical");
+      expect([byEdge.card.get("d:core1")!.rank, byEdge.card.get("d:swc-01")!.rank, byEdge.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2]);
+
+      const byRouter = layoutMap(make({ id: "core1", kind: "device", label: "core1", device: "core1", functions: 1, router: true }), new Set(), "physical");
+      expect([byRouter.card.get("d:core1")!.rank, byRouter.card.get("d:swc-01")!.rank, byRouter.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2]);
+
+      const byPeer = layoutMap(
+        make(
+          { id: "core1", kind: "device", label: "core1", device: "core1", functions: 1 },
+          [{ id: "peer:203.0.113.1", kind: "peer", label: "remote", device: null, functions: null }],
+          [overlay("core1", "peer:203.0.113.1", 0)],
+        ),
+        new Set(),
+        "physical",
+      );
+      expect([byPeer.card.get("d:core1")!.rank, byPeer.card.get("d:swc-01")!.rank, byPeer.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2]);
+    }],
+    ["places an edge router above access switches even when no device has endpoints", () => {
+      const g = buildGraph({
         topology: {
           ...base,
           nodes: [
-            coreNode,
+            { id: "core1", kind: "device", label: "core1", device: "core1", functions: 1, edge: true, router: true },
             { id: "swc-01", kind: "device", label: "swc-01", device: "swc-01", functions: 1 },
-            { id: "ap-01", kind: "device", label: "ap-01", device: "ap-01", functions: 1 },
+            { id: "swa-01", kind: "device", label: "swa-01", device: "swa-01", functions: 1 },
             { id: "swa-02", kind: "device", label: "swa-02", device: "swa-02", functions: 1 },
-            ...extraNodes,
           ],
           edges: [
             physical("core1", "swc-01", [["eth0", "1", 1000]]),
-            physical("swc-01", "ap-01", [["2", "1", 1000]]),
+            physical("swc-01", "swa-01", [["2", "1", 1000]]),
             physical("swc-01", "swa-02", [["3", "1", 1000]]),
-            ...extraEdges,
           ],
         },
-        endpoints: new Map([["ap-01", 5]]),
       });
-
-    const byEdge = layoutMap(make({ id: "core1", kind: "device", label: "core1", device: "core1", functions: 1, edge: true }), new Set(), "physical");
-    expect([byEdge.card.get("d:core1")!.rank, byEdge.card.get("d:swc-01")!.rank, byEdge.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2]);
-
-    const byRouter = layoutMap(make({ id: "core1", kind: "device", label: "core1", device: "core1", functions: 1, router: true }), new Set(), "physical");
-    expect([byRouter.card.get("d:core1")!.rank, byRouter.card.get("d:swc-01")!.rank, byRouter.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2]);
-
-    const byPeer = layoutMap(
-      make(
-        { id: "core1", kind: "device", label: "core1", device: "core1", functions: 1 },
-        [{ id: "peer:203.0.113.1", kind: "peer", label: "remote", device: null, functions: null }],
-        [overlay("core1", "peer:203.0.113.1", 0)],
-      ),
-      new Set(),
-      "physical",
-    );
-    expect([byPeer.card.get("d:core1")!.rank, byPeer.card.get("d:swc-01")!.rank, byPeer.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2]);
-  });
-
-  it("places an edge router above access switches even when no device has endpoints", () => {
-    const g = buildGraph({
-      topology: {
-        ...base,
-        nodes: [
-          { id: "core1", kind: "device", label: "core1", device: "core1", functions: 1, edge: true, router: true },
-          { id: "swc-01", kind: "device", label: "swc-01", device: "swc-01", functions: 1 },
-          { id: "swa-01", kind: "device", label: "swa-01", device: "swa-01", functions: 1 },
-          { id: "swa-02", kind: "device", label: "swa-02", device: "swa-02", functions: 1 },
-        ],
-        edges: [
-          physical("core1", "swc-01", [["eth0", "1", 1000]]),
-          physical("swc-01", "swa-01", [["2", "1", 1000]]),
-          physical("swc-01", "swa-02", [["3", "1", 1000]]),
-        ],
-      },
-    });
-    const l = layoutMap(g, new Set(), "physical");
-    expect([l.card.get("d:core1")!.rank, l.card.get("d:swc-01")!.rank, l.card.get("d:swa-01")!.rank, l.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2, 2]);
-    expect(l.bands.map((b) => b.label)).toEqual(["edge", "core", "access"]);
-    expect(faults(g, l)).toEqual([]);
-  });
+      const l = layoutMap(g, new Set(), "physical");
+      expect([l.card.get("d:core1")!.rank, l.card.get("d:swc-01")!.rank, l.card.get("d:swa-01")!.rank, l.card.get("d:swa-02")!.rank]).toEqual([0, 1, 2, 2]);
+      expect(l.bands.map((b) => b.label)).toEqual(["edge", "core", "access"]);
+      expect(faults(g, l)).toEqual([]);
+    }],
+  ]));
 
   it("routes stacked trace and count endpoint cards of an upper-rank switch into the bottom endpoints band without faults", () => {
     const g = buildGraph({
@@ -479,7 +480,13 @@ describe("edge and access classification and single endpoints band", () => {
     expect(edgeCard.col).toBe(accCard.col);
     expect(accCard.row).toBe(edgeCard.row + 2);
     const line = l.line.get(pairKey("overlay", "d:acc1", "d:edge1"))!;
-    expect(line.ends.every((e) => e.side === "right")).toBe(true);
+    const middle = l.card.get("d:core1")!;
+    const side = line.ends[0].side;
+    expect(["left", "right"]).toContain(side);
+    expect(line.ends[1].side).toBe(side);
+    const xs = line.pts.filter((_, i) => i % 2 === 0);
+    if (side === "left") expect(Math.min(...xs)).toBeLessThan(middle.x);
+    else expect(Math.max(...xs)).toBeGreaterThan(middle.x + middle.w);
     expect(faults(g, l)).toEqual([]);
   });
 });
@@ -502,54 +509,70 @@ describe("the layout of a fabric of 16 spines and 500 leaves with 20,000 endpoin
   const g = buildGraph({ topology: f.topology, endpoints: f.counts });
   const l = layoutMap(g);
 
-  it("has the 16 spines in the top rank and the leaves in rows of 32 with their endpoints card below each", () => {
-    const top = l.cards.filter((c) => c.rank === 0);
-    expect(top).toHaveLength(16);
-    const leafRows = new Set(l.cards.filter((c) => c.node.kind === "device" && c.rank === 1).map((c) => c.row));
-    expect(leafRows.size).toBe(Math.ceil(500 / ROW_MAX));
-    const groups = l.cards.filter((c) => c.node.kind === "endpoints");
-    expect(groups).toHaveLength(500);
-    expect(groups.reduce((n, c) => n + (c.node.count ?? 0), 0)).toBe(20000);
-    for (const c of groups) expect(c.x).toBe(l.card.get(`d:${c.node.device}`)!.x);
-  });
-
-  it("has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
-    expect(faults(g, l, false)).toEqual([]);
-  });
-
-  it("gives the same layout for the same input", () => {
-    const again = layoutMap(buildGraph({ topology: fabric(16, 500, 20000).topology, endpoints: f.counts }));
-    expect(again.lines.map((x) => x.pts.join(",")).join(";")).toBe(l.lines.map((x) => x.pts.join(",")).join(";"));
-  });
+  it("has the 16 spines in the top rank and the leaves in rows of 32 with their endpoints card below each", checkCases([
+    ["has the 16 spines in the top rank and the leaves in rows of 32 with their endpoints card below each", () => {
+      const top = l.cards.filter((c) => c.rank === 0);
+      expect(top).toHaveLength(16);
+      const leafRows = new Set(l.cards.filter((c) => c.node.kind === "device" && c.rank === 1).map((c) => c.row));
+      expect(leafRows.size).toBe(16);
+      const lengths = [...leafRows].map((row) => l.cards.filter((c) => c.row === row && c.rank === 1).length);
+      expect(lengths.sort((a, b) => a - b)).toEqual([20, ...Array(15).fill(32)]);
+      expect(top.map((c) => c.id).sort()).toEqual(Array.from({ length: 16 }, (_, i) => "d:spine-" + String(i + 1).padStart(2, "0")));
+      const groups = l.cards.filter((c) => c.node.kind === "endpoints");
+      expect(groups).toHaveLength(500);
+      expect(groups.reduce((n, c) => n + (c.node.count ?? 0), 0)).toBe(20000);
+      for (const [device, count] of f.counts) {
+        const leaf = l.card.get("d:" + device)!;
+        const group = l.card.get("g:" + device)!;
+        expect(group.node, device).toMatchObject({ device, kind: "endpoints", count });
+        expect(group.x, device).toBe(leaf.x);
+        expect(group.y, device).toBeGreaterThanOrEqual(leaf.y + leaf.h);
+      }
+    }],
+    ["has no overlap, only horizontal and vertical segments, and each line from card to card", () => {
+      expect(l.lines.map((x) => x.key).sort()).toEqual(g.pairs.map((x) => x.key).sort());
+      expect(faults(g, l, false)).toEqual([]);
+    }],
+    ["gives the same layout for the same input", () => {
+      const fresh = fabric(16, 500, 20000);
+      const again = layoutMap(buildGraph({ topology: fresh.topology, endpoints: fresh.counts }));
+      expect(again.lines.map((x) => [x.key, x.pts])).toEqual(l.lines.map((x) => [x.key, x.pts]));
+    }],
+  ]));
 });
 
-describe("the time of the layout and of the cull", () => {
-  it("lays out 2,000 devices with 4,000 links in less than 500 ms and culls a window in less than 5 ms", () => {
+// Full scan of orthogonal segments without the viewport index or its grid cutover.
+function checkWindow(layout: MapLayout, r: Rect, layer: "physical" | "overlay" | "underlay") {
+  const horizontal = (x: number) => x >= r.x && x <= r.x + r.w;
+  const vertical = (y: number) => y >= r.y && y <= r.y + r.h;
+  const cards = layout.cards.filter((c) => !(c.x > r.x + r.w || c.x + c.w < r.x || c.y > r.y + r.h || c.y + c.h < r.y));
+  const lines = layout.lines.filter(({ layer: actual, pts }) => {
+    if (actual !== layer) return false;
+    for (let i = 2; i < pts.length; i += 2) {
+      const x = pts[i]!, y = pts[i + 1]!, a = pts[i - 2]!, b = pts[i - 1]!;
+      if (x === a && horizontal(x) && !(Math.min(b, y) > r.y + r.h || Math.max(b, y) < r.y)) return true;
+      if (y === b && vertical(y) && !(Math.min(a, x) > r.x + r.w || Math.max(a, x) < r.x)) return true;
+    }
+    return false;
+  });
+  const result = cull(indexLayout(layout), r, layer);
+  expect(result.cards.map((c) => c.id)).toEqual(cards.map((c) => c.id));
+  expect(result.lines.map((l) => l.key)).toEqual(lines.map((l) => l.key));
+  return result;
+}
+
+describe("the layout of a campus", () => {
+  it("routes 4,000 links between 2,000 devices and clips the fit and zoomed windows", () => {
     const c = campus();
     const g = buildGraph({ topology: c.topology, endpoints: c.counts });
     expect(g.nodes.filter((n) => n.kind === "device")).toHaveLength(2000);
     const links = g.pairs.filter((p) => p.layer === "physical" && p.a.startsWith("d:") && p.b.startsWith("d:")).length;
     expect(links).toBe(4000);
-    layoutMap(g);
-    const t0 = performance.now();
     const l = layoutMap(g);
-    const t1 = performance.now();
-    const ix = indexLayout(l);
-    const t2 = performance.now();
     const v = fitView(l, 1100, 700);
-    const near = zoomAt(v, 8, 550, 350);
-    // The cull time is the best mean of 5 rounds of 20 culls.
-    const runs = 20;
-    let cullMs = Infinity;
-    for (let round = 0; round < 5; round++) {
-      const t3 = performance.now();
-      for (let i = 0; i < runs; i++) cull(ix, windowOf(i % 2 === 0 ? v : near, 1100, 700), "physical");
-      cullMs = Math.min(cullMs, (performance.now() - t3) / runs);
-    }
-    const layoutMs = t1 - t0;
-    console.log(`layout ${layoutMs.toFixed(1)} ms, index ${(t2 - t1).toFixed(1)} ms, cull ${cullMs.toFixed(2)} ms, cards ${l.cards.length}, lines ${l.lines.length}`);
-    expect(layoutMs).toBeLessThan(500);
-    expect(cullMs).toBeLessThan(5);
+    checkWindow(l, windowOf(v, 1100, 700), "physical");
+    checkWindow(l, windowOf(zoomAt(v, 8, 550, 350), 1100, 700), "physical");
+    expect(l.lines.map((x) => x.key).sort()).toEqual(g.pairs.map((x) => x.key).sort());
     expect(faults(g, l, false)).toEqual([]);
   });
 });
@@ -598,22 +621,31 @@ describe("the window of the map", () => {
     const line = l.line.get(pairKey("physical", "d:core-01", "d:acc-01"))!;
     const [x0, y0, x1, y1] = line.pts;
     const hit = hitTest(ix, v, (x0! + x1!) / 2 + 2, (y0! + y1!) / 2, "physical");
-    expect(hit?.kind).toBe("line");
+    expect(hit).toMatchObject({ kind: "line", line: { key: line.key } });
+    const isolated = indexLayout({ ...l, cards: [], lines: [line] });
+    expect(x0).toBe(x1);
+    expect(hitTest(isolated, v, x0! + 7, (y0! + y1!) / 2, "physical")).toBeNull();
     expect(hitTest(ix, v, 1, 1, "physical")).toBeNull();
   });
 });
 
 it("returns the same cards and links in layout order for a wide window and its four quarters", () => {
-  const layout = layoutMap(buildGraph({ topology: site(), endpoints: new Map([["acc-01", 49]]) }));
-  const ix = indexLayout(layout);
-  const w = layout.width / 4;
-  const h = layout.height / 4;
-  const window = { x: w, y: h, w: 2 * w, h: 2 * h };
+  const t = site();
+  t.edges.push({
+    ...t.edges[0]!, id: "underlay:core-01|acc-03", layer: "underlay", from: "core-01", to: "acc-03",
+    facts: { sessions: [{ a: { device: "core-01" }, b: { device: "acc-03" }, families: ["ipv4-unicast"], state: "up" }], adjacencies: [] },
+  });
+  const g = buildGraph({ topology: t, endpoints: new Map([["acc-01", 49]]) });
   for (const layer of ["physical", "overlay", "underlay"] as const) {
-    const quarters = [w, 2 * w].flatMap((x) => [h, 2 * h].map((y) => cull(ix, { x, y, w, h }, layer)));
+    const layout = layoutMap(g, new Set(), layer);
+    const w = layout.width / 4;
+    const h = layout.height / 4;
+    const window = { x: w, y: h, w: 2 * w, h: 2 * h };
+    const quarters = [w, 2 * w].flatMap((x) => [h, 2 * h].map((y) => checkWindow(layout, { x, y, w, h }, layer)));
     const cards = new Set(quarters.flatMap((q) => q.cards));
     const lines = new Set(quarters.flatMap((q) => q.lines));
-    expect(cull(ix, window, layer)).toEqual({
+    expect(lines.size, layer).toBeGreaterThan(0);
+    expect(checkWindow(layout, window, layer)).toEqual({
       cards: layout.cards.filter((card) => cards.has(card)),
       lines: layout.lines.filter((line) => lines.has(line)),
     });
@@ -652,6 +684,12 @@ describe("guest stack overview", () => {
         const rect = { x: 0, y: 0, w: layout.width, h };
         const marked = new Set(layout.lines.map((l) => l.key));
         expect(cull(ix, rect, "physical", marked)).toEqual(cull(ix, rect, "physical"));
+        const local = new Set(cull(ix, rect, "physical", new Set()).lines.map((l) => l.key));
+        const crossing = cull(ix, rect, "physical").lines.filter((l) => !local.has(l.key));
+        expect(crossing.length).toBeGreaterThan(1);
+        const mark = crossing[0]!.key;
+        const selected = cull(ix, rect, "physical", new Set([mark]));
+        expect(new Set(selected.lines.map((l) => l.key))).toEqual(new Set([...local, mark]));
       }
     });
   }

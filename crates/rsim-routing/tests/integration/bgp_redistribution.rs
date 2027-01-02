@@ -193,6 +193,13 @@ fn ios_xe_offers_only_internal_ospf_routes_and_a_match_clause_or_ios_xr_offers_e
 
 #[test]
 fn an_ospf_route_with_no_known_process_or_type_is_unknown_for_each_ospf_statement() {
+    crate::cases::check!(
+        an_ospf_route_with_no_known_process_or_type_is_unknown_for_each_ospf_statement_case,
+        an_unknown_route_of_the_route_table_makes_its_redistributed_route_unknown,
+    );
+}
+
+fn an_ospf_route_with_no_known_process_or_type_is_unknown_for_each_ospf_statement_case() {
     let mut lab = Lab::default();
     lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
     lab.proc("r1").redistributions = vec![redistribute(RedistSource::Ospf(Some("1".into())), None)];
@@ -211,7 +218,6 @@ fn an_ospf_route_with_no_known_process_or_type_is_unknown_for_each_ospf_statemen
     assert!(state(&lab.run(), "r1", "10.4.0.0/24").is_none());
 }
 
-#[test]
 fn an_unknown_route_of_the_route_table_makes_its_redistributed_route_unknown() {
     let mut lab = Lab::default();
     lab.router("r1", Platform::Nxos, 65001, "10.255.0.1");
@@ -428,6 +434,31 @@ fn an_uncertain_network_can_install_an_aggregate_and_a_route_at_its_peer() {
         installs("b"),
         [(pfx(summary), 20), (pfx(prefix), 20)].into()
     );
+    let Some(RouteState::Unknown(u)) = state(&r, "a", prefix) else {
+        unreachable!()
+    };
+    assert!(
+        u.details.iter().any(|d| d.contains("unread condition")),
+        "{u}"
+    );
+    for permit in [false, true] {
+        let PolicyBody::RouteMap(map) =
+            &mut lab.proc("a").policy.policies.get_mut("CHECK").unwrap().body
+        else {
+            panic!()
+        };
+        *map = vec![Clause::new(10, permit)];
+        let known = lab.run();
+        for d in ["a", "b"] {
+            for p in [prefix, summary] {
+                if permit {
+                    assert!(best(&known, d, p).is_some());
+                } else {
+                    assert!(state(&known, d, p).is_none());
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -469,6 +500,21 @@ fn an_unresolved_local_export_competes_only_in_the_importing_vrf() {
             Some(RouteState::Unknown(_))
         ));
         assert_eq!(get(&r, &at("d1", "B", target)).is_some(), imported);
+        for vrf in if imported {
+            &["A", "B"][..]
+        } else {
+            &["A"][..]
+        } {
+            let Some(RouteState::Unknown(u)) = get(&r, &at("d1", vrf, target)) else {
+                panic!("{vrf}")
+            };
+            assert!(u.to_string().contains("unread metric"), "{u}");
+        }
+        let mut complete = input.clone();
+        complete.igp_routes[0].unknown = None;
+        let restored = compute(&complete, &View::default()).unwrap();
+        assert!(selected(&restored, "d1", "A", target).is_some());
+        assert_eq!(selected(&restored, "d1", "B", target).is_some(), imported);
         let inst = install_candidates(&r, &input.processes);
         assert_eq!(inst.len(), usize::from(imported));
         if imported {
@@ -688,10 +734,53 @@ fn a_vrf_that_imports_one_prefix_from_2_leaves_through_the_reflector_converges()
         "{:?}",
         s.best.next_hop
     );
+    let advertisements = r
+        .routes
+        .iter()
+        .filter_map(|(at, row)| {
+            let k = r.routes.key(at).unwrap();
+            if r.routes.device(at).unwrap() != "l3"
+                || k.family != Family::EvpnIpPrefix
+                || k.prefix != pfx("10.1.1.0/24")
+            {
+                return None;
+            }
+            let RouteState::Selected(s) = row.as_ref() else {
+                panic!("{row:?}")
+            };
+            Some((k.rd.unwrap(), s.best.next_hop.unwrap()))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(advertisements.len(), 2);
+    assert_eq!(
+        advertisements.values().copied().collect::<BTreeSet<_>>(),
+        ends
+    );
+    for (withdraw, remaining) in [("l1", "192.0.2.12"), ("l2", "192.0.2.11")] {
+        let mut changed = input.clone();
+        changed
+            .igp_routes
+            .retain(|route| route.device != withdraw || route.prefix != pfx("10.1.1.0/24"));
+        let converged = compute(&changed, &View::default()).unwrap();
+        assert_eq!(
+            selected(&converged, "l3", "A", "10.1.1.0/24")
+                .unwrap()
+                .best
+                .next_hop,
+            Some(ip(remaining))
+        );
+    }
 }
 
 #[test]
 fn a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes() {
+    crate::cases::check!(
+        a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes_case,
+        an_importing_vrf_with_no_tunnel_end_gives_an_unknown_imported_route,
+    );
+}
+
+fn a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes_case() {
     let mut input = fabric();
     for p in input.processes.iter_mut().filter(|p| p.device == "l1") {
         p.targets.evpn_next_hop = None;
@@ -703,7 +792,6 @@ fn a_vrf_with_no_tunnel_end_gives_unknown_evpn_routes() {
     assert!(u.to_string().contains("tunnel end not known"), "{u}");
 }
 
-#[test]
 fn an_importing_vrf_with_no_tunnel_end_gives_an_unknown_imported_route() {
     let mut input = fabric();
     for p in input
@@ -759,6 +847,63 @@ fn a_vrf_leak_by_route_target_copies_the_selection_with_weight_0_and_once() {
     );
 }
 
+#[path = "ospf_routers.rs"]
+mod ospf_routers;
+
+fn ospf_export(input: rsim_routing::ospf::build::BgpRoutes, prefix: Prefix) -> bool {
+    use ospf::config::{Redistribute, Source};
+    use ospf_routers::{p2p, v2};
+    use rsim_routing::ospf::{
+        self, BACKBONE, Body, LsaType, NextHop, OspfProfile, PathType, Version,
+    };
+    let mut sender = v2("10.255.0.1", vec![p2p("core", BACKBONE, "10.0.0.1/30")]);
+    sender.bgp.insert("default".into(), input);
+    sender.config.processes[0].redistribute.push(Redistribute {
+        source: Source::Bgp,
+        tag: None,
+        metric: Some(20),
+        metric_type: Some(2),
+        route_map: None,
+        span: rsim_core::SourceSpan::line("r1", 1),
+    });
+    let receiver = v2("10.255.0.2", vec![p2p("uplink", BACKBONE, "10.0.0.2/30")]);
+    let built = ospf::build::build(&[("r1".into(), sender), ("r2".into(), receiver)].into());
+    let db = &built.databases[&("r2".into(), "default".into(), Version::V2, "1".into())];
+    let ads: Vec<_> = db
+        .iter_lsas()
+        .filter(|l| {
+            l.lsa_type == LsaType::External
+                && matches!(l.body,Body::External{prefix:p,..} if p == prefix)
+        })
+        .collect();
+    let calc = ospf::compute(db, v4("10.255.0.2"), &OspfProfile::of(Platform::Iosxe));
+    assert!(calc.absent_gap(prefix).is_none());
+    let Some(route) = calc.route(prefix) else {
+        assert!(ads.is_empty());
+        return false;
+    };
+    assert_eq!(ads.len(), 1);
+    assert_eq!(ads[0].adv_router, v4("10.255.0.1"));
+    assert!(matches!(
+        ads[0].body,
+        Body::External {
+            metric: 20,
+            metric_type: Some(2),
+            ..
+        }
+    ));
+    assert_eq!((route.path_type, route.metric), (PathType::External2, 20));
+    assert!(route.unknown.is_none());
+    assert_eq!(
+        route.next_hops,
+        [NextHop {
+            gateway: ip("10.0.0.1"),
+            interface: Some("uplink".into())
+        }]
+    );
+    true
+}
+
 /// The state of one round of the mutual redistribution: whether r1
 /// redistributes P from BGP into OSPF, and whether r2 has the OSPF route of
 /// P.
@@ -785,6 +930,7 @@ fn redistribution_round(state: &Redist, deny: bool) -> Redist {
     );
     let r2 = lab.proc("r2");
     r2.redistributions = vec![redistribute(RedistSource::Ospf(None), Some("R"))];
+    r2.redistributions[0].ospf_match = Some([OspfRouteType::External2].into());
     r2.policy.policies.insert(
         "R".to_string(),
         RoutePolicy {
@@ -794,39 +940,37 @@ fn redistribution_round(state: &Redist, deny: bool) -> Redist {
         },
     );
     if state.1 {
-        lab.input.igp_routes = vec![route("r2", "default", "203.0.113.0/24", OSPF, 20)];
+        lab.input.igp_routes = vec![route(
+            "r2",
+            "default",
+            "203.0.113.0/24",
+            IgpSource::Ospf {
+                process: "1".into(),
+                route_type: OspfRouteType::External2,
+            },
+            20,
+        )];
     }
     let r = lab.run();
-    let r1_ebgp =
-        best(&r, "r1", "203.0.113.0/24").is_some_and(|s| s.best.peer.kind == SessionKind::Ebgp);
-    (r1_ebgp, r1_ebgp)
-}
-
-#[test]
-fn a_mutual_redistribution_that_withdraws_its_own_source_is_a_cycle_of_the_rounds() {
-    // The oracle: the local path of r2 has an empty AS path, so r1 prefers
-    // it over the eBGP path and stops its redistribution, which withdraws
-    // the OSPF route of r2.
-    assert_eq!(redistribution_round(&(false, false), false), (true, true));
-    assert_eq!(redistribution_round(&(true, true), false), (false, false));
-    match rounds::run((false, false), rounds::MAX_ROUNDS, |s| {
-        redistribution_round(s, false)
-    }) {
-        Rounds::Cycle { first, states } => {
-            assert_eq!(first, 0);
-            assert_eq!(states, vec![(false, false), (true, true)]);
-        }
-        other => panic!("{other:?}"),
-    }
-    assert_eq!(
-        rounds::run((false, false), rounds::MAX_ROUNDS, |s| {
-            redistribution_round(s, true)
-        }),
-        Rounds::Converged {
-            state: (true, true),
-            rounds: 2
-        }
-    );
+    let prefix = pfx("203.0.113.0/24");
+    let selected = best(&r, "r1", "203.0.113.0/24").expect("r1 BGP winner");
+    let external = selected.best.peer.kind == SessionKind::Ebgp;
+    let candidates = install_candidates(&r, &lab.input.processes);
+    let routes: Vec<_> = candidates[&("r1".to_string(), "default".to_string())]
+        .iter()
+        .filter(|c| c.prefix == prefix)
+        .collect();
+    assert_eq!(routes.len(), 1);
+    let candidate = routes[0];
+    assert_eq!(candidate.distance, if external { 20 } else { 200 });
+    // Project the actual candidate into a second protocol, including its
+    // next hop and origin class. Read the receiver's LSDB and SPF separately.
+    let mut bgp = rsim_routing::ospf::build::BgpRoutes::default();
+    bgp.routes.insert(prefix, candidate.distance == 200);
+    bgp.next_hops
+        .insert(prefix, candidate.gateways.iter().copied().collect());
+    let received = ospf_export(bgp, prefix);
+    (external, received)
 }
 
 #[test]
@@ -868,7 +1012,16 @@ fn a_vrf_imports_no_local_evpn_route_with_its_own_tunnel_end_and_per_af_default_
     input.igp_routes = vec![route("d1", "RED", "10.9.0.0/24", IgpSource::Connected, 0)];
     let r = compute(&input, &View::default()).unwrap();
     assert!(selected(&r, "d1", "RED", "10.9.0.0/24").is_some());
-    assert!(selected(&r, "d1", "BLUE", "10.9.0.0/24").is_none());
+    assert!(get(&r, &at("d1", "BLUE", "10.9.0.0/24")).is_none());
+    input.processes[2].targets.evpn_next_hop = Some(ip("192.0.2.2"));
+    let distinct = compute(&input, &View::default()).unwrap();
+    assert_eq!(
+        selected(&distinct, "d1", "BLUE", "10.9.0.0/24")
+            .unwrap()
+            .best
+            .next_hop,
+        Some(ip("192.0.2.1"))
+    );
 
     let mut p = BgpProcess::new(
         "r1",
@@ -1026,7 +1179,10 @@ fn finite_tag_choices_settle_only_policies_with_the_same_effect_for_every_value(
         route_type: ty,
     };
     for name in ["ALL", "NONE", "ONE"] {
-        assert!(matches!(offer(name, &igp), Offer::Unknown(_)), "{name}");
+        assert!(
+            matches!(offer(name, &igp), Offer::Unknown(u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && u.to_string().contains("Tag(")),
+            "{name}"
+        );
     }
 }
 
@@ -1431,11 +1587,12 @@ fn frr_redistributed_ospf_path_against_an_ebgp_path_is_unknown_or_follows_the_re
     lab.cost("r1", "192.0.2.2", 0);
     assert!(matches!(
         state(&lab.run(), "r1", prefix),
-        Some(RouteState::Unknown(_))
+        Some(RouteState::Unknown(u)) if u.details.iter().any(|d|d.contains("FRR release determines whether redistribution distance precedes weight"))
     ));
     for (version, expect) in [
         ((9, 1), SessionKind::Local(LocalOrigin::Redistribute)),
         ((10, 6), SessionKind::Ebgp),
+        ((10, 7), SessionKind::Ebgp),
     ] {
         lab.proc("r1").options.frr_release = Some(version);
         assert_eq!(
@@ -1495,6 +1652,11 @@ fn the_redistribution_round_limit_cannot_identify_a_cycle_or_a_fixed_point_early
     let absent = (false, false);
     let present = (true, true);
     for deny in [false, true, false] {
+        assert_eq!(redistribution_round(&absent, deny), present);
+        assert_eq!(
+            redistribution_round(&present, deny),
+            if deny { present } else { absent }
+        );
         let run = |budget| rounds::run(absent, budget, |s| redistribution_round(s, deny));
         assert_eq!(
             run(1),
@@ -1516,7 +1678,7 @@ fn the_redistribution_round_limit_cannot_identify_a_cycle_or_a_fixed_point_early
             }
         };
         for budget in [2, 3, rounds::MAX_ROUNDS] {
-            assert_eq!(run(budget), expected);
+            assert_eq!(run(budget), expected, "deny={deny}, rounds={budget}");
         }
     }
 }

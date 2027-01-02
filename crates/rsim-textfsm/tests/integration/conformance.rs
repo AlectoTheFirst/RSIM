@@ -13,8 +13,7 @@ use rsim_textfsm::{Field, Item, Library, ParseError, Table, Template};
 use serde_json::{Value, json};
 
 /// The templates that differ from the template that gives the expected
-/// records. Their rules are numbered in another way, so an error is compared
-/// by its input line only.
+/// records. The additional ACL syntax moves the error rule from 48 to 62.
 const CHANGED: &[&str] = &["cisco_ios_show_ip_access-lists.textfsm"];
 
 fn fixtures(group: &str) -> PathBuf {
@@ -76,9 +75,31 @@ fn check(case: &Path, template: Result<&Template, String>, changed: bool) -> Opt
     let input = fs::read_to_string(case).unwrap();
     let name = case.display();
     if let Some(error) = expected.get("template_error") {
-        return template
-            .is_ok()
-            .then(|| format!("{name}: the template reads, Python says {error}"));
+        let wanted = match case
+            .parent()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+        {
+            "template_error_unknown_option" => (1, "unknown option \"Sticky\""),
+            "template_error_no_start" => (4, "missing state 'Start'"),
+            "template_error_missing_state" => {
+                (4, "state 'Nowhere' not found, referenced in state 'Start'")
+            }
+            "template_error_continue_state" => {
+                (4, "action 'Continue' with new state Other specified")
+            }
+            "template_error_lone_dollar" => (4, "duplicate or invalid variable substitution"),
+            _ => return Some(format!("{name}: unclassified template error {error}")),
+        };
+        return match template {
+            Ok(_) => Some(format!("{name}: the template reads, Python says {error}")),
+            Err(actual) => (!actual
+                .starts_with(&format!("template line {}: {}", wanted.0, wanted.1)))
+            .then(|| format!("{name}: {actual}, Python says {error}")),
+        };
     }
     let template = match template {
         Ok(template) => template,
@@ -92,10 +113,22 @@ fn check(case: &Path, template: Result<&Template, String>, changed: bool) -> Opt
         }
         (Err(error), Some(Value::String(want))) => {
             let agrees = match &error {
-                ParseError::Rule { input, .. } if changed => {
-                    want.contains(&format!("Input Line: {input}"))
+                ParseError::Rule {
+                    input: line,
+                    input_line,
+                    ..
+                } => {
+                    let expected = if changed {
+                        want.replace("Rule Line: 48.", "Rule Line: 62.")
+                    } else {
+                        want.clone()
+                    };
+                    error.to_string() == expected
+                        && input.lines().position(|s| s == line).map(|pos| pos + 1)
+                            == Some(*input_line)
+                        && (!changed || *input_line == 3)
                 }
-                _ => &error.to_string() == want,
+                _ => false,
             };
             (!agrees).then(|| format!("{name}: error {error}, Python says {want}"))
         }
@@ -110,6 +143,7 @@ fn the_carried_templates_give_the_records_of_python_textfsm() {
     let cases = cases(&fixtures("conformance"));
     let mut failures = Vec::new();
     let mut covered = std::collections::BTreeSet::new();
+    let mut xr = 0;
     for case in &cases {
         let file = format!(
             "{}.textfsm",
@@ -123,6 +157,40 @@ fn the_carried_templates_give_the_records_of_python_textfsm() {
         let template = library
             .template(&file)
             .ok_or_else(|| format!("no template {file}"));
+        if file == "cisco_xr_show_ip_route.textfsm" && case.ends_with("unread.txt") {
+            xr += 1;
+            let source = fs::read_to_string(case).unwrap();
+            let t = template.as_ref().unwrap();
+            let (name, by_command) = library.find("cisco_xr", "show route vrf all ipv4").unwrap();
+            assert_eq!(name, file);
+            let trace = by_command.parse_traced(&source).unwrap();
+            assert_eq!(trace.table, t.parse_text(&source).unwrap());
+            assert_eq!(trace.lines, (20..=30).map(|n| (n, n)).collect::<Vec<_>>());
+            let wire = to_json(&trace.table);
+            let records = wire["records"].as_array().unwrap();
+            assert_eq!(records.len(), 11);
+            assert_eq!(records[2][2], "192.0.2.64");
+            assert_eq!(records[3][2], "192.0.2.64");
+            assert_eq!(records[2][7], "198.51.100.6");
+            assert_eq!(records[3][7], "198.51.100.10");
+            assert_eq!(records[10][2], "203.0.113.0");
+            assert_eq!(
+                trace.unread.iter().map(|u| u.line).collect::<Vec<_>>(),
+                // Entry headings 38 and 46 set the network for the unread detail.
+                [
+                    2, 4, 6, 8, 17, 31, 33, 35, 37, 39, 40, 41, 42, 43, 47, 48, 49, 50, 51, 53
+                ]
+            );
+            for gap in &trace.unread {
+                assert_eq!(gap.text, source.lines().nth(gap.line - 1).unwrap());
+                assert!(!gap.unmatched);
+                match gap.line {
+                    39 => assert_eq!(gap.values[2], "203.0.113.192"),
+                    47 => assert_eq!(gap.values[2], "203.0.113.200"),
+                    _ => {}
+                }
+            }
+        }
         failures.extend(check(case, template, CHANGED.contains(&file.as_str())));
         covered.insert(file);
     }
@@ -132,6 +200,7 @@ fn the_carried_templates_give_the_records_of_python_textfsm() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+    assert_eq!(xr, 1);
     assert!(cases.len() >= 50, "{} inputs", cases.len());
 }
 

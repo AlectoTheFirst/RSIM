@@ -38,7 +38,7 @@ fn vlans_in_config(cfg: &Config) -> bool {
 }
 
 /// The VLANs of the device as ranges, with the default VLAN, and the VLANs
-/// that make a port `Unknown`: the VLANs of a `vlan` stanza with a line
+/// that make forwarding in that VLAN `Unknown`: a `vlan` stanza with a line
 /// that the lowering does not read, the VLANs of a `vlan filter` line, and
 /// the VLANs of [`inactive_vlans`]. On a switch whose VLANs are not in the
 /// running config, the VLANs are those of `show vlan brief`. A reserved
@@ -206,14 +206,31 @@ pub(super) fn interfaces(cfg: &Config, st: &State) -> Vec<nxos::config::Interfac
 /// spanning tree state of each port. With no MAC table that the template
 /// reads, the MAC lookup gives `Unknown` for a MAC that the twin does not
 /// place.
-pub(super) fn switch_state(st: &State) -> nxos::state::State {
+pub(super) fn switch_state(st: &State, inactive: &[(u16, String)]) -> nxos::state::State {
     let mut out = nxos::state::State {
+        vlan_issues: inactive
+            .iter()
+            .map(|(v, status)| {
+                let why = format!("VLAN {v}: status {status} in show vlan brief");
+                (*v, (why, None))
+            })
+            .collect(),
         no_mac_table: !matches!(st.mac_table, Some(Ok(_))),
         stp_unread: crate::iosxr::lower::error(&st.stp).map(str::to_string),
         bundles: st.l3.bundles.clone(),
         bundle_coverage: st.l3.bundle_coverage.clone(),
         ..nxos::state::State::default()
     };
+    if let Some(Ok(rows)) = &st.vlans {
+        for row in rows {
+            if supported(row)
+                && !row.status.eq_ignore_ascii_case(VLAN_ACTIVE)
+                && let Some((_, span)) = out.vlan_issues.get_mut(&row.vlan)
+            {
+                *span = Some(row.span.clone());
+            }
+        }
+    }
     if let Some(Ok(ports)) = &st.stp {
         out.set_stp(ports);
     }

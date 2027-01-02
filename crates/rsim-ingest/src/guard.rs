@@ -481,7 +481,6 @@ mod tests {
         assert_eq!(through_seed.next_hops().len(), 1);
     }
 
-    #[test]
     fn a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_a_floating_static_route() {
         let hop = RouteNextHop {
             interface: InterfaceId::new("eth0"),
@@ -528,6 +527,13 @@ mod tests {
 
     #[test]
     fn a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_an_ibgp_route() {
+        crate::cases::check!(
+            a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_an_ibgp_route_case,
+            a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_a_floating_static_route,
+        );
+    }
+
+    fn a_route_of_a_protocol_that_is_not_computed_is_not_replaced_by_an_ibgp_route_case() {
         let hop = RouteNextHop {
             interface: InterfaceId::new("eth0"),
             gateway: Some("198.51.100.1".parse().unwrap()),

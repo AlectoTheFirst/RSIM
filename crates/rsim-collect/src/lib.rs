@@ -66,3 +66,7 @@ pub use transport::{
 pub use trust::{
     Credential, Credentials, MemoryCredentials, PinKind, PinPolicy, Secret, TrustStore,
 };
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

@@ -619,13 +619,19 @@ mod tests {
             r#"{"kind":"patch-stanza","device":"r1","section":"config","path":[{"key":"interface eth0"}],"op":"insert-after","text":"x"}"#,
         )
         .unwrap();
-        assert!(matches!(
+        assert_eq!(
             e,
             EditIn::PatchStanza {
+                device: "r1".into(),
+                section: "config".into(),
+                path: vec![PathStep {
+                    key: "interface eth0".into(),
+                    index: None
+                }],
                 op: PatchOp::InsertAfter,
-                ..
+                text: Some("x".into())
             }
-        ));
+        );
         let e: EditIn = serde_json::from_str(
             r#"{"kind":"add-device","device":"r4","vendor":"nxos","text":"hostname r4\n"}"#,
         )
@@ -638,10 +644,17 @@ mod tests {
                 text: "hostname r4\n".into()
             }
         );
-        for kind in ["semantic", "macro"] {
+        for (kind, expected) in [
+            ("semantic", EditIn::Semantic { text: "a".into() }),
+            ("macro", EditIn::Macro { text: "a".into() }),
+        ] {
             let e: EditIn =
                 serde_json::from_value(serde_json::json!({"kind": kind, "text": "a"})).unwrap();
-            assert_eq!(serde_json::to_value(&e).unwrap()["kind"], kind);
+            assert_eq!(e, expected);
+            assert_eq!(
+                serde_json::to_value(&e).unwrap(),
+                serde_json::json!({"kind":kind,"text":"a"})
+            );
         }
         assert!(serde_json::from_str::<EditIn>(r#"{"kind":"state","text":"a","more":1}"#).is_err());
     }
@@ -653,9 +666,20 @@ mod tests {
         )
         .unwrap();
         assert!(s.layers[0].enabled);
+        assert_eq!(s.layers.len(), 1);
+        assert_eq!(
+            s.layers[0].edits,
+            [EditIn::Macro {
+                text: "drain-device r1".into()
+            }]
+        );
         assert_eq!(s.description, None);
         let back = serde_json::to_value(&s).unwrap();
         assert_eq!(back["layers"][0]["enabled"], true);
+        assert_eq!(
+            back["layers"],
+            serde_json::json!([{"enabled":true,"edits":[{"kind":"macro","text":"drain-device r1"}]}])
+        );
         assert!(back.get("suites").is_none());
         assert!(
             serde_json::from_str::<ScenarioSpec>(r#"{"rsim_scenario_spec":1,"name":"a","x":1}"#)
@@ -665,12 +689,20 @@ mod tests {
 
     #[test]
     fn an_origin_reads_from_its_text_and_a_workspace_origin_is_not_written() {
-        for o in ScenarioOrigin::ALL {
-            assert_eq!(ScenarioOrigin::parse(o.as_str()), Some(o));
-            assert_eq!(serde_json::to_value(o).unwrap(), o.as_str());
+        use ScenarioOrigin::*;
+        let expected = [
+            (Draft, "draft", false),
+            (Workspace, "workspace", false),
+            (GithubBranch, "github_branch", true),
+            (GithubPr, "github_pr", true),
+        ];
+        assert_eq!(ScenarioOrigin::ALL, expected.map(|(origin, _, _)| origin));
+        for (origin, name, read_only) in expected {
+            assert_eq!(origin.as_str(), name);
+            assert_eq!(ScenarioOrigin::parse(name), Some(origin));
+            assert_eq!(serde_json::to_value(origin).unwrap(), name);
+            assert_eq!(origin.read_only(), read_only, "{name}");
         }
-        assert!(ScenarioOrigin::GithubPr.read_only());
-        assert!(!ScenarioOrigin::Draft.read_only());
         let meta = serde_json::to_value(ScenarioMeta::default()).unwrap();
         assert_eq!(meta, serde_json::json!({}));
     }

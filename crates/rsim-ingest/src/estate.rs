@@ -650,6 +650,8 @@ struct ScenarioPlan {
     costs: Vec<CostEdit>,
     /// All original layers set OSPF costs, with no other kind of edit.
     only_costs: bool,
+    /// Only direct link losses, without bundle, SVI or source edits.
+    only_link_cuts: bool,
     /// The only changes are cuts to routed cables between the same two routers.
     only_cables: Vec<[SwitchPort; 2]>,
     /// A single administrative BGP withdrawal, without a transport change.
@@ -1430,13 +1432,16 @@ fn inputs_with_facts(
             "vyos" => match section("config")? {
                 Some((config, file)) => {
                     let mut collected = states.remove(device).unwrap_or_default();
-                    if let Some((bytes, file)) = section("version")?
-                        && let facts::Fact::Known {
+                    if let Some((bytes, file)) = section("version")? {
+                        let text = String::from_utf8_lossy(&bytes);
+                        if let facts::Fact::Known {
                             value,
                             span: Some(span),
-                        } = facts::vyos_release(&String::from_utf8_lossy(&bytes), &file)
-                    {
-                        collected.vyos_version = Some((value, span));
+                        } = facts::vyos_release(&text, &file)
+                        {
+                            collected.vyos_version = Some((value, span));
+                        }
+                        collected.frr_version = vyos::bgp_config::frr_banner(&text, &file);
                     }
                     collected.lldp = section(vyos::lldp::SECTION)?.map(|(b, f)| {
                         vyos::lldp::read_with_protocols(&b, &f, &mut collected.lldp_via)
@@ -2640,7 +2645,7 @@ fn assemble_layers(
         .collect();
     // A selector and its explicit cuts remove the same directed edges.
     // Keep the original layer ordinals in first and named for attribution.
-    let only_cables = if downs.len() == 2
+    let only_link_cuts = !first.is_empty()
         && partial.is_empty()
         && uncertain.is_empty()
         && svi_ports.is_empty()
@@ -2652,13 +2657,15 @@ fn assemble_layers(
                 && membership(end).is_none()
                 && !base.channels.contains_key(end)
                 && !base.member_links.contains_key(end)
-        }) {
+        });
+    let only_cables = if downs.len() == 2 && only_link_cuts {
         paired_cables(&topo, &first)
     } else {
         Vec::new()
     };
     let mut plan = ScenarioPlan {
         only_cables,
+        only_link_cuts,
         only_session_down: matches!(
             layers,
             [Layer::State(StateOp::SessionDown(Adjacency::Bgp { .. }))]
@@ -2995,6 +3002,7 @@ fn assemble_layers(
                     routing,
                     ospf_differs: base.ospf_differs.get(d).cloned().unwrap_or_default(),
                     ospf_cost_conflicts: Default::default(),
+                    ospf_cut_conflicts: Default::default(),
                     exits: None,
                 },
             )
@@ -4391,17 +4399,22 @@ fn assemble_attempt(
                         if automatic {
                             input.bandwidths.remove(&iface.name);
                         }
-                        if let Some(change) = sc.devices.get_mut(device) {
+                        // A surviving channel with an unmeasured rate still
+                        // carries its connected subnet. Only its automatic
+                        // OSPF cost depends on the missing member evidence.
+                        if unknown_state && let Some(change) = sc.devices.get_mut(device) {
                             change.uncertain.insert(iface.name.clone());
                         }
+                        let reason = if unknown_state {
+                            crate::scenario::CHANNEL_NOT_KNOWN
+                        } else {
+                            "automatic OSPF cost unknown after member loss: remaining bandwidth not known"
+                        };
                         sc.ospf_gaps.push(OspfGap {
                             device: device.clone(),
                             interface: Some(iface.name.clone()),
                             version: Some(process.version),
-                            text: format!(
-                                "port channel {channel}: {}",
-                                crate::scenario::CHANNEL_NOT_KNOWN
-                            ),
+                            text: format!("port channel {channel}: {reason}"),
                             span: sc.spans[*layer].clone(),
                         });
                     }
@@ -4639,7 +4652,7 @@ fn assemble_attempt(
         gateway_groups,
         unavailable_gateways,
         skipped_addresses,
-        mut gateway_causes,
+        gateway_causes,
         mut down_ports,
         ..
     } = evidence;
@@ -5908,7 +5921,14 @@ fn assemble_attempt(
     }
     e.ospf_guard = ospf_rows;
     if matches!(plan, Plan::Base(_)) && !differences.is_empty() {
-        for (area, members) in rsim_routing::ospf::build::flooding_domains(&ospf_in) {
+        let domains = rsim_routing::ospf::build::flooding_domains(&ospf_in);
+        let mut area_count = BTreeMap::new();
+        for (_, members) in domains.iter().filter(|(area, _)| area.is_some()) {
+            for member in members {
+                *area_count.entry(member.clone()).or_insert(0) += 1;
+            }
+        }
+        for (area, members) in domains {
             if !members.iter().any(|key| {
                 differences
                     .get(key)
@@ -5921,6 +5941,14 @@ fn assemble_attempt(
             // component only, with each process's own VRF and ID.
             let mut prefixes = BTreeSet::new();
             let mut costs = crate::ospf::routes::CostGuard::default();
+            // Replaying an area in isolation cannot recover an ABR's
+            // summary or settle a separate AS-wide disagreement.
+            costs.incomplete = members.iter().any(|key| {
+                area_count.get(key) != Some(&1)
+                    || differences
+                        .get(key)
+                        .is_some_and(|areas| areas.len() != 1 || !areas.contains(&area))
+            });
             for key in &members {
                 let Some(areas) = differences.get(key) else {
                     continue;
@@ -5940,6 +5968,8 @@ fn assemble_attempt(
                             .and_then(|o| o.of(*version, vrf).find(|db| db.process == *process))
                     {
                         costs.compare(area, base, observed);
+                    } else {
+                        costs.incomplete = true;
                     }
                     continue;
                 }
@@ -6023,7 +6053,11 @@ fn assemble_attempt(
     if let Plan::Scenario(sc) = &mut plan
         && !cost_databases.is_empty()
     {
-        crate::ospf::routes::check_costs(&mut sc.devices, &ospf_in, &cost_databases);
+        if sc.only_link_cuts {
+            crate::ospf::routes::check_link_cuts(&mut sc.devices, &ospf_in, &cost_databases);
+        } else {
+            crate::ospf::routes::check_costs(&mut sc.devices, &ospf_in, &cost_databases);
+        }
     }
     e.control.adjacencies.sort();
     e.control.adjacencies.dedup();
@@ -6278,6 +6312,10 @@ fn assemble_attempt(
     }
     // A failed address observation is local to the interface. An ARP
     // response from a known port remains internal even if DHCP is stale.
+    let mut gateway_causes: BTreeMap<_, rsim_functions::GatewayGap> = gateway_causes
+        .into_iter()
+        .map(|(ip, cause)| (ip, cause.into()))
+        .collect();
     let mut unresolved_macs = BTreeMap::new();
     for (name, router) in &routers {
         let col = &router.col;
@@ -6295,7 +6333,18 @@ fn assemble_attempt(
             {
                 unresolved_macs.insert(
                     mac,
-                    format!("{name}: address of {} was not read", link.interface),
+                    rsim_functions::GatewayGap {
+                        detail: format!("{name}: address of {} was not read", link.interface),
+                        spans: std::iter::once(link.span.clone())
+                            .chain(
+                                col.unread_of(rsim_store::ADDRESSES.name)
+                                    .filter(|row| {
+                                        row.interface.as_ref().is_none_or(|i| i == &link.interface)
+                                    })
+                                    .map(|row| row.span.clone()),
+                            )
+                            .collect(),
+                    },
                 );
             }
         }
@@ -8014,7 +8063,7 @@ struct HeldJoin {
     macs_unknown: Vec<crate::links::UnknownMac>,
     result: crate::links::Joined,
     addresses: BTreeSet<IpAddr>,
-    gateway_causes: BTreeMap<IpAddr, String>,
+    gateway_causes: BTreeMap<IpAddr, rsim_functions::GatewayGap>,
 }
 
 struct VyosInputs {
@@ -8166,7 +8215,7 @@ fn mark_gateways(
     low: &mut vyos::Lowered,
     profile: &rsim_functions::VendorProfile,
     addresses: &BTreeSet<IpAddr>,
-    causes: &BTreeMap<IpAddr, String>,
+    causes: &BTreeMap<IpAddr, rsim_functions::GatewayGap>,
     ext: Option<&crate::links::External>,
     col: Option<&Collected>,
     internal_peers: Option<&BTreeMap<String, &'static str>>,
@@ -8179,7 +8228,10 @@ fn mark_gateways(
     let mut routed = false;
     let mut main = false;
     let mut gateways: BTreeMap<rsim_core::InterfaceId, BTreeSet<IpAddr>> = BTreeMap::new();
-    let mut refused: BTreeMap<rsim_core::InterfaceId, BTreeMap<IpAddr, String>> = BTreeMap::new();
+    let mut refused: BTreeMap<
+        rsim_core::InterfaceId,
+        BTreeMap<IpAddr, rsim_functions::GatewayGap>,
+    > = BTreeMap::new();
     for f in &low.functions {
         let any: &dyn std::any::Any = f.as_ref();
         let Some(lookup) = any.downcast_ref::<RouteLookup>() else {
@@ -8217,9 +8269,9 @@ fn mark_gateways(
                 } else if col.is_some_and(|c| {
                     !observed_gateway(c, vrf.as_str(), prefix, table, hop, ip, ext.is_some())
                 }) {
-                    Some(format!(
-                        "default route not observed in VRF {vrf} via this next hop"
-                    ))
+                    Some(
+                        format!("default route not observed in VRF {vrf} via this next hop").into(),
+                    )
                 } else {
                     None
                 };
@@ -8259,7 +8311,7 @@ fn mark_gateways(
             if let Some(why) = internal {
                 let cause = format!("{interface}: {why}");
                 for ip in std::mem::take(&mut external) {
-                    unavailable.insert(ip, cause.clone());
+                    unavailable.insert(ip, cause.clone().into());
                 }
             } else if ext.is_none() {
                 // Keep the VyOS reader's exclusions for local addresses,
@@ -8268,7 +8320,8 @@ fn mark_gateways(
             }
             for (ip, why) in &unavailable {
                 low.notes.push(format!(
-                    "{interface}: gateway {ip} cannot prove an external handoff, {why}"
+                    "{interface}: gateway {ip} cannot prove an external handoff, {}",
+                    why.detail
                 ));
             }
             out.exit = if external.is_empty() && unavailable.is_empty() {
@@ -8883,12 +8936,13 @@ fn bgp_igp(
         };
         let (fibs, ospf) = if let Some(r) = routers.get(device) {
             (
-                vyos::lower::igp_tables(
+                vyos::lower::igp_tables_in(
                     device,
                     source(patches, device, &r.file),
                     &vyos::profile(),
                     &r.cfg,
                     &r.col,
+                    &igp_pass(),
                 ),
                 r.col.ospf.as_ref(),
             )
@@ -9973,10 +10027,61 @@ mod layer_tests {
             assert!(!neighbour_up(Some(s)), "{s}");
         }
         assert!(neighbour_up(None));
+        // A row with no state does not identify a point-to-point
+        // attachment from router ID alone.
+        use rsim_routing::ospf::{Body, Interface, LinkKind, Neighbor};
+        let mut db = ospf_database("default", "1");
+        let peer = "192.0.2.2".parse().unwrap();
+        let local: std::net::Ipv4Addr = "198.51.100.1".parse().unwrap();
+        let area = "0.0.0.0".parse().unwrap();
+        let Body::Router { links } = &mut db.lsas.values_mut().next().unwrap().body else {
+            unreachable!()
+        };
+        links[0].kind = LinkKind::PointToPoint;
+        links[0].data = Some(local);
+        links[0].id = peer;
+        db.interfaces.push(Interface {
+            name: "eth1".into(),
+            area: Some(area),
+            address: Some((local.into(), Some(30))),
+            prefixes: vec![],
+            extra_addresses: vec![],
+            interface_id: None,
+            cost: Some(10),
+            span: SourceSpan::line("r1/ports", 1),
+        });
+        db.neighbors.push(Neighbor {
+            router_id: peer,
+            address: None,
+            interface: None,
+            state: None,
+            span: SourceSpan::line("r1/neighbors", 1),
+        });
+        for (state, confirmed) in [
+            (None, false),
+            (Some("FULL/DR"), true),
+            (Some("2-Way/DROther"), true),
+            (Some("Init"), false),
+        ] {
+            db.neighbors[0].state = state.map(str::to_string);
+            let expected = if confirmed {
+                [((area, "eth1".into()), [peer].into())].into()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            assert_eq!(super::observed_router_ids(&db), expected, "{state:?}");
+        }
     }
 
     #[test]
     fn a_vyos_interface_with_a_speed_that_is_not_known_has_no_bandwidth_value() {
+        crate::cases::check!(
+            a_vyos_interface_with_a_speed_that_is_not_known_has_no_bandwidth_value_case,
+            a_speed_row_that_is_not_read_leaves_out_the_bandwidth_of_each_vyos_interface,
+        );
+    }
+
+    fn a_vyos_interface_with_a_speed_that_is_not_known_has_no_bandwidth_value_case() {
         let row = |interface: &str, mbps| crate::collected::SpeedRow {
             interface: interface.into(),
             mbps,
@@ -10001,7 +10106,6 @@ mod layer_tests {
         );
     }
 
-    #[test]
     fn a_speed_row_that_is_not_read_leaves_out_the_bandwidth_of_each_vyos_interface() {
         let mut col = Collected {
             speeds: vec![crate::collected::SpeedRow {

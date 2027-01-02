@@ -79,9 +79,21 @@ it("includes guest and inventory evidence after row 1,000", async () => {
     response(facts, [], null), response(facts, rows, "next"), response(facts, [["leaf", "console", "2026-12-30T00:00:00Z"]], null));
   const result = await guestsOfNode(a, "host", signal);
   expect(result).toHaveLength(1001);
+  expect(result.map((g) => g.label)).toEqual(Array.from({ length: 1001 }, (_, i) => "guest" + i));
   expect(result.at(-1)).toEqual({ label: "guest1000", device: "host", port: "eth1" });
   expect((await readFacts(a, ["console"], signal)).get("console")?.collectedAt).toBe("2026-12-30T00:00:00Z");
   expect(paths.filter((p) => p.includes("cursor=next"))).toHaveLength(2);
+  expect(paths.map((path) => {
+    const url = new URL(path, "https://example.test");
+    const q = url.searchParams;
+    return [url.pathname, q.get("device"), q.get("store_device"), q.get("cursor")];
+  })).toEqual([
+    ["/v1/twins/" + a + "/tables/guests/rows", "host", null, null],
+    ["/v1/twins/" + a + "/tables/guests/rows", "host", null, "next"],
+    ["/v1/twins/" + a + "/tables/devices/rows", "console", null, null],
+    ["/v1/twins/" + a + "/tables/devices/rows", null, "console", null],
+    ["/v1/twins/" + a + "/tables/devices/rows", null, "console", "next"],
+  ]);
 });
 
 it("continues after an earlier match through server page limits without resetting the search", async () => {

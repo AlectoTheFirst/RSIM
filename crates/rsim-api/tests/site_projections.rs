@@ -4,8 +4,8 @@ use rsim_api::{
     inventory::{InventoryHandle, route},
 };
 use rsim_inventory::{
-    AuthSource, Principal, SCOPE_INVENTORY_READ, SCOPE_TWIN_CONFIG, SCOPE_TWIN_SOURCES,
-    SCOPE_TWIN_TABLES, Via,
+    AuthSource, Change, Device, Group, Principal, SCOPE_INVENTORY_READ, SCOPE_TWIN_CONFIG,
+    SCOPE_TWIN_SOURCES, SCOPE_TWIN_TABLES, Site, Via,
 };
 use std::sync::Arc;
 
@@ -15,6 +15,35 @@ fn sites_respect_the_table_allowlist_and_never_serve_settings() {
     let Some(db) = rt.block_on(rsim_inventory::test_database("api_site_labels")) else {
         return;
     };
+    let device = |name: &str, address: &str, site: Option<&str>| {
+        Change::PutDevice(Device {
+            name: name.into(),
+            group: "routers".into(),
+            address: address.into(),
+            site: site.map(str::to_string),
+            location: None,
+            console_site: None,
+            other_names: Vec::new(),
+            settings: Default::default(),
+        })
+    };
+    let changes = [
+        Change::PutGroup(Group {
+            name: "routers".into(),
+            vendor: "vyos".into(),
+            description: None,
+            settings: Default::default(),
+        }),
+        Change::PutSite(Site {
+            display_name: Some("Test lab".into()),
+            country: Some("Germany".into()),
+            timezone: Some("Europe/Berlin".into()),
+            ..Site::manual("lab")
+        }),
+        device("edge", "192.0.2.1", Some("lab")),
+        device("loose", "192.0.2.2", None),
+    ];
+    assert_eq!(rt.block_on(db.apply("tester", &changes)).unwrap(), 1);
     let state = State::new(Settings {
         listen: ([127, 0, 0, 1], 8787).into(),
         store: None,
@@ -49,39 +78,60 @@ fn sites_respect_the_table_allowlist_and_never_serve_settings() {
         )
     };
     let schema = rsim_api::openapi::document();
-    for (path, query) in [
-        ("site-names", vec![]),
-        ("site-members", vec![("site", "lab")]),
-        ("device-sites", vec![("device", "edge")]),
+    let assigned =
+        serde_json::json!({"version":"1","total":1,"devices":[{"name":"edge","site":"lab"}]});
+    for (path, query, expected) in [
+        (
+            "site-names",
+            vec![],
+            serde_json::json!({"version":"1","names":["lab"],"sites":[{"name":"lab","display_name":"Test lab","country":"Germany","source":"manual"}],"more":false}),
+        ),
+        ("site-members", vec![("site", "lab")], assigned.clone()),
+        ("device-sites", vec![("device", "edge")], assigned.clone()),
+        (
+            "device-sites",
+            vec![("device", "loose"), ("device", "edge")],
+            assigned,
+        ),
+        (
+            "device-sites",
+            vec![("device", "loose")],
+            serde_json::json!({"version":"1","total":0,"devices":[]}),
+        ),
     ] {
-        let expected = call(path, query.clone(), None).unwrap().body;
-        let text = std::str::from_utf8(&expected).unwrap();
-        assert!(
-            !text.contains("settings") && !text.contains("credential") && !text.contains("address")
-        );
+        let verify = |who: Option<&Principal>| {
+            let response = call(path, query.clone(), who).unwrap();
+            assert_eq!(response.status, 200, "{path}");
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&response.body).unwrap(),
+                expected,
+                "{path}"
+            );
+        };
+        verify(None);
         let security = &schema["paths"][format!("/v1/inventory/{path}")]["get"]["security"];
         assert_eq!(
             security[0]["session"],
             serde_json::json!([SCOPE_INVENTORY_READ, SCOPE_TWIN_TABLES])
         );
         assert_eq!(security[1]["token"], security[0]["session"]);
-        for scope in [SCOPE_TWIN_SOURCES, SCOPE_TWIN_CONFIG] {
+        for (via, scope) in [
+            (Via::Session, SCOPE_TWIN_SOURCES),
+            (Via::Token(1), SCOPE_TWIN_CONFIG),
+        ] {
+            user.via = via;
             user.scopes = vec![
                 SCOPE_INVENTORY_READ.into(),
                 SCOPE_TWIN_TABLES.into(),
                 scope.into(),
             ];
             user.allowed_tables = Some(vec!["devices".into()]);
-            assert_eq!(
-                call(path, query.clone(), Some(&user)).unwrap().body,
-                expected
-            );
+            verify(Some(&user));
             user.allowed_tables = Some(vec!["interfaces".into()]);
             assert_eq!(
                 call(path, query.clone(), Some(&user)).err().unwrap().status,
                 403
             );
-            user.via = Via::Token(1);
         }
         user.allowed_tables = None;
         for scope in [SCOPE_TWIN_TABLES, SCOPE_INVENTORY_READ] {

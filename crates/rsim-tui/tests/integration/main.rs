@@ -14,3 +14,6 @@ mod search;
 mod tabs;
 mod theme;
 mod topology;
+
+#[path = "../../../../tests/cases.rs"]
+mod cases;

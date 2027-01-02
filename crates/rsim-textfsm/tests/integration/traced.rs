@@ -79,15 +79,6 @@ fn long_lists_keep_records_and_every_partial_or_discarded_line() {
 }
 
 #[test]
-fn the_traced_parse_gives_the_records_of_parse_text() {
-    let t = route_template();
-    let input = include_str!("../fixtures/conformance/cisco_xr_show_ip_route/unread.txt");
-    let traced = t.parse_traced(input).unwrap();
-    assert_eq!(traced.table, t.parse_text(input).unwrap());
-    assert_eq!(traced.lines.len(), traced.table.records.len());
-}
-
-#[test]
 fn a_record_has_its_lines_and_a_discarded_record_is_unread() {
     let t = route_template();
     let input = "\

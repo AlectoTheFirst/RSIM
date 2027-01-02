@@ -1,5 +1,6 @@
 // The frame of the page: the views of the top bar, the run of the top bar,
 // the toast and the window of the virtual rows.
+import { checkCases } from "./cases";
 import { afterEach, describe, expect, it } from "vitest";
 import type { TwinRef } from "../src/api/client";
 import { NAV, ageText, lastCycle, menuMove, ofStore, runOptions, runState, runTime, snapshotTime, utcText } from "../src/page/frame";
@@ -22,37 +23,45 @@ describe("the views of the top bar", () => {
     expect(scenarioOf("?view=whatif&twin=t1")).toBeNull();
   });
 
-  it("keeps the query for the view Trace only", () => {
-    expect(viewSearch("Trace", "t1", "", "qabc")).toBe("?twin=t1&q=qabc");
-    expect(viewSearch("Topology", "t1", "", "qabc")).toBe("?view=topology&twin=t1");
-  });
+  it("keeps the query for the view Trace only", checkCases([
+    ["keeps the query for the view Trace only", () => {
+      expect(viewSearch("Trace", "t1", "", "qabc")).toBe("?twin=t1&q=qabc");
+      expect(viewSearch("Topology", "t1", "", "qabc")).toBe("?view=topology&twin=t1");
+    }],
+    ["keeps the query of the shown answer only for the Trace view", () => {
+      expect(viewSearch("Trace", "t1", "?view=tables&twin=t1", "qabc")).toBe("?twin=t1&q=qabc");
+      expect(viewSearch("Tables", "t1", "", "qabc")).toBe("?view=tables&twin=t1");
+    }],
+  ]));
 
-  it("reads and writes the view topology with the query of Show in topology", () => {
-    expect(viewOf("?view=topology&twin=t1")).toBe("Topology");
-    expect(topologySearch("t1", "qabc")).toBe("?view=topology&twin=t1&q=qabc");
-    expect(viewSearch("Topology", "t1")).toBe("?view=topology&twin=t1");
-    expect(queryOf("?view=topology&twin=t1&q=qabc")).toBe("qabc");
-    expect(queryOf("?view=topology")).toBeNull();
-  });
-
-  it("opens the table functions of a device", () => {
-    expect(functionsSearch("t1", "core-01")).toBe("?view=tables&twin=t1&table=functions&f.device=core-01");
-  });
+  it("reads and writes the view topology with the query of Show in topology", checkCases([
+    ["reads and writes the view topology with the query of Show in topology", () => {
+      expect(viewOf("?view=topology&twin=t1")).toBe("Topology");
+      expect(topologySearch("t1", "qabc")).toBe("?view=topology&twin=t1&q=qabc");
+      expect(viewSearch("Topology", "t1")).toBe("?view=topology&twin=t1");
+      expect(queryOf("?view=topology&twin=t1&q=qabc")).toBe("qabc");
+      expect(queryOf("?view=topology")).toBeNull();
+    }],
+    ["opens the table functions of a device", () => {
+      expect(functionsSearch("t1", "core-01")).toBe("?view=tables&twin=t1&table=functions&f.device=core-01");
+    }],
+  ]));
 });
 
 describe("the run of the top bar", () => {
-  it("reads the UTC second of a snapshot name", () => {
-    expect(snapshotTime("snapshot-2026-11-02-081500")).toBe(Date.UTC(2026, 10, 2, 8, 15, 0));
-    expect(snapshotTime("snap-4")).toBeNull();
-    expect(snapshotTime(null)).toBeNull();
-  });
-
-  it("prints a time in UTC to the second", () => {
-    expect(utcText(Date.UTC(2026, 10, 2, 8, 15, 9))).toBe("2026-11-02 08:15:09 UTC");
-  });
+  it("reads the UTC second of a snapshot name", checkCases([
+    ["reads the UTC second of a snapshot name", () => {
+      expect(snapshotTime("snapshot-2026-11-02-081500")).toBe(Date.UTC(2026, 10, 2, 8, 15, 0));
+      expect(snapshotTime("snap-4")).toBeNull();
+      expect(snapshotTime(null)).toBeNull();
+    }],
+    ["prints a time in UTC to the second", () => {
+      expect(utcText(Date.UTC(2026, 10, 2, 8, 15, 9))).toBe("2026-11-02 08:15:09 UTC");
+    }],
+  ]));
 
   it("takes the snapshot time of the twin before the time of its name", () => {
-    expect(runTime("snapshot-2026-11-02-081500", "2026-11-02T08:15:00Z")).toBe(Date.UTC(2026, 10, 2, 8, 15, 0));
+    expect(runTime("snapshot-2026-11-02-081500", "2026-11-02T08:16:00Z")).toBe(Date.UTC(2026, 10, 2, 8, 16, 0));
     expect(runTime("snapshot-2026-11-02-081500", null)).toBe(Date.UTC(2026, 10, 2, 8, 15, 0));
     expect(runTime("builtin.leaf-spine", null)).toBeNull();
     expect(runTime("snap-4", 670)).toBeNull();
@@ -67,21 +76,22 @@ describe("the run of the top bar", () => {
     expect(runState([store()], "store")).toBeNull();
   });
 
-  it("offers the held and the previous snapshot of the store and the other twins", () => {
-    const twins = [store({ held: "snapshot-2026-11-02-090000", previous: "snapshot-2026-11-02-080000" }), { id: "builtin.leaf-spine", href: "" }];
-    const { options, chosen } = runOptions(twins, "store");
-    expect(options).toEqual([
-      { id: "snapshot-2026-11-02-090000", time: Date.UTC(2026, 10, 2, 9, 0, 0), state: "newest" },
-      { id: "snapshot-2026-11-02-080000", time: Date.UTC(2026, 10, 2, 8, 0, 0), state: "older" },
-      { id: "builtin.leaf-spine", time: null, state: null },
-    ]);
-    expect(chosen).toBe("snapshot-2026-11-02-090000");
-    expect(runOptions(twins, "snapshot-2026-11-02-080000").chosen).toBe("snapshot-2026-11-02-080000");
-  });
-
-  it("offers the alias store before the first build", () => {
-    expect(runOptions([store()], "store")).toEqual({ options: [{ id: "store", time: null, state: null }], chosen: "store" });
-  });
+  it("offers the held and the previous snapshot of the store and the other twins", checkCases([
+    ["offers the held and the previous snapshot of the store and the other twins", () => {
+      const twins = [store({ held: "snapshot-2026-11-02-090000", previous: "snapshot-2026-11-02-080000" }), { id: "builtin.leaf-spine", href: "" }];
+      const { options, chosen } = runOptions(twins, "store");
+      expect(options).toEqual([
+        { id: "snapshot-2026-11-02-090000", time: Date.UTC(2026, 10, 2, 9, 0, 0), state: "newest" },
+        { id: "snapshot-2026-11-02-080000", time: Date.UTC(2026, 10, 2, 8, 0, 0), state: "older" },
+        { id: "builtin.leaf-spine", time: null, state: null },
+      ]);
+      expect(chosen).toBe("snapshot-2026-11-02-090000");
+      expect(runOptions(twins, "snapshot-2026-11-02-080000").chosen).toBe("snapshot-2026-11-02-080000");
+    }],
+    ["offers the alias store before the first build", () => {
+      expect(runOptions([store()], "store")).toEqual({ options: [{ id: "store", time: null, state: null }], chosen: "store" });
+    }],
+  ]));
 
   it("names a run of the store a snapshot", () => {
     const twins = [store({ held: "run-2", previous: "run-1" }), { id: "builtin.leaf-spine", href: "" }];
@@ -136,26 +146,27 @@ describe("the virtual rows", () => {
     expect(w.padTop + (w.end - w.first) * 32 + w.padBottom).toBe(50_000 * 32);
   });
 
-  it("places measured rows by their heights and the others by the estimate", () => {
-    const heights = new Map([
-      [0, 20],
-      [1, 60],
-    ]);
-    const o = offsetsOf(4, (i) => heights.get(i), 32);
-    expect([...o]).toEqual([0, 20, 80, 112, 144]);
-    expect(indexAt(o, 0)).toBe(0);
-    expect(indexAt(o, 79)).toBe(1);
-    expect(indexAt(o, 80)).toBe(2);
-    expect(indexAt(o, 1000)).toBe(3);
-    const w = measuredWindow({ top: 30, height: 40, offsets: o, overscan: 0 });
-    expect([w.first, w.end, w.padTop, w.padBottom]).toEqual([1, 2, 20, 64]);
-    const v = measuredWindow({ top: 30, height: 60, offsets: o, overscan: 0 });
-    expect([v.first, v.end, v.padTop, v.padBottom]).toEqual([1, 3, 20, 32]);
-  });
-
-  it("gives no rows for an empty list", () => {
-    expect(measuredWindow({ top: 0, height: 100, offsets: offsetsOf(0, () => undefined, 32) })).toEqual({ first: 0, end: 0, padTop: 0, padBottom: 0 });
-  });
+  it("places measured rows by their heights and the others by the estimate", checkCases([
+    ["places measured rows by their heights and the others by the estimate", () => {
+      const heights = new Map([
+        [0, 20],
+        [1, 60],
+      ]);
+      const o = offsetsOf(4, (i) => heights.get(i), 32);
+      expect([...o]).toEqual([0, 20, 80, 112, 144]);
+      expect(indexAt(o, 0)).toBe(0);
+      expect(indexAt(o, 79)).toBe(1);
+      expect(indexAt(o, 80)).toBe(2);
+      expect(indexAt(o, 1000)).toBe(3);
+      const w = measuredWindow({ top: 30, height: 40, offsets: o, overscan: 0 });
+      expect([w.first, w.end, w.padTop, w.padBottom]).toEqual([1, 2, 20, 64]);
+      const v = measuredWindow({ top: 30, height: 60, offsets: o, overscan: 0 });
+      expect([v.first, v.end, v.padTop, v.padBottom]).toEqual([1, 3, 20, 32]);
+    }],
+    ["gives no rows for an empty list", () => {
+      expect(measuredWindow({ top: 0, height: 100, offsets: offsetsOf(0, () => undefined, 32) })).toEqual({ first: 0, end: 0, padTop: 0, padBottom: 0 });
+    }],
+  ]));
 
   it("scrolls a measured row into view, its top first when it is higher than the view", () => {
     const o = offsetsOf(3, (i) => [20, 200, 20][i], 32);

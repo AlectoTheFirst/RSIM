@@ -36,7 +36,17 @@ use super::{
     RouterId, RouterLink, Version,
 };
 
-type Hops = BTreeSet<NextHop>;
+/// A missing OSPFv3 Link LSA hides the first-hop address, while the
+/// router graph still fixes the shortest paths. Carry its identity
+/// through SPF so only routes using that first hop inherit the gap.
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+enum Hop {
+    Known(NextHop),
+    MissingLink(AreaId, Ipv4Addr),
+    AddedAdjacency,
+}
+
+type Hops = BTreeSet<Hop>;
 
 /// The key of a network vertex: the link-state ID of an OSPFv2 network LSA,
 /// the designated router and its interface ID for OSPFv3.
@@ -203,7 +213,7 @@ impl AreaIndex {
         self.networks.len() + self.routers.len()
     }
 
-    fn router_vertex(&self, rid: RouterId) -> Option<usize> {
+    pub(super) fn router_vertex(&self, rid: RouterId) -> Option<usize> {
         self.routers
             .binary_search_by_key(&rid, |(r, _)| *r)
             .ok()
@@ -779,7 +789,7 @@ fn p2p_hops(
                 && index(own)
             {
                 if let Some(hop) = unnumbered_hop(cx, far, interface.as_deref()) {
-                    return Hops::from([hop]);
+                    return Hops::from([Hop::Known(hop)]);
                 }
                 out.note(
                     "ospf-unnumbered-link",
@@ -889,6 +899,7 @@ fn p2p_hops(
                     gateway: IpAddr::V4(a),
                     interface: interface.clone(),
                 })
+                .map(Hop::Known)
                 .collect()
         }
         Version::V3 => {
@@ -950,8 +961,9 @@ fn v3_hops(
                     "the link-local address of router {far} on its link to {}",
                     cx.root
                 ),
-                Reach::NextHop(bound),
+                Reach::Prefixes(Vec::new()),
             );
+            hops.insert(Hop::MissingLink(area, Ipv4Addr::from(id)));
             continue;
         };
         let interface = interface.clone().or_else(|| {
@@ -960,10 +972,10 @@ fn v3_hops(
                 _ => None,
             })
         });
-        hops.insert(NextHop {
+        hops.insert(Hop::Known(NextHop {
             gateway: IpAddr::V6(address),
             interface,
-        });
+        }));
     }
     hops
 }
@@ -993,6 +1005,7 @@ fn direct_hops(
                     gateway: IpAddr::V4(a),
                     interface: own.clone(),
                 })
+                .map(Hop::Known)
                 .collect();
             if hops.is_empty() {
                 out.gap(
@@ -1012,13 +1025,6 @@ fn direct_hops(
         Version::V3 => v3_hops(cx, out, area, far, backs, own, bound),
     }
 }
-
-/// The next hop of a path that leaves the calculating router on a link of
-/// `Cx::extra`.
-static ADDED_HOP: std::sync::LazyLock<NextHop> = std::sync::LazyLock::new(|| NextHop {
-    gateway: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-    interface: Some("link of an adjacency that is not known".to_string()),
-});
 
 /// An adjacency that is not known: its area, and the router ID and the cost
 /// of the interface of each end.
@@ -1287,7 +1293,7 @@ fn spf(cx: &Cx<'_>, out: &mut Out, pool: &mut HopPool, area: AreaId) -> Tree {
                         continue;
                     }
                     let hops = if rid == root {
-                        pool.intern(BTreeSet::from([ADDED_HOP.clone()]))
+                        pool.intern(BTreeSet::from([Hop::AddedAdjacency]))
                     } else {
                         vertex.hops
                     };
@@ -1861,10 +1867,10 @@ fn external_path(
             .map(|(a, e)| RouterPath {
                 cost: e.cost,
                 hops: if e.direct {
-                    Hops::from([NextHop {
+                    Hops::from([Hop::Known(NextHop {
                         gateway: fa,
                         interface: cx.interface_in(net),
-                    }])
+                    })])
                 } else {
                     e.hops.clone()
                 },
@@ -2601,6 +2607,23 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
             p.sort();
         }
     }
+    if out.gaps.keys().any(|k| k.0 == LsaType::Link) {
+        for (prefix, entry) in &table {
+            for path in
+                std::iter::once(entry).chain(out.external_choices.get(prefix).into_iter().flatten())
+            {
+                for hop in &path.hops {
+                    if let Hop::MissingLink(area, id) = hop {
+                        out.gaps
+                            .get_mut(&(LsaType::Link, *id, false, *area))
+                            .expect("an unresolved hop records its Link LSA")
+                            .prefixes
+                            .insert(*prefix);
+                    }
+                }
+            }
+        }
+    }
     let mut gaps = out.gap_list();
     if db.gaps.iter().any(|g| {
         matches!(g.reach, GapReach::Adjacency(_)) && g.area.is_some_and(|a| attached.contains(&a))
@@ -2614,8 +2637,31 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
                 .cloned(),
         );
     }
-    gaps.extend(db_gaps.into_iter().flatten());
-    let all = gaps.iter().find(|g| g.reach == GapReach::All);
+    // An unknown type in a remote area affects summaries and external
+    // routes. Intra-area paths within the root's own area do not cross it.
+    let missing_type = |gap: &Gap| {
+        db.version == Version::V3
+            && gap.reach == GapReach::All
+            && gap.area.is_some_and(|area| {
+                !db.area_types.contains_key(&area) && *gap == Gap::missing_v3_area_type(area)
+            })
+    };
+    for mut gap in db_gaps.into_iter().flatten() {
+        if missing_type(&gap) && gap.area.is_some_and(|a| !attached.contains(&a)) {
+            gap.reach = GapReach::InterArea;
+        }
+        gaps.push(gap);
+    }
+    let all = gaps
+        .iter()
+        .find(|g| g.reach == GapReach::All && !missing_type(g));
+    let area_gaps = gaps.iter().filter(|g| missing_type(g)).collect::<Vec<_>>();
+    let unknown_area = |e: &NetEntry| {
+        area_gaps
+            .iter()
+            .copied()
+            .find(|g| e.path_type != PathType::IntraArea || e.area == g.area)
+    };
     // A missing vertex can conceal an intra-area route, which wins
     // over an inter-area or external route regardless of cost. Missing
     // first-hop addresses leave the graph and its distances intact.
@@ -2647,9 +2693,10 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
             );
         }
         let make_route = |e: NetEntry| {
-            let gap = all.or_else(|| match e.path_type {
-                PathType::IntraArea => {
-                    bound
+            let gap = all
+                .or_else(|| unknown_area(&e))
+                .or_else(|| match e.path_type {
+                    PathType::IntraArea => bound
                         .filter(|(b, _)| e.cost >= *b)
                         .map(|(_, g)| g)
                         .or_else(|| {
@@ -2662,27 +2709,38 @@ fn compute_selected(db: &Database, router_id: RouterId, profile: &OspfProfile) -
                                     | LsaType::NssaExternal
                             ) && matches!(&g.reach, GapReach::Prefixes(p) if p.contains(&prefix))
                         })
+                        }),
+                    path_type => vertex
+                        .or_else(|| {
+                            bound
+                                .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
+                                .map(|(_, g)| g)
                         })
-                }
-                path_type => vertex
-                    .or_else(|| {
-                        bound
-                            .filter(|(b, _)| e.forward_cost.unwrap_or(e.cost) >= *b)
-                            .map(|(_, g)| g)
-                    })
-                    .or_else(|| {
-                        gaps.iter().find(|g| match &g.reach {
-                            GapReach::Prefixes(p) => p.contains(&prefix),
-                            GapReach::InterArea => true,
-                            GapReach::External => path_type != PathType::InterArea,
-                            GapReach::Import(range) => {
-                                path_type != PathType::InterArea && range.includes(prefix)
-                            }
-                            GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => false,
-                        })
-                    }),
-            });
-            let next_hops: Vec<NextHop> = e.hops.into_iter().collect();
+                        .or_else(|| {
+                            gaps.iter().find(|g| match &g.reach {
+                                GapReach::Prefixes(p) => p.contains(&prefix),
+                                GapReach::InterArea => true,
+                                GapReach::External => path_type != PathType::InterArea,
+                                GapReach::Import(range) => {
+                                    path_type != PathType::InterArea && range.includes(prefix)
+                                }
+                                GapReach::All | GapReach::FromCost(_) | GapReach::Adjacency(_) => {
+                                    false
+                                }
+                            })
+                        }),
+                });
+            let next_hops: Vec<NextHop> = e
+                .hops
+                .into_iter()
+                .filter_map(|hop| match hop {
+                    Hop::Known(next) => Some(next),
+                    Hop::MissingLink(..) => None,
+                    Hop::AddedAdjacency => {
+                        unreachable!("added links belong to alternate calculations")
+                    }
+                })
+                .collect();
             let limit = db
                 .max_paths
                 .unwrap_or_else(|| profile.max_paths(db.version));
@@ -3039,6 +3097,16 @@ mod tests {
         assert_eq!(route2.lsa_type, Some(LsaType::NssaExternal));
         assert_eq!(route2.next_hops.len(), 1);
         assert_eq!(route2.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
+
+        let expected = ["192.0.2.2", "192.0.2.6"].map(|a| NextHop {
+            gateway: IpAddr::V4(v4(a)),
+            interface: None,
+        });
+        for r in [xe.route(ext_pfx).unwrap(), route1_frr] {
+            assert_eq!(r.next_hops, expected);
+            assert_eq!(r.known_metric(), Some(20));
+        }
+        assert_eq!(route1_xe_1587.next_hops, route1_xr.next_hops);
     }
 
     #[test]
@@ -3108,6 +3176,42 @@ mod tests {
         let xe = compute(&outside, v4(r1), &OspfProfile::of(Platform::Iosxe));
         assert!(xe.route(ext_pfx).is_none());
         assert!(xe.absent_gap(ext_pfx).is_none(), "{:?}", xe.gaps);
+
+        let [g] = xr.gaps.as_slice() else {
+            panic!("{:?}", xr.gaps)
+        };
+        assert_eq!(
+            (g.lsa_type, g.lsid, g.area, &g.reach),
+            (
+                LsaType::External,
+                v4("192.0.2.128"),
+                None,
+                &GapReach::Prefixes(vec![ext_pfx])
+            )
+        );
+        assert!(g.detail.contains("forwarding address 203.0.113.9"));
+        let mut repaired = outside;
+        let Body::Router { links } = &mut repaired
+            .lsas
+            .values_mut()
+            .find(|l| l.lsa_type == LsaType::Router && l.adv_router == v4(r2))
+            .unwrap()
+            .body
+        else {
+            unreachable!()
+        };
+        links.push(stub_link("203.0.113.0", "255.255.255.0", 10));
+        let c = compute(&repaired, v4(r1), &OspfProfile::of(Platform::Iosxr));
+        assert!(c.gaps.is_empty());
+        let r = c.route(ext_pfx).unwrap();
+        assert_eq!((r.known_metric(), r.forward_metric), (Some(20), Some(20)));
+        assert_eq!(
+            r.next_hops,
+            [NextHop {
+                gateway: IpAddr::V4(v4("192.0.2.2")),
+                interface: None
+            }]
+        );
     }
 
     #[test]
@@ -3156,7 +3260,12 @@ mod tests {
         db.insert(router_lsa(
             r1,
             area0,
-            vec![p2p_link(r2, "10.0.0.1", 10), p2p_link(r2, "10.0.0.5", 20)],
+            vec![
+                p2p_link(r2, "10.0.0.1", 10),
+                p2p_link(r2, "10.0.0.5", 20),
+                p2p_link("198.51.100.3", "10.0.0.9", 1),
+                stub_link("10.0.0.8", "255.255.255.252", 1),
+            ],
         ));
         db.insert(router_lsa(
             r2,
@@ -3167,6 +3276,15 @@ mod tests {
                 stub_link("198.51.100.2", "255.255.255.255", 1),
             ],
         ));
+        db.insert(router_lsa(
+            "198.51.100.3",
+            area0,
+            vec![
+                p2p_link(r1, "10.0.0.10", 1),
+                stub_link("10.0.0.8", "255.255.255.252", 1),
+                stub_link("198.51.100.3", "255.255.255.255", 1),
+            ],
+        ));
         let calc = compute(&db, v4(r1), &OspfProfile::of(Platform::Iosxe));
         let p = "198.51.100.2/32".parse().unwrap();
         assert!(
@@ -3175,6 +3293,51 @@ mod tests {
             calc.routes
         );
         assert!(calc.route(p).is_some() || calc.absent_gap(p).is_some());
+
+        let [gap] = calc.gaps.as_slice() else {
+            panic!("{:?}", calc.gaps)
+        };
+        assert_eq!(
+            (gap.lsa_type, gap.lsid, gap.area, &gap.reach),
+            (
+                LsaType::Router,
+                v4(r2),
+                Some(v4(area0)),
+                &GapReach::FromCost(10)
+            )
+        );
+        assert!(
+            gap.detail.contains(r1)
+                && gap.detail.contains("no stub link pairs")
+                && gap.detail.contains("10.0.0.1")
+        );
+        let other = "198.51.100.3/32".parse().unwrap();
+        assert_eq!(calc.route(other).unwrap().known_metric(), Some(2));
+        let Body::Router { links } = &mut db
+            .lsas
+            .values_mut()
+            .find(|l| l.adv_router == v4(r1))
+            .unwrap()
+            .body
+        else {
+            unreachable!()
+        };
+        links.extend([
+            stub_link("10.0.0.0", "255.255.255.252", 10),
+            stub_link("10.0.0.4", "255.255.255.252", 20),
+        ]);
+        let clean = compute(&db, v4(r1), &OspfProfile::of(Platform::Iosxe));
+        assert!(clean.gaps.is_empty());
+        assert_eq!(clean.route(other), calc.route(other));
+        let target = clean.route(p).unwrap();
+        assert_eq!(target.known_metric(), Some(11));
+        assert_eq!(
+            target.next_hops,
+            [NextHop {
+                gateway: IpAddr::V4(v4("10.0.0.2")),
+                interface: None
+            }]
+        );
     }
 
     #[test]
@@ -3224,9 +3387,11 @@ mod tests {
 
     #[test]
     fn the_hop_pool_gives_one_number_to_each_set_and_the_union_in_each_order() {
-        let hop = |a: &str| NextHop {
-            gateway: IpAddr::V4(v4(a)),
-            interface: None,
+        let hop = |a: &str| {
+            Hop::Known(NextHop {
+                gateway: IpAddr::V4(v4(a)),
+                interface: None,
+            })
         };
         let mut pool = HopPool::new();
         assert_eq!(pool.intern(Hops::new()), HopPool::EMPTY);
@@ -3246,7 +3411,7 @@ mod tests {
     }
 
     #[test]
-    fn an_area_index_numbers_the_networks_by_key_then_the_routers_by_router_id() {
+    fn area_vertices_round_trip_and_networks_win_equal_cost_ties() {
         let network = |dr: &str, attached: &[&str]| Lsa {
             lsa_type: LsaType::Network,
             area: Some(v4("0.0.0.0")),
@@ -3272,13 +3437,33 @@ mod tests {
         let store = StoreIndex::new(Version::V2, lsas.iter());
         let area = store.area(v4("0.0.0.0")).unwrap();
         assert_eq!(area.vertices(), 4);
-        assert_eq!(area.network_vertex(NetKey::V2(v4("198.51.100.1"))), Some(0));
-        assert_eq!(area.network_vertex(NetKey::V2(v4("198.51.100.9"))), Some(1));
-        assert_eq!(area.router_vertex(v4("203.0.113.1")), Some(2));
-        assert_eq!(area.router_vertex(v4("203.0.113.9")), Some(3));
-        let order: Vec<Vid> = (0..4).map(|v| area.vid(v)).collect();
-        let mut sorted = order.clone();
-        sorted.sort();
-        assert_eq!(order, sorted);
+        let tree = Tree::new(area.clone());
+        let mut pool = HopPool::new();
+        let mut frontier = Frontier::new(area.vertices());
+        let router = area.router_vertex(v4("203.0.113.1")).unwrap();
+        let network = area.network_vertex(NetKey::V2(v4("198.51.100.9"))).unwrap();
+        for suffix in [1, 9] {
+            let r = v4(&format!("203.0.113.{suffix}"));
+            let n = NetKey::V2(v4(&format!("198.51.100.{suffix}")));
+            assert_eq!(area.vid(area.router_vertex(r).unwrap()), Vid::Router(r));
+            assert_eq!(area.vid(area.network_vertex(n).unwrap()), Vid::Network(n));
+        }
+        let hop = |addr| {
+            Hop::Known(NextHop {
+                gateway: IpAddr::V4(v4(addr)),
+                interface: None,
+            })
+        };
+        let first = pool.intern(Hops::from([hop("192.0.2.1")]));
+        let later = pool.intern(Hops::from([hop("192.0.2.2")]));
+        frontier.offer(&tree, &mut pool, router, 10, first, false);
+        frontier.offer(&tree, &mut pool, network, 10, later, true);
+        assert_eq!(frontier.heap.pop(), Some(Reverse((10, network))));
+        frontier.offer(&tree, &mut pool, router, 10, later, false);
+        assert_eq!(frontier.heap.pop(), Some(Reverse((10, router))));
+        assert_eq!(
+            pool.get(frontier.candidates[router].as_ref().unwrap().hops),
+            &Hops::from([hop("192.0.2.1"), hop("192.0.2.2")])
+        );
     }
 }

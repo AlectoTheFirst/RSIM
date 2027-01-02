@@ -421,6 +421,32 @@ fn the_routes_of_the_built_database_match_the_shortest_paths_of_the_config_graph
             );
             let db = &built.databases[&key];
             let calc = compute(db, rid(r), &profile);
+            let participates = c.loopbacks[r].is_some()
+                || c.segments
+                    .iter()
+                    .flat_map(|s| &s.ports)
+                    .any(|p| p.router == r && p.up);
+            if participates {
+                assert!(
+                    calc.gaps.is_empty(),
+                    "case {i} router r{r}: {:?}",
+                    calc.gaps
+                );
+            } else {
+                // With no up interface or loopback there is no local
+                // router LSA to root SPF. Keep checking the empty routes.
+                let [gap] = calc.gaps.as_slice() else {
+                    panic!("case {i} router r{r}: {:?}", calc.gaps)
+                };
+                assert_eq!(gap.lsa_type, rsim_routing::ospf::LsaType::Router);
+                assert_eq!(gap.lsid, rid(r));
+                assert_eq!(gap.area, None);
+                assert_eq!(gap.reach, rsim_routing::ospf::GapReach::All);
+                assert!(
+                    gap.detail
+                        .contains("the router LSA of the calculating router")
+                );
+            }
             let got: BTreeMap<Prefix, (u32, BTreeSet<NextHop>)> = calc
                 .routes
                 .iter()
@@ -430,9 +456,17 @@ fn the_routes_of_the_built_database_match_the_shortest_paths_of_the_config_graph
                         "case {i} router r{r}: {} is unknown",
                         x.prefix
                     );
-                    (x.prefix, (x.metric, x.next_hops.iter().cloned().collect()))
+                    assert_eq!(x.path_type, rsim_routing::ospf::PathType::IntraArea);
+                    let hops = x.next_hops.iter().cloned().collect::<BTreeSet<_>>();
+                    assert_eq!(hops.len(), x.next_hops.len(), "duplicate next hop {x:?}");
+                    (x.prefix, (x.metric, hops))
                 })
                 .collect();
+            assert_eq!(
+                got.len(),
+                calc.routes.len(),
+                "case {i} router r{r}: duplicate prefix"
+            );
             let want = oracle(&c, r);
             routes += want.len();
             ecmp += want.values().filter(|(_, h)| h.len() > 1).count();

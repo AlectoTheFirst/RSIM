@@ -151,6 +151,13 @@ mod tests {
 
     #[test]
     fn the_lines_of_a_banner_are_below_it() {
+        crate::cases::check!(
+            the_lines_of_a_banner_are_below_it_case,
+            another_delimiter_and_a_text_after_the_delimiter,
+        );
+    }
+
+    fn the_lines_of_a_banner_are_below_it_case() {
         let text = "hostname r1\nbanner exec ^C\nAuthorized access only.\n\n! no comment\nSecond line\n^C\nbanner motd ^COne line.^C\nline vty 0 4\n";
         assert_eq!(
             top(text),
@@ -169,7 +176,6 @@ mod tests {
         assert_eq!(doc.lines, 9);
     }
 
-    #[test]
     fn another_delimiter_and_a_text_after_the_delimiter() {
         let text = "banner login #Welcome\nto r1#\nend\n";
         assert_eq!(top(text), ["banner login #Welcome", "end"]);

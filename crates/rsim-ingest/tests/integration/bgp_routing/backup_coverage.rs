@@ -85,6 +85,13 @@ fn check_withdrawal(
 
 #[test]
 fn a_partial_accepted_backup_contradicts_an_empty_received_table() {
+    crate::cases::check!(
+        a_partial_accepted_backup_contradicts_an_empty_received_table_case,
+        a_cut_xr_backup_row_cannot_expose_a_default_or_prove_isolation,
+    );
+}
+
+fn a_partial_accepted_backup_contradicts_an_empty_received_table_case() {
     for default in [false, true] {
         let mut config = fixture("n1-config.txt").replace("203.0.113.1/30", "203.0.113.1/29")
             + "  neighbor 203.0.113.3\n    remote-as 64498\n    address-family ipv4 unicast\n";
@@ -139,7 +146,6 @@ fn a_partial_accepted_backup_contradicts_an_empty_received_table() {
     }
 }
 
-#[test]
 fn a_cut_xr_backup_row_cannot_expose_a_default_or_prove_isolation() {
     for default in [false, true] {
         let mut config = String::from(

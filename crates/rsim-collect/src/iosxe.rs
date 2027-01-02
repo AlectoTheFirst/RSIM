@@ -583,6 +583,13 @@ mod tests {
 
     #[test]
     fn the_vrf_names_come_from_the_header_lines_in_name_order() {
+        crate::cases::check!(
+            the_vrf_names_come_from_the_header_lines_in_name_order_case,
+            a_rejected_answer_of_the_vrfs_is_an_error,
+        );
+    }
+
+    fn the_vrf_names_come_from_the_header_lines_in_name_order_case() {
         let text = "VRF RED (VRF Id = 2); default RD 65000:2; default VPNID <not set>\n  Interfaces:\n    Gi2\nVRF BLUE (VRF Id = 1); default RD <not set>; default VPNID <not set>\n  Description: VRF RED\nVRF Mgmt-intf (VRF Id = 3); default RD <not set>; default VPNID <not set>\n";
         let names: Vec<String> = vrf_names(&section(text)).unwrap().into_iter().collect();
         assert_eq!(names, ["BLUE", "Mgmt-intf", "RED"]);
@@ -613,10 +620,19 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_rejected_answer_of_the_vrfs_is_an_error() {
         let s = section("% Invalid input detected at '^' marker.\n");
-        assert!(vrf_names(&s).is_err());
+        assert_eq!(
+            vrf_names(&s).unwrap_err(),
+            TransportError::NotFound("% Invalid input detected at '^' marker.".into())
+        );
+        assert!(
+            vrf_names(&section(
+                "Name                             Default RD            Protocols   Interfaces\n"
+            ))
+            .unwrap()
+            .is_empty()
+        );
     }
 
     #[test]

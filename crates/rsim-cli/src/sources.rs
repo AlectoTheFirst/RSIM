@@ -521,7 +521,15 @@ mod tests {
     fn each_line_of_a_request_is_given_or_left_out_for_each_section_length() {
         for n in 0..=50 {
             let t = answer(n);
-            assert!(numbers(&t).iter().all(|&k| k as usize <= n), "length {n}");
+            let visible: Vec<_> = (1..=40)
+                .filter(|&i| i as usize <= n && matches!(i, 5..=10 | 30..=35))
+                .collect();
+            let missing: Vec<_> = (1..=40).filter(|i| !visible.contains(i)).collect();
+            assert_eq!(numbers(&t), visible, "length {n}");
+            assert_eq!(left(&t), missing, "length {n}");
+            for line in &t.lines {
+                assert_eq!(line.text, format!("line {}", line.number), "length {n}");
+            }
             let mut all: Vec<u32> = numbers(&t).into_iter().chain(left(&t)).collect();
             all.sort_unstable();
             assert_eq!(all, (1..=40).collect::<Vec<_>>(), "length {n}");
@@ -537,8 +545,17 @@ mod tests {
             serve("d/s@x", 1, 300, &covered, &lines)
         };
         let base = of(100);
-        for n in [255, 270, 400] {
+        for n in [100, 255, 270, 400] {
             let t = of(n);
+            assert_eq!(numbers(&t), (5..=10).collect::<Vec<_>>(), "length {n}");
+            assert_eq!(
+                left(&t),
+                (1..=4).chain(11..=200).collect::<Vec<_>>(),
+                "length {n}"
+            );
+            assert_eq!(t.cut, 100, "length {n}");
+            assert_eq!(t.lines, base.lines, "length {n}");
+            assert_eq!(t.note, base.note, "length {n}");
             assert_eq!(numbers(&t), numbers(&base), "{n}");
             assert_eq!(left(&t), left(&base), "{n}");
         }

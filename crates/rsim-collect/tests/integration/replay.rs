@@ -113,6 +113,10 @@ fn replay_vyos_lldp() {
         include_bytes!("../fixtures/vyos/lldp.json"),
         json!([["eth1", "core1.example.net", "Gi0/0/0/1"]]),
     );
+    assert!(
+        !expected.as_array().unwrap().is_empty(),
+        "expected LLDP neighbours"
+    );
     let rows: Vec<_> = vyos::lldp::read(&bytes, "lldp")
         .unwrap_or_else(|_| panic!("cannot read LLDP"))
         .into_iter()

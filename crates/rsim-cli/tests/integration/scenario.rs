@@ -87,6 +87,13 @@ fn devices(v: &Value) -> Vec<String> {
 
 #[test]
 fn a_link_down_moves_the_path_and_the_twin_has_the_layer() {
+    crate::cases::check!(
+        a_link_down_moves_the_path_and_the_twin_has_the_layer_case,
+        a_scenario_writes_no_file_in_the_data_folder,
+    );
+}
+
+fn a_link_down_moves_the_path_and_the_twin_has_the_layer_case() {
     let topology = store("rsim-cli-scenario-path");
     let base = path(&topology, "203.0.113.74", &[]);
     assert_eq!(base.status.code(), Some(0), "{base:?}");
@@ -233,7 +240,6 @@ fn folder(topology: &str) -> &str {
     topology.strip_prefix("store:").unwrap()
 }
 
-#[test]
 fn a_scenario_writes_no_file_in_the_data_folder() {
     let topology = store("rsim-cli-scenario-no-write");
     let before = files(Path::new(folder(&topology)));
@@ -657,6 +663,23 @@ fn a_scenario_with_an_added_device_has_its_preview_its_twin_and_its_impact() {
     let answer = json_of(&rsim(&a));
     assert_eq!(answer["twin"]["id"], v["twin"]["id"]);
     assert_eq!(devices(&answer), ["r4"]);
+    assert_eq!(
+        answer["answer"]["branches"][0]["verdict"]["kind"],
+        "deliver"
+    );
+    assert_eq!(
+        answer["answer"]["branches"][0]["verdict"]["destination"]["device"],
+        preview["device"]
+    );
+    assert_eq!(preview["layer"], 1);
+    assert_eq!(preview["edit"], 1);
+    assert!(
+        preview["impact_domains"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d == "forwarding_only")
+    );
     assert!(answer.to_string().contains("layer 1: add-device r4/config"));
 
     // The impact against the base, which has no such device.
@@ -668,6 +691,16 @@ fn a_scenario_with_an_added_device_has_its_preview_its_twin_and_its_impact() {
     let impact = json_of(&o);
     assert_eq!(impact["kind"], "impact");
     assert_eq!(impact["twin"]["id"], v["twin"]["id"]);
+    assert_eq!(impact["confirmed"]["routes_total"], 2);
+    assert_eq!(
+        impact["confirmed"]["routes"],
+        serde_json::json!([
+            {"change":"added","device":"r4","vrf":"default","function":"r4/route",
+             "prefix":"203.0.113.192/26","before":null,"after":{"kind":"connected","next_hops":["Ethernet1/3"],"unknown":null}},
+            {"change":"added","device":"r4","vrf":"default","function":"r4/route",
+             "prefix":"203.0.113.193/32","before":null,"after":{"kind":"local","next_hops":[],"unknown":null}},
+        ])
+    );
 }
 
 #[test]

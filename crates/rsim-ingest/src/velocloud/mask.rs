@@ -28,7 +28,7 @@ pub fn report_key(key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    const VENDOR_WORDS: &[&str] = &["activationkey", "md5"];
     use crate::mask::check;
     use rsim_store::Format;
     use serde_json::json;
@@ -65,14 +65,10 @@ mod tests {
     #[test]
     fn every_listed_place_of_a_velocloud_section_is_masked() {
         let mut listed = serde_json::Map::new();
-        for (i, w) in crate::mask::SECRET_KEYS.iter().enumerate() {
+        for (i, w) in check::KEYS.iter().enumerate() {
             listed.insert(w.to_string(), json!(format!("FAKEK{i}")));
         }
-        for (i, w) in crate::mask::SECRET_WORDS
-            .iter()
-            .chain(SECRET_WORDS)
-            .enumerate()
-        {
+        for (i, w) in check::WORDS.iter().chain(VENDOR_WORDS).enumerate() {
             listed.insert(format!("my_{w}_x"), json!([format!("FAKEW{i}")]));
         }
         listed.insert("url".into(), json!("https://admin:FAKEURLPW@192.0.2.5/x"));

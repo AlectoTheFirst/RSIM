@@ -31,7 +31,7 @@ Paths start at the repository root. `*` matches part of a filename and `**` incl
 | [MCP](docs/contributing/components/mcp.md) | `crates/rsim-mcp/**` | [Standard I/O](crates/rsim-mcp/tests/stdio.rs) |
 | [Browser](docs/contributing/components/browser.md) | `ui/**` | [UI tests](ui/test/) |
 | [Terminal](docs/contributing/components/terminal.md) | `crates/rsim-tui/**` | [Client and rendering](crates/rsim-tui/tests/integration/) |
-| [Test infrastructure](docs/contributing/components/test-infrastructure.md) | `crates/rsim-topologies/**`, `crates/rsim-test-support/**` | [Topology queries](crates/rsim-engine/tests/integration/forwarding.rs), [replay](crates/rsim-collect/tests/integration/replay.rs) |
+| [Test infrastructure](docs/contributing/components/test-infrastructure.md) | `crates/rsim-topologies/**`, `crates/rsim-test-support/**`, `tests/cases.rs` | [Topology queries](crates/rsim-engine/tests/integration/forwarding.rs), [replay](crates/rsim-collect/tests/integration/replay.rs) |
 
 ## Changes across components
 

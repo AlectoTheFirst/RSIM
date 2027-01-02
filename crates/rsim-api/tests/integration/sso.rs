@@ -529,24 +529,6 @@ fn oidc_end_to_end_login_deny_by_default_and_additive_tiers() {
 // SAML 2.0 end-to-end test
 // ---------------------------------------------------------------------------
 
-fn unpack_deflate_stored(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < data.len() {
-        let header = data[i];
-        assert_eq!(header & 0x06, 0x00, "expected stored DEFLATE block");
-        let len = u16::from_le_bytes([data[i + 1], data[i + 2]]) as usize;
-        let nlen = u16::from_le_bytes([data[i + 3], data[i + 4]]);
-        assert_eq!(!len as u16, nlen);
-        out.extend_from_slice(&data[i + 5..i + 5 + len]);
-        i += 5 + len;
-        if header & 0x01 != 0 {
-            break;
-        }
-    }
-    out
-}
-
 #[allow(clippy::too_many_arguments)]
 fn build_signed_saml_response(
     kp: &EcdsaKeyPair,
@@ -716,7 +698,8 @@ fn saml_end_to_end_metadata_login_acs_replay_and_deny() {
             .1
             .into_owned();
         let raw = BASE64_STD.decode(saml_req.as_bytes()).unwrap();
-        let xml = String::from_utf8(unpack_deflate_stored(&raw)).unwrap();
+        let xml =
+            String::from_utf8(miniz_oxide::inflate::decompress_to_vec(&raw).unwrap()).unwrap();
         let id_start = xml.find("ID=\"").unwrap() + 4;
         let id_end = xml[id_start..].find('"').unwrap() + id_start;
         let req_id = xml[id_start..id_end].to_string();
@@ -822,4 +805,7 @@ fn saml_end_to_end_metadata_login_acs_replay_and_deny() {
     let r_bad = post_acs(&bad_xml, &c4);
     assert_eq!(r_bad.status, 302);
     assert_eq!(r_bad.header("location"), Some("/?sso_error=auth_failed"));
+    for response in [&r_bad, &r_replay, &r_deny] {
+        assert!(set_cookie_named(response, "rsim_session").is_none());
+    }
 }

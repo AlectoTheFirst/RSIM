@@ -134,6 +134,22 @@ fn search(addr: SocketAddr, token: &str) -> (u16, String) {
     (status, text)
 }
 
+fn check_search(text: &str) {
+    let v: Value = serde_json::from_str(text.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(v["kind"], "search");
+    assert_eq!(v["twin"]["id"], "builtin.leaf-spine");
+    assert_eq!(v["q"], "leaf1");
+    let devices = v["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["table"] == "devices")
+        .unwrap();
+    assert_eq!(devices["total"], 1);
+    assert_eq!(devices["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(devices["rows"][0][0], "leaf1");
+}
+
 /// Serves the API on a database behind the relay, holds the database in
 /// the mode `outage` while `MAX_PARALLEL + 8` query requests run, and then
 /// sets the database up again.
@@ -199,6 +215,7 @@ fn a_new_request_is_served_after(name: &str, outage: Mode) {
     ));
     let (status, text) = search(addr, &token);
     assert_eq!(status, 200, "{text}");
+    check_search(&text);
 
     set_mode.send(outage).unwrap();
     let n = MAX_PARALLEL + 8;
@@ -217,14 +234,21 @@ fn a_new_request_is_served_after(name: &str, outage: Mode) {
     for c in clients {
         let (status, text) = c.join().unwrap();
         assert_eq!(status, 503, "{text}");
-        assert!(text.contains("inventory_unavailable"), "{text}");
-        assert!(
-            text.to_ascii_lowercase().contains("retry-after: 1"),
-            "{text}"
-        );
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        let hints: Vec<_> = headers
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .filter(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+            .map(|(_, v)| v.trim())
+            .collect();
+        assert_eq!(hints, ["1"], "{text}");
+        let problem: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(problem["code"], "inventory_unavailable");
+        assert_eq!(problem["status"], 503);
     }
     assert!(sent.elapsed() < OUTAGE, "{:?}", sent.elapsed());
 
+    let resumed = Instant::now();
     set_mode.send(Mode::Up).unwrap();
     let mut last = (0, String::new());
     for _ in 0..40 {
@@ -235,6 +259,8 @@ fn a_new_request_is_served_after(name: &str, outage: Mode) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert_eq!(last.0, 200, "{}", last.1);
+    check_search(&last.1);
+    assert!(resumed.elapsed() < OUTAGE, "{:?}", resumed.elapsed());
     rt.shutdown_background();
 }
 

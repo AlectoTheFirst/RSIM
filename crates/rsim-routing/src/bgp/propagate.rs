@@ -2884,7 +2884,13 @@ impl<'n, 'a> Group<'n, 'a> {
                 best, multipath, ..
             } => Choice::Best(cands[best].source, Box::new(sel(best, &multipath))),
             Decision::Tie { tied, .. } => {
-                if tied.iter().any(|&i| !paths[i].communities_known) {
+                // After ranking, an isolated speaker can enumerate the
+                // age tie without reading either peer's communities.
+                if (!self.outlinks[v].is_empty()
+                    || !self.outleaks[v].is_empty()
+                    || !self.suppressors[v].is_empty())
+                    && tied.iter().any(|&i| !paths[i].communities_known)
+                {
                     let observed = self.net.observed.get(&self.vars[v]);
                     let mut marked = tied
                         .iter()
@@ -3068,8 +3074,75 @@ mod tests {
             .unwrap();
         let u = Unknown::new(Reason::NextHopNotResolved, "test");
         assert!(matches!(
-            g.leak(li, w, &BestPath::Unknown(u)),
-            Offer::Unknown(_)
+            g.leak(li, w, &BestPath::Unknown(u.clone())),
+            Offer::Unknown(ref reason) if reason==&u
         ));
+        // A supplies the only network. B imports it and sends to C
+        // over the unicast family. Only extended communities carry X
+        // to the EVPN speaker and on to D.
+        let mut live = input.clone();
+        live.processes[1].networks.clear();
+        // Inject an external path with no MED. NX-OS export of a
+        // locally originated leaked MED is a separate open question.
+        let address: IpAddr = "198.51.100.254".parse().unwrap();
+        let asn = Asn(65102);
+        let mut neighbor = Neighbor::new(address, asn);
+        neighbor.activated.insert(Family::Ipv4Unicast);
+        live.processes[0].neighbors.insert(address, neighbor);
+        let peer = Peer {
+            address: Some(address),
+            router_id: Some("10.0.0.3".parse().unwrap()),
+            asn,
+            kind: SessionKind::Ebgp,
+        };
+        live.seeds.push(Seed {
+            device: "r1".into(),
+            vrf: "A".into(),
+            neighbor: address,
+            key: unicast_key,
+            path: BgpPath::new(peer, Some(address), AsPath::sequence(&[65102])),
+            received: false,
+        });
+        // Use eBGP here since the NX-OS iBGP leak rule is unresolved.
+        for p in &mut live.processes[2..] {
+            p.asn = Asn(65101);
+        }
+        let sender = live.processes[1].neighbors.values_mut().next().unwrap();
+        sender.remote_as = Asn(65101);
+        sender.subnet = crate::bgp::PeerSubnet::Unconnected;
+        for idx in [1, 3] {
+            for n in live.processes[idx].neighbors.values_mut() {
+                n.activated.insert(Family::Ipv4Unicast);
+            }
+        }
+        live.processes[4].targets.evpn_next_hop = Some("10.0.0.4".parse().unwrap());
+        for send in [true, false, true] {
+            live.processes[1]
+                .neighbors
+                .values_mut()
+                .next()
+                .unwrap()
+                .send_community_extended = send;
+            let r = crate::bgp::compute(&live, &igp).unwrap();
+            for (device, vrf) in [("r1", "A"), ("r1", "B"), ("r2", "C")] {
+                assert!(
+                    matches!(
+                        r.routes.route(device, vrf, &unicast_key).as_deref(),
+                        Some(crate::bgp::RouteState::Selected(_))
+                    ),
+                    "{send} {device} {vrf} {:?}",
+                    r.routes
+                );
+            }
+            let item = r.routes.route("r2", "D", &unicast_key);
+            if send {
+                assert!(
+                    matches!(item.as_deref(),Some(crate::bgp::RouteState::Selected(s)) if s.best.route_targets().any(|t|t==rt_x)),
+                    "{item:?}"
+                );
+            } else {
+                assert!(item.is_none(), "{item:?}");
+            }
+        }
     }
 }

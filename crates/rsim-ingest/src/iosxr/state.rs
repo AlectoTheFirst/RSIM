@@ -43,6 +43,7 @@ pub struct IfState {
     /// True if the interface state is `administratively down`.
     pub admin_down: bool,
     pub mac: Option<Mac>,
+    pub bia: Option<Mac>,
     /// The speed in Mbit/s and the duplex, if the record prints them.
     pub speed_mbps: Option<u64>,
     pub full_duplex: Option<bool>,
@@ -722,6 +723,7 @@ pub(crate) struct InterfaceFields {
     pub oper: rsim_store::transport::Observation<bool>,
     pub ipv4: rsim_store::transport::Observation<(std::net::Ipv4Addr, u8)>,
     pub mac: rsim_store::transport::Observation<Mac>,
+    pub bia: rsim_store::transport::Observation<Mac>,
     pub speed: rsim_store::transport::Observation<u64>,
     pub full: rsim_store::transport::Observation<bool>,
     pub mtu: rsim_store::transport::Observation<u64>,
@@ -744,6 +746,7 @@ pub(crate) fn resolve_interfaces(
                     oper_up: oper.value(),
                     admin_down: admin.value() == Some(false),
                     mac: fields.mac.value(),
+                    bia: fields.bia.value(),
                     speed_mbps: fields.speed.value(),
                     full_duplex: fields.full.value(),
                     mtu: fields.mtu.value(),
@@ -780,6 +783,7 @@ fn interfaces(p: &Parsed, names: &Names) -> BTreeMap<String, IfState> {
                 .and_then(|(ip, len)| interface_ipv4(ip, len)),
         );
         fields.mac.record_if_present(mac(p.text(r, "MAC_ADDRESS")));
+        fields.bia.record_if_present(mac(p.text(r, "BIA")));
         fields.speed.record_if_present(speed(p.text(r, "SPEED")));
         fields.full.record_if_present(
             match p.text(r, "DUPLEX").trim().to_ascii_lowercase().as_str() {
@@ -1063,10 +1067,24 @@ mod tests {
                 "lldp" => "cisco_xr_show_lldp_neighbors_detail.textfsm",
                 "cdp" => "cisco_xr_show_cdp_neighbors_detail.textfsm",
                 "hsrp" => "cisco_xr_show_hsrp.textfsm",
-                _ => "cisco_xr_show_vrrp.textfsm",
+                "vrrp" => "cisco_xr_show_vrrp.textfsm",
+                s => panic!("unlisted section {s}"),
             };
             assert_eq!(name, want, "{command}");
         }
+        assert_eq!(
+            SECTIONS,
+            &[
+                ("interfaces", "show interfaces"),
+                ("vrfs", "show vrf all detail"),
+                ("rib", "show route vrf all ipv4"),
+                ("arp", "show arp vrf all"),
+                ("lldp", "show lldp neighbors detail"),
+                ("cdp", "show cdp neighbors detail"),
+                ("hsrp", "show hsrp"),
+                ("vrrp", "show vrrp")
+            ]
+        );
     }
 
     #[test]

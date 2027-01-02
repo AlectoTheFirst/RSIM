@@ -15,23 +15,42 @@ fn shared_translation_matches_each_step_and_stops_at_the_same_limit() {
     for budget in 0..=8 {
         let mut a = Dd::scratch(base.clone(), Some(budget));
         let mut b = Dd::scratch(base.clone(), Some(budget));
-        let serial = roots
-            .iter()
-            .map(|&r| a.import(&src, r))
-            .collect::<Result<Vec<_>, _>>();
-        let grouped = roots
-            .into_iter()
-            .map(b.importer(&src))
-            .collect::<Result<Vec<_>, _>>();
-        assert_eq!(a.local_nodes(), b.local_nodes());
-        match (serial, grouped) {
-            (Err(x), Err(y)) => assert_eq!(x, y),
-            (Ok(x), Ok(y)) => {
-                for (p, q) in x.into_iter().zip(y) {
-                    assert_eq!(b.import(&a, p).unwrap(), q);
+        let mut serial = Vec::new();
+        let mut grouped = Vec::new();
+        {
+            let mut import = b.importer(&src);
+            for &root in &roots {
+                let p = a.import(&src, root);
+                let q = import(root);
+                match (p, q) {
+                    (Ok(p), Ok(q)) => {
+                        serial.push(p);
+                        grouped.push(q);
+                    }
+                    (Err(x), Err(y)) => {
+                        assert_eq!(x, DdError::NodeBudget { budget });
+                        assert_eq!(x, y);
+                        break;
+                    }
+                    _ => panic!("different limit {budget}"),
                 }
             }
-            _ => panic!("different limit {budget}"),
+        }
+        assert_eq!(a.local_nodes(), b.local_nodes());
+        assert_eq!(serial.len() == roots.len(), budget >= 5);
+        for ((p, q), root) in serial.into_iter().zip(grouped).zip(roots) {
+            assert_eq!(b.import(&a, p).unwrap(), q);
+            for bits in 0..32u32 {
+                let assignment = |level| {
+                    [0, 1, 17, 29, 31]
+                        .iter()
+                        .position(|&i| i == level)
+                        .is_some_and(|i| (bits >> i) & 1 == 1)
+                };
+                let expected = src.eval(root, assignment).unwrap();
+                assert_eq!(a.eval(p, assignment).unwrap(), expected);
+                assert_eq!(b.eval(q, assignment).unwrap(), expected);
+            }
         }
     }
     let mut dst = Dd::scratch(base.clone(), None);

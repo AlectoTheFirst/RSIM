@@ -46,6 +46,46 @@ fn main() {
                     comparisons: &comparisons,
                 }
             };
+            fn greedy<'a>(
+                n: usize,
+                value: impl Fn(usize, usize) -> Value<'a>,
+            ) -> (Vec<u32>, Vec<u32>) {
+                let after: Vec<_> = (0..n).map(|j| value(1, j)).collect();
+                let mut used = vec![false; n];
+                let mut removed = Vec::new();
+                for i in 0..n {
+                    let v = value(0, i);
+                    match (0..n).find(|&j| !used[j] && after[j] == v) {
+                        Some(j) => used[j] = true,
+                        None => removed.push(i as u32),
+                    }
+                }
+                (
+                    removed,
+                    (0..n).filter(|&j| !used[j]).map(|j| j as u32).collect(),
+                )
+            }
+            for reverse in [false, true] {
+                let changed = |side: usize, i: usize| {
+                    let original_side = side ^ usize::from(reverse);
+                    let mut row = value(original_side, i);
+                    if original_side == 1 && i == n / 3 {
+                        row.ids[0] = n as u32 + 1;
+                    }
+                    row
+                };
+                let expected = greedy(n, changed);
+                assert_eq!((expected.0.len(), expected.1.len()), (1, 1));
+                assert_eq!(
+                    if reverse {
+                        expected.0[0]
+                    } else {
+                        expected.1[0]
+                    },
+                    (n / 3) as u32
+                );
+                assert_eq!(pairing::unmatched(0..n, 0..n, changed), expected);
+            }
             for sample in 0..if counted { 1 } else { 4 } {
                 for indexed in [sample % 2 == 0, sample % 2 != 0] {
                     comparisons.set(0);
@@ -54,20 +94,7 @@ fn main() {
                     let result = if indexed {
                         pairing::unmatched(0..n, 0..n, value)
                     } else {
-                        let after: Vec<_> = (0..n).map(|j| value(1, j)).collect();
-                        let mut used = vec![false; n];
-                        let mut removed = Vec::new();
-                        for i in 0..n {
-                            let v = value(0, i);
-                            match (0..n).find(|&j| !used[j] && after[j] == v) {
-                                Some(j) => used[j] = true,
-                                None => removed.push(i as u32),
-                            }
-                        }
-                        (
-                            removed,
-                            (0..n).filter(|&j| !used[j]).map(|j| j as u32).collect(),
-                        )
+                        greedy(n, value)
                     };
                     let us = start.elapsed().as_micros();
                     let peak = capped::PEAK.load(Ordering::Relaxed) - before;

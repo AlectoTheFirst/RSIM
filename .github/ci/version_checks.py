@@ -42,7 +42,6 @@ TESTS = {
         "api::a_newer_snapshot_of_the_store_builds_in_the_background_and_keeps_the_previous_twin",
         "ui::the_page_is_served_at_the_root_with_its_policy",
         "ui::each_built_file_is_served_with_its_media_type",
-        "ui::the_contract_has_no_ui_path",
     ),
     "rsim-cli::integration": ("cli::a_path_query_with_its_reply_gives_the_stored_json",),
 }
@@ -78,7 +77,7 @@ def run_tests():
         "--locked", "--profile", "ci", "-p", "rsim-api", "-p", "rsim-mcp", "-p", "rsim-cli",
         "--lib", "--test", "integration", "--test", "stdio", "-E", suites.filterset(selected),
     ]
-    report = json.loads(subprocess.check_output(
+    report = suites.read_report(subprocess.check_output(
         ["cargo", "nextest", "list", "--message-format", "json", *args]
     ))
     suites.check_list("version", suites.load_suites() | {"version": selected}, report)

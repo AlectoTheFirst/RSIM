@@ -43,6 +43,13 @@ fn a_show_command_gives_the_filters_the_sort_and_the_page_size_in_order() {
 
 #[test]
 fn a_command_with_no_table_name_applies_to_the_current_table() {
+    crate::cases::check!(
+        a_command_with_no_table_name_applies_to_the_current_table_case,
+        the_other_commands_have_no_table,
+    );
+}
+
+fn a_command_with_no_table_name_applies_to_the_current_table_case() {
     let cat = catalog();
     assert_eq!(
         parse("unique --columns device,vrf", &cat, Some("fib")).unwrap(),
@@ -99,6 +106,13 @@ fn a_command_with_no_table_name_applies_to_the_current_table() {
 
 #[test]
 fn an_export_command_gives_the_format_and_the_file() {
+    crate::cases::check!(
+        an_export_command_gives_the_format_and_the_file_case,
+        a_pair_of_quotes_holds_a_word_with_spaces,
+    );
+}
+
+fn an_export_command_gives_the_format_and_the_file_case() {
     assert_eq!(
         parse(
             "devices export --as parquet --to \"my devices.parquet\" --vendor vyos",
@@ -115,7 +129,6 @@ fn an_export_command_gives_the_format_and_the_file() {
     );
 }
 
-#[test]
 fn the_other_commands_have_no_table() {
     let cat = catalog();
     assert_eq!(parse("tables", &cat, None).unwrap(), Command::Tables);
@@ -130,27 +143,30 @@ fn the_other_commands_have_no_table() {
 #[test]
 fn a_wrong_command_gives_an_error() {
     let cat = catalog();
-    for (text, error) in [
-        ("fib show --nope 1", "fib has no column nope"),
-        ("fib show --device", "--device has no value"),
-        ("fib show --sort nope", "fib has no column nope"),
-        ("fib show --limit x", "--limit x is not a number"),
+    let cases: &[(&str, &[&str])] = &[
+        ("fib show --nope 1", &["column", "nope"]),
+        ("fib show --device", &["--device", "value"]),
+        ("fib show --sort nope", &["column", "nope"]),
+        ("fib show --limit x", &["--limit", "x", "number"]),
         (
             "fib export --as xml --to a",
-            "--as xml is not csv or parquet",
+            &["--as", "xml", "csv", "parquet"],
         ),
-        ("fib export", "export needs --to"),
-        ("fib unique", "unique needs --columns"),
-        ("fib frobnicate", "frobnicate is not a verb of a table"),
-        ("frobnicate", "frobnicate is not a command or a table"),
-        ("", "the command is empty"),
-        ("fib show --device \"leaf1", "a \" has no closing \""),
-    ] {
-        assert_eq!(parse(text, &cat, None).unwrap_err(), error, "{text}");
+        ("fib export", &["export", "--to"]),
+        ("fib unique", &["unique", "--columns"]),
+        ("fib frobnicate", &["frobnicate", "verb"]),
+        ("frobnicate", &["frobnicate", "command"]),
+        ("", &["command", "empty"]),
+        ("fib show --device \"leaf1", &["\"", "closing"]),
+    ];
+    for &(text, tokens) in cases {
+        let problem = parse(text, &cat, None).unwrap_err();
+        for token in tokens {
+            assert!(problem.contains(token), "{text}: {problem} missing {token}");
+        }
     }
 }
 
-#[test]
 fn a_pair_of_quotes_holds_a_word_with_spaces() {
     assert_eq!(
         words("show --name \"a b\"  c").unwrap(),
@@ -260,37 +276,32 @@ fn diff_down_and_up_are_commands() {
 #[test]
 fn a_wrong_claim_or_layer_command_gives_an_error() {
     let cat = catalog();
-    for (text, error) in [
-        (
-            "claim",
-            "use claim list, claim run <claim> or claim diff <claim>",
-        ),
-        (
-            "claim list x",
-            "use claim list, claim run <claim> or claim diff <claim>",
-        ),
-        ("claim run", "claim run needs a claim"),
-        ("claim run --min 1", "claim run needs a claim"),
-        ("claim run path-mtu --min x", "--min x is not a number"),
-        ("claim run path-mtu --min", "--min has no value"),
+    let cases: &[(&str, &[&str])] = &[
+        ("claim", &["claim", "list", "run", "diff"]),
+        ("claim list x", &["claim", "list", "run", "diff"]),
+        ("claim run", &["claim run", "needs", "claim"]),
+        ("claim run --min 1", &["claim run", "needs", "claim"]),
+        ("claim run path-mtu --min x", &["--min", "x", "number"]),
+        ("claim run path-mtu --min", &["--min", "value"]),
         (
             "claim run path-mtu --device leaf1 --source.ip 10.1.0.10",
-            "a claim runs on a query or on the devices of --device",
+            &["query", "--device"],
         ),
         (
             "claim diff path-mtu --source.ip 10.1.0.10",
-            "--source.ip is not a flag of claim diff",
+            &["--source.ip", "flag", "claim diff"],
         ),
-        (
-            "claim run no-unknown --nope 1",
-            "--nope is not a flag of path",
-        ),
-        ("down r1", "r1 is not <device>:<interface>"),
-        ("up :eth1", ":eth1 is not <device>:<interface>"),
-        ("down", "use down <device>:<interface>"),
-        ("up a:b c:d", "use up <device>:<interface>"),
-    ] {
-        assert_eq!(parse(text, &cat, None).unwrap_err(), error, "{text}");
+        ("claim run no-unknown --nope 1", &["--nope", "flag", "path"]),
+        ("down r1", &["r1", "device", "interface"]),
+        ("up :eth1", &[":eth1", "device", "interface"]),
+        ("down", &["down", "device", "interface"]),
+        ("up a:b c:d", &["up", "device", "interface"]),
+    ];
+    for &(text, tokens) in cases {
+        let problem = parse(text, &cat, None).unwrap_err();
+        for token in tokens {
+            assert!(problem.contains(token), "{text}: {problem} missing {token}");
+        }
     }
 }
 

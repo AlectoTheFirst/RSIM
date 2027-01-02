@@ -49,15 +49,10 @@ describe("request count of Select entry point", () => {
     return null;
   }
 
-  it("is not a request when the bar mounts with a count from an earlier press", async () => {
-    const onAsk = vi.fn();
-    await act(() => render(h(Ask, { count: 3, onAsk }), container));
-    expect(onAsk).not.toHaveBeenCalled();
-  });
-
   it("is a request each time it changes after the mount, and once for each change", async () => {
     const onAsk = vi.fn();
     await act(() => render(h(Ask, { count: 3, onAsk }), container));
+    expect(onAsk).not.toHaveBeenCalled();
     await act(() => render(h(Ask, { count: 4, onAsk }), container));
     expect(onAsk).toHaveBeenCalledTimes(1);
     await act(() => render(h(Ask, { count: 4, onAsk }), container));
@@ -69,6 +64,7 @@ describe("request count of Select entry point", () => {
   it("is not a request when the bar mounts again with the same count", async () => {
     const onAsk = vi.fn();
     await act(() => render(h(Ask, { count: 3, onAsk }), container));
+    expect(onAsk).not.toHaveBeenCalled();
     await act(() => render(h(Ask, { count: 4, onAsk }), container));
     await act(() => render(null, container));
     await act(() => render(h(Ask, { count: 4, onAsk }), container));
@@ -136,6 +132,10 @@ it("continues twenty pages without rereading prefixes or enriching duplicate hos
     await act(() => render(h(Probe, { pages: i + 1 }), container));
     await act(() => { vi.advanceTimersByTime(200); });
     expect(pending.length).toBe(i ? 1 : 2);
+    if (i === 0) expect(pending.map(({ table, params }) => [table, params])).toEqual([
+      ["endpoints", { "endpoint.prefix": "host", limit: "50" }],
+      ["endpoints", { "addresses.prefix": "host", limit: "50" }],
+    ]);
     const rows = Array.from({ length: 50 }, (_, j) => ["host" + (i * 50 + j), ["192.0.2.1"]]);
     await act(async () => {
       for (const request of pending.splice(0)) {
@@ -151,6 +151,7 @@ it("continues twenty pages without rereading prefixes or enriching duplicate hos
     const attachments = pending.shift()!;
     expect(attachments.table).toBe("attachments");
     hosts += attachments.params["host"]!.split(",").length;
+    expect(attachments.params["host"]!.split(",")).toEqual(Array.from({ length: 50 }, (_, j) => "host" + (50 * i + j)).sort());
     await act(async () => {
       attachments.resolve({ columns: ["host", "device", "interface"], rows: [] });
       await settled();

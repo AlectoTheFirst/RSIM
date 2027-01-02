@@ -237,7 +237,15 @@ fn add_statics(
                 r.preference,
                 Route::unknown(
                     RouteKind::Static,
-                    format!("static route {p} in VRF {vrf}, next hop not known"),
+                    if let Some(track) = r
+                        .unhandled
+                        .iter()
+                        .find_map(|s| s.strip_prefix("track ")?.parse::<u32>().ok())
+                    {
+                        format!("static route {p} in VRF {vrf}, state of track {track} not known")
+                    } else {
+                        format!("static route {p} in VRF {vrf}, next hop not known")
+                    },
                     span,
                 ),
             )
@@ -462,6 +470,7 @@ fn added_interfaces(l: &L, device: &str, cfg: &Config) -> BTreeMap<String, state
                 oper_up: Some(true),
                 admin_down: false,
                 mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                bia: None,
                 speed_mbps: None,
                 full_duplex: None,
                 mtu: None,
@@ -793,6 +802,29 @@ pub fn lower_state(
         &names,
         &ext.fhrp,
     );
+    for group in &mut groups {
+        if let Some(lines) = cfg
+            .hsrp
+            .iter()
+            .find(|g| {
+                g.group == group.group
+                    && names.resolve(&g.interface) == group.interface
+                    && g.mac.is_none()
+            })
+            .and_then(|g| g.use_bia)
+        {
+            group.spans.push(l.span(lines));
+            group.vmac = st
+                .interfaces
+                .as_ref()
+                .and_then(|s| s.as_ref().ok())
+                .and_then(|s| s.get(&group.interface))
+                .and_then(|row| {
+                    group.spans.push(row.span.clone());
+                    row.bia
+                });
+        }
+    }
     groups.extend(fhrp(
         &mut l,
         cfg,
@@ -923,6 +955,53 @@ pub fn lower_state(
             Vec::new(),
         );
     }
+    // IPv6 VRRP owns a link-local MAC only. Never feed an IPv6 row
+    // into the IPv4 gateway elections or local address table.
+    for v in &cfg.vrrp6 {
+        let iface = names.resolve(&v.interface);
+        let rows: Vec<_> = st
+            .vrrp
+            .as_ref()
+            .and_then(|s| s.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                row.interface == iface
+                    && row.group == u32::from(v.group)
+                    && matches!(row.address, Some(IpAddr::V6(_)))
+            })
+            .collect();
+        let mut spans = vec![l.span(v.lines)];
+        spans.extend(rows.iter().map(|r| r.span.clone()));
+        let state = match rows.as_slice() {
+            [row]
+                if v.address
+                    .is_none_or(|ip| row.address == Some(IpAddr::V6(ip)))
+                    && row.state.eq_ignore_ascii_case(VRRP_MASTER) =>
+            {
+                GroupState::Active
+            }
+            [row]
+                if v.address
+                    .is_none_or(|ip| row.address == Some(IpAddr::V6(ip)))
+                    && VRRP_NOT_MASTER.contains(&row.state.to_ascii_lowercase().as_str()) =>
+            {
+                GroupState::NotActive
+            }
+            _ => GroupState::Unknown("no matching IPv6 VRRP state".into()),
+        };
+        groups.push(Group {
+            what: "VRRPv3",
+            group: u32::from(v.group),
+            interface: iface,
+            addresses: Vec::new(),
+            spans,
+            state,
+            vmac: Some(super::profile::vrrp6_vmac(v.group)),
+            peer: None,
+            collected: crate::links::FhrpState::Other,
+        });
+    }
     handoffs(
         &mut l,
         &active,
@@ -963,6 +1042,7 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
         .map(|t| Unlowered {
             name: t.name.clone(),
             vlan: t.dot1q,
+            stacked: false,
             routed: false,
             tagged: t.tagged,
             untagged: t.untagged,
@@ -974,14 +1054,22 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
         active
             .iter()
             .filter(|p| p.i.name.contains('.') && p.dot1q.is_none() && p.qinq.is_none())
-            .map(|p| Unlowered {
-                name: p.i.name.clone(),
-                vlan: None,
-                routed: true,
-                tagged: true,
-                untagged: false,
-                reason: format!("dot1q VLAN of {} not read", p.i.name),
-                lines: p.i.lines,
+            .map(|p| {
+                let outer = cfg
+                    .interfaces
+                    .iter()
+                    .find(|i| i.name == p.i.name)
+                    .and_then(|i| i.stacked_outer);
+                Unlowered {
+                    name: p.i.name.clone(),
+                    vlan: outer,
+                    stacked: outer.is_some(),
+                    routed: true,
+                    tagged: true,
+                    untagged: false,
+                    reason: format!("dot1q VLAN of {} not read", p.i.name),
+                    lines: p.i.lines,
+                }
             }),
     );
     let states = st.interfaces.as_ref().and_then(|x| x.as_ref().ok());
@@ -998,7 +1086,8 @@ fn unlowered(cfg: &Config, st: &state::State, active: &[Port]) -> Vec<Unlowered>
         let sub = i.name.contains('.');
         out.push(Unlowered {
             name: i.name.clone(),
-            vlan: i.dot1q.map(|d| d.0),
+            vlan: i.stacked_outer.or_else(|| i.dot1q.map(|d| d.0)),
+            stacked: i.stacked_outer.is_some(),
             routed: true,
             tagged: sub,
             untagged: !sub,
@@ -1014,6 +1103,7 @@ pub(crate) struct Unlowered {
     pub(crate) name: String,
     /// Its VLAN; with none, each VLAN of no lowered sub-interface.
     pub(crate) vlan: Option<u16>,
+    pub(crate) stacked: bool,
     /// True when only its frames to a MAC of the router are affected.
     pub(crate) routed: bool,
     /// True when it can take a tagged frame.
@@ -1661,7 +1751,8 @@ fn group_rules(
     port: &Port,
     groups: &[&Group],
     active: &BTreeSet<Mac>,
-    unread: Vec<SourceSpan>,
+    unread: Vec<(&str, SourceSpan)>,
+    known: &BTreeSet<Mac>,
 ) -> Vec<FRule<RuleAction>> {
     let mut rules = Vec::new();
     let mut foreign = active.clone();
@@ -1720,9 +1811,9 @@ fn group_rules(
     }
     if !foreign.is_empty() {
         let fields = scoped(MacCond::In(foreign.clone()));
-        let mut rule = if let Some(span) = unread.first() {
+        let mut rule = if let Some((what, span)) = unread.first() {
             FRule::unhandled_within(
-                format!("{}: virtual MAC ownership not known", port.i.name),
+                format!("{}: virtual MAC ownership not known: {what}", port.i.name),
                 RulePredicate::exact(fields),
                 span.clone(),
             )
@@ -1737,8 +1828,24 @@ fn group_rules(
             .iter()
             .filter(|g| g.vmac.is_some_and(|m| foreign.contains(&m)))
             .flat_map(|g| g.spans.clone())
-            .chain(unread)
+            .chain(unread.iter().map(|(_, span)| span.clone()))
             .collect();
+        rules.push(rule);
+    }
+    if let Some((what, span)) = unread.first() {
+        // Preserve the interface MAC and active groups. An unread
+        // group can affect other addresses only on this encapsulation.
+        rules.push(FRule::new(
+            format!("{}: known router address", port.i.name),
+            RulePredicate::exact(scoped(MacCond::In(known.clone()))),
+            RuleAction::Permit,
+        ));
+        let mut rule = FRule::unhandled_within(
+            format!("{}: virtual MAC ownership not known: {what}", port.i.name),
+            RulePredicate::exact(scoped(MacCond::Any)),
+            span.clone(),
+        );
+        rule.spans = unread.into_iter().map(|(_, span)| span).collect();
         rules.push(rule);
     }
     rules
@@ -1841,6 +1948,11 @@ pub(crate) fn handoffs(
                     MatchFields {
                         dst_mac,
                         vlan: PortCond::In(vlans),
+                        inner_vlan: if u.stacked {
+                            PortCond::In(vec![(0, 4095)])
+                        } else {
+                            PortCond::Any
+                        },
                         ..MatchFields::any()
                     },
                 ),
@@ -1861,9 +1973,9 @@ pub(crate) fn handoffs(
             let unread = other_fhrp
                 .iter()
                 .filter(|(i, _, _)| i.as_ref().is_none_or(|name| name == &p.i.name))
-                .map(|(_, _, lines)| l.span(*lines))
+                .map(|(_, what, lines)| (what.as_str(), l.span(*lines)))
                 .collect();
-            let scoped = group_rules(p, &on_port, &virtual_macs, unread);
+            let scoped = group_rules(p, &on_port, &virtual_macs, unread, &macs);
             if p.qinq.is_some() {
                 rules.extend(scoped);
             } else if p.dot1q.is_some() {
@@ -1938,7 +2050,10 @@ pub(crate) fn handoffs(
         }
         let unread: Vec<&(Option<String>, String, Lines)> = other_fhrp
             .iter()
-            .filter(|(i, _, _)| i.as_deref().is_none_or(|i| parent(i) == port))
+            .filter(|(i, _, _)| {
+                i.as_deref()
+                    .is_none_or(|i| parent(i) == port && !mine.iter().any(|p| p.i.name == i))
+            })
             .collect();
         let unknown_mac_reason = (!unread.is_empty()).then(|| {
             let what: BTreeSet<String> = unread.iter().map(|(_, w, _)| w.clone()).collect();
@@ -3048,6 +3163,13 @@ mod tests {
 
     #[test]
     fn a_version_2_hsrp_group_300_has_the_virtual_mac_0000_0c9f_f12c() {
+        crate::cases::check!(
+            a_version_2_hsrp_group_300_has_the_virtual_mac_0000_0c9f_f12c_case,
+            the_address_family_version_line_has_a_span_of_the_derived_mac,
+        );
+    }
+
+    fn a_version_2_hsrp_group_300_has_the_virtual_mac_0000_0c9f_f12c_case() {
         for body in [
             "   hsrp version 2\n   hsrp 300\n    address 192.0.2.3\n   !\n",
             "   hsrp 300 version 2\n    address 192.0.2.3\n   !\n",
@@ -3061,7 +3183,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_address_family_version_line_has_a_span_of_the_derived_mac() {
         let groups = hsrp_groups("   hsrp version 2\n   hsrp 300\n    address 192.0.2.3\n   !\n");
         let (_, lines) = hsrp_vmac(&groups[0]).expect("a virtual MAC");
@@ -3085,12 +3206,16 @@ mod tests {
         };
         assert!(g.unhandled.is_empty(), "{g:#?}");
         assert_eq!(vmac_of(g), None);
+        let valid = hsrp_groups("   hsrp 255\n    address 192.0.2.3\n   !\n");
+        assert_eq!(vmac_of(&valid[0]).as_deref(), Some("00:00:0c:07:ac:ff"));
     }
 
     #[test]
     fn a_version_2_hsrp_group_number_above_4095_has_no_virtual_mac() {
         let groups = hsrp_groups("   hsrp version 2\n   hsrp 4096\n    address 192.0.2.3\n   !\n");
         assert_eq!(vmac_of(&groups[0]), None);
+        let valid = hsrp_groups("   hsrp version 2\n   hsrp 4095\n    address 192.0.2.3\n   !\n");
+        assert_eq!(vmac_of(&valid[0]).as_deref(), Some("00:00:0c:9f:ff:ff"));
     }
 
     #[test]

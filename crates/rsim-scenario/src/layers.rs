@@ -566,12 +566,30 @@ mod tests {
         assert_eq!(o.revisions.len(), 3);
         assert_eq!(o.twin.id, o.revisions[2].twin);
         assert_eq!(o.layers[0].edits, ["link-down r1:eth0"]);
-        assert!(o.layers[1].edits[0].starts_with("merge-snippet r1/config "));
+        let hash = blake3::hash(b"interface eth1\n  secret-text\n");
+        assert_eq!(o.layers[1].edits.len(), 2);
+        assert_eq!(
+            o.layers[1].edits[0],
+            format!("merge-snippet r1/config {hash}")
+        );
+        let digest = o.layers[1].edits[1]
+            .strip_prefix("patch-stanza r2/config ")
+            .unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
         let text = serde_json::to_string(&o).unwrap();
         assert!(!text.contains("secret-text"), "{text}");
         assert!(!text.contains("previews"), "{text}");
         let at = out(&f, 1, None).unwrap();
         assert_eq!((at.layers.len(), at.revisions.len()), (1, 2));
+        assert_eq!(at.revisions, o.revisions[..2]);
+        assert_eq!(at.layers, o.layers[..1]);
+        assert_eq!(at.twin.id, at.revisions[1].twin);
+        for response in [&o, &at] {
+            let json = serde_json::to_value(response).unwrap();
+            assert!(json.get("previews").is_none());
+            assert!(!json.to_string().contains("interface eth1"));
+        }
         assert_eq!(brief(&f).unwrap().twin, o.twin.id);
     }
 
@@ -655,7 +673,13 @@ mod tests {
         f.revert("ann", "r3").unwrap();
         let f: File = serde_json::from_slice(&serde_json::to_vec(&f).unwrap()).unwrap();
         let shown = out(&f, f.head(), None).unwrap();
-        for (r, expected) in f.revisions.iter().zip(&shown.revisions) {
+        assert_eq!(f.revisions.len(), 134);
+        assert_eq!(shown.revisions.len(), f.revisions.len());
+        for (i, (r, expected)) in f.revisions.iter().zip(&shown.revisions).enumerate() {
+            assert_eq!(expected.revision, format!("r{}", i + 1));
+            assert_eq!(expected.action, r.action);
+            assert_eq!(expected.author, r.author);
+            assert_eq!(expected.base, r.base);
             let plan = Plan::of(&f, r).unwrap();
             assert_eq!(expected.twin, plan.identity(&f.name, &r.base).id);
         }

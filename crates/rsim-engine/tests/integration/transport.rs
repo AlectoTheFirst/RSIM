@@ -34,7 +34,14 @@ fn run(twin: &Twin, h: Header) -> Answer {
     Executor::new(twin).run(&Query::path(twin, &h)).unwrap()
 }
 
-fn check_leg(a: &Answer, link: &str, receiver: &str, port: FieldValue<u16>, host: Option<&str>) {
+fn check_leg(
+    a: &Answer,
+    link: &str,
+    receiver: &str,
+    port: FieldValue<u16>,
+    source: bool,
+    host: Option<&str>,
+) {
     let b = a
         .branches()
         .find(|b| b.steps.iter().any(|s| s.function.as_str() == link))
@@ -48,6 +55,15 @@ fn check_leg(a: &Answer, link: &str, receiver: &str, port: FieldValue<u16>, host
     assert_eq!(outer.protocol, Known(PROTO_UDP));
     assert_eq!(outer.dst_port, port);
     assert!(outer.inner.is_some());
+    if source {
+        let sent = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == link)
+            .unwrap();
+        assert_eq!(sent.output.witness().unwrap().current.src_port, Known(9999));
+        assert_eq!(outer.src_port, Known(9999));
+    }
     let deliver = |id: &str| Verdict::Deliver(Destination::Endpoint(EndpointId::new(id)));
     if let Some(host) = host {
         assert_eq!(step.reason.code, ReasonCode::Decapsulated);
@@ -94,6 +110,7 @@ fn vxlan_checks_the_current_destination_on_each_spine() {
             "spine2/out/eth2",
             "leaf2/vxlan-decap",
             Known(4789),
+            false,
             Some("host2"),
         );
         let other = run(&twin, tcp("10.1.0.10", 40000, "10.3.0.10", 22));
@@ -102,6 +119,7 @@ fn vxlan_checks_the_current_destination_on_each_spine() {
             "spine1/out/eth3",
             "leaf3/vxlan-decap",
             Known(4789),
+            false,
             Some("host3"),
         );
         check_leg(
@@ -109,6 +127,7 @@ fn vxlan_checks_the_current_destination_on_each_spine() {
             "spine1/out/eth2",
             "leaf2/vxlan-decap",
             port,
+            source,
             (port == Known(4789)).then_some("host2"),
         );
     }
@@ -137,6 +156,7 @@ fn vcmp(private_tunnel: TunnelState) {
                 "mpls/out/eth2",
                 "hub1/vcmp/decap",
                 Known(2426),
+                false,
                 Some("host9"),
             );
         }
@@ -145,8 +165,12 @@ fn vcmp(private_tunnel: TunnelState) {
             "internet/out/eth2",
             "hub1/vcmp/decap",
             port,
+            source,
             (port == Known(2426)).then_some("host9"),
         );
+        if !private {
+            assert_eq!(a.verdict(), Some(a.branches().next().unwrap().verdict));
+        }
         if private && port != Known(2426) {
             assert!(
                 matches!(a.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
@@ -157,10 +181,16 @@ fn vcmp(private_tunnel: TunnelState) {
 
 #[test]
 fn vcmp_preserves_the_private_candidate() {
+    crate::cases::check!(
+        vcmp_preserves_the_private_candidate_case,
+        vcmp_rejects_another_service_with_the_private_tunnel_down,
+    );
+}
+
+fn vcmp_preserves_the_private_candidate_case() {
     vcmp(TunnelState::Up);
 }
 
-#[test]
 fn vcmp_rejects_another_service_with_the_private_tunnel_down() {
     vcmp(TunnelState::Down);
 }

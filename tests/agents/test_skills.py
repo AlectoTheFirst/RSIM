@@ -40,20 +40,43 @@ class Discovery(unittest.TestCase):
         for name in ("rsim", "rsim-new-function", "rsim-lower-stanza"):
             directory = SKILLS / name
             entry = directory / "SKILL.md"
-            self.assertIn(str(entry.relative_to(ROOT)), instructions)
-            metadata = entry.read_text().split("---\n")[1].splitlines()
-            self.assertIn(f"name: {name}", metadata)
-            self.assertTrue(any(line.startswith("description: ") for line in metadata))
+            self.assertTrue(entry.is_file())
+            links = re.findall(r"\[([^\]]+)\]\(([^)]+)\)", instructions)
+            self.assertEqual([(ROOT / target).resolve() for label, target in links if label == name],
+                             [entry.resolve()])
+            self.assertTrue(entry.resolve().is_relative_to(SKILLS.resolve()))
+            header = re.match(r"\A---\n(.*?)\n---\n", entry.read_text(), re.S)
+            self.assertIsNotNone(header, entry)
+            self.assertEqual(re.findall(r"^name: *(.+)$", header[1], re.M), [name])
+            descriptions = re.findall(r"^description: *(.*)$", header[1], re.M)
+            self.assertEqual(len(descriptions), 1)
+            self.assertTrue(descriptions[0].strip())
 
     def test_local_references(self):
+        required = {
+            "rsim": {"references/connection.md", "references/evidence.md",
+                     "references/query-semantics.md", "examples/reachability.md"},
+            "rsim-new-function": {"../../../AGENTS.md", "../../../docs/contributing/components/network-functions.md#function-contract"},
+            "rsim-lower-stanza": {"../../../AGENTS.md", "../../../docs/contributing/components/ingestion.md",
+                                 "../../../CONTRIBUTING.md#vendor-changes"},
+        }
+        self.assertEqual({p.parent.name for p in SKILLS.glob("rsim*/SKILL.md")}, set(required))
         for page in SKILLS.glob("rsim*/**/*.md"):
-            for link in re.findall(r"\]\(([^)]+)\)", page.read_text()):
+            links = set(re.findall(r"\]\(([^)]+)\)", page.read_text()))
+            if page.name == "SKILL.md":
+                self.assertLessEqual(required[page.parent.name], links)
+            for link in links:
                 if link.startswith("https://"):
                     continue
-                target = (page.parent / link.split("#")[0]).resolve()
+                path, _, anchor = link.partition("#")
+                target = (page.parent / path).resolve() if path else page.resolve()
                 self.assertTrue(target.exists(), f"{page}: {link}")
-                if page.is_relative_to(SKILLS / "rsim"):
-                    self.assertTrue(target.is_relative_to(SKILLS / "rsim"), link)
+                boundary = SKILLS / "rsim" if page.is_relative_to(SKILLS / "rsim") else ROOT
+                self.assertTrue(target.is_relative_to(boundary.resolve()), link)
+                if anchor:
+                    headings = re.findall(r"^#{1,6}\s+(.+)$", target.read_text(), re.M)
+                    self.assertIn(anchor, {re.sub(r"[^\w -]", "", h.lower()).replace(" ", "-")
+                                           for h in headings}, link)
 
     def test_client_inputs(self):
         stdio = client("stdio")
@@ -92,7 +115,9 @@ class Demo(unittest.TestCase):
             run = subprocess.run([BIN / "rsim-mcp", "--store", store], env=env, check=True,
                                  input="\n".join(lines) + "\n", text=True, stdout=subprocess.PIPE,
                                  timeout=180)
-        results = {msg["id"]: msg["result"] for msg in map(json.loads, run.stdout.splitlines())}
+        decoded = list(map(json.loads, run.stdout.splitlines()))
+        self.assertCountEqual([msg["id"] for msg in decoded], range(len(messages)))
+        results = {msg["id"]: msg["result"] for msg in decoded}
         tools = {tool["name"]: tool for tool in results[1]["tools"]}
         snapshots = set()
         answers = []
@@ -113,7 +138,8 @@ class Demo(unittest.TestCase):
         for branch in branches:
             self.assertEqual(branch["verdict"]["kind"], "deliver")
         replies = answer["replies"]
-        self.assertEqual({r["forward_branch"] for r in replies}, {b["index"] for b in branches})
+        self.assertEqual([b["index"] for b in branches], list(range(len(branches))))
+        self.assertCountEqual([r["forward_branch"] for r in replies], range(len(branches)))
         for reply in replies:
             self.assertTrue(reply["ran"])
             self.assertEqual({b["verdict"]["kind"] for b in reply["answer"]["branches"]},
@@ -132,21 +158,22 @@ class Demo(unittest.TestCase):
             self.check_path(response["answer"], "deliver")
         for response, surviving in ((before, {1, 2}), (after, {1})):
             for branch in response["answer"]["branches"]:
-                functions = {s["function"] for s in branch["steps"]}
-                self.assertIn("par-wan1/out/TenGigE0/0/0/0", functions)
-                self.assertIn("fra-wan1/in/TenGigE0/0/0/0", functions)
-                self.assertFalse(any("wan2/" in f and f.endswith("/0/0/0") for f in functions))
+                self.assertEqual(self.wan_steps(branch), [
+                    "par-wan1/out/TenGigE0/0/0/0", "fra-wan1/in/TenGigE0/0/0/0"])
             paths = set()
             for reply in response["answer"]["replies"]:
                 for branch in reply["answer"]["branches"]:
-                    functions = {s["function"] for s in branch["steps"]}
-                    for n in (1, 2):
-                        outgoing = f"fra-wan{n}/out/TenGigE0/0/0/0" in functions
-                        incoming = f"par-wan{n}/in/TenGigE0/0/0/0" in functions
-                        self.assertEqual(outgoing, incoming)
-                        if outgoing:
-                            paths.add(n)
+                    pair = self.wan_steps(branch)
+                    choices = {n: [f"fra-wan{n}/out/TenGigE0/0/0/0", f"par-wan{n}/in/TenGigE0/0/0/0"]
+                               for n in surviving}
+                    self.assertIn(pair, choices.values())
+                    paths.update(n for n, value in choices.items() if pair == value)
             self.assertEqual(paths, surviving)
+
+    @staticmethod
+    def wan_steps(branch):
+        return [s["function"] for s in branch["steps"]
+                if re.fullmatch(r"(fra|par)-wan[12]/(in|out)/TenGigE0/0/0/0", s["function"])]
 
     def test_database_reply(self):
         path, subnet = requests("reachability")
@@ -154,6 +181,12 @@ class Demo(unittest.TestCase):
         inventory, flow, group = self.query("demos/global", [
             ("list_devices", devices), ("path_query", path), ("set_query", subnet)
         ])
+        self.assertEqual({key: path[key] for key in ("source.ip", "source.port", "destination.ip",
+                                                      "destination.port", "network.transport")},
+                         {"source.ip": "10.32.10.11", "source.port": 40000, "destination.ip": "10.16.30.11",
+                          "destination.port": 5432, "network.transport": "tcp"})
+        self.assertEqual(subnet, {**{k: v for k, v in path.items() if k != "form"},
+                                  "source.ip": "10.32.10.0/24"})
         self.assertTrue(inventory["devices"])
         self.check_database(flow, group)
         wrong_rule = copy.deepcopy(flow)
@@ -175,9 +208,9 @@ class Demo(unittest.TestCase):
             for branch in reply["answer"]["branches"]:
                 step = branch["steps"][-1]
                 self.assertEqual(step["outcome"], "drop")
-                self.assertIn("/acl-in/", step["function"])
+                self.assertEqual(step["function"], "ams-fw1/acl-in/TenGigabitEthernet0/1/0")
                 self.assertEqual(step["reason"]["code"], "denied")
-                self.assertRegex(step["reason"]["detail"], r"rule PROD-IN/50, line [1-9]\d*")
+                self.assertRegex(step["reason"]["detail"], r"\brule PROD-IN/50, line 142\b")
         self.assertTrue(group["answer"]["branches"])
         decisions = {}
         for region in group["answer"]["summary"]:

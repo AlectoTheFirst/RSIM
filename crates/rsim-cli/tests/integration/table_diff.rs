@@ -205,9 +205,26 @@ fn the_scale_export_follows_every_cursor_and_prices_only_returned_rows() {
     use rsim_contract::{table::TableOut, twin::TwinJson};
     let def = table::table("neighbours").unwrap();
     for count in [0usize, 9_999, 10_000, 10_001, 63_700] {
-        let frame = neighbours(&vec![("eth0", Some("eth1"), "a"); count]);
+        let ports: Vec<_> = (0..count).map(|i| format!("eth{i:05}")).collect();
+        let data: Vec<_> = ports
+            .iter()
+            .map(|p| (p.as_str(), Some("eth1"), "a"))
+            .collect();
+        let frame = neighbours(&data);
+        let mut next = 0;
         let result = pages::export(|selection| {
+            assert_eq!(selection.cursor, (next != 0).then(|| format!("o{next}")));
             let page = frame::show(def, &frame, selection).unwrap();
+            assert_eq!(
+                page.rows.len(),
+                (count - next).min(10000),
+                "{count} from {next}"
+            );
+            for row in &page.rows {
+                assert_eq!(row[1], ports[next], "{count} at {next}");
+                next += 1;
+            }
+            assert_eq!(page.next, (next < count).then(|| format!("o{next}")));
             TableOut {
                 rsim_json: 2,
                 kind: "table_rows".into(),
@@ -220,6 +237,7 @@ fn the_scale_export_follows_every_cursor_and_prices_only_returned_rows() {
                 next_cursor: page.next,
             }
         });
+        assert_eq!(next, count);
         assert_eq!(result.rows, count);
         assert_eq!(result.matches, count);
         assert_eq!(result.pages, count.div_ceil(10_000).max(1));

@@ -30,7 +30,8 @@ fn built(flag: char, edits: &[&str]) -> Twin {
 fn probe(t: &Twin, router: &str, from: &str, to: &str) -> Answer {
     let h = Header::request(ip(from), ip(to), PROTO_TCP)
         .with_src_port(40000)
-        .with_dst_port(443);
+        .with_dst_port(443)
+        .with_tcp_flags(2);
     let q = Query::path(t, &h).with_ingress(router, "Ethernet1/3");
     Executor::new(t).run(&q).expect("routed packet")
 }
@@ -216,10 +217,9 @@ fn an_independent_far_role_preserves_local_address_ownership_for_each_completion
             )
             .unwrap(),
         );
-        let (after, reused) =
-            delta::held_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &edits).unwrap();
-        assert!(reused.is_some());
-        let fresh = twin(after);
+        let fresh = twin(
+            delta::assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &edits).unwrap(),
+        );
         for dst in ["198.51.100.1", "203.0.113.65", "203.0.113.129"] {
             let a = probe(&fresh, "r1", "203.0.113.1", dst);
             delta::same_answer(&a, &probe(&held, "r1", "203.0.113.1", dst));
@@ -229,18 +229,69 @@ fn an_independent_far_role_preserves_local_address_ownership_for_each_completion
                 "{flag} {dst} {:?}",
                 text(&a)
             );
-            let mut lengths = a.branches().map(|b| routers(&b).len()).collect::<Vec<_>>();
-            lengths.sort();
+            delta::assert_reply_coverage(&a);
+            let mut paths = Vec::new();
+            for branch in a.branches() {
+                let hops = routers(&branch);
+                let back = a
+                    .reply_of(branch.index)
+                    .expect("return for this membership");
+                assert_eq!(
+                    path(back),
+                    (hops.iter().rev().cloned().collect(), VerdictKind::Deliver),
+                    "{flag} {dst} {:?}",
+                    text(back)
+                );
+                assert_eq!(
+                    back.input.single_address(rsim_core::AddrField::Src),
+                    Some(ip(dst))
+                );
+                assert_eq!(
+                    back.input.single_address(rsim_core::AddrField::Dst),
+                    Some(ip("203.0.113.1"))
+                );
+                use rsim_core::{FlagsCond, MatchFields, PortCond, RulePredicate, ValueCond};
+                let response = back.branches().next().unwrap();
+                for (packets, from, to, sport, dport, flags) in [
+                    (branch.packets, "203.0.113.1", dst, 40000, 443, 2),
+                    (response.packets, dst, "203.0.113.1", 443, 40000, 0x12),
+                ] {
+                    let tcp = RulePredicate::exact(MatchFields {
+                        protocol: ValueCond::one(PROTO_TCP),
+                        src_port: PortCond::one(sport),
+                        dst_port: PortCond::one(dport),
+                        tcp_flags: FlagsCond::Bits {
+                            mask: u8::MAX,
+                            value: flags,
+                        },
+                        ..MatchFields::any()
+                    });
+                    for set in [packets.clone(), packets.project_original()] {
+                        assert!(!set.is_empty());
+                        assert_eq!(
+                            set.single_address(rsim_core::AddrField::Src),
+                            Some(ip(from))
+                        );
+                        assert_eq!(set.single_address(rsim_core::AddrField::Dst), Some(ip(to)));
+                        assert_eq!(set.split(&tcp).matched, set);
+                        assert_eq!(set.arena().fault(), None);
+                    }
+                }
+                paths.push(hops);
+            }
+            paths.sort();
+            let direct = vec!["r1", "r2"];
+            let detour = vec!["r1", "r3", "r2"];
             let expected = match dst {
-                "198.51.100.1" => vec![1],
-                "203.0.113.129" => vec![2],
+                "198.51.100.1" => vec![vec!["r1"]],
+                "203.0.113.129" => vec![vec!["r1", "r3"]],
                 _ => match flag {
-                    'D' => vec![3],
-                    'P' => vec![2],
-                    _ => vec![2, 3],
+                    'D' => vec![detour],
+                    'P' => vec![direct],
+                    _ => vec![direct, detour],
                 },
             };
-            assert_eq!(lengths, expected, "{flag} {dst} {:?}", text(&a));
+            assert_eq!(paths, expected, "{flag} {dst} {:?}", text(&a));
         }
     }
 }

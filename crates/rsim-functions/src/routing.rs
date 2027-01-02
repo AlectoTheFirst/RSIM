@@ -1182,6 +1182,8 @@ pub struct NeighbourTable {
     /// A scoped table accepts only lookups from the VRF of the egress interface.
     vrfs: Option<BTreeMap<InterfaceId, VrfId>>,
     broadcasts: BTreeMap<IpAddr, BTreeMap<InterfaceId, DirectedBroadcast>>,
+    /// Source rows which left an interface's neighbour table incomplete.
+    unread: BTreeMap<InterfaceId, Vec<SourceSpan>>,
     rows: Vec<(IpAddr, Neighbour)>,
     /// The distinct addresses of `rows`, in address order.
     addrs: Derived<Vec<IpAddr>>,
@@ -1194,6 +1196,7 @@ impl FromIterator<(IpAddr, Neighbour)> for NeighbourTable {
         NeighbourTable {
             vrfs: None,
             broadcasts: BTreeMap::new(),
+            unread: BTreeMap::new(),
             rows,
             addrs: Derived::default(),
         }
@@ -1207,6 +1210,11 @@ impl NeighbourTable {
 
     pub fn scope_by_interface(&mut self, vrfs: BTreeMap<InterfaceId, VrfId>) {
         self.vrfs = Some(vrfs);
+    }
+
+    /// Record the reason that a failed lookup on this interface is uncertain.
+    pub fn unread_row(&mut self, interface: InterfaceId, span: SourceSpan) {
+        self.unread.entry(interface).or_default().push(span);
     }
 
     pub fn set_broadcast(&mut self, rule: DirectedBroadcast) {
@@ -1370,16 +1378,24 @@ impl NextHopResolution {
                 };
                 push_nonempty(
                     out,
-                    self.meta.unknown(
-                        set,
-                        ReasonCode::IncompleteTable,
-                        format!(
-                            "{addr} not in the {table} of {} on {iface}, table incomplete",
-                            self.meta.device
+                    self.meta
+                        .unknown(
+                            set,
+                            ReasonCode::IncompleteTable,
+                            format!(
+                                "{addr} not in the {table} of {} on {iface}, table incomplete",
+                                self.meta.device
+                            ),
+                            ctx,
+                            state,
+                        )
+                        .with_spans(
+                            self.neighbours
+                                .unread
+                                .get(iface)
+                                .cloned()
+                                .unwrap_or_default(),
                         ),
-                        ctx,
-                        state,
-                    ),
                 );
             }
             [one] if one.target == NeighbourTarget::Dead => push_nonempty(
@@ -1671,6 +1687,7 @@ pub struct PolicyRoute {
     pub policy: ObjectId,
     scopes: Vec<Option<BTreeSet<InterfaceId>>>,
     rules: Vec<Rule<FunctionId>>,
+    assumptions: BTreeMap<usize, String>,
     main: FunctionId,
 }
 
@@ -1687,8 +1704,16 @@ impl PolicyRoute {
             policy,
             scopes,
             rules,
+            assumptions: BTreeMap::new(),
             main,
         }
+    }
+
+    /// Assumptions of individual policy rules, indexed in evaluation order.
+    /// Two rules may share a next hop while only one depends on a default.
+    pub fn with_rule_assumptions(mut self, assumptions: BTreeMap<usize, String>) -> Self {
+        self.assumptions = assumptions;
+        self
     }
 
     pub fn rules(&self) -> &[Rule<FunctionId>] {
@@ -1775,7 +1800,8 @@ impl NetFunction for PolicyRoute {
                         let by = crate::rules::describe_all(&self.rules, &what, &decided_by);
                         format!("{by}, table {action}")
                     };
-                    self.meta
+                    let branch = self
+                        .meta
                         .forward(
                             set,
                             &action,
@@ -1784,7 +1810,20 @@ impl NetFunction for PolicyRoute {
                             ctx.clone(),
                             state,
                         )
-                        .with_spans(spans)
+                        .with_spans(spans);
+                    let assumptions = decided_by
+                        .iter()
+                        .filter_map(|r| match r {
+                            RuleRef::Rule(i) => self.assumptions.get(i).map(String::as_str),
+                            _ => None,
+                        })
+                        .collect::<BTreeSet<_>>();
+                    if assumptions.is_empty() {
+                        branch
+                    } else {
+                        branch
+                            .with_assumption(assumptions.into_iter().collect::<Vec<_>>().join(", "))
+                    }
                 }
                 Decision::Unknown { cause } => {
                     let (code, text, spans) =
@@ -1889,6 +1928,18 @@ mod tests {
         assert_eq!(out.len(), 3);
         assert_eq!(out[0].outcome, Outcome::Drop);
         assert_eq!(out[0].spans, [span]);
+        let dead_set = input.in_prefix(AddrField::Dst, &Prefix::host(addr));
+        let live_set = input.in_prefix(AddrField::Dst, &Prefix::host(ip("192.0.2.2")));
+        assert_eq!(out[0].packets, dead_set);
+        assert_eq!(out[0].reason.code, ReasonCode::NoNeighbour);
+        assert_eq!(out[1].packets, live_set);
+        assert_eq!(
+            out[1].outcome,
+            Outcome::Forward(FunctionId::new("r1/out/eth1"))
+        );
+        assert_eq!(out[1].reason.code, ReasonCode::Resolved);
+        assert_eq!(out[2].packets, input.difference(&dead_set.union(&live_set)));
+        assert_eq!(out[2].reason.code, ReasonCode::IncompleteTable);
         assert_eq!(
             out[0].packets.witness().unwrap().current.dst_ip,
             FieldValue::Known(addr)
@@ -1901,11 +1952,18 @@ mod tests {
             let out = f.apply(&input, &ctx, &FlowState::default());
             assert_eq!(out.len(), 1);
             assert_eq!(out[0].outcome, Outcome::Unknown);
+            assert_eq!(out[0].packets, input);
+            assert_eq!(out[0].reason.code, ReasonCode::AmbiguousOwner);
         }
         f.neighbours.insert(addr, vec![live]);
         let out = f.apply(&input, &ctx, &FlowState::default());
         assert_eq!(out.len(), 1);
-        assert!(matches!(out[0].outcome, Outcome::Forward(_)));
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("r1/out/eth1"))
+        );
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].reason.code, ReasonCode::Resolved);
     }
 
     #[test]
@@ -1954,5 +2012,15 @@ mod tests {
         );
         assert_eq!(dst(&out[1]), FieldValue::Known(ip("192.0.2.2")));
         assert_eq!(out[2].outcome, Outcome::Drop);
+        let mut remaining = input.clone();
+        for (b, addr, owner) in [(&out[0], "192.0.2.1", "a"), (&out[1], "192.0.2.2", "b")] {
+            let singleton = input.in_prefix(AddrField::Dst, &Prefix::host(ip(addr)));
+            assert_eq!(b.packets, singleton);
+            assert_eq!(b.reason.code, ReasonCode::Resolved);
+            assert!(b.reason.detail.contains(&format!("{owner} on eth1")));
+            remaining = remaining.difference(&singleton);
+        }
+        assert_eq!(out[2].packets, remaining);
+        assert_eq!(out[2].reason.code, ReasonCode::NoNeighbour);
     }
 }

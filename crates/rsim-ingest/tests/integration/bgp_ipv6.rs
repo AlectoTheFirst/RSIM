@@ -323,7 +323,7 @@ fn row(device: &str, prefix: &str) -> (Category, String, Vec<String>) {
         .get(device)
         .into_iter()
         .flatten()
-        .find(|r| r.prefix.to_string() == prefix)
+        .find(|r| r.vrf == "default" && r.prefix.to_string() == prefix)
         .unwrap_or_else(|| {
             panic!(
                 "{device} {prefix} not in {:#?}, notes {:#?}",
@@ -343,17 +343,27 @@ fn row(device: &str, prefix: &str) -> (Category, String, Vec<String>) {
 
 #[test]
 fn iosxr_computes_the_ipv6_route_of_an_ebgp_peer() {
+    crate::cases::check!(
+        iosxr_computes_the_ipv6_route_of_an_ebgp_peer_case,
+        iosxe_computes_the_ipv6_route_of_an_ebgp_peer,
+    );
+}
+
+fn iosxr_computes_the_ipv6_route_of_an_ebgp_peer_case() {
     for (device, prefix, peer) in [
         ("r1", "2001:db8:b::/64", "2001:db8:12::2"),
         ("r2", "2001:db8:a::/64", "2001:db8:12::1"),
     ] {
         let (category, reason, hops) = row(device, prefix);
         assert_eq!(category, Category::Match, "{device} {prefix}: {reason}");
-        assert!(hops.iter().any(|h| h.contains(peer)), "{hops:?}");
+        assert_eq!(
+            hops,
+            [format!("{peer}@GigabitEthernet0/0/0/0")],
+            "{device} {prefix}"
+        );
     }
 }
 
-#[test]
 fn iosxe_computes_the_ipv6_route_of_an_ebgp_peer() {
     for (device, prefix, peer) in [
         ("e1", "2001:db8:d::/64", "2001:db8:34::2"),
@@ -361,7 +371,11 @@ fn iosxe_computes_the_ipv6_route_of_an_ebgp_peer() {
     ] {
         let (category, reason, hops) = row(device, prefix);
         assert_eq!(category, Category::Match, "{device} {prefix}: {reason}");
-        assert!(hops.iter().any(|h| h.contains(peer)), "{hops:?}");
+        assert_eq!(
+            hops,
+            [format!("{peer}@GigabitEthernet1")],
+            "{device} {prefix}"
+        );
     }
 }
 

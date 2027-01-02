@@ -225,10 +225,45 @@ fn tool_calls(modern: bool) -> Vec<Value> {
 }
 
 fn by_id(responses: &[Value], id: u64) -> &Value {
-    responses
+    let mut matching = responses.iter().filter(|r| r["id"] == id);
+    let response = matching
+        .next()
+        .unwrap_or_else(|| panic!("no response {id}"));
+    assert!(matching.next().is_none(), "multiple responses for {id}");
+    assert_eq!(response["jsonrpc"], "2.0");
+    assert_ne!(
+        response.get("result").is_some(),
+        response.get("error").is_some()
+    );
+    response
+}
+
+/// Link r1-r2 carries the direct path. Losing it changes the next
+/// hop without supplying an attachment for the destination host.
+fn detour(radius: &Value) {
+    let rerouted = radius["causes"]
+        .as_array()
+        .unwrap()
         .iter()
-        .find(|r| r["id"] == id)
-        .unwrap_or_else(|| panic!("no response {id}"))
+        .filter(|v| v["impact"] == "rerouted")
+        .collect::<Vec<_>>();
+    assert_eq!(rerouted.len(), 1);
+    let cause = rerouted[0];
+    assert_eq!(cause["before_devices"], json!(["r1", "r2"]));
+    assert_eq!(cause["after_devices"], json!(["r1", "r3", "r2"]));
+    assert_eq!(cause["function"], "r1/route");
+    assert_eq!(cause["after_detail"], "no link on interface Ethernet1/3");
+    assert_eq!(
+        cause["after_step"]["reason"]["detail"],
+        "203.0.113.64/26 (ospf) in VRF default via 198.51.100.6 on Ethernet1/2"
+    );
+    let packets = cause["packets"]["members"].as_array().unwrap();
+    assert_eq!(packets.len(), 1);
+    let header = &packets[0]["original"];
+    assert_eq!(header["source.ip"]["known"], "203.0.113.10");
+    assert_eq!(header["destination.ip"]["known"], "203.0.113.74");
+    assert_eq!(header["network.iana_number"]["known"], 6);
+    assert_eq!(header["destination.port"]["known"], 22);
 }
 
 /// Checks the results of [`tool_calls`].
@@ -433,7 +468,23 @@ fn each_call_matches_the_listed_input_schema() {
 
     let list = &by_id(&responses, 2)["result"];
     check_tools_list(list);
+    assert_eq!(list["tools"][3]["name"], "explain_step");
     let schema = &list["tools"][3]["inputSchema"];
+    let mut schemas = boon::Schemas::new();
+    let mut compiler = boon::Compiler::new();
+    compiler
+        .add_resource("urn:rsim:step", schema.clone())
+        .unwrap();
+    let idx = compiler.compile("urn:rsim:step", &mut schemas).unwrap();
+    for (field, wrong) in [
+        ("branch", json!("0")),
+        ("step", json!(false)),
+        ("mode", json!("walk")),
+    ] {
+        let mut bad = step.clone();
+        bad[field] = wrong;
+        assert!(schemas.validate(&bad, idx).is_err(), "{bad}");
+    }
     let explain = &schema["properties"];
     for name in ["branch", "step"] {
         assert_eq!(explain[name]["type"], "integer", "{name}");
@@ -452,6 +503,12 @@ fn each_call_matches_the_listed_input_schema() {
     let r = &by_id(&responses, 3)["result"];
     assert_eq!(r["isError"], false, "{r}");
     assert_eq!(r["structuredContent"]["kind"], "step");
+    let result = &r["structuredContent"];
+    assert_eq!(result["branch"], 0);
+    assert_eq!(result["step"], 7);
+    assert_eq!(result["trace_step"]["function"], "fra01-fgt-01/policy");
+    assert_eq!(result["trace_step"]["reason"]["code"], "permitted");
+    assert_eq!(result["trace_step"]["outcome"]["next"], "fra01-fgt-01/snat");
     let mut args = step.as_object().unwrap().clone();
     args.remove("branch");
     args.remove("step");
@@ -608,6 +665,13 @@ fn protocol_faults_give_json_rpc_errors() {
     bytes.insert(1, vec![0xff, 0xfe]);
     let r = raw_session(&dir, &bytes);
     assert_eq!(r.len(), bytes.len());
+    for (i, response) in r.iter().enumerate() {
+        let expected = if i < 3 { Value::Null } else { json!(i - 2) };
+        assert_eq!(response.get("id"), Some(&expected), "{response}");
+        assert_eq!(response["jsonrpc"], "2.0");
+        assert_eq!(response.get("result").is_some(), i == 7);
+        assert_eq!(response.get("error").is_some(), i != 7);
+    }
     assert_eq!(r[0]["error"]["code"], -32700);
     assert_eq!(r[0]["id"], Value::Null);
     assert_eq!(r[1]["error"]["code"], -32700, "a line that is not UTF-8");
@@ -637,6 +701,7 @@ use rsim_test_support::fixture_store;
 #[test]
 fn the_store_topology_answers_a_path_query_and_writes_nothing() {
     let (_root, data) = fixture_store::temporary();
+    let before = files(&data);
     let dir = empty_dir("store");
     let folder = data.display().to_string();
     let args = json!({
@@ -645,7 +710,7 @@ fn the_store_topology_answers_a_path_query_and_writes_nothing() {
         "destination.ip": "192.0.2.50",
         "network.transport": "tcp",
         "source.port": 40000,
-        "destination.port": 8123
+        "destination.port": 8123,"form":"full"
     });
     let messages = vec![
         request(1, "server/discover", json!({}), true),
@@ -662,9 +727,29 @@ fn the_store_topology_answers_a_path_query_and_writes_nothing() {
     let tools = by_id(&r, 2)["result"]["tools"].as_array().unwrap();
     let names = tools[1]["inputSchema"]["properties"]["topology"]["enum"].to_string();
     assert!(names.contains("\"store\""), "{names}");
-    let answer = by_id(&r, 3)["result"].to_string();
-    assert!(answer.contains("r1/handoff/eth0"), "{answer}");
-    assert!(answer.contains("h1-005351"), "{answer}");
+    let answer = &by_id(&r, 3)["result"]["structuredContent"]["answer"];
+    let branches = answer["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 1, "{answer}");
+    assert_eq!(branches[0]["verdict"]["kind"], "deliver");
+    assert_eq!(
+        branches[0]["verdict"]["destination"]["endpoint"],
+        "h1-005351"
+    );
+    assert!(
+        branches[0]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["function"] == "r1/handoff/eth0"),
+        "{:?}",
+        branches[0]["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| &s["function"])
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(files(&data), before);
     assert_eq!(by_id(&r, 4)["result"]["isError"], true);
     assert_eq!(
         std::fs::read_dir(&dir).unwrap().count(),
@@ -749,6 +834,11 @@ fn candidate_and_regression_are_independent_over_stdio() {
             "destination.ip":"203.0.113.65","network.transport":"tcp","source.port":40000,"destination.port":22});
         let suite = json!({"rsim_suite":1, "name":"check", "assertions":[{"name":"office","claim":claim,"query":query}]});
         std::fs::write(suites.join("check.json"), suite.to_string()).unwrap();
+        let mut path = query.clone();
+        path["topology"] = json!("store");
+        path["form"] = json!("full");
+        let mut candidate = path.clone();
+        candidate["scenario"] = json!("edit");
         let messages = [
             request(1, "server/discover", json!({}), true),
             call(2, "create_scenario", json!({"scenario":"edit"}), true),
@@ -764,6 +854,8 @@ fn candidate_and_regression_are_independent_over_stdio() {
                 json!({"topology":"store","scenario":"edit"}),
                 true,
             ),
+            call(5, "path_query", path, true),
+            call(6, "path_query", candidate, true),
         ];
         let args = [
             "--store",
@@ -774,7 +866,7 @@ fn candidate_and_regression_are_independent_over_stdio() {
             suites.to_str().unwrap(),
         ];
         let response = session_with(&root, &args, &messages);
-        for id in 2..=4 {
+        for id in 2..=6 {
             assert_eq!(
                 by_id(&response, id)["result"]["isError"],
                 false,
@@ -785,6 +877,49 @@ fn candidate_and_regression_are_independent_over_stdio() {
         assert_eq!(v["candidate"], "fail");
         assert_eq!(v["regression"], gate);
         assert_eq!(v["forwarding"][0]["changes"], json!([class]));
+        for (id, key) in [(5, "against"), (6, "twin")] {
+            let path = &by_id(&response, id)["result"]["structuredContent"];
+            assert_eq!(path["twin"]["id"], v[key]["id"]);
+            let branches = path["answer"]["branches"].as_array().unwrap();
+            assert_eq!(branches.len(), 1);
+            let b = &branches[0];
+            if unknown {
+                let step = b["steps"].as_array().unwrap().last().unwrap();
+                assert_eq!(step["function"], "r1/acl-in/Ethernet1/3");
+                let (kind, code, detail) = if id == 5 {
+                    (
+                        "unknown",
+                        "match_unknown",
+                        "rule members not known: address group OFFICE, ACL r1:acl:CLIENT-IN rule CLIENT-IN/10, line 27",
+                    )
+                } else {
+                    (
+                        "drop",
+                        "denied",
+                        "denied, ACL r1:acl:CLIENT-IN rule CLIENT-IN/5, line 27",
+                    )
+                };
+                assert_eq!(b["verdict"]["kind"], kind);
+                assert_eq!(step["reason"]["code"], code);
+                assert_eq!(step["reason"]["detail"], detail);
+                assert_eq!(step["provenance"][1]["first_line"], 27);
+                assert_eq!(step["provenance"][1]["last_line"], 27);
+                let file = step["provenance"][1]["file"].as_str().unwrap();
+                if id == 5 {
+                    assert!(file.starts_with("r1/config@"));
+                } else {
+                    assert_eq!(file, "layer 1: merge-snippet r1/config");
+                }
+            } else {
+                assert_eq!(b["verdict"]["kind"], "deliver");
+                let devices = if id == 5 {
+                    vec!["r1", "r2"]
+                } else {
+                    vec!["r1", "r3", "r2"]
+                };
+                assert_eq!(path_devices(path), devices);
+            }
+        }
     }
 }
 
@@ -804,6 +939,7 @@ fn sweep_previews_and_refuses_before_execution_over_stdio() {
         call(i as u64 + 1, "sweep", body, true)
     }).collect();
     let responses = session_with(&dir, &["--store", &data.display().to_string()], &messages);
+    assert_eq!(responses.len(), cases.len());
     for (i, c) in cases.into_iter().enumerate() {
         let r = &by_id(&responses, i as u64 + 1)["result"];
         let v = &r["structuredContent"];
@@ -824,7 +960,18 @@ fn sweep_previews_and_refuses_before_execution_over_stdio() {
                     assert_eq!(v["combinations"], count, "{i}: {v}");
                 } else {
                     assert_eq!(rows.len(), count);
-                    assert_ne!(rows[0]["result"], "refused", "{v}");
+                    assert_eq!(rows[0]["result"], "unknown", "{v}");
+                    assert_eq!(rows[0]["changed"], json!([]));
+                    assert_eq!(rows[0]["paths"], json!({"added":0,"removed":0,"changed":0}));
+                    for side in ["before", "after"] {
+                        assert_eq!(rows[0]["symmetry"][side], "unknown");
+                    }
+                    assert_eq!(v["completion"]["requested"], count);
+                    assert_eq!(v["completion"]["completed"], count);
+                    assert_eq!(v["completion"]["refused"], 0);
+                    if c.unit == "logical" {
+                        assert_eq!(rows[0]["layer"], "link-down r1:port-channel10");
+                    }
                     if c.depth == Some(2) {
                         assert_eq!(
                             rows[0]["layers"],
@@ -863,7 +1010,6 @@ fn a_failed_initial_store_build_has_no_served_snapshot_over_stdio() {
     remove_dir(&dir);
 }
 
-#[test]
 fn topology_filters_reject_unpublished_argument_forms_over_stdio() {
     let dir = empty_dir("topology-filters");
     let mut messages = vec![call(
@@ -941,7 +1087,9 @@ fn safe_section_and_rule_diagnostics_reach_stdio() {
     assert_eq!(r1["collection"]["failed_sections"][0]["section"], "vlans");
     let answer = &by_id(&r, 3)["result"]["structuredContent"];
     assert!(answer.to_string().contains("address group OFFICE"));
-    assert!(answer.to_string().contains("r1/config@"));
+    let config_file = format!("r1/config@{:.12}", fixture_store::config_hash(&data, "r1"));
+    let first_rule = fixture_store::triangle_config("r1").lines().count() + 3;
+    assert!(answer.to_string().contains(&config_file));
     for (id, detail) in [(3, "address group OFFICE"), (4, "CLIENT-IN/20")] {
         let response = &by_id(&r, id)["result"]["structuredContent"];
         assert_eq!(response["twin"]["id"], answer["twin"]["id"]);
@@ -960,13 +1108,16 @@ fn safe_section_and_rule_diagnostics_reach_stdio() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|span| span["file"].as_str().unwrap().starts_with("r1/config@"))
+                    .any(|span| span["file"] == config_file
+                        && span["first_line"] == first_rule + usize::from(id == 4)
+                        && span["last_line"] == span["first_line"]),
+                "{acl}"
             );
             if id == 3 {
                 assert_eq!(acl["reason"]["code"], "match_unknown");
                 assert_eq!(branch["verdict"]["kind"], "unknown");
             } else {
-                assert_ne!(acl["reason"]["code"], "match_unknown");
+                assert_eq!(acl["reason"]["code"], "permitted");
                 assert_eq!(branch["verdict"]["kind"], "deliver");
             }
         }
@@ -976,6 +1127,13 @@ fn safe_section_and_rule_diagnostics_reach_stdio() {
 
 #[test]
 fn catalog_tools_reject_unknown_arguments_over_stdio() {
+    crate::cases::check!(
+        catalog_tools_reject_unknown_arguments_over_stdio_case,
+        topology_filters_reject_unpublished_argument_forms_over_stdio,
+    );
+}
+
+fn catalog_tools_reject_unknown_arguments_over_stdio_case() {
     let dir = empty_dir("catalog-arguments");
     let responses = session(
         &dir,
@@ -1184,6 +1342,46 @@ fn the_argument_down_gives_the_scenario_answer_and_its_layers() {
         json!(["link-down r1:Ethernet1/1"])
     );
 
+    let detail = &claim["structuredContent"];
+    assert_eq!(detail["twin"]["id"], id);
+    assert_eq!(detail["result"], "refuted");
+    assert_eq!(
+        detail["counts"],
+        json!({"confirmed":0,"refuted":2,"unknown":0})
+    );
+    let witnesses = detail["evidence"].as_array().unwrap();
+    assert_eq!(witnesses.len(), 2);
+    assert_eq!(
+        witnesses[0]["detail"],
+        "NoLink: no link on interface Ethernet1/3"
+    );
+    for answer in [base, v] {
+        let branches = answer["answer"]["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0]["verdict"]["kind"], "unknown");
+        assert_eq!(branches[0]["verdict"]["reason"]["code"], "no_link");
+        assert_eq!(
+            branches[0]["verdict"]["reason"]["detail"],
+            "no link on interface Ethernet1/3"
+        );
+    }
+    let route = v["answer"]["branches"][0]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["function"] == "r1/route")
+        .unwrap();
+    assert_eq!(
+        route["reason"]["detail"],
+        "203.0.113.64/26 (ospf) in VRF default via 198.51.100.6 on Ethernet1/2"
+    );
+    assert!(
+        route["provenance"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|span| span["file"] == "layer 1: link-down r1:Ethernet1/1")
+    );
     for id in [7, 8] {
         let e = &by_id(&r, id)["result"];
         assert_eq!(e["isError"], true, "{e}");
@@ -1325,6 +1523,14 @@ fn the_scenario_tools_write_only_the_files_of_the_scenario_folder() {
     assert_eq!(sweep["twin"]["id"], twin);
     let radius = &by_id(&r, 9)["result"]["structuredContent"];
     assert_eq!(radius["twin"], sweep["twin"]);
+    assert_eq!(radius["changed_total"], 0);
+    assert_eq!(radius["changed"], json!([]));
+    assert_eq!(radius["causes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        radius["paths"]["counts"],
+        json!({"added":0,"removed":0,"changed":1})
+    );
+    detour(radius);
     assert_eq!(radius["scenario_view"], sweep["scenario_view"]);
     assert_eq!(
         sweep["scenario_view"],
@@ -1474,6 +1680,12 @@ fn the_suite_tools_read_the_suite_folder_and_write_nothing() {
             json!({"topology": "store", "ingress": "r1/Ethernet1/3"}),
             true,
         ),
+        call(
+            13,
+            "run_suite",
+            json!({"topology":"store","suite":"guardrails"}),
+            true,
+        ),
     ];
     let args = ["--store", folder.as_str(), "--suites", named.as_str()];
     let r = session_with(&dir, &args, &messages);
@@ -1511,13 +1723,45 @@ fn the_suite_tools_read_the_suite_folder_and_write_nothing() {
         with_down["twin"]["layers"],
         json!(["link-down r1:Ethernet1/1"])
     );
+    assert_eq!(result(13), base);
+    assert_eq!(base["assertions"].as_array().unwrap().len(), 2);
+    assert_eq!(base["assertions"][0]["name"], "to-r2");
+    assert_eq!(base["assertions"][0]["result"], "pass");
+    assert_eq!(with_down["assertions"][0], base["assertions"][0]);
+    assert_eq!(base["assertions"][1]["name"], "bgp-net");
+    assert_eq!(base["assertions"][1]["result"], "pass");
+    assert_eq!(with_down["assertions"][1]["result"], "unknown");
+    assert_eq!(
+        with_down["assertions"][1]["evidence"][0]["detail"],
+        "IncompleteTable: route 192.0.2.128/25 (bgp) in VRF default, bgp route not computed: no bgp process of the vrf"
+    );
     let impact = result(6);
     check_output_in_schema(list, "impact_report", impact);
     assert_eq!(impact["suites"], json!(["guardrails"]));
     assert_eq!(impact["confirmed"]["routes_total"], 9);
     assert_eq!(impact["confirmed"]["routes"].as_array().unwrap().len(), 3);
     assert_eq!(impact["uncertain"][0]["cause"], "U16");
+    let u = &impact["uncertain"][0];
+    assert_eq!(u["routes_total"], 1);
+    assert_eq!(u["routes"][0]["prefix"], "192.0.2.128/25");
+    assert_eq!(u["routes"][0]["device"], "r1");
+    assert_eq!(u["assertions"][0]["assertion"], "bgp-net");
     let radius = result(9);
+    detour(radius);
+    assert_eq!(radius["causes"].as_array().unwrap().len(), 2);
+    let region = &radius["changed"][0];
+    assert_eq!(region["before"]["verdict"]["reason"]["code"], "no_route");
+    assert_eq!(
+        region["after"]["verdict"]["reason"]["code"],
+        "incomplete_table"
+    );
+    let packets = region["packets"]["members"].as_array().unwrap();
+    assert_eq!(packets.len(), 1);
+    let request = &packets[0]["original"];
+    assert_eq!(request["source.ip"]["known"], "203.0.113.10");
+    assert_eq!(request["destination.ip"]["known"], "192.0.2.130");
+    assert_eq!(request["destination.port"]["known"], 22);
+    assert_eq!(request["network.iana_number"]["known"], 6);
     check_output_in_schema(list, "blast_radius", radius);
     assert_eq!(
         radius["twin"]["layers"],
@@ -1891,6 +2135,22 @@ fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
     );
     assert!(!result.to_string().contains("private collector detail"));
     let path = |id| &by_id(&r, id)["result"]["structuredContent"];
+    let served = &devices["freshness"]["served"];
+    assert!(served.is_string());
+    for (id, dst) in [
+        (4, "203.0.113.65"),
+        (5, "203.0.113.129"),
+        (6, "203.0.113.65"),
+        (7, "203.0.113.138"),
+        (8, "203.0.113.74"),
+    ] {
+        assert_eq!(&path(id)["twin"]["id"], served);
+        let rows = path(id)["answer"]["branches"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let packets = rows[0]["packets"]["members"].as_array().unwrap();
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0]["original"]["destination.ip"]["known"], dst);
+    }
     for id in [4, 6, 8] {
         let v = path(id);
         check_output_in_schema(list, "path_query", v);
@@ -1918,6 +2178,18 @@ fn a_failed_configuration_read_stops_only_traffic_through_that_switch() {
     );
     let restored = &by_id(&recovered, 4)["result"];
     assert_eq!(restored["_meta"]["rsim/freshness"]["failed_devices"], 0);
+    let next = &restored["_meta"]["rsim/freshness"]["served"];
+    assert!(next.is_string());
+    assert_ne!(next, served);
+    assert_eq!(next, &restored["structuredContent"]["twin"]["id"]);
+    assert_eq!(next, &restored["_meta"]["rsim/freshness"]["newest"]);
+    assert_eq!(
+        restored["structuredContent"]["answer"]["branches"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     assert!(restored["structuredContent"].get("freshness").is_none());
     assert_eq!(
         restored["structuredContent"]["answer"]["branches"][0]["verdict"]["kind"],
@@ -1972,13 +2244,19 @@ fn a_store_with_no_new_snapshot_starts_no_build() {
     let folder = data.display().to_string();
     let tools = rsim_mcp::tools::Tools::with_store(folder.clone()).reload_store();
     let a = tools.twin("store").unwrap();
-    assert!(std::sync::Arc::ptr_eq(&a, &tools.twin("store").unwrap()));
+    assert_eq!(a.identity.id, tools.twin("store").unwrap().identity.id);
+    let status = tools.store_status().unwrap();
+    assert_eq!((status.scheduled, status.completed), (1, 1));
+    assert_eq!(status.loading, None);
     let st = tools.store_status().unwrap();
     assert_eq!(st.loading, None);
     assert_eq!(st.held.as_deref(), Some(a.identity.id.as_str()));
     assert_eq!(st.newest, st.held);
     assert_eq!((st.previous, st.failed, st.head_error), (None, None, None));
-    assert!(std::sync::Arc::ptr_eq(&a, &tools.twin("store").unwrap()));
+    assert_eq!(a.identity.id, tools.twin("store").unwrap().identity.id);
+    let status = tools.store_status().unwrap();
+    assert_eq!((status.scheduled, status.completed), (1, 1));
+    assert_eq!(status.loading, None);
 
     let mut s = Live::start(&dir, &["--store", &folder]);
     for _ in 0..3 {
@@ -1999,6 +2277,7 @@ fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
     let (_root, dir) = fixture_store::temporary();
     let cwd = empty_dir("mac-joins");
     let folder = dir.display().to_string();
+    let mut ids = std::collections::BTreeSet::new();
     for failed in [None, Some("neighbours"), None] {
         fixture_store::write_join_snapshot(&dir, failed);
         let messages = [call(
@@ -2009,6 +2288,11 @@ fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
         )];
         let replies = session_with(&cwd, &["--store", &folder], &messages);
         let result = &by_id(&replies, 1)["result"]["structuredContent"];
+        let id = result["twin"]["id"].as_str().unwrap();
+        assert!(ids.insert(id.to_owned()));
+        let status = &by_id(&replies, 1)["result"]["_meta"]["rsim/freshness"];
+        assert_eq!(status["served"], id);
+        assert_eq!(status["newest"], id);
         let col = |field: &str| {
             result["columns"]
                 .as_array()
@@ -2017,12 +2301,22 @@ fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
                 .position(|v| v == field)
                 .unwrap()
         };
+        let matches = result["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r[col("mac")] == "02:00:00:00:00:10")
+            .count();
+        assert_eq!(matches, 1);
         let row = result["rows"]
             .as_array()
             .unwrap()
             .iter()
             .find(|r| r[col("mac")] == "02:00:00:00:00:10")
             .unwrap();
+        assert_eq!(row[col("device")], "r1");
+        assert_eq!(row[col("port")], "eth0.10");
+        assert_eq!(row[col("vlan")], 10);
         assert_eq!(
             row[col("ip")],
             if failed.is_some() {
@@ -2055,6 +2349,24 @@ fn a_missing_named_peer_is_visible_in_both_claim_representations() {
             "devices":["leaf1","absent-router","absent-router"]}),
             true,
         ),
+        call(
+            3,
+            "run_claim",
+            json!({"topology":"leaf-spine","claim":"bgp-peers-up","devices":["leaf1"]}),
+            true,
+        ),
+        call(
+            4,
+            "run_claim",
+            json!({"topology":"leaf-spine","claim":"rib-fib-agree","devices":["leaf1","absent-router","absent-router"]}),
+            true,
+        ),
+        call(
+            5,
+            "run_claim",
+            json!({"topology":"leaf-spine","claim":"rib-fib-agree","devices":["leaf1"]}),
+            true,
+        ),
     ];
     let replies = session(&dir, &messages);
     remove_dir(&dir);
@@ -2072,4 +2384,26 @@ fn a_missing_named_peer_is_visible_in_both_claim_representations() {
             .contains("absent-router"),
         "{result}"
     );
+    let read = |id| {
+        let result = &by_id(&replies, id)["result"];
+        assert_eq!(result["isError"], false);
+        &result["structuredContent"]
+    };
+    // This topology has no BGP process. Use a claim with a row per
+    // device to distinguish an empty peer list from a lost leaf.
+    assert_eq!(read(3)["detail"], "no BGP neighbour in scope");
+    assert_eq!(
+        read(3)["counts"],
+        json!({"confirmed":0,"refuted":0,"unknown":0})
+    );
+    assert_eq!(read(3)["evidence"], json!([]));
+    assert_eq!(read(4)["counts"]["unknown"], 2);
+    assert_eq!(read(4)["evidence"][0]["subject"], "absent-router");
+    assert_eq!(read(4)["evidence"][1]["subject"], "leaf1");
+    assert_eq!(read(4)["evidence"][1]["reason"], "not_compared");
+    assert_eq!(read(5)["counts"]["unknown"], 1);
+    assert_eq!(read(5)["evidence"], json!([read(4)["evidence"][1]]));
 }
+
+#[path = "../../../tests/cases.rs"]
+mod cases;

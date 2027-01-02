@@ -945,6 +945,26 @@ impl Database {
         });
     }
 
+    fn v3_unbound_stub(
+        &mut self,
+        area: AreaId,
+        router: RouterId,
+        id: u32,
+        prefixes: BTreeSet<Prefix>,
+    ) {
+        if prefixes.is_empty() {
+            self.v3_prefix_gap(area, router, Some(id));
+            return;
+        }
+        self.gaps.push(Gap{
+            lsa_type:LsaType::IntraAreaPrefix,
+            lsid:Ipv4Addr::UNSPECIFIED,
+            area:Some(area),
+            detail:format!("the stub prefixes of interface {id} of router {router} in area {area} are not known"),
+            reach:GapReach::Prefixes(prefixes.into_iter().collect()),
+        });
+    }
+
     /// Removes `leaving` from the network LSA `net` of `area`. The transit
     /// link of `leaving` is removed before this call. A network with 2 or
     /// more routers left keeps its LSA, and its intra-area-prefix LSA
@@ -1595,14 +1615,25 @@ impl Database {
             any = true;
         }
         if !any && resolved.is_none() && !searched.is_empty() {
+            // There was no matching link in any old area. A remote
+            // loopback or stub can only withdraw the router's advertised
+            // stub prefixes. It cannot change paths through another router.
+            let mut candidates = BTreeSet::new();
             for old in &searched {
-                new.v3_prefix_gap(*old, router, Some(interface_id));
+                let possible = new
+                    .v3_router_prefix_lsas(Some(*old), router)
+                    .iter()
+                    .flat_map(|l| prefix_entries(l).iter().map(|(p, _)| *p))
+                    .collect::<BTreeSet<_>>();
+                candidates.extend(&possible);
+                new.v3_unbound_stub(*old, router, interface_id, possible);
             }
-            unknown = true;
+            new.v3_unbound_stub(area, router, interface_id, candidates);
             any = true;
         }
         if !any {
-            return (new, false);
+            // Materializing a shared database alone is not a change.
+            return (self.clone(), false);
         }
         if let Some(template) = &template {
             if new.v3_router_lsas(area, router).is_empty() {
@@ -1698,13 +1729,7 @@ impl Database {
             new.area_types.retain(|a, _| router_areas.contains(a));
         }
         if area != BACKBONE && !new.area_types.contains_key(&area) {
-            new.gaps.push(Gap {
-                lsa_type: LsaType::Router,
-                lsid: Ipv4Addr::UNSPECIFIED,
-                area: Some(area),
-                detail: format!("the type of area {area} is not known"),
-                reach: GapReach::All,
-            });
+            new.gaps.push(Gap::missing_v3_area_type(area));
         }
         new.invalidate_derived(true, crosses);
         (new, true)
@@ -1832,10 +1857,13 @@ mod tests {
             [&v4("0.0.0.1")]
         );
         assert!(moved.gaps.iter().all(|g| g.reach != GapReach::All));
+        assert_eq!(moved.area_types[&v4(AREA1)], crate::ospf::AreaType::Stub);
         let (moved, _) = db.with_interface_in_area(v4("10.0.0.1"), v4("192.0.2.1"), v4("0.0.0.2"));
-        assert!(moved.gaps.iter().any(
-            |g| g.reach == GapReach::All && g.detail == "the type of area 0.0.0.2 is not known"
-        ));
+        assert!(moved.gaps.iter().any(|g| g.reach == GapReach::All
+            && g.area == Some(v4("0.0.0.2"))
+            && g.lsa_type == LsaType::Router
+            && g.detail.contains("type")
+            && g.detail.contains("0.0.0.2")));
     }
 
     #[test]
@@ -1905,6 +1933,9 @@ mod tests {
         );
         assert!(moved.neighbors.is_empty());
         assert!(moved.gaps.iter().any(|g| g.reach == GapReach::InterArea));
+
+        let first = &moved.lsas[&router_key(v4(AREA0), v4("10.0.0.1"))];
+        assert_eq!(links(first), [stub("10.0.0.1", "255.255.255.255", 1)]);
     }
 
     #[test]
@@ -2222,6 +2253,13 @@ mod tests {
 
     #[test]
     fn an_ospfv3_point_to_point_adjacency_down_drops_both_links_and_keeps_the_prefixes() {
+        crate::cases::check!(
+            an_ospfv3_point_to_point_adjacency_down_drops_both_links_and_keeps_the_prefixes_case,
+            an_ospfv3_adjacency_down_drops_the_link_lsa_of_the_neighbour,
+        );
+    }
+
+    fn an_ospfv3_point_to_point_adjacency_down_drops_both_links_and_keeps_the_prefixes_case() {
         let db = v3_p2p_pair(R1);
         let (new, touched) = db.without_adjacency(v4(R2), v4(R1));
         assert!(touched);
@@ -2241,6 +2279,13 @@ mod tests {
 
     #[test]
     fn an_ospfv3_router_that_leaves_a_network_of_3_routers_keeps_the_designated_router() {
+        crate::cases::check!(
+            an_ospfv3_router_that_leaves_a_network_of_3_routers_keeps_the_designated_router_case,
+            an_ospfv3_network_prefix_lsa_with_no_prefix_left_is_removed,
+        );
+    }
+
+    fn an_ospfv3_router_that_leaves_a_network_of_3_routers_keeps_the_designated_router_case() {
         let db = v3_lan(R1, &[R1, R3, R4], true);
         let (new, touched) = db.without_adjacency(v4(R1), v4(R3));
         assert!(touched);
@@ -2283,6 +2328,25 @@ mod tests {
                 LsaType::IntraAreaPrefix,
                 GapReach::Prefixes(vec![pfx("2001:db8:a::/64")])
             )]
+        );
+
+        assert!(new.gaps[0].detail.contains(R1) && new.gaps[0].detail.contains(R3));
+        remote.insert(v3_link_lsa(R4, AREA0, 2, "2001:db8:a::/64"));
+        let (known, changed) = remote.without_adjacency(v4(R1), v4(R3));
+        assert!(changed);
+        assert!(known.gaps.is_empty(), "{:?}", known.gaps);
+        assert_eq!(
+            new.lsas,
+            known
+                .lsas
+                .iter()
+                .filter(|(k, _)| k.lsa_type != LsaType::Link)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect()
+        );
+        assert_eq!(
+            router_prefixes(&known, AREA0, R1),
+            [(pfx("2001:db8:a::/64"), 10)]
         );
     }
 
@@ -2361,11 +2425,21 @@ mod tests {
 
     #[test]
     fn an_ospfv3_move_into_an_area_of_no_known_type_is_a_gap_of_each_route() {
+        crate::cases::check!(
+            an_ospfv3_move_into_an_area_of_no_known_type_is_a_gap_of_each_route_case,
+            an_ospfv3_move_into_a_stub_area_is_a_gap_of_the_external_routes,
+            an_ospfv3_move_of_another_router_into_an_area_of_no_known_type_is_a_gap_of_each_route,
+        );
+    }
+
+    fn an_ospfv3_move_into_an_area_of_no_known_type_is_a_gap_of_each_route_case() {
         let type_gap = |db: &Database, area: &str| {
             db.gaps.iter().any(|g| {
                 g.reach == GapReach::All
                     && g.area == Some(v4(area))
-                    && g.detail == format!("the type of area {area} is not known")
+                    && g.lsa_type == LsaType::Router
+                    && g.detail.contains("type")
+                    && g.detail.contains(area)
             })
         };
         let mut db = v3_p2p_pair(R1);
@@ -2374,11 +2448,27 @@ mod tests {
         let (moved, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
         assert!(touched);
         assert!(type_gap(&moved, AREA1));
+        assert_eq!(
+            moved
+                .gaps
+                .iter()
+                .map(|g| g.reach.clone())
+                .collect::<Vec<_>>(),
+            [GapReach::All, GapReach::InterArea, GapReach::External]
+        );
         assert_eq!(moved.area_types.get(&v4(AREA1)), None);
 
         db.area_types.insert(v4(AREA1), crate::ospf::AreaType::Stub);
         let (moved, _) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
         assert!(!type_gap(&moved, AREA1));
+        assert_eq!(
+            moved
+                .gaps
+                .iter()
+                .map(|g| g.reach.clone())
+                .collect::<Vec<_>>(),
+            [GapReach::InterArea, GapReach::External]
+        );
         assert_eq!(
             moved.area_types.get(&v4(AREA1)),
             Some(&crate::ospf::AreaType::Stub)
@@ -2399,6 +2489,15 @@ mod tests {
         let (moved, touched) = in_area1.with_v3_interface_in_area(v4(R1), 2, None, v4(AREA0));
         assert!(touched);
         assert!(moved.gaps.iter().all(|g| g.reach != GapReach::All));
+
+        assert_eq!(
+            moved
+                .gaps
+                .iter()
+                .map(|g| g.reach.clone())
+                .collect::<Vec<_>>(),
+            [GapReach::InterArea, GapReach::External]
+        );
     }
 
     #[test]
@@ -2423,27 +2522,77 @@ mod tests {
 
     #[test]
     fn an_ospfv3_cost_of_an_interface_whose_prefix_is_on_a_second_interface_is_a_gap() {
-        let shared = |g: &Gap| g.reach == GapReach::Prefixes(vec![pfx("2001:db8:12::/64")]);
+        let check = |d: &Database, moved: bool| {
+            let expected = GapReach::Prefixes(vec![pfx("2001:db8:12::/64")]);
+            assert_eq!(d.gaps.len(), 1 + usize::from(moved), "{:?}", d.gaps);
+            let g = &d.gaps[0];
+            assert_eq!(
+                (g.lsa_type, g.area, &g.reach),
+                (LsaType::IntraAreaPrefix, Some(v4(AREA0)), &expected)
+            );
+            assert!(g.detail.contains(R1) && g.detail.contains("interface 1"));
+            if moved {
+                assert_eq!(d.gaps[1].reach, GapReach::InterArea);
+            }
+        };
         let mut db = v3_p2p_pair(R1);
         db.interfaces
             .push(v3_iface("eth9", AREA0, 3, "2001:db8:12::/64", 5));
         let (new, _) = db.with_v3_interface_cost(v4(R1), 1, None, 25);
-        assert!(new.gaps.iter().any(shared), "{:#?}", new.gaps);
+        check(&new, false);
+        db.interfaces.last_mut().unwrap().prefixes = vec![pfx("2001:db8:99::/64")];
+        let (clean, touched) = db.with_v3_interface_cost(v4(R1), 1, None, 25);
+        assert!(touched && clean.gaps.is_empty());
+        assert!(router_prefixes(&clean, AREA0, R1).contains(&(pfx("2001:db8:12::/64"), 25)));
 
         let mut remote = v3_p2p_pair(R2);
         remote.insert(v3_link_lsa(R1, AREA0, 1, "2001:db8:12::/64"));
         remote.insert(v3_link_lsa(R1, AREA0, 3, "2001:db8:12::/64"));
         let (new, _) = remote.with_v3_interface_cost(v4(R1), 1, None, 25);
-        assert!(new.gaps.iter().any(shared), "{:#?}", new.gaps);
+        check(&new, false);
+        remote
+            .area_types
+            .insert(v4(AREA1), crate::ospf::AreaType::Normal);
         let (new, _) = remote.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
-        assert!(new.gaps.iter().any(shared), "{:#?}", new.gaps);
+        check(&new, true);
+        let distinct = v3_link_lsa(R1, AREA0, 3, "2001:db8:99::/64");
+        remote.lsas.insert(distinct.key(), distinct);
+        let (clean, touched) = remote.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert_eq!(clean.gaps.len(), 1);
+        assert_eq!(clean.gaps[0].reach, GapReach::InterArea);
+        assert_eq!(
+            router_prefixes(&clean, AREA0, R1),
+            [(pfx("2001:db8:ffff::1/128"), 0)]
+        );
     }
 
-    #[test]
     fn an_ospfv3_move_into_a_stub_area_is_a_gap_of_the_external_routes() {
         let mut db = v3_p2p_pair(R1);
         db.area_types
             .insert(v4(AREA0), crate::ospf::AreaType::Normal);
+        // R4 and its host remain reachable over an independent backbone link.
+        let mut local = router_links(&db, AREA0, R1);
+        local.push(v3_link(LinkKind::PointToPoint, R4, 3, 1, 7));
+        let own = v3_router_lsa(R1, AREA0, local);
+        db.lsas.insert(own.key(), own);
+        db.insert(v3_router_lsa(
+            R4,
+            AREA0,
+            vec![v3_link(LinkKind::PointToPoint, R1, 1, 3, 7)],
+        ));
+        db.insert(v3_prefix_lsa(
+            R4,
+            AREA0,
+            Reference::Router,
+            &[("2001:db8:ffff::4/128", 0)],
+        ));
+        let mut peer = v3_link_lsa(R4, AREA0, 1, "2001:db8:14::/64");
+        let Body::Link { address, .. } = &mut peer.body else {
+            unreachable!()
+        };
+        *address = Some("fe80::4".parse().unwrap());
+        db.insert(peer);
         db.area_types.insert(v4(AREA1), crate::ospf::AreaType::Stub);
         let (moved, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
         assert!(touched);
@@ -2452,9 +2601,33 @@ mod tests {
             "{:#?}",
             moved.gaps
         );
+
+        assert_eq!(moved.gaps.len(), 2);
+        assert_eq!(moved.gaps[0].reach, GapReach::InterArea);
+        let g = &moved.gaps[1];
+        assert_eq!(
+            (g.lsa_type, g.area, &g.reach),
+            (LsaType::External, None, &GapReach::External)
+        );
+        assert!(g.detail.contains("external") && g.detail.contains("stale"));
+        db.area_types
+            .insert(v4(AREA1), crate::ospf::AreaType::Normal);
+        let (normal, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert_eq!(normal.gaps, [moved.gaps[0].clone()]);
+        for view in [&normal, &moved] {
+            let result = crate::ospf::compute(
+                view,
+                v4(R1),
+                &crate::ospf::OspfProfile::of(crate::Platform::Iosxe),
+            );
+            let r = result.route(pfx("2001:db8:ffff::4/128")).unwrap();
+            assert_eq!(r.known_metric(), Some(7));
+            assert_eq!(r.next_hops.len(), 1);
+            assert_eq!(r.next_hops[0].gateway.to_string(), "fe80::4");
+        }
     }
 
-    #[test]
     fn an_ospfv3_move_of_another_router_into_an_area_of_no_known_type_is_a_gap_of_each_route() {
         let mut remote = v3_p2p_pair(R2);
         remote
@@ -2471,6 +2644,24 @@ mod tests {
             "{:#?}",
             moved.gaps
         );
+
+        assert_eq!(
+            moved
+                .gaps
+                .iter()
+                .filter(|g| g.reach == GapReach::All)
+                .map(|g| g.area)
+                .collect::<Vec<_>>(),
+            [Some(v4(AREA1))]
+        );
+        remote
+            .area_types
+            .insert(v4(AREA1), crate::ospf::AreaType::Normal);
+        let (known, touched) = remote.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert_eq!(known.gaps.len(), 1);
+        assert_eq!(known.gaps[0].reach, GapReach::InterArea);
+        assert_eq!(known.lsas, moved.lsas);
     }
 
     #[test]
@@ -2490,9 +2681,26 @@ mod tests {
             "{:#?}",
             moved.gaps
         );
+
+        assert_eq!(moved.gaps.len(), 2);
+        let g = &moved.gaps[0];
+        assert_eq!(
+            (g.lsa_type, g.area, g.lsid, &g.reach),
+            (
+                LsaType::Router,
+                Some(v4(AREA1)),
+                v4(R1),
+                &GapReach::FromCost(0)
+            )
+        );
+        assert!(g.detail.contains("adjacencies") && g.detail.contains("interface 1"));
+        assert_eq!(moved.gaps[1].reach, GapReach::InterArea);
+        db.lsas.retain(|_, l| l.adv_router != v4(R4));
+        let (empty, touched) = db.with_v3_interface_in_area(v4(R1), 1, None, v4(AREA1));
+        assert!(touched);
+        assert_eq!(empty.gaps, [moved.gaps[1].clone()]);
     }
 
-    #[test]
     fn an_ospfv3_adjacency_down_drops_the_link_lsa_of_the_neighbour() {
         let mut db = v3_p2p_pair(R1);
         let mut far = v3_link_lsa(R2, AREA0, 1, "2001:db8:12::/64");
@@ -2500,12 +2708,18 @@ mod tests {
             *interface = Some("eth0".to_string());
         }
         db.insert(far);
+        let independent = v3_link_lsa(R2, AREA0, 2, "2001:db8:24::/64");
+        db.insert(independent.clone());
+        assert!(get(&db, AREA0, LsaType::Link, 1, R2).is_some());
         let (new, touched) = db.without_adjacency(v4(R1), v4(R2));
         assert!(touched);
         assert_eq!(get(&new, AREA0, LsaType::Link, 1, R2), None);
+
+        assert_eq!(get(&new, AREA0, LsaType::Link, 2, R2), Some(independent));
+        assert!(new.neighbors.is_empty());
+        assert!(router_links(&new, AREA0, R2).is_empty());
     }
 
-    #[test]
     fn an_ospfv3_network_prefix_lsa_with_no_prefix_left_is_removed() {
         let mut db = v3_lan(R1, &[R1, R3, R4], true);
         db.interfaces[0].prefixes = vec![pfx("2001:db8:1a::/64")];
@@ -2514,5 +2728,21 @@ mod tests {
         let (new, touched) = db.without_adjacency(v4(R1), v4(R3));
         assert!(touched);
         assert_eq!(get(&new, AREA0, LsaType::IntraAreaPrefix, 1, R3), None);
+
+        assert_eq!(
+            get(&new, AREA0, LsaType::Network, 1, R3).unwrap().body,
+            Body::Network {
+                mask: None,
+                attached: vec![v4(R3), v4(R4)]
+            }
+        );
+        assert_eq!(
+            router_prefixes(&new, AREA0, R1),
+            [(pfx("2001:db8:1a::/64"), 10)]
+        );
+        assert_eq!(
+            router_links(&new, AREA0, R4),
+            [v3_link(LinkKind::Transit, R3, 2, 1, 10)]
+        );
     }
 }

@@ -134,6 +134,18 @@ export interface TraceResult {
   down?: readonly string[];
 }
 
+export function useTraceLadder(
+  answer: Answer | null, shown: Answer | null, level: Level, path: PathRef | null, reply: PathRef | null,
+  setMode: boolean, pixels: number = SIZE.valueChar,
+) {
+  const model = useMemo(
+    () => shown && path ? (reply ? ladderOf(shown, level, [path, reply], setMode) : ladder(shown, level, path, setMode)) : null,
+    [shown, level, path?.branch, path?.replyOf, reply?.branch, reply?.replyOf, setMode],
+  );
+  const fnWidth = useMemo(() => answer ? answerFunctionWidth(answer, pixels) : SIZE.colFunction, [answer, pixels]);
+  return { model, fnWidth };
+}
+
 /** The rows of the ladder: the forward path, the reply, or both one after the other. */
 type Shown = Dir | "both";
 const SHOWN: readonly Shown[] = ["forward", "reply", "both"];
@@ -487,11 +499,7 @@ export function TraceView(props: {
   const list = d === "forward" ? fwdAll : repAll;
   const both = view === "both" && rep !== null;
 
-  const model = useMemo(
-    () => (shown && path ? (both && fwd && rep ? ladderOf(shown, level, [fwd, rep], setMode) : ladder(shown, level, path, setMode)) : null),
-    [shown, level, path?.branch, path?.replyOf, both, rep?.branch, rep?.replyOf, setMode],
-  );
-  const fnWidth = useMemo(() => (answer ? answerFunctionWidth(answer) : SIZE.colFunction), [answer]);
+  const { model, fnWidth } = useTraceLadder(answer, shown, level, path, both ? rep : null, setMode);
   const pathDevices = useMemo(() => (path ? (list.find((p) => p.ref.branch === path.branch && p.ref.replyOf === path.replyOf)?.devices ?? []) : []), [list, path?.branch, path?.replyOf]);
   const sites = useInventorySites(result?.twin ?? twin, pathDevices, canReadInventory && canReadDevices);
   const strip = useMemo(
@@ -726,12 +734,7 @@ export function TraceView(props: {
         <div class="outcome-line"><Pill tone="unknown">Partial reply paths</Pill></div>
       ) : null}
       {boundary ? <div class="outcome-line muted">{boundary}</div> : null}
-      {checks.map(({ check: c, leg }) => (
-        <div class="outcome-line">
-          <Pill tone={c.unread ? "unknown" : "drop"}>IPv4 ACL {c.list}</Pill>
-          {leg}. {c.device} {c.interface} {c.direction}. Configured {c.configured}. Observed {c.observed}. Check {c.fields.join(", ")}.
-        </div>
-      ))}
+      {checks.map((check) => <AclWarning {...check} />)}
       {notes.length || noIngress(answer) ? (
         <div class="outcome-line">
           {notes.map((n) => (
@@ -1204,6 +1207,15 @@ export function TraceView(props: {
           ) : null}
         </PanelLayout>
       ) : null}
+    </div>
+  );
+}
+
+export function AclWarning({ check: c, leg }: ReturnType<typeof aclChecks>[number]) {
+  return (
+    <div class="outcome-line">
+      <Pill tone={c.unread ? "unknown" : "drop"}>IPv4 ACL {c.list}</Pill>
+      {leg}. {c.device} {c.interface} {c.direction}. Configured {c.configured}. Observed {c.observed}. Check {c.fields.join(", ")}.
     </div>
   );
 }

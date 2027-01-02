@@ -349,6 +349,13 @@ mod tests {
 
     #[test]
     fn a_device_setting_wins_over_the_group_and_the_group_over_the_default() {
+        crate::cases::check!(
+            a_device_setting_wins_over_the_group_and_the_group_over_the_default_case,
+            the_interval_of_a_device_wins_over_its_group,
+        );
+    }
+
+    fn a_device_setting_wins_over_the_group_and_the_group_over_the_default_case() {
         let g = group(Settings {
             credential: Some("vyos".into()),
             route: Some("bastion".into()),
@@ -453,7 +460,6 @@ mod tests {
         assert_eq!(s.paged_section_timeout_seconds.value, 300);
     }
 
-    #[test]
     fn the_interval_of_a_device_wins_over_its_group() {
         let g = group(Settings {
             interval_seconds: Some(300),
@@ -481,6 +487,16 @@ mod tests {
             devices: vec![device(Settings::default())],
             ..Inventory::default()
         };
-        assert!(inv.resolve().unwrap_err().contains("core"));
+        assert_eq!(
+            inv.resolve().unwrap_err(),
+            "the group core of the device r1 is not known"
+        );
+        let matched = Inventory {
+            groups: vec![group(Settings::default())],
+            ..inv
+        };
+        let resolved = matched.resolve().unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "r1");
     }
 }

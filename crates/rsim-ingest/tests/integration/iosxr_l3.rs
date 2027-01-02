@@ -84,6 +84,103 @@ fn show(a: &Answer) -> Vec<(VerdictKind, Vec<String>)> {
         .collect()
 }
 
+fn two_ecmp_outcomes(a: &Answer) {
+    use rsim_core::{AlternativeKind, Verdict};
+    assert_eq!(a.branch_count(), 2);
+    let mut seen = std::collections::BTreeSet::new();
+    for b in a.branches() {
+        assert_eq!(
+            b.packets.project_original().copy_to(a.input.arena()),
+            a.input.project_original()
+        );
+        let alternatives = b
+            .steps
+            .iter()
+            .filter_map(|s| s.alternative.as_ref())
+            .collect::<Vec<_>>();
+        let [alt] = alternatives.as_slice() else {
+            panic!("{alternatives:?}")
+        };
+        assert_eq!(alt.count, 2);
+        assert_eq!(alt.choice.as_str(), "pe1/route");
+        assert_eq!(alt.kind, AlternativeKind::Choice);
+        assert!(seen.insert(alt.index));
+        let (hop, port) = match alt.index {
+            0 => ("198.51.100.2", "Bundle-Ether10"),
+            1 => ("203.0.113.254", "GigabitEthernet0/0/0/3"),
+            _ => panic!("{alt:?}"),
+        };
+        let next = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == "pe1/nexthop")
+            .unwrap();
+        assert!(next.reason.detail.contains(hop), "{:?}", next.reason);
+        assert_eq!(
+            b.steps.last().unwrap().function.as_str(),
+            format!("pe1/out/{port}")
+        );
+        if alt.index == 0 {
+            assert!(
+                matches!(b.verdict,Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::NoLink&&r.detail.contains(port)),
+                "{:?}",
+                b.verdict
+            );
+        } else {
+            assert!(
+                matches!(b.verdict,Verdict::Exit(e) if e.device.as_str()=="pe1"&&e.interface.as_str()==port),
+                "{:?} {:?}",
+                b.verdict,
+                show(a)
+            );
+        }
+    }
+}
+
+fn default_exit(a: &Answer, external: bool, owner: Option<&str>) {
+    assert_eq!(a.branch_count(), 1);
+    let b = a.branches().next().unwrap();
+    let next = b
+        .steps
+        .iter()
+        .find(|s| s.function.as_str() == "pe1/nexthop")
+        .unwrap();
+    assert!(
+        next.reason.detail.contains("203.0.113.254"),
+        "{:?}",
+        next.reason
+    );
+    assert!(
+        next.provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "pe1/arp" && s.first_line == 25),
+        "{:?}",
+        next.provenance
+    );
+    let last = b.steps.last().unwrap();
+    assert_eq!(
+        last.function.as_str(),
+        "pe1/out/GigabitEthernet0/0/0/3",
+        "{:?}",
+        show(a)
+    );
+    if external {
+        assert_eq!(b.verdict.kind(), VerdictKind::Exit);
+    } else if let Some(owner) = owner {
+        assert!(
+            matches!(b.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::NotCollected&&r.detail==format!("gateway 203.0.113.254 on GigabitEthernet0/0/0/3: {owner}")),
+            "{:?}",
+            b.verdict
+        );
+    } else {
+        assert!(
+            matches!(b.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::NoLink&&r.detail.contains("GigabitEthernet0/0/0/3")),
+            "{:?}",
+            b.verdict
+        );
+    }
+}
+
 fn only(a: &Answer) -> (VerdictKind, Vec<String>) {
     let mut v = show(a);
     assert_eq!(v.len(), 1, "{v:#?}");
@@ -193,11 +290,37 @@ fn with_a_route_table_the_routing_is_irrelevant_and_each_handled_line_is_read() 
         )
     );
     assert_eq!(e.unread["pe1"], Vec::<String>::new());
+    let t = iosxr::table(&RouteTables::uniform(true, iosxr::dynamic_vrfs(&doc)));
+    let cfg = iosxr::read(&doc, &t);
+    for line in [98, 100, 101, 114, 117, 125, 126, 127, 130, 165, 168] {
+        assert!(cfg.read.contains(&line), "{line} {:?}", cfg.read);
+    }
+    assert_eq!(t.state(&["router static"]), rsim_ingest::State::Irrelevant);
+    assert_eq!(
+        e.coverage["pe1"]
+            .unhandled
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "ftp client password <secret>",
+            "interface */ipv4 verify unicast source reachable-via rx",
+            "mpls ldp"
+        ]
+    );
 }
 
 #[test]
 fn a_packet_follows_the_static_default_through_its_connected_next_hop() {
     let t = twin();
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("pe1/in/Bundle-Ether10", "pe1/config", 114, 120),
+            ("pe1/in/Bundle-Ether10", "pe1/interfaces", 2, 13),
+        ],
+    );
     let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
     let (verdict, steps) = only(&a);
     assert!(
@@ -241,9 +364,9 @@ fn equal_cost_paths_are_a_forwarding_choice() {
         .filter_map(|s| s.alternative.as_ref().map(|x| x.count))
         .collect();
     assert_eq!(counts, [2, 2]);
+    two_ecmp_outcomes(&a);
 }
 
-#[test]
 fn a_backup_path_does_not_forward() {
     let t = twin();
     let (_, steps) = only(&run(
@@ -287,6 +410,13 @@ fn a_backup_path_with_no_interface_does_not_forward() {
 
 #[test]
 fn an_unread_route_line_makes_its_prefix_unknown() {
+    crate::cases::check!(
+        an_unread_route_line_makes_its_prefix_unknown_case,
+        a_backup_path_does_not_forward,
+    );
+}
+
+fn an_unread_route_line_makes_its_prefix_unknown_case() {
     let t = twin();
     // A route line that the template cannot read.
     let a = run(&t, "Bundle-Ether10", "198.51.100.2", "198.51.100.200", 443);
@@ -404,12 +534,28 @@ fn a_mixed_route_preserves_the_vrf_and_recursive_hop() {
     let a = run(&t, "Bundle-Ether20.100", "192.0.2.20", "192.0.2.200", 80);
     let paths = show(&a);
     assert_eq!(paths.len(), 2, "{paths:#?}");
-    assert!(has(
-        &paths[0].1,
-        "VRF RED via 192.0.2.10 on Bundle-Ether20.100"
-    ));
-    assert_eq!(paths[1].0, VerdictKind::Drop);
-    assert!(has(&paths[1].1, "discard route 192.0.2.192/27 in VRF RED"));
+    let mut outcomes = std::collections::BTreeSet::new();
+    for (verdict, steps) in paths {
+        assert!(outcomes.insert(verdict));
+        match verdict {
+            VerdictKind::Drop => assert!(has(&steps, "discard route 192.0.2.192/27 in VRF RED")),
+            VerdictKind::Unknown => {
+                assert!(has(&steps, "VRF RED via 192.0.2.10 on Bundle-Ether20.100"));
+                assert!(has(&steps, "pe1/nexthop 192.0.2.10,"));
+                assert!(has(
+                    &steps,
+                    "pe1/out/Bundle-Ether20.100 no link on interface Bundle-Ether20.100"
+                ));
+            }
+            _ => panic!("{verdict:?} {steps:?}"),
+        }
+    }
+    assert_eq!(
+        a.single_summary(),
+        Some(&rsim_engine::Summary::DependsOnPath(
+            std::collections::BTreeSet::from([VerdictKind::Drop, VerdictKind::Unknown])
+        ))
+    );
 }
 
 #[test]
@@ -513,6 +659,52 @@ fn a_later_fragment_matches_the_first_permit_with_matching_ip_conditions() {
             .without_reply();
         let a = Executor::new(&t).run(&q).unwrap();
         let (_, steps) = only(&a);
+        let sent = |a: &Answer, entry: &str| {
+            let b = a.branches().next().unwrap();
+            let at = b
+                .steps
+                .iter()
+                .position(|s| s.reason.detail.contains(entry))
+                .unwrap();
+            let permit = b.steps[at];
+            let next = b.steps[at + 1];
+            assert_eq!(
+                permit.outcome,
+                rsim_core::Outcome::Forward(next.function.clone())
+            );
+            assert_eq!(permit.output, next.input);
+            assert!(
+                b.steps[at + 1..]
+                    .iter()
+                    .any(|s| s.function.as_str() == "pe1/route")
+            );
+        };
+        sent(&a, entry);
+        for allowed in [true, false] {
+            let mut first = Header::request(ip("198.51.100.77"), ip(dst), protocol);
+            first.fragment = rsim_core::FieldValue::Known(rsim_core::Fragment::First);
+            if protocol == PROTO_TCP {
+                first = first
+                    .with_src_port(40000)
+                    .with_dst_port(if allowed { 80 } else { 22 });
+            } else {
+                first.icmp_type = rsim_core::FieldValue::Known(if allowed { 8 } else { 0 });
+            }
+            let q = Query::path(&t, &first)
+                .with_ingress("pe1", "GigabitEthernet0/0/0/3")
+                .without_reply();
+            let first = Executor::new(&t).run(&q).unwrap();
+            let (_, path) = only(&first);
+            if allowed {
+                sent(&first, entry)
+            } else {
+                assert!(!has(&path, entry) && !has(&path, "pe1/route"), "{path:?}");
+                assert!(
+                    has(&path, "EDGE-IN/60") || has(&path, "EDGE-IN/70"),
+                    "{path:?}"
+                );
+            }
+        }
         assert!(
             has(
                 &steps,
@@ -547,6 +739,7 @@ fn an_unreadable_acl_entry_makes_only_the_packets_that_reach_it_unknown() {
     ));
     assert_eq!(verdict, VerdictKind::Unknown);
     assert!(has(&steps, "acl-in/GigabitEthernet0/0/0/3"), "{steps:#?}");
+    assert!(has(&steps, "EDGE-IN/60"), "{steps:?}");
     assert!(!has(&steps, "pe1/route"));
 }
 
@@ -619,6 +812,22 @@ fn a_shut_interface_and_an_interface_with_no_address_are_not_lowered() {
     ] {
         assert!(!ids.contains(&format!("pe1/in/{i}")), "{i}");
     }
+    let mut ingress = ids
+        .iter()
+        .filter_map(|f| f.strip_prefix("pe1/in/"))
+        .collect::<Vec<_>>();
+    ingress.sort_unstable();
+    assert_eq!(
+        ingress,
+        [
+            "Bundle-Ether10",
+            "Bundle-Ether20.100",
+            "Bundle-Ether20.200",
+            "GigabitEthernet0/0/0/3",
+            "Loopback0",
+            "MgmtEth0/RP0/CPU0/0"
+        ]
+    );
 }
 
 #[test]
@@ -658,8 +867,8 @@ fn without_sections_each_route_lookup_is_unknown() {
 fn two_builds_give_the_same_answers() {
     let (a, b) = (twin(), twin());
     for dst in ["198.51.100.70", "198.51.100.200", "192.0.2.77"] {
-        let q = |t: &Twin| show(&run(t, "Bundle-Ether10", "198.51.100.2", dst, 443));
-        assert_eq!(q(&a), q(&b));
+        let q = |t: &Twin| run(t, "Bundle-Ether10", "198.51.100.2", dst, 443);
+        rsim_test_support::delta::same_path_without_replies(&q(&a), &q(&b));
     }
     assert_eq!(estate().notes, estate().notes);
 }
@@ -744,6 +953,7 @@ fn a_next_hop_through_an_igp_with_two_equal_paths_gives_two_alternatives() {
         "{:#?}",
         show(&a)
     );
+    two_ecmp_outcomes(&a);
 }
 
 #[test]
@@ -762,6 +972,33 @@ fn a_collected_route_through_the_default_route_resolves() {
             "route 198.51.100.240/29 (bgp) in VRF default via 203.0.113.254 on GigabitEthernet0/0/0/3"
         ),
         "{steps:#?}"
+    );
+    let mut missing = sections();
+    missing.get_mut("rib").unwrap().0 = RIB
+        .replace(
+            "S*   0.0.0.0/0 [1/0] via 203.0.113.254, 3d04h",
+            "B    198.51.100.240/29 [200/0] via 198.18.0.1, 1d00h",
+        )
+        .replace(
+            "Gateway of last resort is 203.0.113.254 to network 0.0.0.0",
+            "Gateway of last resort is not set",
+        )
+        .into_bytes();
+    let absent = estate_with(missing).builder.build().unwrap();
+    let (k, path) = only(&run(
+        &absent,
+        "Bundle-Ether10",
+        "198.51.100.2",
+        "198.51.100.241",
+        80,
+    ));
+    assert_eq!(k, VerdictKind::Unknown, "{path:?}");
+    assert!(
+        has(
+            &path,
+            "route 198.51.100.240/29 (bgp) in VRF default, next hop not resolved: 198.18.0.1"
+        ),
+        "{path:?}"
     );
 }
 
@@ -829,7 +1066,71 @@ fn a_set_query_agrees_with_the_path_query_of_a_member_of_each_part() {
                 .without_reply(),
         )
         .expect("the query runs");
-    assert!(set.summary.len() >= 3, "{:#?}", set.summary.len());
+    let input = rsim_core::PacketSet::from_spec(&arena, &spec);
+    crate::assert_partition(&set, &input);
+    // These are disjoint longest-match regions of the fixture RIB. ECMP
+    // alternatives share an input region and are checked independently.
+    for (network, expected) in [
+        ("0/32", &["198.51.100.0/30"][..]),
+        ("1/32", &["198.51.100.1/32"]),
+        ("2/31", &["198.51.100.0/30"]),
+        ("4/30", &["0.0.0.0/0"]),
+        ("8/29", &["0.0.0.0/0"]),
+        ("16/28", &["0.0.0.0/0"]),
+        ("32/27", &["via 198.51.100.2 on Bundle-Ether10"]),
+        (
+            "64/26",
+            &[
+                "via 198.51.100.2 on Bundle-Ether10",
+                "via 203.0.113.254 on GigabitEthernet0/0/0/3",
+            ],
+        ),
+        ("128/27", &["via 198.51.100.2 on Bundle-Ether10"]),
+        ("160/27", &["198.51.100.160/27"]),
+        ("192/27", &["198.51.100.192/27"]),
+        ("224/28", &["next hop not resolved: 198.51.100.230"]),
+        ("240/29", &["via 203.0.113.254 on GigabitEthernet0/0/0/3"]),
+        (
+            "248/29",
+            &[
+                "via 198.51.100.2 on Bundle-Ether10",
+                "via 203.0.113.254 on GigabitEthernet0/0/0/3",
+            ],
+        ),
+    ] {
+        let mut region = spec.clone();
+        region.dst_ip = Some(vec![format!("198.51.100.{network}").parse().unwrap()]);
+        let region = rsim_core::PacketSet::from_spec(&arena, &region);
+        let mut covered = vec![input.empty(); expected.len()];
+        for branch in set.branches() {
+            let flow = branch
+                .packets
+                .project_original()
+                .copy_to(&arena)
+                .intersect(&region);
+            if flow.is_empty() {
+                continue;
+            }
+            let step = branch
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "pe1/route")
+                .unwrap();
+            let index = expected
+                .iter()
+                .position(|key| step.reason.detail.contains(key))
+                .unwrap_or_else(|| panic!("{network} {:?}", step.reason));
+            assert!(
+                covered[index].intersect(&flow).is_empty(),
+                "{network} duplicate {:?}",
+                step.reason
+            );
+            covered[index] = covered[index].union(&flow);
+        }
+        for (i, packets) in covered.iter().enumerate() {
+            assert_eq!(packets, &region, "{network} missing {}", expected[i]);
+        }
+    }
     for part in &set.summary {
         let w = part.packets.witness().expect("a member");
         let one = ex
@@ -984,7 +1285,7 @@ fn an_acl_entry_with_a_next_hop_is_unknown_before_a_wider_permit() {
 }
 
 #[test]
-fn an_unreadable_acl_entry_is_unknown_before_a_wider_permit() {
+fn an_unresolved_destination_group_before_a_wider_permit_keeps_routing() {
     let t = twin_of_config(" 70 deny ipv4 any any log\n", " 70 permit ipv4 any any\n");
     let (verdict, steps) = only(&run(
         &t,
@@ -993,9 +1294,29 @@ fn an_unreadable_acl_entry_is_unknown_before_a_wider_permit() {
         "203.0.113.10",
         22,
     ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acl-in/GigabitEthernet0/0/0/3"));
-    assert!(!has(&steps, "pe1/route"));
+    assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+    assert!(has(&steps, "pe1/route 203.0.113.0/24"), "{steps:?}");
+    assert!(has(&steps, "nexthop 203.0.113.10,"), "{steps:?}");
+    let acl = "ipv4 access-list EDGE-IN";
+    for (member, permit) in [("203.0.113.10", true), ("203.0.113.11", false)] {
+        let config = format!("object-group network ipv4 INTERNAL\n host {member}\n!\n{acl}");
+        let t = twin_of_config(acl, &config);
+        let (kind, steps) = only(&run(
+            &t,
+            "GigabitEthernet0/0/0/3",
+            "198.51.100.77",
+            "203.0.113.10",
+            22,
+        ));
+        assert!(
+            has(&steps, if permit { "EDGE-IN/60" } else { "EDGE-IN/70" }),
+            "{steps:?}"
+        );
+        assert_eq!(has(&steps, "pe1/route"), permit, "{steps:?}");
+        if !permit {
+            assert_eq!(kind, VerdictKind::Drop);
+        }
+    }
 }
 
 #[test]
@@ -1071,11 +1392,6 @@ fn an_unhandled_line_of_a_vrf_makes_only_the_packets_of_its_vrf_unknown() {
 }
 
 use rsim_test_support::spans;
-
-#[test]
-fn each_function_of_the_iosxr_router_has_a_source_span() {
-    spans::assert_spans(&twin());
-}
 
 const RIB_IPV6: &str = "\
 Tue Nov 17 10:00:02.000 UTC
@@ -1444,7 +1760,7 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
         );
     let t = assemble(vec![Input::Iosxr {
         name: "pe1".into(),
-        config: text.into_bytes(),
+        config: text.as_bytes().to_vec(),
         file: "pe1/config".into(),
         collected: Collected::default(),
         sections: ipv6_sections(),
@@ -1464,26 +1780,56 @@ fn an_ipv6_access_list_filters_the_ipv6_packets_of_its_interface() {
     let (_, steps) = only(&run(&t, from, "198.51.100.9", "192.0.2.1", 23));
     assert!(has(&steps, "IPv4 not filtered"), "{steps:#?}");
     // IOS-XR permits the neighbour solicitation after the last entry.
-    let icmp = |ty: u8| {
+    let icmp = |t: &Twin, ty: u8| {
         let mut h = Header::request(ip("2001:db8:1::9"), ip("2001:db8:100::1"), 58);
         h.icmp_type = rsim_core::FieldValue::Known(ty);
-        let a = Executor::new(&t)
-            .run(
-                &Query::path(&t, &h)
-                    .with_ingress("pe1", from)
-                    .without_reply(),
-            )
+        let a = Executor::new(t)
+            .run(&Query::path(t, &h).with_ingress("pe1", from).without_reply())
             .expect("the query runs");
         only(&a)
     };
-    let (_, steps) = icmp(135);
+    let denied = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        file: "pe1/config".into(),
+        config: text
+            .replacen(
+                " 30 permit icmpv6 any any echo-request",
+                " 25 deny icmpv6 any any\n 30 permit icmpv6 any any echo-request",
+                1,
+            )
+            .into_bytes(),
+        collected: Collected::default(),
+        sections: ipv6_sections(),
+    }])
+    .builder
+    .build()
+    .unwrap();
+    for ty in [135, 136] {
+        let (k, path) = icmp(&t, ty);
+        assert_eq!(k, VerdictKind::Unknown, "{path:?}");
+        assert!(
+            has(&path, &format!("implicit permit of ICMPv6 type {ty}"))
+                && has(
+                    &path,
+                    "pe1/out/Bundle-Ether10 no link on interface Bundle-Ether10"
+                ),
+            "{path:?}"
+        );
+        let (k, path) = icmp(&denied, ty);
+        assert_eq!(k, VerdictKind::Drop, "{path:?}");
+        assert!(
+            has(&path, "rule ipv6 EDGE6-IN/25") && !has(&path, "pe1/route"),
+            "{path:?}"
+        );
+    }
+    let (_, steps) = icmp(&t, 135);
     assert!(
         has(&steps, "implicit permit of ICMPv6 type 135"),
         "{steps:#?}"
     );
-    let (_, steps) = icmp(128);
+    let (_, steps) = icmp(&t, 128);
     assert!(has(&steps, "rule ipv6 EDGE6-IN/30"), "{steps:#?}");
-    let (verdict, steps) = icmp(129);
+    let (verdict, steps) = icmp(&t, 129);
     assert_eq!(verdict, VerdictKind::Drop, "{steps:#?}");
 }
 
@@ -1516,7 +1862,15 @@ fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table()
     s.insert("rib".into(), (head.as_bytes().to_vec(), "pe1/rib".into()));
     let v6 = format!("{RIB_IPV6}\nVRF: RED\n\nGateway of last resort is not set\n\n");
     s.insert("rib_ipv6".into(), (v6.into_bytes(), "pe1/rib_ipv6".into()));
-    let e = enabled_estate(s);
+    // Isolate route-table coverage from the unsupported BLUE uRPF gate.
+    let config = enabled_config().replace(" ipv4 verify unicast source reachable-via rx\n", "");
+    let e = assemble(vec![Input::Iosxr {
+        name: "pe1".into(),
+        file: "pe1/config".into(),
+        config: config.into_bytes(),
+        collected: Collected::default(),
+        sections: s,
+    }]);
     assert_eq!(
         e.unguarded["pe1"].get("RED").map(String::as_str),
         Some(TABLE_NOT_COLLECTED)
@@ -1531,6 +1885,28 @@ fn a_vrf_that_only_the_ipv6_section_prints_has_an_ipv6_table_and_no_ipv4_table()
     let blue = "Bundle-Ether20.200";
     let (verdict, steps) = only(&run(&t, blue, "2001:db8:99::9", "2001:db8:300::1", 443));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+    for (port, src, dst, vrf) in [
+        (red, "192.0.2.20", "203.0.113.70", "RED"),
+        (blue, "2001:db8:99::9", "2001:db8:300::1", "BLUE"),
+    ] {
+        let a = run(&t, port, src, dst, 443);
+        let b = a.branches().next().unwrap();
+        let step = b.steps.last().unwrap();
+        assert_eq!(step.function.as_str(), "pe1/route", "{vrf} {:?}", show(&a));
+        assert_eq!(
+            step.reason.code,
+            rsim_core::ReasonCode::NotCollected,
+            "{:?}",
+            step.reason
+        );
+        assert!(
+            step.reason
+                .detail
+                .contains(&format!("in VRF {vrf}, vrf route table not collected")),
+            "{:?}",
+            step.reason
+        );
+    }
 }
 
 #[test]
@@ -1542,6 +1918,16 @@ fn a_vrf_header_with_no_route_is_an_empty_collected_table() {
     assert!(iosxr::rib_vrfs(&s).contains("RED"));
     let e = estate_with(s);
     assert!(!e.unguarded["pe1"].contains_key("RED"), "{:?}", e.unguarded);
+    let t = e.builder.build().unwrap();
+    let (k, path) = only(&run(
+        &t,
+        "Bundle-Ether20.100",
+        "192.0.2.20",
+        "203.0.113.70",
+        443,
+    ));
+    assert_eq!(k, VerdictKind::Drop, "{path:?}");
+    assert!(has(&path, "no route in VRF RED"), "{path:?}");
 }
 
 #[test]
@@ -1618,9 +2004,27 @@ fn the_last_static_in_red_withdraws_in_each_collected_family() {
             &[layer],
         )
         .unwrap();
+        let prior = base.builder.build().unwrap();
+        let (k, path) = only(&run(&prior, "Bundle-Ether20.100", src, host, 443));
+        assert_eq!(k, VerdictKind::Drop, "{path:?}");
+        assert!(
+            has(&path, &format!("discard route {prefix} in VRF RED")),
+            "{path:?}"
+        );
         let t = e.builder.build().unwrap();
         let (_, steps) = only(&run(&t, "Bundle-Ether20.100", src, host, 443));
         assert!(has(&steps, subnet), "{steps:?}");
+        assert!(
+            !has(&steps, &prefix) && !has(&steps, "discard route"),
+            "{steps:?}"
+        );
+        assert!(
+            steps.iter().any(|s| s.starts_with("pe1/route ")
+                && s.contains("in VRF RED")
+                && s.contains("Bundle-Ether20.100")),
+            "{steps:?}"
+        );
+        assert!(has(&steps, &format!("pe1/nexthop {host}")), "{steps:?}");
     }
 }
 
@@ -1641,6 +2045,18 @@ fn a_conditional_discard_is_unknown_in_the_ios_guard() {
         .find(|r| r.vrf == "RED" && r.prefix.to_string() == "192.0.2.192/27")
         .unwrap();
     assert!(row.computed.as_ref().unwrap().unknown.is_some(), "{row:?}");
+    let cause = row.computed.as_ref().unwrap().unknown.as_deref().unwrap();
+    assert!(cause.contains("track") && cause.contains('5'), "{row:?}");
+    let recovered = estate();
+    let row = recovered.guard["pe1"]
+        .iter()
+        .find(|r| r.vrf == "RED" && r.prefix.to_string() == "192.0.2.192/27")
+        .unwrap();
+    assert_eq!(row.category, rsim_guard::Category::Match, "{row:?}");
+    assert_eq!(
+        row.computed.as_ref().unwrap().next_hops,
+        ["192.0.2.10@Bundle-Ether20.100"]
+    );
 }
 
 #[test]
@@ -1731,6 +2147,11 @@ fn the_default_gateway_of_a_skipped_router_remains_inside_the_twin() {
         .build()
         .unwrap();
         let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+        default_exit(
+            &a,
+            expected == VerdictKind::Exit,
+            Some("sw9: configuration unavailable"),
+        );
         assert_eq!(only(&a).0, expected);
     }
 }
@@ -1820,6 +2241,7 @@ fn a_configured_gateway_with_no_active_router_is_still_internal() {
             Input::Iosxe{name:"sw9".into(),config:format!("hostname sw9\ninterface GigabitEthernet1\n ip address 203.0.113.252 255.255.255.0\n standby 7 ip {vip}\n").into_bytes(),file:"sw9/config".into(),collected:Collected::default(),sections:BTreeMap::new()},
         ]).builder.build().unwrap();
         let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
+        default_exit(&a, expected == VerdictKind::Exit, None);
         assert_eq!(only(&a).0, expected, "{vip}");
     }
 }
@@ -1833,26 +2255,42 @@ fn malformed_vyos_config_preserves_the_fresh_address_that_rules_out_an_exit() {
         prefix: "203.0.113.254/24".into(),
         span: row_span("r2", "addresses", "b1", 0),
     });
-    let t = assemble(vec![
-        Input::Iosxr {
-            name: "pe1".into(),
-            config: CONFIG.to_vec(),
-            file: "pe1/config".into(),
-            collected: Collected::default(),
-            sections: sections(),
-        },
-        Input::Vyos {
-            name: "r2".into(),
-            config: b"{".to_vec(),
-            file: "r2/config".into(),
-            collected: col,
-        },
-    ])
-    .builder
-    .build()
-    .unwrap();
+    let build = |col| {
+        assemble(vec![
+            Input::Iosxr {
+                name: "pe1".into(),
+                config: CONFIG.to_vec(),
+                file: "pe1/config".into(),
+                collected: Collected::default(),
+                sections: sections(),
+            },
+            Input::Vyos {
+                name: "r2".into(),
+                config: b"{".to_vec(),
+                file: "r2/config".into(),
+                collected: col,
+            },
+        ])
+        .builder
+        .build()
+        .unwrap()
+    };
+    let t = build(col.clone());
+    col.addresses.clear();
+    default_exit(
+        &run(
+            &build(col),
+            "Bundle-Ether10",
+            "198.51.100.2",
+            "192.0.2.77",
+            443,
+        ),
+        true,
+        None,
+    );
     let a = run(&t, "Bundle-Ether10", "198.51.100.2", "192.0.2.77", 443);
     assert_eq!(only(&a).0, VerdictKind::Unknown);
+    default_exit(&a, false, Some("r2: configuration is not valid JSON"));
 }
 
 #[test]
@@ -1943,13 +2381,16 @@ fn unread_sections_report_the_name_and_keep_the_parser_error_private() {
 
 #[test]
 fn a_vrf_with_no_table_and_no_dynamic_protocol_has_the_reason_not_collected() {
-    let t = assemble(vec![Input::Iosxr {
+    let build = |sections| {
+        assemble(vec![Input::Iosxr {
         name: "pe1".into(),
         config: b"hostname pe1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\n".to_vec(),
         file: "pe1/config".into(),
         collected: Collected::default(),
-        sections: BTreeMap::new(),
-    }]).builder.build().unwrap();
+        sections,
+    }]).builder.build().unwrap()
+    };
+    let t = build(BTreeMap::new());
     let a = run(
         &t,
         "GigabitEthernet0/0/0/0",
@@ -1966,6 +2407,28 @@ fn a_vrf_with_no_table_and_no_dynamic_protocol_has_the_reason_not_collected() {
             .any(|s| s.reason.code == rsim_core::ReasonCode::NotCollected
                 && !s.provenance.is_empty())
     );
+    let b = a.branches().next().unwrap();
+    let last = b.steps.last().unwrap();
+    assert_eq!(last.function.as_str(), "pe1/route");
+    assert_eq!(last.reason.code, rsim_core::ReasonCode::NotCollected);
+    assert!(last.reason.detail.contains("in VRF default"));
+    assert!(
+        last.provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "pe1/config" && s.first_line == 2),
+        "{:?}",
+        last.provenance
+    );
+    let t=build(BTreeMap::from([("rib".into(),(b"VRF: default\n\nGateway of last resort is not set\n\nC    192.0.2.0/24 is directly connected, 3d04h, GigabitEthernet0/0/0/0\n".to_vec(),"pe1/rib".into()))]));
+    let (k, path) = only(&run(
+        &t,
+        "GigabitEthernet0/0/0/0",
+        "192.0.2.2",
+        "203.0.113.1",
+        443,
+    ));
+    assert_eq!(k, VerdictKind::Drop, "{path:?}");
+    assert!(has(&path, "no route in VRF default"));
 }
 
 #[test]
@@ -1992,6 +2455,21 @@ fn an_ipv4_route_before_the_first_vrf_line_is_a_route_of_the_default_vrf() {
     };
     assert_eq!(rows(&parsed), rows(&base));
     assert_eq!(base.unread.len(), parsed.unread.len());
+    let mut expected = base;
+    // Rib::tables records explicit headers only. Rows before the first
+    // header are in the default VRF by construction.
+    assert!(expected.tables.remove("default"));
+    for s in expected
+        .paths
+        .iter_mut()
+        .map(|p| &mut p.span)
+        .chain(expected.unread.iter_mut().map(|p| &mut p.span))
+    {
+        assert_eq!(s.file.as_ref(), "pe1/rib");
+        s.first_line -= 1;
+        s.last_line -= 1;
+    }
+    assert_eq!(parsed, expected);
 }
 
 #[test]

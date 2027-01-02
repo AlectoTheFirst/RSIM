@@ -63,7 +63,78 @@ fn seed(folder: &Path, generated: Option<&combined::Estate>, global: bool) {
         .unwrap();
 }
 
-fn shop(topology: &str, twin: &Loaded, base: bool) -> Vec<u8> {
+/// The original enterprise capture has the two reciprocal WAN tables.
+/// A checkout without these tables exercises the missing-evidence case.
+fn surviving_wan_tables() -> bool {
+    let custom = std::env::var_os("RSIM_DELTA_DEMO");
+    let folder = custom
+        .clone()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demos/enterprise"));
+    let mut present = true;
+    for (device, peer, prefix) in [
+        ("fra-wan1", "10.250.0.1", "10.22.110.0/24"),
+        ("par-wan1", "10.250.0.0", "10.11.10.11/32"),
+    ] {
+        let file = folder
+            .join("cycle-1")
+            .join(device)
+            .join(format!("bgp_routes.default.{peer}.routes.txt"));
+        match std::fs::read_to_string(&file) {
+            Ok(raw) => assert!(
+                raw.lines()
+                    .any(|row| row.split_whitespace().any(|v| v == prefix)
+                        && row.split_whitespace().any(|v| v == peer)),
+                "{file:?} {prefix}"
+            ),
+            Err(e) if custom.is_some() && e.kind() == std::io::ErrorKind::NotFound => {
+                present = false
+            }
+            Err(e) => panic!("{file:?}: {e}"),
+        }
+    }
+    present
+}
+
+fn shop_tuple(packets: &rsim_contract::json::PacketSetJson, reverse: bool) {
+    use rsim_contract::json::FieldJson::{Known, Original};
+    let (src, dst, sport, dport) = if reverse {
+        ("10.11.10.11", "10.22.110.21", 443, 40000)
+    } else {
+        ("10.22.110.21", "10.11.10.11", 40000, 443)
+    };
+    assert!(!packets.members.is_empty());
+    for m in &packets.members {
+        for (h, current) in [(&m.original, false), (&m.current, true)] {
+            assert!(
+                matches!(&h.source_ip, Known(v) if v==src)
+                    || current && matches!(h.source_ip, Original),
+                "{h:?}"
+            );
+            assert!(
+                matches!(&h.destination_ip, Known(v) if v==dst)
+                    || current && matches!(h.destination_ip, Original),
+                "{h:?}"
+            );
+            assert!(
+                matches!(h.iana_number, Known(6)) || current && matches!(h.iana_number, Original),
+                "{h:?}"
+            );
+            assert!(
+                matches!(h.source_port,Known(v) if v==sport)
+                    || current && matches!(h.source_port, Original),
+                "{h:?}"
+            );
+            assert!(
+                matches!(h.destination_port,Known(v) if v==dport)
+                    || current && matches!(h.destination_port, Original),
+                "{h:?}"
+            );
+        }
+    }
+}
+
+fn shop(topology: &str, twin: &Loaded, base: bool, tables: bool) -> Vec<u8> {
     let fields = json!({
         "topology": topology, "source.ip": "10.22.110.21", "destination.ip": "10.11.10.11",
         "network.transport": "tcp", "source.port": 40000, "destination.port": 443, "reply": true
@@ -97,39 +168,69 @@ fn shop(topology: &str, twin: &Loaded, base: bool) -> Vec<u8> {
     }
     assert!(path.answer.branches_cut.is_none());
     assert!(!path.answer.branches.is_empty());
-    for branch in &path.answer.branches {
-        let reply = path
-            .answer
-            .replies
-            .iter()
-            .find(|r| r.forward_branch == branch.index);
+    let deliver = base || tables;
+    assert_eq!(state.state, if deliver { "converged" } else { "unknown" });
+    let owner = |address: &str| {
+        let ip = address.parse::<std::net::IpAddr>().unwrap();
+        let endpoints = twin
+            .twin
+            .endpoints()
+            .filter(|e| e.addresses.contains(&ip))
+            .collect::<Vec<_>>();
+        assert_eq!(endpoints.len(), 1, "{address}");
+        endpoints[0].id.as_str().to_owned()
+    };
+    let listener = owner("10.11.10.11");
+    let sender = owner("10.22.110.21");
+    assert_ne!(listener, sender);
+    shop_tuple(&path.answer.input, false);
+    let mut replies = std::collections::BTreeMap::new();
+    for reply in &path.answer.replies {
+        assert!(
+            replies.insert(reply.forward_branch, reply).is_none(),
+            "duplicate owner {}",
+            reply.forward_branch
+        );
+    }
+    for (index, branch) in path.answer.branches.iter().enumerate() {
+        assert_eq!(branch.index, index);
+        shop_tuple(&branch.packets, false);
+        let reply = replies.remove(&index);
         println!(
             "branch={} verdict={} reply_ran={}",
-            branch.index,
+            index,
             branch.verdict.kind,
             reply.is_some_and(|r| r.ran)
         );
-        match state.state.as_str() {
-            "converged" => {
-                assert_eq!(branch.verdict.kind, "deliver");
-                let answer = reply.unwrap().answer.as_ref().unwrap();
-                assert!(answer.branches_cut.is_none());
-                assert!(!answer.branches.is_empty());
-                assert!(answer.branches.iter().all(|b| b.verdict.kind == "deliver"));
+        if deliver {
+            assert_eq!(branch.verdict.kind, "deliver");
+            let destination = branch.verdict.destination.as_ref().unwrap();
+            assert_eq!(destination.endpoint.as_ref(), Some(&listener));
+            assert!(destination.device.is_none());
+            let reply = reply.expect("one reply per delivered request");
+            assert!(reply.ran && reply.not_run_reason.is_none());
+            let answer = reply.answer.as_ref().unwrap();
+            assert!(answer.branches_cut.is_none() && !answer.branches.is_empty());
+            shop_tuple(&answer.input, true);
+            for b in &answer.branches {
+                assert_eq!(b.verdict.kind, "deliver");
+                let destination = b.verdict.destination.as_ref().unwrap();
+                assert_eq!(destination.endpoint.as_ref(), Some(&sender));
+                assert!(destination.device.is_none());
+                shop_tuple(&b.packets, true);
             }
-            "unknown" => {
-                assert_eq!(branch.verdict.kind, "unknown");
-                let detail = &branch.verdict.reason.as_ref().unwrap().detail;
-                assert!(
-                    detail.contains("10.11.10.11/32")
-                        && detail.contains("external LSAs of the unknown bgp routes"),
-                    "{detail}"
-                );
-                assert!(reply.is_none_or(|r| !r.ran && r.answer.is_none()));
-            }
-            other => panic!("unexpected WAN state {other}"),
+        } else {
+            assert_eq!(branch.verdict.kind, "unknown");
+            let detail = &branch.verdict.reason.as_ref().unwrap().detail;
+            assert!(
+                detail.contains("10.11.10.11/32")
+                    && detail.contains("external LSAs of the unknown bgp routes"),
+                "{detail}"
+            );
+            assert!(reply.is_none_or(|r| !r.ran && r.answer.is_none()));
         }
     }
+    assert!(replies.is_empty(), "orphan replies: {replies:?}");
     json
 }
 
@@ -212,12 +313,13 @@ fn main() {
         phase("close_temporary_store", || tmp.close().unwrap());
         return;
     }
+    let tables = generated.is_none() && surviving_wan_tables();
     let queries = |twin: &Loaded, initial| match &generated {
         Some(estate) => {
             phase("check", || estate.check(twin, initial));
             estate.queries(&topology, twin, initial)
         }
-        None => vec![shop(&topology, twin, initial)],
+        None => vec![shop(&topology, twin, initial, tables)],
     };
     if generated.is_some() {
         let before = queries(&base, true);

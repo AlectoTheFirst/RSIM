@@ -688,6 +688,10 @@ pub(crate) fn combine_vrfs(parts: &[Part], answers: &[RawSection]) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/ospf_catalog.rs"]
+mod ospf_catalog;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -711,7 +715,13 @@ mod tests {
 
     #[test]
     fn each_vendor_has_each_section_once() {
-        for specs in [nxos(), iosxe(), iosxr(), vyos()] {
+        for (vendor, specs) in [
+            ("nxos", nxos()),
+            ("iosxe", iosxe()),
+            ("iosxr", iosxr()),
+            ("vyos", vyos()),
+        ] {
+            ospf_catalog::check(vendor, specs.iter().map(|s| (s.name, s.command.as_str())));
             let names: Vec<&str> = specs.iter().map(|s| s.name).collect();
             assert_eq!(
                 names,

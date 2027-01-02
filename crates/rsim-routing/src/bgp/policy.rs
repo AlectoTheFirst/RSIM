@@ -1452,6 +1452,13 @@ mod tests {
 
     #[test]
     fn an_additive_med_write_changes_the_question_asked_of_an_unread_value() {
+        crate::cases::check!(
+            an_additive_med_write_changes_the_question_asked_of_an_unread_value_case,
+            match_med_treats_missing_med_as_zero,
+        );
+    }
+
+    fn an_additive_med_write_changes_the_question_asked_of_an_unread_value_case() {
         let set = PolicySet::default();
         let key = RouteKey::unicast("198.51.100.0/24".parse().unwrap());
         let mut path = test_path();
@@ -1513,15 +1520,33 @@ mod tests {
                 clause.matches
             );
             let mut overwrite = Clause::new(5, true);
+            let opposite = match replacement {
+                SetAction::LocalPref(_) => SetAction::LocalPref(101),
+                SetAction::Med(_) => SetAction::Med(MedSet::Value(1)),
+                SetAction::Origin(_) => SetAction::Origin(BgpOrigin::Incomplete),
+                _ => unreachable!(),
+            };
             overwrite.sets.push(replacement);
             overwrite.continue_to = Some(Continue::Next);
             clause.permit = false;
+            let mut changed = overwrite.clone();
+            changed.sets = vec![opposite.clone()];
+            let PolicyResult::Permit(out) =
+                run(vec![changed, clause.clone(), Clause::new(20, true)])
+            else {
+                panic!("{opposite:?}")
+            };
+            match opposite {
+                SetAction::LocalPref(_) => assert_eq!(out.local_pref, Some(101)),
+                SetAction::Med(_) => assert_eq!(out.med, Some(1)),
+                SetAction::Origin(_) => assert_eq!(out.origin, BgpOrigin::Incomplete),
+                _ => unreachable!(),
+            }
             assert_eq!(run(vec![overwrite, clause.clone()]), PolicyResult::Deny);
             assert_eq!(run(vec![clause]), PolicyResult::Deny);
         }
     }
 
-    #[test]
     fn match_med_treats_missing_med_as_zero() {
         let set = PolicySet::default();
         let mut c = Clause::new(10, true);
@@ -1622,6 +1647,16 @@ mod tests {
             vrf: "blue".into(),
             name: "edge-list".into()
         }));
+        for i in 0..10_000 {
+            assert!(
+                reads.contains(&ObjectRef::Policy {
+                    device: "edge".into(),
+                    vrf: "blue".into(),
+                    name: format!("level{i}")
+                }),
+                "level {i}"
+            );
+        }
     }
 
     #[test]

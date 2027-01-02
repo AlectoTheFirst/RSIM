@@ -2,7 +2,7 @@
 //! with the layers of the edges, and the paths of a query answer drawn on
 //! it. The exports to Mermaid, D2 and GraphML are for small views.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -90,13 +90,47 @@ fn escape_xml(s: &str) -> String {
 }
 
 impl TopologyOut {
+    /// Allocate once per drawing, including endpoints of edges that cross
+    /// the view boundary. Reserve existing spellings before adding suffixes.
+    fn diagram_keys(&self) -> BTreeMap<&str, String> {
+        let mut keys: BTreeMap<_, _> = self
+            .nodes
+            .iter()
+            .map(|n| n.id.as_str())
+            .chain(
+                self.edges
+                    .iter()
+                    .flat_map(|e| [e.from.as_str(), e.to.as_str()]),
+            )
+            .map(|id| (id, safe(id)))
+            .collect();
+        let mut reserved: BTreeSet<_> = keys.values().cloned().collect();
+        let mut next = BTreeMap::<String, usize>::new();
+        for key in keys.values_mut() {
+            let n = next.entry(key.clone()).or_default();
+            if *n > 0 {
+                loop {
+                    let distinct = format!("{key}_{n}");
+                    if reserved.insert(distinct.clone()) {
+                        *key = distinct;
+                        break;
+                    }
+                    *n += 1;
+                }
+            }
+            *n += 1;
+        }
+        keys
+    }
+
     /// A Mermaid flowchart.
     pub fn mermaid(&self) -> String {
+        let keys = self.diagram_keys();
         let mut t = String::from("graph LR\n");
         for n in &self.nodes {
             t.push_str(&format!(
                 "  {}[\"{}\"]\n",
-                safe(&n.id),
+                keys[n.id.as_str()],
                 n.label.replace('"', "'")
             ));
         }
@@ -106,18 +140,23 @@ impl TopologyOut {
                 "function" => "-->",
                 _ => "---",
             };
-            t.push_str(&format!("  {} {arrow} {}\n", safe(&e.from), safe(&e.to)));
+            t.push_str(&format!(
+                "  {} {arrow} {}\n",
+                keys[e.from.as_str()],
+                keys[e.to.as_str()]
+            ));
         }
         t
     }
 
     /// A D2 diagram.
     pub fn d2(&self) -> String {
+        let keys = self.diagram_keys();
         let mut t = String::new();
         for n in &self.nodes {
             t.push_str(&format!(
                 "{}: \"{}\"\n",
-                safe(&n.id),
+                keys[n.id.as_str()],
                 n.label.replace('"', "'")
             ));
         }
@@ -125,8 +164,8 @@ impl TopologyOut {
             let arrow = if e.layer == "function" { "->" } else { "--" };
             t.push_str(&format!(
                 "{} {arrow} {}: {}\n",
-                safe(&e.from),
-                safe(&e.to),
+                keys[e.from.as_str()],
+                keys[e.to.as_str()],
                 e.layer
             ));
         }
@@ -204,5 +243,70 @@ mod tests {
         let g = t.graphml();
         assert!(g.contains("<edge id=\"e0\" source=\"r1\" target=\"r-2\">"));
         assert_eq!(g.matches("<node ").count(), 2);
+
+        let mut collision = t.clone();
+        let mut node = t.nodes[1].clone();
+        node.id = "r_2".into();
+        node.label = node.id.clone();
+        node.device = Some(node.id.clone());
+        collision.nodes.push(node);
+        collision.edges.push(TopoEdge {
+            id: "e1".into(),
+            from: "r-2".into(),
+            to: "r_2".into(),
+            ..t.edges[0].clone()
+        });
+        let mermaid = collision.mermaid();
+        let d2 = collision.d2();
+        let graphml = collision.graphml();
+        assert_eq!(mermaid, collision.mermaid());
+        assert_eq!(d2, collision.d2());
+        for (format, text) in [("Mermaid", &mermaid), ("D2", &d2), ("GraphML", &graphml)] {
+            let mut labels = BTreeMap::new();
+            let mut edges = Vec::new();
+            for line in text.lines().map(str::trim) {
+                let node = match format {
+                    "Mermaid" => line.strip_suffix("\"]").and_then(|l| l.split_once("[\"")),
+                    "D2" => line.strip_suffix('"').and_then(|l| l.split_once(": \"")),
+                    _ => line
+                        .strip_prefix("<node id=\"")
+                        .and_then(|l| l.strip_suffix("</data></node>"))
+                        .and_then(|l| l.split_once("\"><data key=\"label\">")),
+                };
+                if let Some((key, label)) = node {
+                    assert!(
+                        labels.insert(key, label).is_none(),
+                        "{format} repeated key {key}"
+                    );
+                    continue;
+                }
+                let edge = match format {
+                    "Mermaid" => line.split_once(" --- "),
+                    "D2" => line
+                        .strip_suffix(": physical")
+                        .and_then(|l| l.split_once(" -- ")),
+                    _ => line
+                        .split_once(" source=\"")
+                        .and_then(|(_, l)| {
+                            l.strip_suffix("\"><data key=\"layer\">physical</data></edge>")
+                        })
+                        .and_then(|l| l.split_once("\" target=\"")),
+                };
+                if let Some(pair) = edge {
+                    edges.push(pair);
+                }
+            }
+            assert_eq!(labels.len(), 3, "{format}");
+            assert_eq!(
+                labels.values().copied().collect::<BTreeSet<_>>(),
+                BTreeSet::from(["r1", "r-2", "r_2"]),
+                "{format}"
+            );
+            let relations = edges
+                .into_iter()
+                .map(|(a, b)| (labels[a], labels[b]))
+                .collect::<Vec<_>>();
+            assert_eq!(relations, [("r1", "r-2"), ("r-2", "r_2")], "{format}");
+        }
     }
 }

@@ -60,6 +60,8 @@ On an OSPFv2 broadcast segment, a current network LSA and the advertising router
 | [Compare OSPF databases, external tags and link-local addresses](/RSIM/rsim/assumptions/#how-rsim-decides) | Per VRF | Per VRF | Per configured VRF | Per configured VRF | No |
 | [Compare computed and collected routes](/RSIM/rsim/assumptions/#how-rsim-decides) | Yes | Yes | Yes | Default VRF | No |
 
+For static and BGP routes at the same administrative distance, the [FRR 10.7.1 model](/RSIM/rsim/assumptions/#documented-vendor-rules) compares metrics, then RIB insertion order. Without a known order, a metric tie gives `Unknown`. On NX-OS, [the simulator gives static routes priority](/RSIM/rsim/assumptions/#unconfirmed-profile-assumptions). Hardware parity is unverified.
+
 VeloCloud reports BGP sessions and remote overlay routes. When a segment has a configured LAN BGP neighbour, rsim lacks the routes learned from that neighbour. Only local and connected lookups give a definite result on that segment, even if the session is down.
 
 On IOS-XE, a complete IPv6 route table can resolve a truncated read of the same VRF in the same collection. An incomplete wrapped route or invalid gateway can leave a lookup unresolved for the recorded prefix in its VRF. A more specific route still decides the lookup when it wins in every case. A routing resource limit identifies the affected routes separately from missing observations.
@@ -112,6 +114,8 @@ If a failure divides a VLAN, each side can elect its own active router. A VyOS V
 | [Apply service-policy DSCP writes](/RSIM/rsim/assumptions/#policy-and-qos) | DSCP and precedence classes | DSCP and precedence classes | DSCP and precedence classes | No | No |
 | [Evaluate queue scheduling](/RSIM/rsim/assumptions/#policy-and-qos) | No | No | No | No | No |
 
+On IOS-XE and NX-OS, a successful address-only NAT binding preserves the transport port. Port translation can change it. The reply uses the binding for that flow.
+
 The IOS-XR ACL reader accepts [signed TCP flags](/RSIM/rsim/assumptions/#documented-vendor-rules) with or without spaces after the signs.
 
 VyOS TCP session lookup checks the [handshake phase and direction](/RSIM/rsim/assumptions/#documented-vendor-rules). Sequence numbers, window validation and idle timeouts are outside the model.
@@ -157,10 +161,10 @@ On NX-OS, an input ACL or NAT on the underlay interface can make the VXLAN path 
 |---|---|---|
 | [Identify the attachment](/RSIM/rsim/collection/#https-sources) | Bind a Fabric port or Network Edge device to a device in the twin. | Connect a guest NIC to a bridge and its physical uplink. [BGP next hops](/RSIM/rsim/assumptions/#documented-vendor-rules) need separate evidence of local delivery. |
 | [Trace Layer 2 traffic](/RSIM/rsim/architecture/#function-graph) | Follow virtual circuits and device link groups. | Follow traffic between guests or between a guest and a physical switch. |
-| [VLAN handling](/RSIM/rsim/assumptions/#documented-vendor-rules) | Apply the tags at each end of the circuit. | Apply bridge VLAN membership and guest NIC tags. |
+| [VLAN handling](/RSIM/rsim/assumptions/#documented-vendor-rules) | On a QinQ-to-QinQ circuit, translate the service tag and preserve the customer tag. | Apply bridge VLAN membership and guest NIC tags. |
 | [Simulate a failure](/RSIM/rsim/what-if/#state) | Disable a Fabric link or device. | Disable a node or its uplink. A bond counts as one logical port. |
 
-A circuit can reach a Network Edge device whose interface has no binding. The trace stops there with `Unknown`. On Proxmox VE, an unavailable guest agent can leave the IP address of a running VM unknown.
+An unbound Network Edge interface remains in the inventory even without a circuit. A circuit can reach a Network Edge device whose interface has no binding. The trace stops there with `Unknown`. On Proxmox VE, an unavailable guest agent can leave the IP address of a running VM unknown.
 
 ## Inventory
 

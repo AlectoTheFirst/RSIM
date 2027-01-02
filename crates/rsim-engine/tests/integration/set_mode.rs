@@ -28,6 +28,17 @@ fn deliver(e: &str) -> Verdict {
     Verdict::Deliver(Destination::Endpoint(EndpointId::new(e)))
 }
 
+fn check_udp_tuple(set: &PacketSet, expected: &[(&str, u16, &str, u16)]) {
+    use HeaderField::{DstIp, DstPort, Protocol, SrcIp, SrcPort};
+    let fields = [SrcIp, DstIp, SrcPort, DstPort, Protocol];
+    let mut wanted = set.empty();
+    for &(src, sp, dst, dp) in expected {
+        let h = udp(src, sp, dst, dp);
+        wanted = wanted.union(&PacketSet::single(set.arena(), &h));
+    }
+    assert_eq!(set.project(&fields), wanted.project(&fields));
+}
+
 fn pool_ingress(b: &mut TwinBuilder, source: bool, start: &str, end: &str, next: &str) -> Dev {
     use rsim_core::ObjectId;
     use rsim_functions::{DestinationNat, NatAction, PortTranslation, Rule, SourceNat};
@@ -227,6 +238,8 @@ fn pool_through_wireguard() {
                 let set = exec
                     .run(&Query::set(dns.union(&other)).with_ingress("r", "in"))
                     .unwrap();
+                check_regions(&set, false);
+                assert_eq!(set.summary.len(), 2);
                 for (header, expected) in [(&packet, &dns), (&control, &other)] {
                     let exact = exec
                         .run(&Query::path(&t, header).with_ingress("r", "in"))
@@ -234,10 +247,20 @@ fn pool_through_wireguard() {
                     let part = set
                         .summary
                         .iter()
-                        .find(|p| !p.packets.copy_to(&arena).intersect(expected).is_empty())
+                        .find(|p| p.packets.copy_to(&arena) == *expected)
                         .unwrap();
                     assert_eq!(Some(&part.summary), exact.single_summary());
                     assert!(exact.replies.is_empty() && set.replies.is_empty());
+                    let actual: Vec<_> = set
+                        .branches()
+                        .filter(|b| b.packets.copy_to(&arena).project_original() == *expected)
+                        .map(|b| (b.verdict, b.packets.copy_to(&arena)))
+                        .collect();
+                    let wanted: Vec<_> = exact
+                        .branches()
+                        .map(|b| (b.verdict, b.packets.copy_to(&arena)))
+                        .collect();
+                    assert_eq!(actual, wanted);
                     if header == &control {
                         assert!(
                             matches!(exact.verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoRoute)
@@ -316,6 +339,7 @@ fn pool_on_both_wireguard_headers() {
             matches!(answer.verdict(), Some(Verdict::Unknown(r)) if r.code == ReasonCode::SelectionNotCollected)
         );
         assert_eq!(answer.branch_count(), 4);
+        let mut pairs = BTreeSet::new();
         let mut exits = 0;
         for branch in answer.branches() {
             let admit = branch
@@ -325,6 +349,16 @@ fn pool_on_both_wireguard_headers() {
                 .unwrap();
             let sender = admit.input.witness().unwrap().current.src_ip;
             let source = admit.output.witness().unwrap().current.src_ip;
+            assert_eq!(
+                admit.input.single_address(rsim_core::AddrField::Src),
+                sender.known()
+            );
+            assert_eq!(
+                admit.output.single_address(rsim_core::AddrField::Src),
+                source.known()
+            );
+            assert!(pairs.insert((sender.known().unwrap(), source.known().unwrap())));
+            assert!(admit.provenance.contains(&SourceSpan::line("r.conf", 8)));
             if source == FieldValue::Known(ip("198.51.100.11")) {
                 assert!(matches!(branch.verdict, Verdict::Drop(r) if r.code == ReasonCode::Denied));
             } else if sender == FieldValue::Known(ip("192.0.2.7")) {
@@ -337,6 +371,11 @@ fn pool_on_both_wireguard_headers() {
             }
         }
         assert_eq!(exits, 1);
+        for outer in ["192.0.2.7", "192.0.2.8"] {
+            for inner in ["198.51.100.10", "198.51.100.11"] {
+                assert!(pairs.contains(&(ip(outer), ip(inner))));
+            }
+        }
     }
 }
 
@@ -410,12 +449,23 @@ fn pool_through_identity_session() {
                 back.verdict,
                 &Verdict::Deliver(Destination::Device("r".into()))
             );
+            assert_eq!(reply.branch_count(), 1);
+            assert_eq!(
+                branch.state.sessions(&"b".into()).len(),
+                usize::from(retain)
+            );
+            let mut backend_flows = vec![("198.51.100.10", 53, "192.0.2.1", 40000)];
+            if end.ends_with(".11") {
+                backend_flows.push(("198.51.100.11", 53, "192.0.2.1", 40000));
+            }
+            check_udp_tuple(back.packets, &[("203.0.113.1", 53, "192.0.2.1", 40000)]);
             let local = back
                 .steps
                 .iter()
                 .find(|s| s.function == backend.id("return"))
                 .unwrap();
             assert_eq!(local.reason.code == ReasonCode::SessionMatched, retain);
+            check_udp_tuple(&local.output, &backend_flows);
             assert!(
                 local
                     .output
@@ -696,6 +746,47 @@ fn a_prefix_that_overwrites_an_allocation_bit_keeps_both_reply_networks() {
                 .iter()
                 .find(|s| s.function == FunctionId::new("b/return"))
                 .unwrap();
+            assert_eq!(reply.branch_count(), 1);
+            check_udp_tuple(back.packets, &[("203.0.113.1", 53, "203.0.113.99", 40000)]);
+            // Probe each inverse tuple separately. The overwritten bit
+            // separates two allocations that share a backend address.
+            let mut state = branch.state.copy_to(restored.input.arena());
+            state.start_reply();
+            let lookup = t.function(&fid("b/return")).unwrap();
+            let ctx = Context {
+                device: rsim_core::Attr::Known("b".into()),
+                vrf: rsim_core::Attr::Known("default".into()),
+                ..Default::default()
+            };
+            let mut all = restored.output.empty();
+            for (backend, even) in [("192.0.2.10/32", true), ("192.0.2.11/32", false)] {
+                let part = restored
+                    .input
+                    .split_prefix(AddrField::Src, pfx(backend))
+                    .matched;
+                assert!(!part.is_empty());
+                let out = lookup.apply(&part, &ctx, &state);
+                assert_eq!(out.len(), 1);
+                assert_eq!(out[0].reason.code, ReasonCode::SessionMatched);
+                let hosts = if even { [8, 10] } else { [9, 11] };
+                let expected = hosts
+                    .into_iter()
+                    .map(|host| format!("198.51.100.{host}"))
+                    .filter(|host| {
+                        restored
+                            .output
+                            .intersects_prefix(AddrField::Src, &Prefix::host(ip(host)))
+                    })
+                    .collect::<Vec<_>>();
+                assert!(!expected.is_empty());
+                let tuples: Vec<_> = expected
+                    .iter()
+                    .map(|host| (host.as_str(), 53, "203.0.113.99", 40000))
+                    .collect();
+                check_udp_tuple(&out[0].packets, &tuples);
+                all = all.union(&out[0].packets);
+            }
+            assert_eq!(all, restored.output);
             for host in 8..=11 {
                 if restored
                     .output
@@ -726,6 +817,28 @@ fn a_source_nat_on_the_reply_of_a_pooled_flow_gives_an_answer() {
         back.verdict,
         &Verdict::Deliver(Destination::Device("c".into()))
     );
+    assert_eq!(answer.branch_count(), 1);
+    assert_eq!(reply.branch_count(), 1);
+    check_udp_tuple(
+        back.packets,
+        &[
+            ("192.0.2.10", 53, "203.0.113.99", 40000),
+            ("192.0.2.11", 53, "203.0.113.99", 40000),
+        ],
+    );
+    let snat = back
+        .steps
+        .iter()
+        .find(|s| s.function == fid("c/snat"))
+        .unwrap();
+    check_udp_tuple(
+        &snat.input,
+        &[
+            ("198.51.100.10", 53, "203.0.113.99", 40000),
+            ("198.51.100.11", 53, "203.0.113.99", 40000),
+        ],
+    );
+    assert_eq!(back.packets, &snat.output);
     for host in ["192.0.2.10/32", "192.0.2.11/32"] {
         assert!(back.packets.intersects_prefix(AddrField::Src, &pfx(host)));
     }
@@ -922,25 +1035,59 @@ fn pool_before_complementary_multicast_copies() {
 fn pool_flood_replay_obeys_the_branch_limit() {
     let twin = pool_multicast("233.252.0.2", "233.252.0.3", true, false);
     let packet = udp("192.0.2.1", 40000, "203.0.113.1", 53);
-    let exec = Executor::with_options(
-        &twin,
-        ExecOptions {
-            max_branches: 2,
-            check_contract: true,
-            sweep: Sweep::EachStep { reuse: true },
-            ..Default::default()
-        },
-    );
-    let answer = exec
-        .run(&Query::path(&twin, &packet).with_ingress("r", "in"))
-        .unwrap();
-    assert!(
-        answer.branches().any(|b| {
-            matches!(b.verdict, Verdict::Unknown(r) if r.code == ReasonCode::StepBudget)
-        })
-    );
-    assert_eq!(answer.summary.len(), 1);
-    assert!(answer.replies.is_empty());
+    for limit in 1..=5 {
+        let exec = Executor::with_options(
+            &twin,
+            ExecOptions {
+                max_branches: limit,
+                check_contract: true,
+                sweep: Sweep::EachStep { reuse: true },
+                ..Default::default()
+            },
+        );
+        let answer = exec
+            .run(&Query::path(&twin, &packet).with_ingress("r", "in"))
+            .unwrap();
+        let summary = answer.single_summary().unwrap();
+        match limit {
+            1 => assert!(
+                matches!(summary.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::StepBudget)
+            ),
+            2 | 3 => assert!(
+                matches!(summary.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::SelectionNotCollected && r.detail.contains("r/dnat"))
+            ),
+            _ => assert_eq!(summary, &Summary::SameKind(rsim_core::VerdictKind::Exit)),
+        }
+        assert_eq!(answer.branch_count(), (limit + 1).min(4));
+        for (i, b) in answer.branches().enumerate() {
+            let copy = b.steps.iter().find_map(|s| s.flood_copy.as_ref());
+            if limit == 2 && i == 2 {
+                assert!(copy.is_none());
+            } else {
+                assert_eq!(copy.unwrap().port.as_str(), ["e1", "e2"][i % 2]);
+            }
+            let first = ("192.0.2.1", 40000, "233.252.0.2", 53);
+            let second = ("192.0.2.1", 40000, "233.252.0.3", 53);
+            if limit == 1 {
+                check_udp_tuple(b.packets, &[first, second]);
+            } else {
+                check_udp_tuple(b.packets, &[if i < 2 { first } else { second }]);
+            }
+            if limit == 1 || i >= limit {
+                assert!(
+                    matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::StepBudget && r.detail==format!("branch limit {limit} reached"))
+                );
+            } else if i == 0 || i == 3 {
+                assert!(
+                    matches!(b.verdict,Verdict::Exit(e) if e.interface.as_str()==["e1","e2"][i%2])
+                );
+            } else {
+                assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied));
+            }
+        }
+        assert_eq!(answer.summary.len(), 1);
+        assert!(answer.replies.is_empty());
+    }
 }
 
 #[test]
@@ -1291,6 +1438,8 @@ fn pool_allocations_keep_their_routes_and_replies() {
                 for answer in [&set, &exact] {
                     let mut delivered = 0;
                     let mut dropped = 0;
+                    let mut addresses = BTreeSet::new();
+                    let mut owners = BTreeSet::new();
                     for branch in answer
                         .branches()
                         .filter(|b| b.packets.project_original().copy_to(&arena) == dns)
@@ -1324,12 +1473,47 @@ fn pool_allocations_keep_their_routes_and_replies() {
                             let Some(ReplyResult::Ran(reply)) = answer.reply_for(&branch) else {
                                 panic!("missing reply")
                             };
-                            let back = reply.branches().next().unwrap();
-                            assert!(
-                                back.steps
+                            use super::benchmarks::sessions::assert_flows;
+                            let owner = (branch.run, branch.end.unwrap());
+                            owners.insert(owner);
+                            assert_eq!(
+                                answer
+                                    .replies
                                     .iter()
-                                    .any(|s| s.reason.code == ReasonCode::SessionMatched)
+                                    .filter(|r| (r.run, r.end) == owner)
+                                    .count(),
+                                1
                             );
+                            let mut sent = Vec::new();
+                            let mut returned = Vec::new();
+                            for (address, present, port) in [
+                                ("198.51.100.10", first, if rewrite { 50000 } else { 40000 }),
+                                ("198.51.100.11", second, 40000),
+                            ] {
+                                if present {
+                                    addresses.insert(address);
+                                    sent.push(udp("192.0.2.1", port, address, 53));
+                                    returned.push(udp(address, 53, "192.0.2.1", port));
+                                }
+                            }
+                            let restored = udp("203.0.113.1", 53, "192.0.2.1", 40000);
+                            assert_flows(branch.packets, &packet, &sent);
+                            assert_flows(&reply.input, &restored, &returned);
+                            assert_eq!(reply.branch_count(), 1);
+                            let back = reply.branches().next().unwrap();
+                            assert_eq!(back.verdict, &deliver);
+                            assert_eq!(
+                                reply.runs[back.run].return_target(back.end),
+                                rsim_engine::ReturnTarget::Unverified
+                            );
+                            assert_flows(back.packets, &restored, std::slice::from_ref(&restored));
+                            let matches: Vec<_> = back
+                                .steps
+                                .iter()
+                                .filter(|s| s.reason.code == ReasonCode::SessionMatched)
+                                .map(|s| (s.function.as_str(), s.reply_session))
+                                .collect();
+                            assert_eq!(matches, [("r/return", Some(0))]);
                             let pair = back.packets.witness().unwrap();
                             assert_eq!(pair.current.src_ip, FieldValue::Known(ip("203.0.113.1")));
                             assert_eq!(pair.current.dst_ip, FieldValue::Known(ip("192.0.2.1")));
@@ -1344,6 +1528,12 @@ fn pool_allocations_keep_their_routes_and_replies() {
                             assert!(answer.reply_for(&branch).is_none());
                         }
                     }
+                    assert_eq!(owners.len(), answer.replies.len());
+                    let mut expected = BTreeSet::from(["198.51.100.10"]);
+                    if both {
+                        expected.insert("198.51.100.11");
+                    }
+                    assert_eq!(addresses, expected);
                     assert_eq!(delivered, if ecmp || both && rewrite { 2 } else { 1 });
                     assert_eq!(dropped, usize::from(!(single || both)));
                 }
@@ -1394,6 +1584,34 @@ fn a_reply_through_a_source_nat_that_selects_a_port_matches_its_session() {
     let out = lookup.apply(&reply, &ctx, b.state);
     assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].reason.code, ReasonCode::SessionMatched);
+    assert_eq!(r.code, ReasonCode::MatchUnknown);
+    assert!(a.replies.is_empty());
+    assert_eq!(
+        b.steps.last().unwrap().function.as_str(),
+        "fra01-ips-01/filter-1b-1a"
+    );
+    check_udp_tuple(
+        &out[0].packets,
+        &[("10.20.0.53", 53, "172.31.10.20", 40000)],
+    );
+    let ips = twin.function(&fid("fra01-ips-01/filter-1b-1a")).unwrap();
+    for p in [0, 1023, 1024, 65535] {
+        let selected = b.packets.rewrite(&rsim_core::Rewrite {
+            src_port: Some(FieldValue::Known(p)),
+            ..Default::default()
+        });
+        let result = ips.apply(&selected, &Context::default(), b.state);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].packets, selected);
+        if p < 1024 {
+            assert_eq!(result[0].outcome, Outcome::Drop);
+        } else {
+            assert_eq!(
+                result[0].outcome,
+                Outcome::Forward(fid("fra01-ips-01/out/1a"))
+            );
+        }
+    }
     let back = out[0].packets.witness().unwrap().current;
     assert_eq!(back.dst_port, FieldValue::Known(40000));
     assert_eq!(back.dst_ip, FieldValue::Known(ip("172.31.10.20")));
@@ -1415,23 +1633,98 @@ fn a_set_query_with_many_sources_through_snat_delivers_replies() {
         .run(&Query::set(PacketSet::from_spec(&arena, &spec)))
         .unwrap();
     assert!(!a.replies.is_empty());
+    use rsim_core::AddrField;
+    let fields = [
+        HeaderField::SrcIp,
+        HeaderField::DstIp,
+        HeaderField::Protocol,
+        HeaderField::SrcPort,
+        HeaderField::DstPort,
+    ];
+    let guest =
+        PacketSet::from_spec(&arena, &spec).in_prefix(AddrField::Src, &pfx("172.31.10.20/32"));
+    let entire = PacketSet::from_spec(&arena, &spec);
+    let mut requests = entire.empty();
     let mut delivered_guest = false;
-    for r in &a.replies {
-        let rsim_engine::ReplyResult::Ran(ans) = &r.result else {
-            panic!("reply did not run: {r:?}");
+    let mut non_guest = entire.empty();
+    for branch in a.branches() {
+        let original = branch.packets.copy_to(&arena).project_original();
+        assert!(requests.intersect(&original).is_empty());
+        requests = requests.union(&original);
+        assert_eq!(branch.verdict, &deliver("fra01-dns"));
+        let Some(ReplyResult::Ran(ans)) = a.reply_for(&branch) else {
+            panic!("missing reply for {:?}", branch.end);
         };
-        for p in &ans.summary {
-            assert_ne!(
-                p.summary.kind(),
-                Some(rsim_core::VerdictKind::Unknown),
-                "unexpected unknown reply part: {:?}",
-                p.summary
+        let translated = original.rewrite(&rsim_core::Rewrite {
+            src_ip: Some(FieldValue::Known(ip("10.20.0.254"))),
+            ..Default::default()
+        });
+        assert_eq!(
+            branch
+                .packets
+                .copy_to(&arena)
+                .project_with_original(&fields),
+            translated.project_with_original(&fields)
+        );
+        let input = ans.input.copy_to(&arena);
+        let reverse = |port| PacketSet::single(&arena, &udp("10.20.0.53", 53, "10.20.0.254", port));
+        assert_eq!(
+            input.project(&fields),
+            reverse(40000).union(&reverse(40001)).project(&fields)
+        );
+        let mut replied = input.empty();
+        for path in ans.branches() {
+            let packets = path.packets.copy_to(&arena);
+            let key = packets.project_original();
+            assert!(replied.intersect(&key).is_empty());
+            replied = replied.union(&key);
+            assert_eq!(
+                packets.project_with_original(&fields),
+                key.project_with_original(&fields)
             );
-            if p.summary == Summary::Same(deliver("guest-client")) {
+            let targets = packets.project(&[HeaderField::DstIp]);
+            let expected = original.project(&[HeaderField::SrcIp]);
+            if path.verdict == &deliver("guest-client") {
+                assert_eq!(original, guest);
+                for port in [40000, 40001] {
+                    let expected =
+                        PacketSet::single(&arena, &udp("10.20.0.53", 53, "172.31.10.20", port));
+                    assert!(
+                        expected
+                            .project(&fields)
+                            .is_subset(&packets.project(&fields))
+                    );
+                }
+                assert_eq!(
+                    ans.runs[path.run].return_target(path.end),
+                    rsim_engine::ReturnTarget::Sender
+                );
                 delivered_guest = true;
+            } else {
+                assert!(original.intersect(&guest).is_empty());
+                non_guest = non_guest.union(&original);
+                match path.verdict {
+                    Verdict::Drop(reason) => assert_eq!(reason.code, ReasonCode::NoNeighbour),
+                    Verdict::Deliver(Destination::Device(id)) => {
+                        assert_eq!(id.as_str(), "fra01-fgt-01");
+                        assert_eq!(
+                            targets,
+                            PacketSet::single(&arena, &udp("10.20.0.53", 53, "172.31.10.1", 40000))
+                                .project(&[HeaderField::DstIp])
+                        );
+                    }
+                    unexpected => panic!("unexpected response {unexpected:?} for {expected:?}"),
+                }
             }
         }
+        assert_eq!(replied, input.project_original());
+        for p in &ans.summary {
+            assert_ne!(p.summary.kind(), Some(rsim_core::VerdictKind::Unknown));
+        }
     }
+    assert_eq!(requests, entire);
+    assert_eq!(non_guest, entire.difference(&guest));
+    assert!(arena.fault().is_none());
     assert!(
         delivered_guest,
         "172.31.10.20 did not deliver reply to guest-client"
@@ -1499,10 +1792,45 @@ fn a_run_over_the_node_budget_splits_its_input() {
     assert!(split.runs.len() >= 2, "{}", split.runs.len());
     assert_eq!(view(&split), view(&full));
     assert_eq!(split.summary.len(), full.summary.len());
+    for a in [
+        &full,
+        &split,
+        &run(Some(n2), &two),
+        &run(Some(n2 + 1), &two),
+    ] {
+        check_regions(a, false);
+        let mut seen = a.input.empty();
+        for r in &a.runs {
+            let input = r.input.copy_to(a.input.arena());
+            assert!(seen.intersect(&input).is_empty());
+            seen = seen.union(&input);
+        }
+        assert_eq!(seen, a.input);
+        assert_eq!(a.summary.len(), 2);
+        for (i, h) in two.iter().enumerate() {
+            let input = PacketSet::single(a.input.arena(), h);
+            let p = a.summary.iter().find(|p| p.packets == input).unwrap();
+            assert_eq!(
+                p.summary,
+                if i == 0 {
+                    Summary::Same(deliver("server"))
+                } else {
+                    Summary::DependsOnPath(
+                        [
+                            rsim_core::VerdictKind::Drop,
+                            rsim_core::VerdictKind::Deliver,
+                        ]
+                        .into(),
+                    )
+                }
+            );
+        }
+    }
     // A part over the budget at the run limit does not split again. The
     // request has unstated fields, so it has many original requests.
     let tiny = run(Some(50), &one);
     assert!(tiny.runs.len() <= 8);
+    check_regions(&tiny, false);
     for p in &tiny.summary {
         let Summary::Same(Verdict::Unknown(r)) = &p.summary else {
             panic!("{:?}", p.summary)
@@ -1516,6 +1844,7 @@ fn a_run_over_the_node_budget_splits_its_input() {
     h = h.with_dscp(0).with_ecn(0).with_tcp_flags(0x02);
     let single = run(Some(50), &[h]);
     assert_eq!(single.runs.len(), 1);
+    check_regions(&single, false);
     let Some(Verdict::Unknown(r)) = single.verdict() else {
         panic!("{:?}", single.summary)
     };
@@ -1631,19 +1960,36 @@ fn a_flood_keeps_the_partition_in_each_copy_and_delivers_if_a_copy_delivers() {
         .unwrap();
     assert_eq!(a.summary.len(), 2, "{:?}", a.summary);
     for p in &a.summary {
-        let pair = |h: &Header| PacketPair {
-            original: h.clone(),
-            current: h.clone(),
-        };
-        let w = p.packets.witness().unwrap();
-        let want = if w.original.dst_port == FieldValue::Known(53) {
-            assert!(p.packets.contains(&pair(&w.original)));
-            Summary::Same(deliver("server"))
+        let dns = PacketSet::single(&arena, &dns);
+        let web = PacketSet::single(&arena, &web);
+        let set = p.packets.copy_to(&arena);
+        if set == dns {
+            assert_eq!(p.summary, Summary::Same(deliver("server")));
         } else {
-            Summary::Same(Verdict::Drop(Reason::new(ReasonCode::Passed, "flood copy")))
-        };
-        assert_eq!(p.summary, want);
+            assert_eq!(set, web);
+            assert_eq!(
+                p.summary,
+                Summary::Same(Verdict::Drop(Reason::new(ReasonCode::Passed, "flood copy")))
+            );
+        }
     }
+    check_regions(&a, false);
+    let mut seen = [a.input.empty(), a.input.empty()];
+    for b in a.branches() {
+        let c = b.steps.iter().find_map(|s| s.flood_copy.as_ref()).unwrap();
+        let i = c.index as usize;
+        assert_eq!(c.port.as_str(), ["p0", "p1"][i]);
+        assert_eq!(c.count, 2);
+        let cell = b.packets.copy_to(a.input.arena());
+        assert!(seen[i].intersect(&cell).is_empty());
+        seen[i] = seen[i].union(&cell);
+        if i == 0 && cell == PacketSet::single(a.input.arena(), &dns) {
+            assert_eq!(b.verdict, &deliver("server"));
+        } else {
+            assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Passed));
+        }
+    }
+    assert_eq!(seen, [a.input.clone(), a.input.clone()]);
 }
 
 /// A switch with 2 multicast routes from `e4`: one to `e1` and `e2`, and
@@ -1701,6 +2047,30 @@ fn the_copies_of_2_multicast_routes_keep_the_partition_of_each_route() {
         covered = covered.union(&p.packets);
     }
     assert_eq!(covered.project_original(), s.project_original());
+    check_regions(&a, false);
+    let check = |answer: &Answer, groups: &[(&Header, usize)]| {
+        let mut seen = BTreeSet::new();
+        for b in answer.branches() {
+            let c = b.steps.iter().find_map(|s| s.flood_copy.as_ref()).unwrap();
+            let cell = b.packets.copy_to(&arena).project_original();
+            let (j, (_, n)) = groups
+                .iter()
+                .enumerate()
+                .find(|(_, (h, _))| cell == PacketSet::single(&arena, h))
+                .unwrap();
+            assert_eq!(c.count, *n as u32);
+            assert!(c.index < c.count);
+            assert_eq!(c.port.as_str(), format!("e{}", c.index + 1));
+            assert_eq!(
+                b.steps.last().unwrap().function.as_str(),
+                format!("sw/out/{}", c.port)
+            );
+            assert!(matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::NoLink));
+            assert!(seen.insert((j, c.index)));
+        }
+        assert_eq!(seen.len(), groups.iter().map(|(_, n)| n).sum::<usize>());
+    };
+    check(&a, &[(&one, 2), (&two, 3)]);
     let copies = |h: &Header| {
         let a = Executor::new(&twin)
             .run(
@@ -1709,6 +2079,7 @@ fn the_copies_of_2_multicast_routes_keep_the_partition_of_each_route() {
                     .without_reply(),
             )
             .unwrap();
+        check(&a, &[(h, if h == &one { 2 } else { 3 })]);
         a.branches().count()
     };
     assert_eq!(copies(&one), 2);
@@ -1770,6 +2141,18 @@ proptest! {
         let ex = Executor::new(twin);
         let path = ex.run(&Query::path(twin, &h).without_reply()).unwrap();
         let set = ex.run(&Query::set(Query::path(twin, &h).packets).without_reply()).unwrap();
+        prop_assert!(path.replies.is_empty() && set.replies.is_empty());
+        prop_assert!(!set.summary.is_empty());
+        let scratch = set.input.arena().scratch(None);
+        let mut covered = set.input.copy_to(&scratch).empty();
+        for part in &set.summary {
+            let packets = part.packets.copy_to(&scratch);
+            prop_assert!(!packets.is_empty());
+            prop_assert!(packets.intersect(&covered).is_empty());
+            covered = covered.union(&packets);
+        }
+        prop_assert_eq!(covered, set.input.copy_to(&scratch).project_original());
+        prop_assert!(scratch.fault().is_none());
         let path_summary = path.single_summary().unwrap().clone();
         if let Summary::Same(v @ (Verdict::Deliver(_) | Verdict::Exit(_) | Verdict::Drop(_))) =
             &path_summary
@@ -1784,6 +2167,60 @@ proptest! {
             prop_assert_eq!(one.single_summary(), Some(&p.summary), "{:?}", w.original);
         }
     }
+}
+
+/// Validate the full relations before rendering or projecting individual
+/// members. Shared terminal edges have one reply even on multiple walks.
+fn check_regions(a: &Answer, replies: bool) {
+    let arena = SetArena::standalone();
+    let input = a.input.copy_to(&arena).project_original();
+    assert!(!input.is_empty());
+    let mut parts = input.empty();
+    for p in &a.summary {
+        let set = p.packets.copy_to(&arena);
+        assert!(!set.is_empty());
+        assert!(parts.intersect(&set).is_empty());
+        parts = parts.union(&set);
+    }
+    assert_eq!(parts, input);
+    let mut owners = BTreeSet::new();
+    let mut covered = input.empty();
+    for b in a.branches() {
+        let packets = b.packets.copy_to(&arena);
+        assert!(!packets.is_empty());
+        covered = covered.union(&packets.project_original());
+        let state = b.state.copy_to(&arena);
+        assert_eq!(
+            state,
+            state.for_branch(&packets),
+            "out-of-scope session at {:?}",
+            b.end
+        );
+        if replies && matches!(b.verdict, Verdict::Deliver(_)) {
+            owners.insert((b.run, b.end.unwrap()));
+            assert!(a.reply_for(&b).is_some());
+        } else {
+            assert!(a.reply_for(&b).is_none());
+        }
+    }
+    assert_eq!(covered, input);
+    assert_eq!(owners.len(), a.replies.len());
+    for r in &a.replies {
+        assert!(owners.remove(&(r.run, r.end)));
+        match &r.result {
+            ReplyResult::Ran(x) => check_regions(x, false),
+            ReplyResult::NotRun(why) => assert!(!why.is_empty()),
+        }
+    }
+    assert_eq!(arena.fault(), None);
+}
+
+fn same_sweep(a: &Answer, b: &Answer, replies: bool) {
+    use super::determinism::normalized;
+    check_regions(a, replies);
+    check_regions(b, replies);
+    let arena = SetArena::standalone();
+    assert_eq!(normalized(a, &arena), normalized(b, &arena));
 }
 
 /// The verdicts, the steps and the members of each set of an answer and of
@@ -1896,9 +2333,11 @@ fn a_sweep_of_the_arena_of_a_walk_changes_no_answer() {
             sweep,
             ..ExecOptions::default()
         };
-        let want = render(&run_set(twin, &hs, opts(Sweep::Off)));
+        let reference = run_set(twin, &hs, opts(Sweep::Off));
+        let want = render(&reference);
         for sweep in SWEEPS {
             let a = run_set(twin, &hs, opts(sweep));
+            same_sweep(&a, &reference, true);
             assert_eq!(render(&a), want, "{sweep:?}");
             let freed = a.runs.iter().any(|r| r.input.arena().freed_nodes() > 0);
             assert!(freed, "{sweep:?}");
@@ -1930,6 +2369,7 @@ fn a_query_near_the_node_budget_gives_the_same_answer_with_each_sweep() {
         for sweep in SWEEPS.into_iter().chain([Sweep::default()]) {
             let a = run_set(twin, &hs, opts(Some(budget), sweep));
             assert_eq!(a.runs.len(), want.runs.len(), "{budget} {sweep:?}");
+            same_sweep(&a, &want, true);
             assert_eq!(render(&a), render(&want), "{budget} {sweep:?}");
         }
     }
@@ -2020,6 +2460,7 @@ fn a_run_past_the_sweep_threshold_frees_nodes_and_gives_the_answer_with_no_sweep
     );
     assert!(arena.freed_nodes() > 0);
     assert_eq!(off.runs[0].input.arena().freed_nodes(), 0);
+    same_sweep(&swept, &off, false);
     assert_eq!(swept_text, off_text);
 }
 
@@ -2149,7 +2590,7 @@ fn run_case(c: &WalkCase, sweep: Sweep) -> Answer {
 }
 
 fn is_loop(v: &Verdict) -> bool {
-    matches!(v, Verdict::Drop(r) | Verdict::Unknown(r) if r.code == ReasonCode::Loop)
+    matches!(v, Verdict::Drop(r) if r.code == ReasonCode::Loop)
 }
 
 fn has_loop(a: &Answer) -> bool {
@@ -2200,16 +2641,170 @@ fn shares_subtrees(a: &Answer) -> bool {
             .all(|r| matches!(&r.body, RunBody::Walked(n) if n.len() < r.branch_count()))
 }
 
+fn fan_histories(a: &Answer, stages: usize, width: usize) {
+    let mut paths = BTreeSet::new();
+    for b in a.branches() {
+        assert_eq!(b.verdict, &deliver("host"));
+        assert_eq!(b.steps.len(), 2 * stages + 1);
+        let mut path = Vec::new();
+        for i in 0..stages {
+            let at = b.steps[2 * i];
+            assert_eq!(at.function, fid(&format!("s{i}")));
+            let alt = at.alternative.as_ref().unwrap();
+            assert_eq!(alt.count as usize, width);
+            assert!(alt.index < alt.count);
+            assert_eq!(
+                b.steps[2 * i + 1].function,
+                fid(&format!("p{i}-{}", alt.index))
+            );
+            path.push(alt.index);
+        }
+        assert_eq!(b.steps[2 * stages].function, fid(&format!("s{stages}")));
+        assert!(paths.insert(path));
+        assert_eq!(b.packets.copy_to(a.input.arena()), a.input);
+    }
+    assert_eq!(paths.len(), width.pow(stages as u32));
+}
+
+fn check_walk(c: &WalkCase, a: &Answer) {
+    let arena = SetArena::standalone();
+    let mut expected = a.input.copy_to(&arena).empty();
+    for h in &c.headers {
+        let member = PacketSet::single(&arena, h);
+        let paths = a
+            .branches()
+            .filter(|b| {
+                !b.packets
+                    .copy_to(&arena)
+                    .filter_original(&member)
+                    .is_empty()
+            })
+            .collect::<Vec<_>>();
+        assert!(!paths.is_empty());
+        expected = expected.union(&member);
+        for b in paths {
+            let tag = |name: &str| {
+                let s = b
+                    .steps
+                    .iter()
+                    .find(|s| s.function.as_str() == name)
+                    .unwrap();
+                let h = s.output.witness().unwrap().current;
+                (h.vlan, h.vlan_tpid)
+            };
+            match c.name {
+                "routing loop" | "routing loop IPv6" | "MAC loop" | "MAC loop IPv6" => {
+                    assert!(is_loop(b.verdict), "{:?} {h:?}", b.verdict);
+                    assert!(a.reply_for(&b).is_none());
+                    for router in ["r1", "r2"] {
+                        let step = b
+                            .steps
+                            .iter()
+                            .find(|s| s.function.as_str() == format!("{router}/nexthop"))
+                            .unwrap();
+                        if c.name.starts_with("MAC") {
+                            let frame = step.output.witness().unwrap().current;
+                            assert!(matches!(frame.dst_mac, FieldValue::Known(_)));
+                        }
+                    }
+                    let Outcome::Forward(next) = &b.steps.last().unwrap().outcome else {
+                        panic!("expected a loop")
+                    };
+                    assert!(b.steps.iter().any(|s| &s.function == next));
+                }
+                "session loop" => {
+                    if h.src_ip == FieldValue::Known(ip("192.0.2.1")) {
+                        assert!(is_loop(b.verdict));
+                        assert!(a.reply_for(&b).is_none());
+                    } else {
+                        assert_eq!(
+                            b.verdict,
+                            &Verdict::Deliver(Destination::Device("r1".into()))
+                        );
+                        assert_eq!(
+                            b.steps
+                                .iter()
+                                .filter(|s| s.function == fid("r1/lookup1"))
+                                .count(),
+                            2
+                        );
+                    }
+                }
+                "circuit" => {
+                    assert_eq!(b.verdict, &deliver("hb"));
+                    for name in ["sw-a/port/1/out", "equinix-acct/port/fp-a/circuit"] {
+                        assert_eq!(
+                            tag(name),
+                            (FieldValue::Known(100), FieldValue::Known(0x8100))
+                        );
+                    }
+                    assert_eq!(a.reply_of(b.index).unwrap().verdict(), Some(&deliver("ha")));
+                }
+                "switched site" => {
+                    assert_eq!(b.verdict, &deliver("h2"));
+                    assert_eq!(tag("sw1/port/1/out").0, FieldValue::Absent);
+                    assert_eq!(
+                        tag("r1/out/eth0.20"),
+                        (FieldValue::Known(20), FieldValue::Known(0x8100))
+                    );
+                    assert_eq!(tag("sw1/port/4/out").0, FieldValue::Absent);
+                    assert_eq!(
+                        b.packets.witness().unwrap().current.dst_mac,
+                        FieldValue::Known(H2_MAC)
+                    );
+                    assert_eq!(a.reply_of(b.index).unwrap().verdict(), Some(&deliver("h1")));
+                }
+                "source NAT with an unknown port" => {
+                    let Verdict::Unknown(r) = b.verdict else {
+                        panic!("expected an unknown source port")
+                    };
+                    assert!(r.detail.contains("source port unknown"));
+                    assert_eq!(
+                        b.packets.witness().unwrap().current.src_port,
+                        FieldValue::Unknown
+                    );
+                    assert!(b.state.session(&"fra01-fgt-01".into(), 0).is_some());
+                }
+                "unknown fields" => {
+                    let orig = b
+                        .packets
+                        .copy_to(&arena)
+                        .filter_original(&member)
+                        .project_original();
+                    assert_eq!(orig, member);
+                    if h.src_port == FieldValue::Unknown {
+                        assert_eq!(orig.witness().unwrap().original.dscp, FieldValue::Unknown);
+                    } else {
+                        assert_eq!(b.verdict, &deliver("fra01-dns"));
+                    }
+                }
+                "fan" | "fan IPv6" => (),
+                _ => unreachable!(),
+            }
+        }
+    }
+    assert_eq!(expected, a.input.copy_to(&arena));
+    if c.name.starts_with("fan") {
+        let n = if c.name == "fan" { 3 } else { 2 };
+        fan_histories(a, n, n);
+        assert_eq!(a.replies.len(), 1);
+        fan_histories(a.reply_of(0).unwrap(), n, n);
+    }
+    assert_eq!(arena.fault(), None);
+}
+
 /// Runs `c` with no sweep and with each sweep of `SWEEPS`, checks the answer
 /// with no sweep, and asserts that each sweep gives the same answer. Returns
 /// the number of freed nodes of each sweep.
 fn sweep_case(c: &WalkCase) -> [usize; SWEEPS.len()] {
     let mut freed = [0usize; SWEEPS.len()];
     let off = run_case(c, Sweep::Off);
+    check_walk(c, &off);
     assert!((c.check)(&off), "{}: {:?}", c.name, off.summary);
     let want = render(&off);
     for (i, sweep) in SWEEPS.into_iter().enumerate() {
         let a = run_case(c, sweep);
+        same_sweep(&a, &off, true);
         assert_eq!(render(&a), want, "{} {sweep:?}", c.name);
         freed[i] = a
             .runs
@@ -2476,9 +3071,11 @@ fn replies_of(a: &Answer, orig: &Header, arena: &Arc<SetArena>) -> Vec<String> {
         if mine.is_empty() {
             continue;
         }
-        let Some(r) = a.reply_for(&b) else {
+        if !matches!(b.verdict, Verdict::Deliver(_)) {
+            assert!(a.reply_for(&b).is_none());
             continue;
-        };
+        }
+        let r = a.reply_for(&b).expect("reply for delivered packet");
         let reply = match r {
             ReplyResult::NotRun(d) => format!("not run {d}"),
             ReplyResult::Ran(x) => {
@@ -2495,6 +3092,7 @@ fn replies_of(a: &Answer, orig: &Header, arena: &Arc<SetArena>) -> Vec<String> {
                     .filter(|rb| of(rb.packets))
                     .map(|rb| (rb.verdict, x.runs[rb.run].return_target(rb.end)))
                     .collect();
+                assert!(!parts.is_empty() && !verdicts.is_empty());
                 format!("{parts:?} {verdicts:?}")
             }
         };
@@ -2516,6 +3114,8 @@ fn modes_agree(t: usize, h: &Header, sweep: usize) -> Result<(), TestCaseError> 
     let path = ex.run(&path_q).unwrap();
     let set_q = Query::set(path_q.packets.clone()).with_ingress(device.clone(), interface.clone());
     let set = ex.run(&set_q).unwrap();
+    check_regions(&path, true);
+    check_regions(&set, true);
     let v6 = matches!(h.dst_ip, FieldValue::Known(a) if a.is_ipv6());
     let routed6 = h.dst_ip == FieldValue::Known(ip("2001:db8:1::1"))
         && !matches!(h.vlan, FieldValue::Known(_));
@@ -2524,6 +3124,23 @@ fn modes_agree(t: usize, h: &Header, sweep: usize) -> Result<(), TestCaseError> 
     }
     if t == 3 && v6 {
         prop_assert!(has_memo_hit(&set) && !set.replies.is_empty(), "{:?}", h);
+    }
+    // The identical symbolic request must have the same complete raw
+    // walks in both modes. A path summary may collapse disagreement.
+    let arena = twin.arena(None);
+    let p = super::determinism::normalized(&path, &arena);
+    let s = super::determinism::normalized(&set, &arena);
+    prop_assert_eq!(&p.runs, &s.runs);
+    prop_assert_eq!(p.replies.len(), s.replies.len());
+    for (pr, sr) in p.replies.iter().zip(&s.replies) {
+        prop_assert_eq!((pr.run, pr.end), (sr.run, sr.end));
+        match (&pr.result, &sr.result) {
+            (ReplyResult::Ran(a), ReplyResult::Ran(b)) => {
+                prop_assert_eq!(&a.input, &b.input);
+                prop_assert_eq!(&a.runs, &b.runs);
+            }
+            _ => prop_assert_eq!(&pr.result, &sr.result),
+        }
     }
     let path_summary = path.single_summary().unwrap().clone();
     if let Summary::Same(v @ (Verdict::Deliver(_) | Verdict::Exit(_) | Verdict::Drop(_))) =
@@ -2561,7 +3178,7 @@ fn modes_agree(t: usize, h: &Header, sweep: usize) -> Result<(), TestCaseError> 
             sweep: mode,
             ..ExecOptions::default()
         };
-        render(&Executor::with_options(twin, opts).run(&set_q).unwrap())
+        Executor::with_options(twin, opts).run(&set_q).unwrap()
     };
     // The 2 sweeps and their texts are made in 2 threads.
     let (swept, off) = std::thread::scope(|s| {
@@ -2571,7 +3188,8 @@ fn modes_agree(t: usize, h: &Header, sweep: usize) -> Result<(), TestCaseError> 
         );
         (swept.join().unwrap(), off.join().unwrap())
     });
-    prop_assert_eq!(swept, off, "{:?}", h);
+    same_sweep(&swept, &off, true);
+    prop_assert_eq!(render(&swept), render(&off), "{:?}", h);
     Ok(())
 }
 
@@ -2693,7 +3311,8 @@ fn project(a: &Answer, input: &PacketSet, forward: &PacketSet) -> ProjectedAnswe
                 // Two local /32s in one forwarding group cite both routes.
                 // Verify the group before projecting its evidence.
                 if s.function == fid("r/route")
-                    && s.reason.detail == "2 routes (192.0.2.10/32, 192.0.2.11/32), address of r"
+                    && s.provenance.first() == Some(&SourceSpan::new("r.conf", 3, 6))
+                    && s.provenance.len() == 3
                 {
                     assert_eq!(
                         s.provenance,
@@ -2703,7 +3322,12 @@ fn project(a: &Answer, input: &PacketSet, forward: &PacketSet) -> ProjectedAnswe
                             SourceSpan::line("r.conf", 5)
                         ]
                     );
-                    let destination = s.output.single_address(rsim_core::AddrField::Dst).unwrap();
+                    let dst = rsim_core::AddrField::Dst;
+                    let ten = step.output.in_prefix(dst, &pfx("192.0.2.10/32"));
+                    let eleven = step.output.in_prefix(dst, &pfx("192.0.2.11/32"));
+                    assert!(!ten.is_empty() && !eleven.is_empty());
+                    assert_eq!(step.output, ten.union(&eleven));
+                    let destination = s.output.single_address(dst).unwrap();
                     let line = if destination == ip("192.0.2.10") {
                         3
                     } else {
@@ -2843,6 +3467,7 @@ fn finite_paths(case: usize, first_port: u16, service: bool) {
             .reduce(|a, b| a.union(&b))
             .unwrap();
         let set = normalized(&ex.run(&ingress(Query::set(all))).unwrap(), &arena);
+        check_regions(&set, true);
         assert_eq!(set.input, members[0].1.union(&members[1].1));
         for (h, one, expected) in &members {
             assert_eq!(
@@ -2860,10 +3485,18 @@ proptest! {
     #[test]
     fn every_generated_packet_keeps_its_ordered_paths_and_replies(
         case in 0..4usize,
-        first_port in 1024..u16::MAX,
+        first_port in 1023..u16::MAX,
         service in any::<bool>(),
     ) {
         finite_paths(case, first_port, service);
+    }
+}
+
+#[test]
+fn the_two_sides_of_the_privileged_port_boundary_keep_their_own_paths() {
+    for case in 0..4 {
+        finite_paths(case, 1023, true);
+        finite_paths(case, 1023, false);
     }
 }
 
@@ -2935,6 +3568,7 @@ fn exhaustive(twin: &Twin, ingress: Option<(&str, &str)>, headers: &[Header]) ->
         ex.run(&q).unwrap()
     };
     let answer = run(packets.iter().cloned().reduce(|a, b| a.union(&b)).unwrap());
+    check_regions(&answer, true);
     let set = normalized(&answer, &arena);
     for one in packets {
         let singleton = normalized(&run(one.clone()), &arena);
@@ -2968,6 +3602,18 @@ fn every_request_keeps_its_copies_tunnels_sessions_and_replies() {
         Some(("sw", "p9")),
         &requests("10.0.0.1", "10.0.0.2", &[53, 80]),
     );
+    for (i, (t, dev, iface)) in walk_twins().into_iter().enumerate() {
+        let (src, dst) = [
+            ("10.1.0.10", "10.9.0.1"),
+            ("10.1.0.10", "10.9.0.1"),
+            ("192.0.2.1", "198.51.100.1"),
+            ("10.1.0.10", "10.4.0.10"),
+            ("192.0.2.10", "192.0.2.20"),
+            ("192.0.2.10", "198.51.100.20"),
+        ][i];
+        let members = [1023, 1024, 65432].map(|p| concrete_packet(udp(src, p, dst, 53)));
+        exhaustive(t, Some((dev.as_str(), iface.as_str())), &members);
+    }
     let dns = requests("192.0.2.1", "203.0.113.1", &[53]);
     let tunnel = pool_tunnel(
         false,
@@ -3168,7 +3814,20 @@ fn dns_terminal_sessions_own_only_their_original_source_ports() {
                 ..Default::default()
             },
         );
+        check_regions(&a, true);
         assert_eq!(a.branches().count(), 2);
+        assert_eq!(
+            a.branches()
+                .filter(|b| b.verdict == &deliver("fra01-dns"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            a.branches()
+                .filter(|b| matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied))
+                .count(),
+            1
+        );
         for b in a.branches() {
             let session = b.state.session(&"fra01-fgt-01".into(), 0).unwrap();
             let delivered = matches!(b.verdict, Verdict::Deliver(_));
@@ -3177,7 +3836,7 @@ fn dns_terminal_sessions_own_only_their_original_source_ports() {
                 assert_eq!(r.reply_session(), Some(0));
                 let reverse = r.branches().next().unwrap();
                 assert_eq!(r.branches().count(), 1);
-                assert!(matches!(reverse.verdict, Verdict::Deliver(_)));
+                assert_eq!(reverse.verdict, &deliver("guest-client"));
                 for request in &requests[1..] {
                     let one = PacketSet::single(reverse.packets.arena(), request);
                     let want = one.trace_reply(None);
@@ -3219,4 +3878,24 @@ fn a_split_session_loop_detects_the_same_loop_point_as_concrete_mode() {
     h.dst_port = FieldValue::Unstated;
     h.dscp = FieldValue::Known(0);
     modes_agree(2, &h, 0).unwrap();
+    let t = session_loop_twin();
+    let q = Query::path(t, &h);
+    for query in [q.clone(), Query::set(q.packets.clone())] {
+        let a = Executor::new(t)
+            .run(&query.with_ingress("r1", "eth0"))
+            .unwrap();
+        check_regions(&a, true);
+        assert!(a.replies.is_empty());
+        for b in a.branches() {
+            assert!(is_loop(b.verdict));
+            let last = b.steps.last().unwrap();
+            assert_eq!(
+                last.outcome,
+                Outcome::Forward(fid("r1/vrf1")),
+                "{:?}",
+                b.verdict
+            );
+            assert_eq!(last.function, fid("r1/in/eth1"));
+        }
+    }
 }

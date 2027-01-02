@@ -44,17 +44,22 @@ function fixture(count: number, flood: "none" | "complete" | "incomplete" | "dif
 it.each([32, 1024])("matches full geometry and evidence without collecting %i hidden branch arrays", (count) => {
   const a = fixture(count, "none");
   const reply = a.replies[0]!.answer!;
-  const hidden = vi.spyOn(a.branches[1]!, "steps", "get");
-  const hiddenReply = vi.spyOn(reply.branches[1]!, "steps", "get");
+  const unselected = [...a.branches.slice(1), ...reply.branches.slice(0, -1)].map((b) => vi.spyOn(b, "steps", "get"));
   expect(collapseFloodAnswer(a).hiddenCopies).toBe(0);
   expect(forwardPaths(a)).toHaveLength(count);
   expect(replyPaths(a, 0)).toHaveLength(count);
   const refs = [{ replyOf: null, branch: 0 }, { replyOf: 0, branch: count - 1 }];
   const first = ladderOf(a, "function", refs);
   const devices = ladderOf(a, "device", refs);
+  const raw = (JSON.parse(pathJson) as PathAnswer).answer;
+  const forward = raw.branches[0]!.steps, reverse = raw.replies[0]!.answer!.branches[0]!.steps;
+  expect(first.rows.map((row) => [row.key, row.dir, row.steps])).toEqual([
+    ...forward.map((s) => ["f.0." + s.index, "forward", [s]]),
+    ...reverse.map((s) => ["r0." + (count - 1) + "." + s.index, "reply", [s]]),
+  ]);
+  expect(devices.rows.flatMap((row) => row.steps)).toEqual([...forward, ...reverse]);
   const unchecked = ribNotChecked(a);
-  expect(hidden).not.toHaveBeenCalled();
-  expect(hiddenReply).not.toHaveBeenCalled();
+  expect(unselected.flatMap((spy) => spy.mock.calls)).toEqual([]);
   const full = { ...a, branches: [{ ...a.branches[0]! }], replies: [{ ...a.replies[0]!, answer: {
     ...reply, branches: [{ ...reply.branches.at(-1)! }],
   } }] };
@@ -62,8 +67,7 @@ it.each([32, 1024])("matches full geometry and evidence without collecting %i hi
   expect(devices).toEqual(ladderOf(full, "device", refs));
   expect(unchecked).toBe(ribNotChecked(full) * count);
   expect(stripOf(a, refs[1]!)).toEqual(stripOf(full, refs[1]!));
-  expect(hidden).not.toHaveBeenCalled();
-  expect(hiddenReply).not.toHaveBeenCalled();
+  expect(unselected.flatMap((spy) => spy.mock.calls)).toEqual([]);
 });
 
 it.each(["complete", "incomplete", "different"] as const)("retains distinct contexts in a %s flood", (kind) => {
@@ -72,6 +76,10 @@ it.each(["complete", "incomplete", "different"] as const)("retains distinct cont
   const compact = collapseFloodAnswer(a);
   expect(hidden).not.toHaveBeenCalled();
   expect(compact.hiddenCopies).toBe(kind === "complete" ? 16 : 0);
+  const indices = Array.from({ length: 32 }, (_, i) => i);
+  const winners = kind === "complete" ? indices.filter((i) => i % 2 === 0) : indices;
+  expect(compact.answer.branches.map((b) => b.index)).toEqual(winners);
+  expect(compact.representativeOf).toEqual(new Map(kind === "complete" ? indices.filter((i) => i % 2).map((i) => [i, 0]) : []));
   const full = collapseFloodAnswer({ ...a, branches: a.branches.map((b) => ({ ...b })) });
   expect(compact.representativeOf).toEqual(full.representativeOf);
   expect(compact.answer.branches.map((b) => b.index)).toEqual(full.answer.branches.map((b) => b.index));

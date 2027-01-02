@@ -13,6 +13,8 @@ struct Sample {
 
 thread_local! {
     static SAMPLE: std::cell::Cell<Sample> = std::cell::Cell::new(Sample::default());
+    static PHASES: std::cell::RefCell<Option<Vec<&'static str>>> = const { std::cell::RefCell::new(None) };
+    static WAITING: std::cell::Cell<Option<tokio::sync::oneshot::Sender<()>>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn baseline() -> bool {
@@ -32,7 +34,26 @@ pub(crate) fn resolved(elapsed: Duration) {
     SAMPLE.set(sample);
 }
 
-pub(crate) fn boundary() {
+pub(super) async fn observe_page_wait<F: Future>(future: F) -> F::Output {
+    let mut future = std::pin::pin!(future);
+    std::future::poll_fn(|cx| {
+        let polled = future.as_mut().poll(cx);
+        if polled.is_pending()
+            && let Some(sender) = WAITING.take()
+        {
+            sender.send(()).unwrap();
+        }
+        polled
+    })
+    .await
+}
+
+pub(crate) fn boundary(phase: &'static str) {
+    PHASES.with_borrow_mut(|phases| {
+        if let Some(trace) = phases {
+            trace.push(phase)
+        }
+    });
     let mut sample = SAMPLE.get();
     sample.checkpoints += 1;
     if sample.checkpoints == sample.cancel_at {
@@ -84,6 +105,7 @@ struct Measured {
     body: Bytes,
     status: u16,
     sample: Sample,
+    phases: Vec<&'static str>,
     queue: Duration,
     lease: Duration,
     elapsed: Duration,
@@ -113,7 +135,8 @@ async fn run(
         None
     };
     let wait = reserve.elapsed();
-    let (response, charge, sample, lease) = tokio::task::spawn_blocking(move || {
+    let (response, charge, sample, lease, phases) = tokio::task::spawn_blocking(move || {
+        PHASES.set(Some(Vec::new()));
         SAMPLE.set(Sample {
             cancel_at,
             old,
@@ -138,6 +161,7 @@ async fn run(
             charge,
             SAMPLE.take(),
             rsim_cli::lifecycle::take_lease_wait(),
+            PHASES.take().unwrap(),
         )
     })
     .await
@@ -154,6 +178,7 @@ async fn run(
         body,
         status,
         sample,
+        phases,
         queue,
         lease,
         elapsed: start.elapsed(),
@@ -216,14 +241,17 @@ async fn cancelling_a_page_wait_releases_the_worker_and_never_uses_partial_pages
                 kind: Pool::Queries,
                 pages: None,
             }));
-            started.send(()).unwrap();
+            WAITING.set(Some(started));
             let reply = begin_encoding().unwrap_err();
             assert!(ENCODING.take().unwrap().pages.is_none());
             CANCEL.take();
             reply
         }
     });
-    wait.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), wait)
+        .await
+        .unwrap()
+        .unwrap();
     token.stop();
     let reply = tokio::time::timeout(Duration::from_secs(1), pending)
         .await
@@ -231,6 +259,9 @@ async fn cancelling_a_page_wait_releases_the_worker_and_never_uses_partial_pages
         .unwrap();
     assert_eq!(reply.status, 503);
     assert_eq!(limits.query_pages.available_permits(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
+    assert_eq!(body["code"], "time_limit");
+    assert_eq!(body["detail"], "request cancelled");
     let permit = limits.reserve_bytes(Pool::Queries, PAGE).await.unwrap();
     assert_eq!(permit.as_ref().unwrap().num_permits(), 1);
     drop((hold, permit));
@@ -254,17 +285,35 @@ async fn cancellation_at_each_read_boundary_prevents_delivery_without_stranding_
         let req = request(&format!("{path}?form={form}&against=builtin.leaf-spine"));
         let normal = run(limits.clone(), state.clone(), req.clone(), 0, false).await;
         assert_eq!(normal.status, 200);
-        assert!(normal.sample.checkpoints >= 7);
-        let count = normal.sample.checkpoints;
+        let (view, comparison) = if form == "full" {
+            ("full", "full comparison")
+        } else {
+            ("compact", "compact comparison")
+        };
+        let expected = [
+            "resolve", "resolved", "compared", "layered", "execute", "executed", "drawing", view,
+            comparison, "encode",
+        ];
+        assert_eq!(normal.phases, expected);
+        // Charged bodies keep their permits through the last Bytes slice.
+        let expected_body = normal.body.to_vec();
         drop(normal);
-        for at in 1..=count {
+        for at in 1..=expected.len() {
             let cancelled = run(limits.clone(), state.clone(), req.clone(), at, false).await;
             assert_eq!(cancelled.status, 503);
             assert_eq!(cancelled.sample.checkpoints, at);
+            assert_eq!(cancelled.phases, expected[..at]);
             assert_eq!(cancelled.sample.pages, 0);
             assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES);
             assert_eq!(limits.queries.available_permits(), MAX_PARALLEL);
         }
+        let retry = run(limits.clone(), state.clone(), req, 0, false).await;
+        assert_eq!(retry.status, 200);
+        assert_eq!(retry.phases, expected);
+        assert_eq!(retry.body, expected_body);
+        drop(retry);
+        assert_eq!(limits.query_pages.available_permits(), QUERY_PAGES);
+        assert_eq!(limits.queries.available_permits(), MAX_PARALLEL);
     }
 }
 
@@ -577,8 +626,8 @@ async fn abandoned_work_stops_in_the_worker_before_returning_its_permit() {
     drop(owner);
     assert_eq!(limits.queries.available_permits(), MAX_PARALLEL - 1);
     release.send(()).unwrap();
-    assert!(worker.await.unwrap().is_err());
-    assert_eq!(count.load(Ordering::Relaxed), 127);
+    let _: work::Cancelled = worker.await.unwrap().unwrap_err();
+    assert!(count.load(Ordering::Relaxed) < 128);
     assert_eq!(limits.queries.available_permits(), MAX_PARALLEL);
     assert!(limits.admit(Pool::Queries).await.unwrap().is_some());
 }

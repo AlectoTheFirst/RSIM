@@ -528,6 +528,13 @@ mod tests {
 
     #[test]
     fn the_same_rejection_in_each_answer_is_not_a_banner() {
+        crate::cases::check!(
+            the_same_rejection_in_each_answer_is_not_a_banner_case,
+            the_banner_stays_in_a_shell,
+        );
+    }
+
+    fn the_same_rejection_in_each_answer_is_not_a_banner_case() {
         let line = b"% This command is not authorized\n".to_vec();
         let mut s = vec![section(Ok(line.clone())), section(Ok(line))];
         CliRules::CISCO.apply(&mut s, true);
@@ -546,7 +553,6 @@ mod tests {
         assert!(s[2].absent());
     }
 
-    #[test]
     fn the_banner_stays_in_a_shell() {
         let mut s = vec![
             section(Ok(b"MOTD\na\n".to_vec())),

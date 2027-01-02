@@ -19,6 +19,9 @@
   "devDependencies": {
     "@types/node": "24.19.5",
     "openapi-typescript": "7.13.0",
+    "playwright-core": "1.63.0",
+    "postcss": "8.5.35",
+    "postcss-value-parser": "4.2.0",
     "typescript": "5.9.3",
     "vite": "8.4.5",
     "vitest": "5.1.2"

@@ -137,6 +137,13 @@ fn tiny_line(names: [&str; 3], maximum: usize) -> (BgpInput, BTreeMap<RouteKey, 
 
 #[test]
 fn tiny_line_cartesian_effects_match_pruning_sharing_and_worker_orders() {
+    crate::cases::check!(
+        tiny_line_cartesian_effects_match_pruning_sharing_and_worker_orders_case,
+        equal_routes_of_each_outcome_stay_known,
+    );
+}
+
+fn tiny_line_cartesian_effects_match_pruning_sharing_and_worker_orders_case() {
     for maximum in [1, 2] {
         for names in [["a", "b", "c"], ["z", "a", "b"], ["b", "z", "a"]] {
             let (input, cases) = tiny_line(names, maximum);
@@ -337,7 +344,6 @@ fn tiny_unread_exit_survives_recovery_marks_reuse_and_worker_orders() {
     }
 }
 
-#[test]
 fn equal_routes_of_each_outcome_stay_known() {
     let (input, _) = tiny_line(["a", "b", "c"], 2);
     let result = compute(&input, &FlatIgp).unwrap();
@@ -347,6 +353,29 @@ fn equal_routes_of_each_outcome_stay_known() {
             continue;
         };
         assert_eq!(group.outcome_count(), Some(outcomes.len()));
+        let key = *group.keys.first().unwrap();
+        for leaf in ["a", "c"] {
+            let at = result.routes.at(leaf, DEFAULT_VRF, &key).unwrap();
+            let state = result.routes.get(at).unwrap();
+            assert!(
+                matches!(state.as_ref(),RouteState::Selected(s) if s.best.as_path.segments.is_empty() && s.best.peer.address.is_none()),
+                "{state:?}"
+            );
+        }
+        let middle = result.routes.at("b", DEFAULT_VRF, &key).unwrap();
+        assert!(
+            matches!(result.routes.get(middle).as_deref(),Some(RouteState::Unknown(u)) if u.reason==Reason::MultipleStableOutcomes)
+        );
+        let peers = outcomes
+            .iter()
+            .map(|o| {
+                let RouteState::Selected(s) = &o.routes[&middle] else {
+                    panic!("{o:?}")
+                };
+                s.best.next_hop.unwrap()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(peers, [ip4(192, 0, 2, 1), ip4(192, 0, 2, 4)].into());
         for (at, row) in &outcomes[0].routes {
             if outcomes
                 .iter()

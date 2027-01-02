@@ -269,6 +269,14 @@ fn a_ping_to_a_router_interface_address_across_1_link_gets_a_reply_that_crosses_
 #[test]
 fn the_reply_of_a_device_whose_egress_acl_filters_its_packets_and_denies_it_is_a_drop_at_that_acl()
 {
+    crate::cases::check!(
+    the_reply_of_a_device_whose_egress_acl_filters_its_packets_and_denies_it_is_a_drop_at_that_acl_case,
+    an_egress_acl_that_skips_the_packets_of_its_device_passes_the_reply_that_it_denies_in_transit,
+    );
+}
+
+fn the_reply_of_a_device_whose_egress_acl_filters_its_packets_and_denies_it_is_a_drop_at_that_acl_case()
+ {
     for a in answers(
         echo_reply_denied_with_an_acl_of_each_packet(),
         &ping("10.12.0.2"),
@@ -285,7 +293,6 @@ fn the_reply_of_a_device_whose_egress_acl_filters_its_packets_and_denies_it_is_a
     }
 }
 
-#[test]
 fn an_egress_acl_that_skips_the_packets_of_its_device_passes_the_reply_that_it_denies_in_transit() {
     for a in answers(echo_reply_denied(), &ping("10.12.0.2")) {
         let x = reply(&a);
@@ -364,6 +371,61 @@ fn the_reply_branches_of_a_device_partition_the_reply_set_in_set_mode() {
     }
     assert!(all.difference(&input).is_empty());
     assert!(input.difference(&all).is_empty());
+    let reverse = |lo, hi| {
+        PacketSet::from_spec(
+            &arena,
+            &SetSpec {
+                src_ip: Some(vec![pfx("10.12.0.2/32")]),
+                dst_ip: Some(vec![pfx("10.1.0.10/32")]),
+                protocol: Some(vec![(PROTO_ICMP, PROTO_ICMP)]),
+                icmp_type: Some(vec![(lo, hi)]),
+                ..Default::default()
+            },
+        )
+        .forget_original()
+    };
+    // Only echo has an automatic ICMP response. A timestamp request
+    // permits type 14 but leaves the response type and code unspecified.
+    for request in [8, 13] {
+        let q = Query::set(PacketSet::from_spec(
+            &arena,
+            &SetSpec {
+                icmp_type: Some(vec![(request, request)]),
+                ..spec.clone()
+            },
+        ));
+        let answer = Executor::new(twin).run(&q).unwrap();
+        let r = reply(&answer);
+        let mut denied = input.empty();
+        let mut delivered = input.empty();
+        for b in r.branches() {
+            let set = b.packets.copy_to(&arena).forget_original();
+            match b.verdict {
+                Verdict::Drop(reason) => {
+                    assert_eq!(reason.code, ReasonCode::Denied);
+                    assert_eq!(b.steps.last().unwrap().function.as_str(), "r2/acl-out");
+                    denied = denied.union(&set);
+                }
+                v => {
+                    assert_eq!(v, &to_h1());
+                    delivered = delivered.union(&set);
+                }
+            }
+        }
+        assert!(!denied.is_empty());
+        assert!(denied.is_subset(&reverse(0, 0)));
+        if request == 8 {
+            assert!(delivered.is_empty());
+        } else {
+            assert!(delivered.is_subset(&reverse(1, 255)));
+            for kind in 1..=255 {
+                assert!(
+                    !delivered.intersect(&reverse(kind, kind)).is_empty(),
+                    "{kind}"
+                );
+            }
+        }
+    }
 }
 
 #[test]

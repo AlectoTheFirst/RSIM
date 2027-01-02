@@ -4,6 +4,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 import json
+from itertools import groupby
 from math import ceil
 import os
 from pathlib import Path
@@ -41,6 +42,54 @@ def p95(values):
     return round(sorted(values)[ceil(len(values) * .95) - 1], 2)
 
 
+def check_enterprise(document):
+    result, trace = document["result"], document["trace"]
+    answer = result["answer"]
+    if any(result["query"][key] != value for key, value in QUERY.items()):
+        raise RuntimeError("wrong enterprise query")
+    paths = iter(trace["branches"])
+
+    def delivered(branches, reverse):
+        expected = ("10.22.110.21", 40000, "10.11.10.11", 443, 6)
+        endpoint = "fra-dc-leaf1/vlan10/02:5e:0a:0b:0a:0b"
+        if reverse:
+            expected = ("10.11.10.11", 443, "10.22.110.21", 40000, 6)
+            endpoint = "par-acc1/vlan110/02:5e:0a:16:6e:15"
+        seen = Counter()
+        for branch in branches:
+            verdict = branch["verdict"]
+            if verdict["kind"] != "deliver" or verdict["destination"]["endpoint"] != endpoint:
+                raise RuntimeError(f"wrong enterprise destination {verdict}")
+            member, = branch["packets"]["members"]
+            for side in ("original", "current"):
+                fields = ("source.ip", "source.port", "destination.ip", "destination.port", "network.iana_number")
+                if tuple(member[side][field]["known"] for field in fields) != expected:
+                    raise RuntimeError(f"wrong {side} tuple on branch {branch['index']}")
+            seen[tuple(device for device, _ in groupby(trace["steps"][i]["device"] for i in next(paths)))] += 1
+        return seen
+
+    forward, backward = Counter(), Counter()
+    for spine in ("fra-dc-spine1", "fra-dc-spine2"):
+        for peer in ((), ("fra-dc-leaf2",)):
+            forward[("par-acc1", "par-core1", "par-wan1", "fra-wan1", "fra-dc-bl1", spine,
+                     *peer, "fra-dc-leaf1")] += 1
+        for border in ("1", "2"):
+            transit = ("par-core2",) if border == "2" else ()
+            backward[("fra-dc-leaf1", spine, "fra-dc-bl" + border, "fra-wan" + border,
+                      "par-wan" + border, *transit, "par-core1", "par-acc1")] += 1
+    owners = Counter(branch["index"] for branch in answer["branches"])
+    if owners != Counter(range(4)) or delivered(answer["branches"], False) != forward:
+        raise RuntimeError("wrong enterprise forward paths")
+    if Counter(reply["forward_branch"] for reply in answer["replies"]) != owners:
+        raise RuntimeError("missing or duplicate enterprise reply owner")
+    for reply in answer["replies"]:
+        if not reply["ran"] or reply["not_run_reason"] is not None or delivered(
+                reply["answer"]["branches"], True) != backward:
+            raise RuntimeError(f"wrong return paths for {reply['forward_branch']}")
+    if next(paths, None) is not None:
+        raise RuntimeError("extra compact paths")
+
+
 def measure(port, waves):
     created, body, cold = fetch(port, "/v1/twins/store/queries", QUERY)
     if created.status != 303:
@@ -50,9 +99,7 @@ def measure(port, waves):
     response, expected, first = fetch(port, path)
     if response.status != 200:
         raise RuntimeError(f"first query returned {response.status}")
-    answer = json.loads(expected)["result"]["answer"]
-    if len(answer["branches"]) != 4 or len(answer["replies"]) != 4:
-        raise RuntimeError("unexpected enterprise path count")
+    check_enterprise(json.loads(expected))
     print(f"cold_ms={cold:.2f} first_ms={first:.2f} bytes={len(expected)} paths=4 replies=4", flush=True)
 
     def query(barrier):

@@ -92,20 +92,44 @@ fn make_query(s: &State, stored: &Value) -> String {
         body.insert("mode".into(), json!("set"));
     }
     let twin = format!("builtin.{}", stored["topology"].as_str().unwrap());
+    let id = rsim_api::qid::of(&Value::Object(body.clone()).to_string());
     let r = post(
         s,
         &format!("/v1/twins/{twin}/queries"),
         &Value::Object(body),
     );
     assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
-    r.header("location").unwrap().to_string()
+    let location = r.header("location").unwrap();
+    assert_eq!(location, format!("/v1/twins/{twin}/queries/{id}"));
+    location.to_owned()
 }
 
 #[test]
 fn each_stored_query_gives_the_stored_bytes_through_its_resource() {
     let s = state(None);
     let files = golden();
-    assert!(files.len() >= 10);
+    assert_eq!(
+        files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "chain.json",
+            "ecmp.json",
+            "edge-dnat.json",
+            "equinix-fabric-no-circuit.json",
+            "equinix-fabric-qinq.json",
+            "equinix-fabric-service-profile.json",
+            "equinix-fabric.json",
+            "hairpin.json",
+            "leaf-spine-acl.json",
+            "leaf-spine-no-route.json",
+            "leaf-spine.json",
+            "mini-enterprise.json",
+            "routing-loop.json",
+            "set-mini-enterprise.json"
+        ]
+    );
     for (name, text) in files {
         let stored: Value = serde_json::from_str(&text).unwrap();
         let location = make_query(&s, &stored);
@@ -119,6 +143,7 @@ fn each_stored_query_gives_the_stored_bytes_through_its_resource() {
         );
         // The default form is the summary.
         let r = get(&s, &location);
+        assert_eq!(r.status, 200, "{name}");
         assert!(
             json(&r)["kind"].as_str().unwrap().ends_with("_brief"),
             "{name}"
@@ -246,7 +271,59 @@ fn a_query_and_a_claim_have_a_difference_against_a_held_twin() {
     ));
     assert_eq!(c["kind"], "claim_diff");
     assert_eq!(c["against"]["id"], "builtin.ecmp");
-    assert!(c["counts"]["added"].as_u64().unwrap() > 0, "{c}");
+    assert_eq!(c["twin"]["id"], "builtin.leaf-spine");
+    assert_eq!(c["counts"], json!({"added":16,"changed":0,"removed":4}));
+    let mut expected = Vec::new();
+    let mut row = |change: &str, subject: String, line: usize| {
+        expected.push(json!({"change":change,"before":null,"row":{
+            "subject":subject,"result":"unknown","reason":"not_collected",
+            "expected":{"min":null,"mtu":null},"observed":{"mtu":null},
+            "detail":"the MTU of an end is not collected",
+            "provenance":[format!("topology/links.yaml:{line}-{line}")]
+        }}));
+    };
+    for leaf in 1..=4 {
+        for spine in 1..=2 {
+            row(
+                "added",
+                format!("leaf{leaf}/out/eth{spine} to spine{spine}/in/eth{leaf}"),
+                50 + spine,
+            );
+        }
+    }
+    for (from, port, to) in [(1, 1, 2), (1, 2, 3), (2, 1, 4), (3, 1, 4)] {
+        row(
+            "removed",
+            format!("r{from}/out/eth{port} to r{to}/in/eth0"),
+            29 + port,
+        );
+    }
+    for spine in 1..=2 {
+        for leaf in 1..=4 {
+            row(
+                "added",
+                format!("spine{spine}/out/eth{leaf} to leaf{leaf}/in/eth{spine}"),
+                30 + leaf,
+            );
+        }
+    }
+    assert_eq!(c["rows"], json!(expected));
+    let reverse = json(&get(
+        &s,
+        "/v1/twins/builtin.ecmp/claims/path-mtu/diff?against=builtin.leaf-spine",
+    ));
+    for entry in &mut expected {
+        entry["change"] = if entry["change"] == "added" {
+            json!("removed")
+        } else {
+            json!("added")
+        };
+    }
+    assert_eq!(
+        reverse["counts"],
+        json!({"added":4,"changed":0,"removed":16})
+    );
+    assert_eq!(reverse["rows"], json!(expected));
     let r = get(&s, "/v1/twins/builtin.leaf-spine/claims/path-mtu/diff");
     assert_eq!(r.status, 422);
 }
@@ -421,13 +498,19 @@ fn the_store_alias_redirects_to_its_snapshot() {
     let location = r.header("location").unwrap().to_string();
     let name = location.split('/').nth(3).unwrap();
     assert!(snapshot_second(name).is_some(), "{location}");
+    assert_eq!(fixture_store::TIME, 1_795_356_312_000);
+    assert_eq!(
+        location,
+        "/v1/twins/snapshot-2026-11-22-140512/tables/devices/rows"
+    );
     assert!(location.ends_with("/tables/devices/rows"), "{location}");
     let rows = json(&get(&s, &location));
     assert_eq!(rows["twin"]["id"], name);
-    assert_eq!(rows["twin"]["snapshot"].as_str().unwrap().len(), 20);
+    assert_eq!(rows["twin"]["snapshot"], "2026-11-22T14:05:12Z");
     assert_eq!(rows["topology"], "store");
     let cov = json(&get(&s, &location.replace("devices", "coverage")));
     assert!(cov["total"].as_u64().unwrap() > 0);
+    the_store_alias_keeps_the_query_of_the_request(&dir, &location);
     // The cycle number is not a name, and a later second is not built.
     for gone in ["/v1/twins/snap-0", "/v1/twins/snapshot-2999-01-01-000000"] {
         assert_eq!(get(&s, &format!("{gone}/tables/devices/rows")).status, 404);
@@ -851,6 +934,13 @@ fn a_held_run_keeps_its_cold_routes_config_and_masked_sources_through_prune() {
 
 #[test]
 fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
+    crate::cases::check!(
+        coverage_pages,
+        super::ui::the_coverage_view_reads_the_report_of_a_twin_and_the_catalog
+    );
+}
+
+fn coverage_pages() {
     let (_root, dir) = fixture_store::temporary();
     let s = state(Some(dir.display().to_string()));
     let r = get(&s, "/v1/twins/store/coverage");
@@ -870,6 +960,13 @@ fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
         ])
     );
     let rows = all["rows"].as_array().unwrap().clone();
+    assert_eq!(
+        rows,
+        [
+            json!(["r1", 462, 38, 3, 1, 1]),
+            json!(["site1", 24, 4, 1, 1, 1])
+        ]
+    );
     assert!(!rows.is_empty());
     assert_eq!(all["total"].as_u64().unwrap() as usize, rows.len());
     assert_eq!(all["next_cursor"], Value::Null);
@@ -891,6 +988,13 @@ fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
         assert_eq!(row[5].as_u64().unwrap(), stanzas, "{d}");
         assert!(row[1].as_u64().unwrap() > 0, "{d}");
     }
+    assert_eq!(
+        rows.iter()
+            .map(|r| r[0].as_str().unwrap())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["r1", "site1"])
+    );
+    assert_eq!(rows.len(), 2);
     // The joined pages are the rows with no pages.
     let mut joined = Vec::new();
     let mut cursor: Option<String> = None;
@@ -900,6 +1004,8 @@ fn the_coverage_report_gives_the_lines_of_each_state_in_pages() {
             q.push_str(&format!("&cursor={c}"));
         }
         let page = json(&get(&s, &q));
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+        assert!(joined.len() < rows.len());
         joined.extend(page["rows"].as_array().unwrap().iter().cloned());
         match page["next_cursor"].as_str() {
             Some(c) => cursor = Some(c.to_string()),
@@ -1014,10 +1120,30 @@ fn create_query_schema_matches_the_handler() {
 #[test]
 fn the_openapi_document_is_current_and_consistent() {
     let doc = rsim_api::openapi::document();
+    crate::cases::run(&[
+        ("document", &|| check_document(&doc)),
+        ("the_contract_has_no_ui_path", &|| {
+            let paths = doc["paths"].as_object().unwrap();
+            assert!(paths.contains_key("/v1/twins"));
+            for path in paths.keys() {
+                assert!(
+                    path == "/v1" || path.starts_with("/v1/") || path == "/mcp",
+                    "{path}"
+                );
+            }
+        }),
+        (
+            "layered_tools_and_http_routes_match_the_published_operations",
+            &|| layered_tools_and_http_routes_match_the_published_operations(&doc),
+        ),
+    ]);
+}
+
+fn check_document(doc: &Value) {
     let committed =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("openapi.json"))
             .unwrap();
-    let text = serde_json::to_string_pretty(&doc).unwrap() + "\n";
+    let text = serde_json::to_string_pretty(doc).unwrap() + "\n";
     assert_eq!(
         text, committed,
         "the OpenAPI document changed; make crates/rsim-api/openapi.json again with the test output"
@@ -1025,7 +1151,7 @@ fn the_openapi_document_is_current_and_consistent() {
     assert_eq!(doc["openapi"], "3.1.0");
     // Each reference resolves.
     let mut all = BTreeSet::new();
-    refs(&doc, &mut all);
+    refs(doc, &mut all);
     let schemas = doc["components"]["schemas"].as_object().unwrap();
     for r in &all {
         let name = r
@@ -1058,31 +1184,37 @@ fn the_openapi_document_is_current_and_consistent() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
     }
     // Each operation of the registry with an HTTP path is in the document.
-    let paths: Vec<(String, Vec<String>)> = doc["paths"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(p, item)| {
-            (
-                p.clone(),
-                item.as_object().unwrap().keys().cloned().collect(),
-            )
-        })
-        .collect();
-    let same = |a: &str, b: &str| {
-        let (x, y): (Vec<&str>, Vec<&str>) = (a.split('/').collect(), b.split('/').collect());
-        x.len() == y.len()
-            && x.iter()
-                .zip(&y)
-                .all(|(s, t)| s == t || s.starts_with('{') || t.starts_with('{'))
-    };
     for op in rsim_contract::registry::OPERATIONS {
-        let Some((m, p)) = op.http else { continue };
-        let m = format!("{m:?}").to_lowercase();
-        assert!(
-            paths.iter().any(|(dp, ms)| same(dp, p) && ms.contains(&m)),
-            "{} {m} {p} is not in the document",
-            op.id
+        let Some((method, path)) = op.http else {
+            continue;
+        };
+        let method = format!("{method:?}").to_lowercase();
+        let (template, expected_id) = match op.id {
+            "listDevices" => {
+                assert_eq!(path, "/v1/twins/{twin}/tables/devices/rows");
+                ("/v1/twins/{twin}/tables/{table}/rows", "queryTable")
+            }
+            "runPathQuery" | "runSetQuery" => (path, "createQuery"),
+            "rebaseScenario" => (path, "patchScenario"),
+            _ => (path, op.id),
+        };
+        let matches: Vec<_> = doc["paths"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(candidate, _)| {
+                let parameter = |s: &str| s.starts_with('{') && s.ends_with('}');
+                candidate.split('/').count() == template.split('/').count()
+                    && candidate
+                        .split('/')
+                        .zip(template.split('/'))
+                        .all(|(x, y)| x == y || (parameter(x) && parameter(y)))
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "{} {path}", op.id);
+        assert_eq!(
+            matches[0].1[&method]["operationId"], expected_id,
+            "{method} {path}"
         );
     }
 }
@@ -1129,25 +1261,33 @@ fn a_real_server_answers_on_a_loopback_port() {
     let r = ask(format!(
         "GET /v1/twins/builtin.ecmp/tables/devices/rows?columns=device HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    assert!(r.contains("\"columns\":[\"device\"]"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains("\"columns\":[\"device\"]"));
     let body = "x".repeat(2048);
     let r = ask(format!(
         "POST /v1/twins/builtin.ecmp/queries HTTP/1.1\r\nHost: {addr}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     ));
-    assert!(r.starts_with("HTTP/1.1 413"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 413"));
     // A raw character of more than one byte after a percent sign.
     let r = ask(format!(
-        "GET /v1/twins/builtin.ecmp/tables/devices/rows?x=%1\u{e9} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        "GET /v1/twins/builtin.ecmp/tables/devices/rows?columns=%1\u{e9} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(r.starts_with("HTTP/1.1 422"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 422"));
+    let problem: Value = serde_json::from_str(r.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(problem["code"], "invalid_filter");
+    assert_eq!(problem["detail"], "%1\u{e9} is not a column of devices");
+    let r = ask(format!(
+        "GET /v1/twins/builtin.ecmp/tables/devices/rows?columns=%64evice HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    ));
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains(r#""columns":["device"]"#));
     let q = r#"{"source.ip":"10.1.0.10","destination.ip":"10.4.0.10","network.transport":"tcp","source.port":40000,"destination.port":22}"#;
     let r = ask(format!(
         "POST /v1/twins/builtin.ecmp/queries HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{q}",
         q.len()
     ));
-    assert!(r.starts_with("HTTP/1.1 303"), "{r}");
+    assert!(r.starts_with("HTTP/1.1 303"));
     let location = r
         .lines()
         .find_map(|l| l.strip_prefix("location: "))
@@ -1156,14 +1296,14 @@ fn a_real_server_answers_on_a_loopback_port() {
     let r = ask(format!(
         "GET {location} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
     ));
-    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-    assert!(r.contains("server-timing: engine;dur="), "{r}");
+    assert!(r.starts_with("HTTP/1.1 200"));
+    assert!(r.contains("server-timing: engine;dur="));
     for probe in ["/healthz", "/readyz"] {
         let r = ask(format!(
             "GET {probe} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         ));
-        assert!(r.starts_with("HTTP/1.1 200"), "{r}");
-        assert!(r.ends_with("ok\n"), "{r}");
+        assert!(r.starts_with("HTTP/1.1 200"));
+        assert!(r.ends_with("ok\n"));
     }
     rt.shutdown_background();
 }
@@ -1193,16 +1333,41 @@ fn a_real_server_closes_a_connection_with_an_incomplete_request_head() {
         rsim_api::server::HEADER_READ_TIMEOUT,
         std::time::Duration::from_secs(10)
     );
-    let timeout = std::time::Duration::from_millis(100);
+    use std::time::{Duration, Instant};
+    let timeout = Duration::from_millis(600);
     rt.spawn(rsim_api::server::serve_with_header_timeout(
         listener, s, timeout,
     ));
+    let complete = |delay: Duration| {
+        let mut c = std::net::TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        c.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+        std::thread::sleep(delay);
+        write!(c, "Host: {addr}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut text = String::new();
+        c.read_to_string(&mut text).unwrap();
+        assert!(text.starts_with("HTTP/1.1 200"));
+        assert!(text.ends_with("ok\n"));
+    };
+    complete(Duration::ZERO);
     let mut c = std::net::TcpStream::connect(addr).unwrap();
-    let wait = timeout + std::time::Duration::from_secs(5);
-    c.set_read_timeout(Some(wait)).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let start = Instant::now();
     c.write_all(b"GET /healthz HTTP/1.1\r\n").unwrap();
+    complete(timeout / 4);
     let mut out = Vec::new();
     c.read_to_end(&mut out).unwrap();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed >= timeout - Duration::from_millis(10)
+            && elapsed < timeout + Duration::from_secs(2),
+        "{elapsed:?}"
+    );
+    assert!(
+        out.is_empty(),
+        "incomplete request received {} bytes",
+        out.len()
+    );
     rt.shutdown_background();
 }
 
@@ -1264,7 +1429,77 @@ fn the_topology_and_the_path_drawing_give_the_stored_files() {
             .contains("leaf1 -.-> leaf2")
     );
     let r = get(&s, "/v1/twins/builtin.leaf-spine/topology?format=graphml");
-    assert!(String::from_utf8(r.body).unwrap().starts_with("<?xml"));
+    assert_eq!(r.status, 200);
+    let xml = String::from_utf8(r.body).unwrap();
+    // Read the complete emitted GraphML vocabulary, including edge direction
+    // and entity escaping. Reject unknown or unmatched elements.
+    let mut lines = xml.lines().map(str::trim);
+    for header in [
+        r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+        r#"<graphml xmlns="http://graphml.graphdrawing.org/xmlns">"#,
+        r#"<key id="label" for="node" attr.name="label" attr.type="string"/>"#,
+        r#"<key id="layer" for="edge" attr.name="layer" attr.type="string"/>"#,
+        r#"<graph id="rsim" edgedefault="undirected">"#,
+    ] {
+        assert_eq!(lines.next(), Some(header));
+    }
+    let mut nodes = BTreeSet::new();
+    let mut edges = BTreeMap::new();
+    for line in lines.by_ref() {
+        if line == "</graph>" {
+            break;
+        }
+        if let Some(node) = line.strip_prefix(r#"<node id=""#) {
+            let (id, body) = node.split_once(r#""><data key="label">"#).unwrap();
+            assert_eq!(body.strip_suffix("</data></node>"), Some(id));
+            assert!(nodes.insert(id), "duplicate node {id}");
+        } else {
+            let edge = line.strip_prefix(r#"<edge id=""#).unwrap();
+            let (id, body) = edge.split_once(r#"" source=""#).unwrap();
+            let (from, body) = body.split_once(r#"" target=""#).unwrap();
+            let (to, body) = body.split_once(r#""><data key="layer">"#).unwrap();
+            let layer = body.strip_suffix("</data></edge>").unwrap();
+            assert!(nodes.contains(from) && nodes.contains(to), "{line}");
+            assert!(
+                edges
+                    .insert(
+                        id.to_owned(),
+                        (from.to_owned(), to.to_owned(), layer.to_owned())
+                    )
+                    .is_none(),
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(lines.collect::<Vec<_>>(), ["</graphml>"]);
+    assert_eq!(
+        nodes,
+        BTreeSet::from(["leaf1", "leaf2", "leaf3", "leaf4", "spine1", "spine2"])
+    );
+    let mut expected = BTreeMap::new();
+    for leaf in 1..=4 {
+        for peer in (1..=4).filter(|n| *n != leaf) {
+            expected.insert(
+                format!("overlay:leaf{leaf}&gt;leaf{peer}"),
+                (
+                    format!("leaf{leaf}"),
+                    format!("leaf{peer}"),
+                    "overlay".to_owned(),
+                ),
+            );
+        }
+        for spine in 1..=2 {
+            expected.insert(
+                format!("physical:leaf{leaf}|spine{spine}"),
+                (
+                    format!("leaf{leaf}"),
+                    format!("spine{spine}"),
+                    "physical".to_owned(),
+                ),
+            );
+        }
+    }
+    assert_eq!(edges, expected);
     // A neighbourhood and a filter that the view does not have.
     let r = json(&get(
         &s,
@@ -1290,6 +1525,47 @@ fn each_underlay_edge_of_a_drawing_names_the_overlay_edge_of_its_own_tunnel() {
     let loc = q.header("location").unwrap().to_string();
     let d = json(&get(&s, &format!("{loc}/topology")));
     let edges = d["edges"].as_array().unwrap();
+    let expected: &[(&str, Option<&str>, &[u64])] = &[
+        ("overlay:leaf1>leaf2", None, &[0, 1]),
+        ("overlay:leaf1>leaf3", None, &[2]),
+        (
+            "underlay:leaf1>spine1:leaf1>leaf2",
+            Some("overlay:leaf1>leaf2"),
+            &[0],
+        ),
+        (
+            "underlay:leaf1>spine1:leaf1>leaf3",
+            Some("overlay:leaf1>leaf3"),
+            &[2],
+        ),
+        ("underlay:leaf1>spine2:leaf1", None, &[3]),
+        (
+            "underlay:leaf1>spine2:leaf1>leaf2",
+            Some("overlay:leaf1>leaf2"),
+            &[1],
+        ),
+        (
+            "underlay:spine1>leaf2:leaf1>leaf2",
+            Some("overlay:leaf1>leaf2"),
+            &[0],
+        ),
+        (
+            "underlay:spine1>leaf3:leaf1>leaf3",
+            Some("overlay:leaf1>leaf3"),
+            &[2],
+        ),
+        (
+            "underlay:spine2>leaf2:leaf1>leaf2",
+            Some("overlay:leaf1>leaf2"),
+            &[1],
+        ),
+    ];
+    assert_eq!(edges.len(), expected.len());
+    for (e, (id, overlay, ids)) in edges.iter().zip(expected) {
+        assert_eq!(e["id"], *id);
+        assert_eq!(e["overlay"], json!(overlay), "{id}");
+        assert_eq!(e["branches"], json!(ids), "{id}");
+    }
     let mut overlays: Vec<&str> = edges
         .iter()
         .filter(|e| e["layer"] == "overlay")
@@ -1358,11 +1634,45 @@ fn a_batch_gives_one_line_for_each_item() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["kind"], "path_brief");
     assert_eq!(lines[1]["kind"], "claim");
+    let paths = lines[0]["answer"]["branches"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(
+        paths[0]["verdict"],
+        json!({"kind":"deliver","destination":{"device":null,"endpoint":"host3"},"reason":null})
+    );
+    assert_eq!(
+        paths[1]["verdict"],
+        json!({"kind":"drop","destination":null,"reason":{"code":"denied","detail":"denied, ACL fabric-in rule deny-vxlan-leaf3, line 7"}})
+    );
+    assert_eq!(lines[1]["result"], "unknown");
+    assert_eq!(lines[1]["detail"], "no BGP neighbour in scope");
+    assert_eq!(lines[1]["evidence"], json!([]));
     assert_eq!(lines[2]["rows"][0][2], "10.2.0.0/24");
     assert_eq!(lines[3]["code"], "invalid_query");
     let many: Vec<Value> = (0..101)
         .map(|_| json!({"op": "claim", "claim": "bgp-peers-up"}))
         .collect();
+    let mut limit = many[..100].to_vec();
+    limit[98] = json!({"op":"nothing"});
+    let ok = post(
+        &s,
+        "/v1/twins/builtin.leaf-spine/batch",
+        &json!({"items":limit}),
+    );
+    assert_eq!(ok.status, 200);
+    let output = std::str::from_utf8(&ok.body)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(output.len(), 100);
+    for (index, line) in output.iter().enumerate() {
+        if index == 98 {
+            assert_eq!(line["code"], "invalid_query");
+        } else {
+            assert_eq!(line, &lines[1], "item {index}");
+        }
+    }
     let r = post(
         &s,
         "/v1/twins/builtin.leaf-spine/batch",
@@ -1483,6 +1793,9 @@ fn the_mcp_tools_answer_through_the_streamable_http_transport() {
     assert_eq!(r.status, 403);
 }
 
+#[path = "../../../rsim-test-support/tests/support/fib.rs"]
+mod fib;
+
 #[test]
 fn the_export_of_a_table_is_a_csv_or_a_parquet_file_of_the_filtered_rows() {
     let s = state(None);
@@ -1505,6 +1818,18 @@ fn the_export_of_a_table_is_a_csv_or_a_parquet_file_of_the_filtered_rows() {
     assert_eq!(lines[0], "device,prefix");
     assert_eq!(lines.len() as u64, 1 + rows["total"].as_u64().unwrap());
     assert!(lines[1..].iter().all(|l| l.starts_with("leaf1,")), "{text}");
+    let expected = fib::leaf(1)
+        .into_iter()
+        .map(|row| json!([row[0], row[2]]))
+        .collect::<Vec<_>>();
+    let csv = lines[1..]
+        .iter()
+        .map(|line| {
+            let (device, prefix) = line.split_once(',').unwrap();
+            json!([device, prefix])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(csv, expected);
 
     let r = get(
         &s,
@@ -1516,10 +1841,26 @@ fn the_export_of_a_table_is_a_csv_or_a_parquet_file_of_the_filtered_rows() {
         Some("application/vnd.apache.parquet")
     );
     assert!(r.body.starts_with(b"PAR1") && r.body.ends_with(b"PAR1"));
+    assert_eq!(
+        r.header("content-disposition"),
+        Some("attachment; filename=\"fib.parquet\"")
+    );
+    fib::check_parquet(r.body, &fib::COLUMNS, &fib::all());
+    let projected = get(
+        &s,
+        "/v1/twins/builtin.leaf-spine/tables/fib/export?format=parquet&device=leaf1&columns=device,prefix",
+    );
+    assert_eq!(projected.status, 200);
+    assert_eq!(
+        projected.header("content-disposition"),
+        Some("attachment; filename=\"fib.parquet\"")
+    );
+    fib::check_parquet(projected.body, &["device", "prefix"], &expected);
 
     for (path, code) in [
         ("fib/export?format=xlsx", "invalid_query"),
         ("fib/export?limit=5", "invalid_filter"),
+        ("fib/export?cursor=o1", "invalid_filter"),
         ("nope/export", "unknown_table"),
     ] {
         let r = get(&s, &format!("/v1/twins/builtin.leaf-spine/tables/{path}"));
@@ -1551,18 +1892,34 @@ fn the_table_verbs_filter_by_device_and_check_their_numbers() {
     ));
     assert!(one["total"].as_u64().unwrap() < all["total"].as_u64().unwrap());
     assert!(device(&one).iter().all(|d| d == "leaf1"), "{one}");
+    assert_eq!(all["rows"], json!(fib::all()));
+    assert_eq!(one["columns"], json!(fib::COLUMNS));
+    assert_eq!(one["total"], 8);
+    assert_eq!(one["rows"], json!(fib::leaf(1)));
     let lpm = json(&get(
         &s,
         "/v1/twins/builtin.leaf-spine/tables/fib/lpm?address=10.2.0.10&device=leaf1",
     ));
     assert!(!device(&lpm).is_empty(), "{lpm}");
     assert!(device(&lpm).iter().all(|d| d == "leaf1"), "{lpm}");
+    assert_eq!(lpm["rows"], json!([fib::leaf(1)[5]]));
     let top = json(&get(
         &s,
         "/v1/twins/builtin.leaf-spine/tables/fib/top?column=prefix&device=leaf2",
     ));
     assert!(!device(&top).is_empty(), "{top}");
     assert!(device(&top).iter().all(|d| d == "leaf2"), "{top}");
+    let expected = fib::leaf(2);
+    assert_eq!(
+        top["rows"],
+        json!([
+            expected[3],
+            expected[2],
+            expected[1],
+            expected[0],
+            expected[7]
+        ])
+    );
     let r = get(
         &s,
         "/v1/twins/builtin.leaf-spine/tables/fib/top?column=prefix&count=abc",
@@ -1605,9 +1962,7 @@ fn a_mode_that_is_not_path_or_set_is_refused() {
     assert_eq!(r.status, 303);
 }
 
-#[test]
-fn the_store_alias_keeps_the_query_of_the_request() {
-    let (_root, dir) = fixture_store::temporary();
+fn the_store_alias_keeps_the_query_of_the_request(dir: &std::path::Path, plain: &str) {
     let s = state(Some(dir.display().to_string()));
     let mut r = req("GET", "/v1/twins/store/tables/devices/rows");
     r.query = vec![
@@ -1618,8 +1973,17 @@ fn the_store_alias_keeps_the_query_of_the_request() {
     assert_eq!(res.status, 307);
     let location = res.header("location").unwrap();
     let (path, query) = location.split_once('?').unwrap();
+    assert_eq!(path, plain);
     assert!(path.starts_with("/v1/twins/snapshot-"), "{location}");
     assert_eq!(query, "limit=1&device=a%26b%20c%2B%3D%C3%A9");
+    let mut follow = req("GET", path);
+    follow.query = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    assert_eq!(follow.query, r.query);
+    let response = handle(&s, &follow);
+    assert_eq!(response.status, 200);
+    assert_eq!(json(&response)["rows"], json!([]));
     let rows = json(&get(&s, &format!("{path}?limit=1")));
     assert_eq!(rows["rows"].as_array().unwrap().len(), 1);
 }
@@ -1712,11 +2076,29 @@ fn the_mcp_transport_works_from_an_allowed_origin_and_answers_only_its_revision(
         let r = mcp(&s, &list, &[("mcp-method", "tools/list")]);
         assert_eq!(r.status, 400);
         assert_eq!(json(&r)["id"], Value::Null, "{id}");
+        let valid_headers = [
+            ("mcp-protocol-version", "2026-07-28"),
+            ("mcp-method", "tools/list"),
+        ];
+        let r = mcp(&s, &list, &valid_headers);
+        assert_eq!(r.status, 200, "{id}");
+        assert_eq!(
+            json(&r),
+            json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}})
+        );
     }
 }
 
 #[test]
 fn the_tools_refuse_an_argument_that_is_not_in_their_schema() {
+    crate::cases::check!(
+        the_tools_refuse_an_argument_that_is_not_in_their_schema_case,
+        catalog_tools_reject_unknown_arguments_over_http,
+        topology_filters_reject_unpublished_argument_forms_over_http_mcp,
+    );
+}
+
+fn the_tools_refuse_an_argument_that_is_not_in_their_schema_case() {
     let s = state(None);
     let call = |name: &str, arguments: Value| {
         let body = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
@@ -1749,11 +2131,24 @@ fn the_tools_refuse_an_argument_that_is_not_in_their_schema() {
             "columns": ["device", "prefix"], "sort": ["prefix"], "limit": 2, "cursor": null}),
     );
     assert_eq!(out["result"]["isError"], false, "{out}");
+    let table = &out["result"]["structuredContent"];
+    assert_eq!(table["columns"], json!(["device", "prefix"]));
+    assert_eq!(
+        table["rows"],
+        json!([["leaf1", "10.1.0.0/24"], ["leaf1", "10.2.0.0/24"]])
+    );
+    assert_eq!(table["total"], 4);
     let out = call(
         "get_topology",
         json!({"topology": "leaf-spine", "devices": ["leaf1"]}),
     );
     assert_eq!(out["result"]["isError"], false, "{out}");
+    let topology = &out["result"]["structuredContent"];
+    assert_eq!(
+        topology["nodes"],
+        json!([{"id":"leaf1","kind":"device","label":"leaf1","device":"leaf1","functions":11,"router":true}])
+    );
+    assert_eq!(topology["edges"], json!([]));
     let body = json!({"items": [{"op": "table", "table": "fib", "device": ["leaf1"]}]});
     let r = post(&s, "/v1/twins/builtin.leaf-spine/batch", &body);
     let line: Value = serde_json::from_slice(&r.body).unwrap();
@@ -1891,6 +2286,17 @@ fn the_parameter_down_gives_the_scenario_answer_and_its_layers() {
     let id = v["twin"]["id"].as_str().unwrap();
     assert!(id.starts_with(&format!("{snapshot}~~")), "{id}");
     assert_eq!(path_devices(&v), ["r1", "r3", "r2"]);
+    assert_eq!(v["answer"]["branches"].as_array().unwrap().len(), 1);
+    let terminal = json!({"kind":"unknown","destination":null,"reason":{"code":"no_link","detail":"no link on interface Ethernet1/3"}});
+    assert_eq!(v["answer"]["branches"][0]["verdict"], terminal);
+    assert_eq!(
+        v["answer"]["branches"][0]["steps"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["function"],
+        "r2/out/Ethernet1/3"
+    );
     assert!(v.to_string().contains(LAYER), "{v:#}");
     assert_ne!(scenario.header("etag"), base.header("etag"));
     // The scenario gives the same bytes again, and its ETag gives 304.
@@ -1941,12 +2347,50 @@ fn the_parameter_down_gives_the_scenario_answer_and_its_layers() {
         json!(["link-down r1:Ethernet1/1"])
     );
 
+    let claim = json(&claim);
+    assert_eq!(claim["twin"]["id"], id);
+    assert_eq!(claim["result"], "refuted");
+    assert_eq!(
+        claim["counts"],
+        json!({"refuted":2,"confirmed":0,"unknown":0})
+    );
+    assert_eq!(claim["evidence"].as_array().unwrap().len(), 2);
+    for (i, subject) in ["summary part 0", "branch 0"].into_iter().enumerate() {
+        let row = &claim["evidence"][i];
+        assert_eq!(row["subject"], subject);
+        assert_eq!(row["observed"], "unknown");
+        assert_eq!(row["result"], "refuted");
+        assert_eq!(row["detail"], "NoLink: no link on interface Ethernet1/3");
+    }
+
     // The base answer against the scenario.
     let d = get(
         &s,
         &format!("{base_at}/diff?against={snapshot}&down=r1:Ethernet1/1"),
     );
     assert_eq!(d.status, 200, "{}", String::from_utf8_lossy(&d.body));
+    let diff = json(&d);
+    assert_eq!(diff["against"]["id"], snapshot);
+    assert_eq!(diff["twin"]["id"], id);
+    assert_eq!(
+        diff["diff"]["counts"],
+        json!({"changed":1,"added":0,"removed":0})
+    );
+    assert_eq!(diff["diff"]["branches"].as_array().unwrap().len(), 1);
+    let change = &diff["diff"]["branches"][0];
+    assert_eq!(change["change"], "changed");
+    assert_eq!(change["first_step"], 4);
+    for (key, next) in [
+        ("before", "198.51.100.2 on Ethernet1/1"),
+        ("branch", "198.51.100.6 on Ethernet1/2"),
+    ] {
+        assert_eq!(change[key]["verdict"], terminal);
+        assert_eq!(change[key]["step"]["function"], "r1/route");
+        assert_eq!(
+            change[key]["step"]["reason"],
+            json!({"code":"routed","detail":format!("203.0.113.64/26 (ospf) in VRF default via {next}")})
+        );
+    }
 
     for (path, code) in [
         (
@@ -2016,6 +2460,48 @@ fn an_underlay_edge_of_the_store_names_the_links_of_a_multihop_bgp_session() {
             "adjacencies": [],
         }]),
         "{edge:#}"
+    );
+    // Route each LAN through r3. Neither end's physical cable is the
+    // session's logical edge, and their ports at r3 are distinct.
+    let mut devices = rsim_test_support::triangle::devices(true);
+    for (name, peer) in [("r1", "203.0.113.65"), ("r2", "203.0.113.1")] {
+        let d = devices.iter_mut().find(|d| d.name == name).unwrap();
+        d.config = d.config.replacen("ip ospf cost 10", "ip ospf cost 100", 1);
+        d.config.push_str(&bgp(peer));
+        if name == "r2" {
+            let row = d
+                .routes
+                .iter_mut()
+                .find(|row| row.0 == "203.0.113.0/26")
+                .unwrap();
+            row.2 = Some("198.51.100.10".into());
+            row.3 = Some("Ethernet1/2".into());
+        }
+    }
+    let routed = dir.join("routed");
+    fixture_store::write_triangle_devices(&routed, devices);
+    let s = state(Some(routed.display().to_string()));
+    let alias = get(&s, "/v1/twins/store/topology?layer=underlay&protocol=bgp");
+    assert_eq!(alias.status, 307);
+    let r = get(&s, alias.header("location").unwrap());
+    assert_eq!(r.status, 200);
+    let drawing = json(&r);
+    let edges = drawing["edges"].as_array().unwrap();
+    assert_eq!(edges.len(), 1);
+    let edge = &edges[0];
+    assert_eq!(edge["id"], "underlay:r1|r2");
+    let sessions = edge["facts"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1);
+    for (side, d, address) in [("a", "r1", "203.0.113.1"), ("b", "r2", "203.0.113.65")] {
+        assert_eq!(sessions[0][side]["device"], d);
+        assert_eq!(sessions[0][side]["address"], address);
+    }
+    assert_eq!(
+        edge["facts"]["links"],
+        json!([
+            {"physical":"physical:r1|r3","a":{"device":"r1","interface":"Ethernet1/2"},"b":{"device":"r3","interface":"Ethernet1/1"},"sessions":[0],"adjacencies":[]},
+            {"physical":"physical:r2|r3","a":{"device":"r2","interface":"Ethernet1/2"},"b":{"device":"r3","interface":"Ethernet1/2"},"sessions":[0],"adjacencies":[]}
+        ])
     );
 }
 
@@ -2130,8 +2616,7 @@ fn a_vendor_change_removes_the_old_routes_and_next_hop_joins_on_reload() {
     assert_eq!(table(first, "routes"), before);
 }
 
-#[test]
-fn layered_tools_and_http_routes_match_the_published_operations() {
+fn layered_tools_and_http_routes_match_the_published_operations(doc: &Value) {
     use rsim_contract::registry::{Method, OPERATIONS};
     let tools: BTreeSet<_> = OPERATIONS
         .iter()
@@ -2153,7 +2638,82 @@ fn layered_tools_and_http_routes_match_the_published_operations() {
             "sweep"
         ])
     );
-    let doc = rsim_api::openapi::document();
+    let mut layered = BTreeSet::new();
+    let mut unlayered = BTreeSet::new();
+    for (path, methods) in doc["paths"].as_object().unwrap() {
+        for (method, op) in methods.as_object().unwrap() {
+            let down = op["parameters"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|p| p["name"] == "down")
+                .collect::<Vec<_>>();
+            if !down.is_empty() {
+                assert_eq!(down.len(), 1, "{path}");
+                assert_eq!(down[0]["in"], "query", "{path}");
+                assert_eq!(down[0]["required"], false, "{path}");
+                assert_eq!(
+                    down[0]["schema"],
+                    json!({"type":"array","items":{"type":"string"}}),
+                    "{path}"
+                );
+                assert!(path.starts_with("/v1/twins/{twin}/"), "{path}");
+                let id = op["operationId"].as_str().unwrap();
+                assert_eq!(
+                    method,
+                    if matches!(id, "blastRadius" | "createQuery" | "sweepLinks") {
+                        "post"
+                    } else {
+                        "get"
+                    },
+                    "{id}"
+                );
+                assert!(layered.insert(id), "{id}");
+            } else if let Some(suffix) = path.strip_prefix("/v1/twins/{twin}/") {
+                assert!(unlayered.insert((
+                    method.as_str(),
+                    suffix,
+                    op["operationId"].as_str().unwrap()
+                )));
+            }
+        }
+    }
+    assert_eq!(
+        unlayered,
+        BTreeSet::from([
+            ("post", "batch", "runBatch"),
+            ("get", "config", "getConfigText"),
+            ("get", "config/sections", "listConfigSections"),
+            ("get", "coverage", "getCoverage"),
+            ("get", "sources", "getSourceLines"),
+            ("get", "topology", "getTopology")
+        ])
+    );
+    assert_eq!(
+        layered,
+        BTreeSet::from([
+            "blastRadius",
+            "runClaim",
+            "diffClaim",
+            "getImpact",
+            "createQuery",
+            "getQuery",
+            "getStep",
+            "runQueryClaim",
+            "diffQuery",
+            "getPathDrawing",
+            "searchTwin",
+            "runSuite",
+            "sweepLinks",
+            "diffTable",
+            "exportTable",
+            "lpmTable",
+            "queryTable",
+            "summarizeTable",
+            "topTable",
+            "uniqueTable"
+        ])
+    );
     let families: BTreeSet<_> = doc["paths"]
         .as_object()
         .unwrap()
@@ -2185,7 +2745,6 @@ fn layered_tools_and_http_routes_match_the_published_operations() {
     }
 }
 
-#[test]
 fn catalog_tools_reject_unknown_arguments_over_http() {
     let s = state(None);
     for (name, invalid) in [
@@ -2301,6 +2860,37 @@ fn safe_section_and_rule_diagnostics_reach_http() {
             .contains("address group OFFICE")
     );
     assert!(step["provenance"].to_string().contains("r1/config@"));
+    let file = step["provenance"][0]["file"].as_str().unwrap();
+    let spans = |rule| json!([{"file":file,"first_line":18,"last_line":18},{"file":file,"first_line":rule,"last_line":rule}]);
+    assert_eq!(step["provenance"], spans(27));
+    assert_eq!(answer["answer"]["branches"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        answer["answer"]["branches"][0]["verdict"],
+        json!({"kind":"unknown","destination":null,"reason":{"code":"match_unknown","detail":"rule members not known: address group OFFICE, ACL r1:acl:CLIENT-IN rule CLIENT-IN/10, line 27"}})
+    );
+    let mut sibling = body.clone();
+    sibling["network.transport"] = json!("udp");
+    let r2 = post(&s, "/v1/twins/store/queries", &sibling);
+    assert_eq!(r2.status, 303);
+    let udp = json(&get(
+        &s,
+        &format!("{}?form=full", r2.header("location").unwrap()),
+    ));
+    let paths = udp["answer"]["branches"].as_array().unwrap();
+    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths[0]["verdict"],
+        json!({"kind":"deliver","destination":{"device":"r2","endpoint":null},"reason":null})
+    );
+    let acl = paths[0]["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["function"] == "r1/acl-in/Ethernet1/3")
+        .unwrap();
+    assert_eq!(acl["provenance"], spans(28));
+    assert_eq!(acl["reason"]["code"], "permitted");
+    assert!(!udp.to_string().contains("PRIVATE-PARSER-MARKER"));
     let id = at.split('/').nth(3).unwrap();
     let table = json(&get(
         &s,
@@ -2315,7 +2905,6 @@ fn safe_section_and_rule_diagnostics_reach_http() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-#[test]
 fn topology_filters_reject_unpublished_argument_forms_over_http_mcp() {
     let s = state(None);
     for key in ["devices", "device", "layer", "format", "down", "scenario"] {
@@ -2397,6 +2986,9 @@ fn sweep_previews_and_refuses_before_execution_over_http_and_http_mcp() {
         let result = &rpc["structuredContent"];
         match c.expected {
             Err(why) => {
+                assert_eq!(rpc["isError"], true);
+                assert!(result.get("members").is_none());
+                assert!(result.get("completion").is_none());
                 for problem in [&value, &result["error"]] {
                     assert_eq!(problem["code"], "invalid_query", "{body} {problem}");
                     assert!(
@@ -2404,6 +2996,7 @@ fn sweep_previews_and_refuses_before_execution_over_http_and_http_mcp() {
                         "{body} {problem}"
                     );
                     assert!(problem.get("members").is_none());
+                    assert!(problem.get("completion").is_none());
                 }
             }
             Ok(count) => {
@@ -2414,7 +3007,22 @@ fn sweep_previews_and_refuses_before_execution_over_http_and_http_mcp() {
                         assert_eq!(v["combinations"], count, "{body} {v}");
                     } else {
                         assert_eq!(rows.len(), count);
-                        assert_ne!(rows[0]["result"], "refused", "{v}");
+                        assert_eq!(
+                            v["completion"],
+                            json!({"requested":count,"completed":count,"incomplete":0,"refused":0})
+                        );
+                        let interface = if c.depth == Some(2) {
+                            "Ethernet1/4"
+                        } else {
+                            "port-channel10"
+                        };
+                        for row in rows {
+                            assert_eq!(row["result"], "unknown", "{body}");
+                            assert_eq!(row["layer"], format!("link-down r1:{interface}"));
+                            assert_eq!(row["far"], json!([format!("r2:{interface}")]));
+                            assert_eq!(row["changed_total"], 0);
+                            assert_eq!(row["paths"], json!({"added":0,"removed":0,"changed":0}));
+                        }
                         if c.depth == Some(2) {
                             assert_eq!(
                                 rows[0]["layers"],
@@ -2475,9 +3083,28 @@ fn seven_physical_links_give_exactly_21_pairs_or_a_whole_request_refusal() {
     assert_eq!(response.status, 200, "{output}");
     let rows = output["members"].as_array().unwrap();
     assert_eq!(rows.len(), 21);
+    assert_eq!(
+        output["completion"],
+        json!({"requested":21,"completed":21,"incomplete":0,"refused":0})
+    );
+    let mut links = links;
+    links.sort();
+    let mut ordinal = 0;
     let mut expected = BTreeSet::new();
     for (i, a) in links.iter().enumerate() {
         for b in &links[i + 1..] {
+            let row = &rows[ordinal];
+            assert_eq!(
+                row["layers"],
+                json!([format!("link-down {a}"), format!("link-down {b}")]),
+                "pair {ordinal}"
+            );
+            assert_eq!(row["layer"], format!("link-down {a}"));
+            assert_eq!(row["far"], json!([a.replacen("r1:", "r2:", 1)]));
+            assert_eq!(row["result"], "unknown", "pair {ordinal}");
+            assert_eq!(row["changed_total"], 0);
+            assert_eq!(row["paths"], json!({"added":0,"removed":0,"changed":0}));
+            ordinal += 1;
             expected.insert(BTreeSet::from([
                 format!("link-down {a}"),
                 format!("link-down {b}"),
@@ -2503,7 +3130,7 @@ fn seven_physical_links_give_exactly_21_pairs_or_a_whole_request_refusal() {
 #[test]
 fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
     let (_root, dir) = fixture_store::temporary();
-    for failed in [None, Some("neighbours"), None] {
+    for (i, failed) in [None, Some("neighbours"), None].into_iter().enumerate() {
         fixture_store::write_join_snapshot(&dir, failed);
         let s = state(Some(dir.display().to_string()));
         let alias = get(&s, "/v1/twins/store/tables/mac/rows");
@@ -2516,12 +3143,24 @@ fn mac_cells_follow_the_snapshot_of_the_neighbour_read() {
                 .position(|v| v == field)
                 .unwrap()
         };
-        let row = result["rows"]
+        let id = format!("snapshot-2026-11-22-14051{}", 3 + i);
+        assert_eq!(result["twin"]["id"], id);
+        assert_eq!(
+            alias.header("location").unwrap(),
+            format!("/v1/twins/{id}/tables/mac/rows")
+        );
+        let selected = result["rows"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|r| r[col("mac")] == "02:00:00:00:00:10")
-            .unwrap();
+            .filter(|r| r[col("mac")] == "02:00:00:00:00:10")
+            .collect::<Vec<_>>();
+        assert_eq!(selected.len(), 1);
+        let row = selected[0];
+        assert_eq!(row[col("device")], "r1");
+        assert_eq!(row[col("vlan")], 10);
+        assert_eq!(row[col("port")], "eth0.10");
+        assert_eq!(row[col("kind")], "dynamic");
         assert_eq!(
             row[col("ip")],
             if failed.is_some() {
@@ -2552,4 +3191,23 @@ fn a_missing_named_peer_is_an_explicit_gap_in_the_claim_response() {
     assert_eq!(response["counts"]["unknown"], 1);
     assert_eq!(response["evidence"][0]["subject"], "missing");
     assert_eq!(response["evidence"][0]["reason"], "not_in_twin");
+    assert_eq!(response["evidence"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        response["counts"],
+        json!({"confirmed":0,"refuted":0,"unknown":1})
+    );
+    let corrected = get(
+        &service,
+        "/v1/twins/builtin.leaf-spine/claims/bgp-peers-up?device=leaf1",
+    );
+    assert_eq!(corrected.status, 200);
+    let corrected = json(&corrected);
+    assert_eq!(corrected["scope"], "devices");
+    assert_eq!(
+        corrected["counts"],
+        json!({"confirmed":0,"refuted":0,"unknown":0})
+    );
+    assert_eq!(corrected["evidence"], json!([]));
+    assert_eq!(corrected["result"], "unknown");
+    assert_eq!(corrected["detail"], "no BGP neighbour in scope");
 }

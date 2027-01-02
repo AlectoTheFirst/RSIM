@@ -570,17 +570,15 @@ impl<T: HostOwners> HostAttachment<T> {
                 let (on_links, unmatched, unc) = match self.local.as_slice() {
                     [] => (Vec::new(), set, input.empty()),
                     [only] => {
-                        let (unknown, set) = set.by_unknown_address(AddrField::Dst);
                         let s = set.split_prefix(AddrField::Dst, *only);
                         let matched = if s.matched.is_empty() {
                             Vec::new()
                         } else {
                             vec![s.matched]
                         };
-                        (matched, s.unmatched, unknown.union(&s.uncertain))
+                        (matched, s.unmatched, s.uncertain)
                     }
                     _ => {
-                        let (unknown, set) = set.by_unknown_address(AddrField::Dst);
                         let part = set.partition_by_prefix(
                             AddrField::Dst,
                             local_trie.as_ref().expect("built for len > 1"),
@@ -588,7 +586,7 @@ impl<T: HostOwners> HostAttachment<T> {
                         (
                             part.matched.into_iter().map(|(_, _, s)| s).collect(),
                             part.unmatched,
-                            unknown.union(&part.uncertain),
+                            part.uncertain,
                         )
                     }
                 };
@@ -1621,6 +1619,7 @@ impl NetFunction for Flood {
                 .iter()
                 .enumerate()
                 .map(|(i, (port, next))| {
+                    rsim_core::work::tick();
                     let mut b = self.meta.forward(
                         input.clone(),
                         next,
@@ -1947,7 +1946,8 @@ impl PortEgress {
 
 /// The router side of a link to a switch. A frame to a MAC of the router
 /// goes to the ingress of the router interface of its tag or of its 2 tags.
-/// Another frame with 2 tags is unknown.
+/// For a configured tag pair, a known non-router MAC is denied. Other
+/// unsupported tag pairs stay unknown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer3HandOff {
     pub meta: Meta,
@@ -1963,7 +1963,7 @@ pub struct Layer3HandOff {
     pub tags: TagRules,
     /// The reason and the spans when the router can have a MAC on the link
     /// that `macs` does not hold, for example the virtual MAC of a VRRP
-    /// group. A frame to another MAC is then `Unknown`.
+    /// group. A frame to another MAC is uncertain only if its tags could be admitted.
     pub unknown_mac_reason: Option<(String, Vec<rsim_core::SourceSpan>)>,
     /// MAC admission rules and their cached predicates.
     pub compiled: HandOffRules,
@@ -2116,10 +2116,26 @@ impl NetFunction for Layer3HandOff {
                 return two.clone();
             }
             let s = two.split(&compiled.mine);
-            let mut rest = s.unmatched.union(&s.uncertain);
+            let mut other = s.unmatched;
+            let mut rest = s.uncertain;
             let mut left = s.matched;
             // `two` holds only frames with an inner tag.
             for (((outer, inner), next), p) in self.stacked.iter().zip(&compiled.stacked) {
+                if self.unknown_mac_reason.is_none() && !other.is_empty() {
+                    let denied = other.split(p);
+                    push_nonempty(
+                        out,
+                        self.meta.drop(
+                            denied.matched,
+                            ReasonCode::Denied,
+                            "destination MAC not a MAC of the router",
+                            &fresh,
+                            state,
+                        ),
+                    );
+                    rest = rest.union(&denied.uncertain);
+                    other = denied.unmatched;
+                }
                 let t = left.split(p);
                 push_nonempty(
                     out,
@@ -2135,7 +2151,7 @@ impl NetFunction for Layer3HandOff {
                 rest = rest.union(&t.uncertain);
                 left = t.unmatched;
             }
-            rest.union(&left)
+            rest.union(&left).union(&other)
         };
         with_two_tags(&self.meta, input, &fresh, state, stacked, |input| {
             let mut s = input.split(&compiled.mine);
@@ -2147,6 +2163,52 @@ impl NetFunction for Layer3HandOff {
                     s.matched = s.matched.union(&admitted);
                     s.unmatched = s.unmatched.difference(&admitted);
                 }
+            }
+            // A missing MAC cannot rescue a frame rejected on every interface.
+            let possible = if self.unknown_mac_reason.is_some() {
+                s.unmatched.union(&s.uncertain)
+            } else {
+                s.uncertain.clone()
+            };
+            if !possible.is_empty() {
+                let mut disallowed = possible;
+                for (_, _, predicate) in &compiled.tagged {
+                    disallowed = disallowed.split(predicate).unmatched;
+                }
+                let mut classified = Vec::new();
+                other_tags(
+                    &self.meta,
+                    &self.tags,
+                    disallowed.clone(),
+                    &fresh,
+                    state,
+                    "no router interface for the VLAN",
+                    &mut classified,
+                );
+                let mut denied = if self.untagged.is_none() {
+                    disallowed
+                } else {
+                    input.empty()
+                };
+                for branch in classified {
+                    if branch.outcome == Outcome::Drop {
+                        denied = denied.union(&branch.packets);
+                    } else {
+                        denied = denied.difference(&branch.packets);
+                    }
+                }
+                s.unmatched = s.unmatched.difference(&denied);
+                s.uncertain = s.uncertain.difference(&denied);
+                push_nonempty(
+                    &mut out,
+                    self.meta.drop(
+                        denied,
+                        ReasonCode::Denied,
+                        "no router interface accepts the frame",
+                        &fresh,
+                        state,
+                    ),
+                );
             }
             let other = match &self.unknown_mac_reason {
                 Some((why, spans)) => self
@@ -2283,6 +2345,11 @@ mod tests {
         };
         let out = f.apply(&input, &ctx, &FlowState::default());
         assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("r1/in/eth0.20"))
+        );
+        assert_eq!(out[0].packets, input.set_vlan(None));
         let c = &out[0].ctx;
         assert_eq!(c.traffic_class, Attr::Known(3));
         assert_eq!(c.drop_precedence, Attr::Unknown);
@@ -2291,10 +2358,10 @@ mod tests {
     }
 
     #[test]
-    fn a_frame_to_another_mac_is_unknown_with_a_virtual_mac_that_is_not_known() {
+    fn a_missing_virtual_mac_matters_only_for_an_admissible_vlan() {
         let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
         let vrrp = Mac([0x00, 0x00, 0x5e, 0x00, 0x01, 0x01]);
-        let mut f = Layer3HandOff {
+        let f = Layer3HandOff {
             compiled: Default::default(),
             tags: TagRules::not_known(&[rsim_core::bits::TPID_8021Q], None),
             meta: Meta {
@@ -2320,12 +2387,43 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].outcome, Outcome::Drop);
         let span = rsim_core::SourceSpan::line("r1/config", 7);
-        f.unknown_mac_reason = Some(("eth0: virtual MAC not known".into(), vec![span.clone()]));
-        let out = f.apply(&input, &Context::default(), &FlowState::default());
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].outcome, Outcome::Unknown);
-        assert_eq!(out[0].reason.detail, "eth0: virtual MAC not known");
-        assert_eq!(out[0].spans, vec![span]);
+        let next = FunctionId::new("r1/in/eth0.20");
+        for configured in [false, true] {
+            for active in [Some(false), Some(true), None] {
+                let mut router = f.clone();
+                router.compiled = HandOffRules::default();
+                if configured {
+                    router.tagged.insert(VlanTag::dot1q(20), next.clone());
+                }
+                if active == Some(true) {
+                    router.macs.insert(vrrp);
+                } else if active.is_none() {
+                    router.unknown_mac_reason =
+                        Some(("eth0: virtual MAC not known".into(), vec![span.clone()]));
+                }
+                let out = router.apply(&input, &Context::default(), &FlowState::default());
+                assert_eq!(out.len(), 1);
+                let b = &out[0];
+                match (configured, active) {
+                    (true, Some(true)) => {
+                        assert_eq!(b.outcome, Outcome::Forward(next.clone()));
+                        assert_eq!(b.packets, input.set_vlan(None));
+                    }
+                    (true, None) => {
+                        assert_eq!(b.outcome, Outcome::Unknown);
+                        assert_eq!(b.packets, input);
+                        assert_eq!(b.reason.code, ReasonCode::UnhandledStanza);
+                        assert_eq!(b.reason.detail, "eth0: virtual MAC not known");
+                        assert_eq!(b.spans, std::slice::from_ref(&span));
+                    }
+                    _ => {
+                        assert_eq!(b.outcome, Outcome::Drop, "{configured} {active:?}");
+                        assert_eq!(b.packets, input);
+                    }
+                }
+            }
+        }
+        assert!(input.arena().fault().is_none());
     }
 
     #[test]
@@ -2386,11 +2484,8 @@ mod tests {
     #[test]
     fn a_frame_with_a_tpid_that_the_port_does_not_read_is_unknown() {
         let f = port(TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1)));
-        let out = f.apply(
-            &frames(20, 0x88a8),
-            &Context::default(),
-            &FlowState::default(),
-        );
+        let unread = frames(20, 0x88a8);
+        let out = f.apply(&unread, &Context::default(), &FlowState::default());
         assert_eq!(
             outcomes(&out),
             [(
@@ -2398,8 +2493,10 @@ mod tests {
                 "TPID of the frame not read by the port".into()
             )]
         );
-        let mac = Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x01]);
-        let h = Layer3HandOff {
+        assert_eq!(out[0].packets, unread);
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+        let mac = doc_mac(1);
+        let mut h = Layer3HandOff {
             compiled: Default::default(),
             meta: test_meta("r1/handoff/eth0"),
             macs: BTreeSet::from([mac]),
@@ -2424,6 +2521,40 @@ mod tests {
                 "TPID of the frame not read by the port".into()
             )]
         );
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+        let mut f = f;
+        for tpid in [0x8100, 0x88a8] {
+            if tpid == 0x88a8 {
+                f.tags.tpids.insert(tpid);
+                h.tags.tpids.insert(tpid);
+                h.tagged
+                    .insert(VlanTag { vlan: 20, tpid }, FunctionId::new("r1/in/eth0.20"));
+                h.compiled = Default::default();
+            }
+            let known = PacketSet::from_spec(
+                &SetArena::standalone(),
+                &SetSpec {
+                    vlan_tpid: Some(vec![(tpid, tpid)]),
+                    ..spec.clone()
+                },
+            );
+            let port_out = f.apply(&known, &Context::default(), &FlowState::default());
+            assert_eq!(port_out.len(), 1);
+            assert_eq!(
+                port_out[0].outcome,
+                Outcome::Forward(FunctionId::new("sw1/mac"))
+            );
+            assert_eq!(port_out[0].ctx.bridge_domain, in_bd(20).bridge_domain);
+            assert_eq!(port_out[0].packets, known);
+            let accepted = h.apply(&known, &Context::default(), &FlowState::default());
+            assert_eq!(accepted.len(), 1);
+            assert_eq!(
+                accepted[0].outcome,
+                Outcome::Forward(FunctionId::new("r1/in/eth0.20"))
+            );
+            assert_eq!(accepted[0].packets, known.set_vlan(None));
+        }
     }
 
     /// Frames to `mac` with the outer tag `outer` and the inner tag `inner`.
@@ -2469,15 +2600,16 @@ mod tests {
             )]
         );
         assert_eq!(out[0].packets, input.set_vlan(None));
-        // Another inner tag, another outer TPID and another MAC are unknown.
+        let wrong = two_tags(doc_mac(2), outer, VlanTag::dot1q(20));
+        let denied = h.apply(&wrong, &Context::default(), &FlowState::default());
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].outcome, Outcome::Drop);
+        assert_eq!(denied[0].reason.code, ReasonCode::Denied);
+        assert_eq!(denied[0].packets, wrong);
+        // Unsupported tag combinations stay unknown.
         for input in [
             two_tags(mac, outer, VlanTag::dot1q(21)),
             two_tags(mac, VlanTag::dot1q(100), VlanTag::dot1q(20)),
-            two_tags(
-                Mac([0x00, 0x00, 0x5e, 0x00, 0x53, 0x02]),
-                outer,
-                VlanTag::dot1q(20),
-            ),
         ] {
             let out = h.apply(&input, &Context::default(), &FlowState::default());
             assert_eq!(
@@ -2547,6 +2679,78 @@ mod tests {
                 "r1/in/eth0.100.21".to_string(),
             ])
         );
+        let single = |lo, hi| {
+            PacketSet::from_spec(
+                &arena,
+                &SetSpec {
+                    dst_mac: Some(vec![mac]),
+                    vlan: Some(vec![(lo, hi)]),
+                    ..Default::default()
+                },
+            )
+        };
+        let tagged = single(0, 4095);
+        let ours = mac_frames(&arena, &[1]);
+        let plain = ours.difference(&tagged);
+        let one = single(100, 100);
+        let stacked = |vid| {
+            PacketSet::from_spec(
+                &arena,
+                &SetSpec {
+                    dst_mac: Some(vec![mac]),
+                    vlan: Some(vec![(100, 100)]),
+                    inner_vlan: Some(vec![(vid, vid)]),
+                    ..Default::default()
+                },
+            )
+        };
+        let mut supported = input.empty();
+        for (next, set) in [
+            ("r1/in/eth0", plain),
+            ("r1/in/eth0.100", one.clone()),
+            ("r1/in/eth0.100.20", stacked(20)),
+            ("r1/in/eth0.100.21", stacked(21)),
+        ] {
+            let branches: Vec<_> = out
+                .iter()
+                .filter(|b| b.outcome == Outcome::Forward(FunctionId::new(next)))
+                .collect();
+            assert_eq!(branches.len(), 1, "{next}");
+            assert_eq!(branches[0].packets, set.set_vlan(None), "{next}");
+            supported = supported.union(&set);
+        }
+        let other_mac = PacketSet::from_spec(&arena, &SetSpec::default()).difference(&ours);
+        let other_stacked = PacketSet::from_spec(
+            &arena,
+            &SetSpec {
+                vlan: Some(vec![(100, 100)]),
+                inner_vlan: Some(vec![(20, 21)]),
+                ..Default::default()
+            },
+        )
+        .difference(&stacked(20))
+        .difference(&stacked(21));
+        let dropped = other_mac
+            .union(&other_stacked)
+            .union(&single(1, 4095).difference(&one));
+        let mut denied = input.empty();
+        let mut unclear = input.empty();
+        for b in &out {
+            match b.outcome {
+                Outcome::Forward(_) => {}
+                Outcome::Drop => {
+                    assert_eq!(b.reason.code, ReasonCode::Denied);
+                    denied = denied.union(&b.packets);
+                }
+                Outcome::Unknown => {
+                    assert_eq!(b.reason.code, ReasonCode::UnknownAttribute);
+                    unclear = unclear.union(&b.packets);
+                }
+                _ => panic!("{:?}", b.outcome),
+            }
+        }
+        assert_eq!(denied, dropped);
+        assert_eq!(unclear, input.difference(&supported).difference(&dropped));
     }
 
     #[test]
@@ -2593,27 +2797,44 @@ mod tests {
         let input = PacketSet::from_spec(&arena, &two);
         let out = h.apply(&input, &Context::default(), &FlowState::default());
         let mut left = input.clone();
-        for ((outer, inner), next) in &stacked {
-            let (matched, other, unclear) = Tags::two(*outer, *inner).split(&left);
-            assert!(unclear.is_empty());
+        assert_eq!(out.len(), 4);
+        for (tpid, inner, target) in [
+            (0x8100, 20, "r1/in/eth0.100.20"),
+            (0x8100, 21, "r1/in/eth0.100.21"),
+            (0x88a8, 20, "r1/in/eth0.s100.20"),
+        ] {
+            let next = FunctionId::new(target);
+            let matched = PacketSet::from_spec(
+                &arena,
+                &SetSpec {
+                    dst_mac: Some(vec![mac]),
+                    vlan: Some(vec![(100, 100)]),
+                    vlan_tpid: Some(vec![(tpid, tpid)]),
+                    inner_vlan: Some(vec![(inner, inner)]),
+                    inner_vlan_tpid: Some(vec![(0x8100, 0x8100)]),
+                    ..Default::default()
+                },
+            );
             let got: Vec<&Branch> = out
                 .iter()
                 .filter(|b| b.outcome == Outcome::Forward(next.clone()))
                 .collect();
             assert_eq!(got.len(), 1, "{next}");
-            assert_eq!(
-                got[0].packets.project_original(),
-                matched.project_original(),
-                "{next}"
-            );
-            left = other;
+            assert_eq!(got[0].packets, matched.set_vlan(None), "{next}");
+            left = left.difference(&matched);
         }
         let rest: Vec<&Branch> = out
             .iter()
             .filter(|b| !matches!(b.outcome, Outcome::Forward(_)))
             .collect();
         assert_eq!(rest.len(), 1);
-        assert_eq!(rest[0].packets.project_original(), left.project_original());
+        assert_eq!(rest[0].outcome, Outcome::Unknown);
+        assert_eq!(rest[0].reason.code, ReasonCode::UnknownAttribute);
+        assert_eq!(
+            rest[0].reason.detail,
+            "2 VLAN tags, device behaviour not known"
+        );
+        assert_eq!(rest[0].packets, left);
     }
 
     #[test]
@@ -2625,11 +2846,8 @@ mod tests {
             ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
         for v in [0, 1] {
-            let out = port(rules.clone()).apply(
-                &frames(v, 0x8100),
-                &Context::default(),
-                &FlowState::default(),
-            );
+            let input = frames(v, 0x8100);
+            let out = port(rules.clone()).apply(&input, &Context::default(), &FlowState::default());
             assert_eq!(
                 outcomes(&out),
                 [(
@@ -2637,20 +2855,20 @@ mod tests {
                     "port port/1 untagged, bridge domain sw1/vlan/1".into()
                 )]
             );
-            assert_eq!(out[0].packets, out[0].packets.set_vlan(None));
+            assert_eq!(out[0].packets, input.set_vlan(None));
+            assert_eq!(out[0].ctx.bridge_domain, in_bd(1).bridge_domain);
         }
         let rules = TagRules {
             priority_tagged: TagAction::Drop,
             ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
-        let out = port(rules).apply(
-            &frames(0, 0x8100),
-            &Context::default(),
-            &FlowState::default(),
-        );
+        let priority = frames(0, 0x8100);
+        let out = port(rules).apply(&priority, &Context::default(), &FlowState::default());
         assert_eq!(outcomes(&out), [(Outcome::Drop, "frame of VLAN 0".into())]);
+        assert_eq!(out[0].packets, priority);
+        let tagged = frames(1, 0x8100);
         let out = port(TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))).apply(
-            &frames(1, 0x8100),
+            &tagged,
             &Context::default(),
             &FlowState::default(),
         );
@@ -2661,6 +2879,7 @@ mod tests {
                 "tagged frame of the native VLAN, device behaviour not known".into()
             )]
         );
+        assert_eq!(out[0].packets, tagged);
     }
 
     #[test]
@@ -2753,6 +2972,9 @@ mod tests {
             )),
             "{out:?}"
         );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
         let stacked = TagRules {
             stacked: BTreeSet::from([20]),
             ..plain
@@ -2773,6 +2995,8 @@ mod tests {
             ]
         );
         assert_eq!(out[0].packets, two_frames(&a, 20, 7));
+        assert_eq!(out[1].packets, two_frames(&a, 21, 7));
+        assert_eq!(out[1].reason.code, ReasonCode::UnknownAttribute);
     }
 
     #[test]
@@ -2781,15 +3005,37 @@ mod tests {
             unknown: BTreeMap::from([(30, "frame with the translated VLAN 30".to_string())]),
             ..TagRules::not_known(&[rsim_core::bits::TPID_8021Q], Some(1))
         };
-        let out = port(rules).apply(
-            &frames(30, 0x8100),
-            &Context::default(),
-            &FlowState::default(),
-        );
-        assert_eq!(
-            outcomes(&out),
-            [(Outcome::Unknown, "frame with the translated VLAN 30".into())]
-        );
+        let a = SetArena::standalone();
+        let set = |v| {
+            PacketSet::from_spec(
+                &a,
+                &SetSpec {
+                    vlan: Some(vec![(v, v)]),
+                    ..Default::default()
+                },
+            )
+        };
+        let input = set(20).union(&set(30));
+        let mut f = port(rules);
+        for repaired in [false, true] {
+            if repaired {
+                f.tags.unknown.clear();
+                f.tagged.insert(30, BridgeDomainId::new("sw1/vlan/30"));
+            }
+            let out = f.apply(&input, &Context::default(), &FlowState::default());
+            assert_eq!(out.len(), 2);
+            for (b, v) in out.iter().zip([20, 30]) {
+                assert_eq!(b.packets, set(v));
+                if v == 30 && !repaired {
+                    assert_eq!(b.outcome, Outcome::Unknown);
+                    assert_eq!(b.reason.code, ReasonCode::UnknownAttribute);
+                    assert_eq!(b.reason.detail, "frame with the translated VLAN 30");
+                } else {
+                    assert_eq!(b.outcome, Outcome::Forward(FunctionId::new("sw1/mac")));
+                    assert_eq!(b.ctx.bridge_domain, in_bd(v).bridge_domain);
+                }
+            }
+        }
     }
 
     fn doc_mac(b: u8) -> Mac {
@@ -2857,12 +3103,36 @@ mod tests {
         );
         assert_eq!(out.len(), 4);
         assert_eq!(out[0].packets, mac_frames(&a, &[0x10, 0x11, 0x12]));
-        assert_eq!(out[0].spans.len(), 3);
+        assert_eq!(
+            out[0].spans,
+            [1, 2, 3].map(|i| SourceSpan::line("sw1/mac", i))
+        );
+        assert_eq!(out[1].packets, mac_frames(&a, &[0x20]));
+        assert_eq!(out[1].spans, [SourceSpan::line("sw1/mac", 4)]);
+        assert_eq!(out[2].packets, mac_frames(&a, &[0x21]));
+        assert_eq!(out[2].spans, [SourceSpan::line("sw1/mac", 5)]);
         assert_eq!(
             out[3].outcome,
             Outcome::Forward(FunctionId::new("sw1/flood"))
         );
         assert_eq!(out[3].packets, mac_frames(&a, &[0x30]));
+        let mut lookup = lookup;
+        lookup.blocked.clear();
+        let open = lookup.apply(&input, &in_bd(20), &FlowState::default());
+        assert_eq!(open.len(), 3);
+        assert_eq!(
+            open[1].outcome,
+            Outcome::Forward(FunctionId::new("sw1/port/3/out"))
+        );
+        assert_eq!(open[1].packets, mac_frames(&a, &[0x20, 0x21]));
+        assert_eq!(
+            open[1].spans,
+            [4, 5].map(|line| SourceSpan::line("sw1/mac", line))
+        );
+        for (after, before) in [(0, 0), (2, 3)] {
+            assert_eq!(open[after].packets, out[before].packets);
+            assert_eq!(open[after].outcome, out[before].outcome);
+        }
     }
 
     #[test]
@@ -2892,16 +3162,15 @@ mod tests {
             .map(|b| (b.outcome.clone(), b.packets.clone()))
             .collect();
         let to = |e: &str| Outcome::Deliver(Destination::Endpoint(EndpointId::new(e)));
-        let alone = |macs: &[u8]| {
-            let out = egress.apply(&mac_frames(&a, macs), &in_bd(20), &FlowState::default());
-            assert_eq!(out.len(), 1);
-            out[0].packets.clone()
-        };
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[2].outcome, Outcome::Unknown);
+        assert_eq!(out[2].reason.code, ReasonCode::NoLink);
+        assert_eq!(out[2].packets, mac_frames(&a, &[0x30]).set_vlan(None));
         assert_eq!(
             delivered,
             [
-                (to("host-a"), alone(&[0x10, 0x11])),
-                (to("host-b"), alone(&[0x12])),
+                (to("host-a"), mac_frames(&a, &[0x10, 0x11]).set_vlan(None)),
+                (to("host-b"), mac_frames(&a, &[0x12]).set_vlan(None)),
             ]
         );
     }
@@ -2952,6 +3221,25 @@ mod tests {
                 ),
             ]
         );
+        let cell = |lo, hi| {
+            PacketSet::from_spec(
+                input.arena(),
+                &SetSpec {
+                    dst_mac: Some(vec![mac]),
+                    vlan: Some(vec![(lo, hi)]),
+                    ..Default::default()
+                },
+            )
+        };
+        for (b, original) in out.iter().zip([cell(20, 21), cell(30, 30)]) {
+            assert_eq!(b.reason.code, ReasonCode::LinkHandOff);
+            assert_eq!(b.packets.project_original(), original.project_original());
+            assert_eq!(b.packets, original.set_vlan(None));
+        }
+        let denied = f.apply(&cell(22, 22), &ctx, &FlowState::default());
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].outcome, Outcome::Drop);
+        assert_eq!(denied[0].packets, cell(22, 22));
     }
 
     #[test]
@@ -2986,8 +3274,17 @@ mod tests {
             blocked: BTreeMap::new(),
             stacked,
         };
-        let out = lookup(BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
-        assert_eq!(out[0].outcome, Outcome::Unknown);
+        let unsupported = |out: Vec<Branch>| {
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[0].outcome, Outcome::Unknown);
+            assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+            assert_eq!(
+                out[0].reason.detail,
+                "2 VLAN tags, device behaviour not known"
+            );
+            assert_eq!(out[0].packets, input);
+        };
+        unsupported(lookup(BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default()));
         let out =
             lookup(BTreeSet::from([bd.clone()])).apply(&input, &in_bd(20), &FlowState::default());
         assert_eq!(
@@ -2997,6 +3294,7 @@ mod tests {
                 format!("{mac:?} on port port/2, bridge domain sw1/vlan/20")
             )]
         );
+        assert_eq!(out[0].packets, input);
         let flood = |stacked: BTreeSet<BridgeDomainId>| Flood {
             meta: test_meta("sw1/flood"),
             ports: BTreeMap::from([(
@@ -3005,8 +3303,7 @@ mod tests {
             )]),
             stacked,
         };
-        let out = flood(BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
-        assert_eq!(out[0].outcome, Outcome::Unknown);
+        unsupported(flood(BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default()));
         let out =
             flood(BTreeSet::from([bd.clone()])).apply(&input, &in_bd(20), &FlowState::default());
         assert_eq!(
@@ -3014,6 +3311,8 @@ mod tests {
             Outcome::Forward(FunctionId::new("sw1/port/2/out"))
         );
 
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].packets, input);
         let egress =
             |native: Option<BridgeDomainId>, stacked: BTreeSet<BridgeDomainId>| PortEgress {
                 transparent: false,
@@ -3033,8 +3332,7 @@ mod tests {
                 stacked,
                 mtu: None,
             };
-        let out = egress(None, BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default());
-        assert_eq!(out[0].outcome, Outcome::Unknown);
+        unsupported(egress(None, BTreeSet::new()).apply(&input, &in_bd(20), &FlowState::default()));
         // A trunk sets the outer tag and keeps the inner tag.
         let out = egress(None, BTreeSet::from([bd.clone()])).apply(
             &input,
@@ -3049,6 +3347,7 @@ mod tests {
             )]
         );
         assert_eq!(out[0].mtu, Some(MtuCondition::Link(None)));
+        assert_eq!(out[0].packets, input.set_vlan(Some(VlanTag::dot1q(300))));
         let w = out[0].packets.witness().unwrap().current;
         assert_eq!(
             (w.vlan, w.inner_vlan),

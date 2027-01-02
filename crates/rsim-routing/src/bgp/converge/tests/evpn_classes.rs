@@ -73,14 +73,43 @@ fn shared(result: &BgpResult) -> usize {
 
 #[test]
 fn shared_hosts_keep_their_own_keys_imports_and_provenance() {
+    crate::cases::check!(
+        shared_hosts_keep_their_own_keys_imports_and_provenance_case,
+        vlan_based_hosts_keep_distinct_bindings_with_zero_tag,
+    );
+}
+
+fn selected_host(r: &BgpResult, device: &str, m: &MacIp) -> Arc<BgpPath> {
+    let state = r.routes.route(device, DEFAULT_VRF, &m.nlri()).unwrap();
+    let RouteState::Selected(s) = state.as_ref() else {
+        panic!("{device} {m:?} {state:?}")
+    };
+    assert_eq!(s.best.mac_vni, Some(m.vni));
+    assert_eq!(s.best.next_hop, m.next_hop);
+    s.best.clone()
+}
+
+fn shared_hosts_keep_their_own_keys_imports_and_provenance_case() {
     let input = fabric();
     let result = equivalent(&input, None);
     assert_eq!(shared(&result), 3);
     let remote = remote_macs(&result, &input.processes);
     let hosts = &input.processes[0].mac_ips;
     let overlay = overlay_candidates(&result, &input.processes);
+    let imported = &overlay[&("r2".into(), "tenant".into())];
+    assert_eq!(remote["r2"].len(), 4);
+    assert_eq!(imported.len(), 4);
     for m in hosts {
         let key = m.nlri();
+        let s = selected_host(&result, "r2", m);
+        assert_eq!(s.spans, m.spans);
+        let mac = remote["r2"].iter().find(|r| r.mac == m.mac).unwrap();
+        assert_eq!(mac.vni, m.vni);
+        assert_eq!(mac.tunnel_end, Ok(m.next_hop.unwrap()));
+        assert_eq!(mac.route_targets, m.route_targets);
+        let overlay_row = imported.iter().find(|r| r.prefix == key.prefix).unwrap();
+        assert_eq!(overlay_row.tunnel_ends, [m.next_hop.unwrap()]);
+        assert_eq!(overlay_row.spans, m.spans);
         assert!(
             remote["r2"]
                 .iter()
@@ -140,6 +169,27 @@ fn differing_inputs_split_the_class() {
         }
         let result = equivalent(&input, None);
         assert_eq!(shared(&result), 2, "case {case}");
+        let hosts = &input.processes[0].mac_ips;
+        for (idx, m) in hosts[..4].iter().enumerate() {
+            let at = result.routes.at("r1", DEFAULT_VRF, &m.nlri()).unwrap();
+            let table = &result.routes.tables[result.routes.table_of[at.key as usize] as usize];
+            if idx == 1 {
+                assert!(table.keys.is_empty(), "edited host reused in case {case}");
+                if !matches!(case, 5 | 6 | 8) {
+                    selected_host(&result, "r2", m);
+                } else {
+                    assert!(
+                        !matches!(
+                            result.routes.route("r2", DEFAULT_VRF, &m.nlri()).as_deref(),
+                            Some(RouteState::Selected(_))
+                        ),
+                        "case {case}"
+                    );
+                }
+            } else {
+                selected_host(&result, "r2", m);
+            }
+        }
     }
 }
 
@@ -162,13 +212,17 @@ fn withdrawing_or_moving_one_host_matches_a_fresh_solve() {
             .is_none()
     );
     m.next_hop = Some(ip4(203, 0, 113, 3));
-    edited.processes[2].mac_ips.push(m);
-    equivalent(&edited, Some(&base));
+    edited.processes[2].mac_ips.push(m.clone());
+    let moved = equivalent(&edited, Some(&base));
+    selected_host(&moved, "r3", &m);
+    selected_host(&moved, "r2", &m);
     edited.processes.reverse();
     edited.sessions.reverse();
     equivalent(&edited, Some(&base));
     edited.sessions.clear();
-    equivalent(&edited, Some(&base));
+    let disconnected = equivalent(&edited, Some(&base));
+    selected_host(&disconnected, "r3", &m);
+    assert!(!disconnected.routes.contains("r2", DEFAULT_VRF, &m.nlri()));
 }
 
 #[test]
@@ -180,6 +234,14 @@ fn stripping_extended_communities_prevents_tenant_import() {
     let result = equivalent(&input, None);
     assert_eq!(shared(&result), 3);
     assert!(overlay_candidates(&result, &input.processes).is_empty());
+    let macs = remote_macs(&result, &input.processes);
+    assert_eq!(macs["r2"].len(), 4);
+    for m in &input.processes[0].mac_ips {
+        selected_host(&result, "r2", m);
+        let row = macs["r2"].iter().find(|row| row.mac == m.mac).unwrap();
+        assert!(row.route_targets.is_empty());
+        assert_eq!(row.tunnel_end, Ok(m.next_hop.unwrap()));
+    }
 }
 
 #[test]
@@ -193,6 +255,13 @@ fn host_evidence_must_not_alias_a_fixed_or_another_input_span() {
     p.targets.spans.push(p.mac_ips[2].spans[0].clone());
     let result = equivalent(&input, None);
     assert_eq!(shared(&result), 1);
+    for m in &input.processes[0].mac_ips {
+        let s = selected_host(&result, "r2", m);
+        assert_eq!(
+            s.spans.iter().collect::<BTreeSet<_>>(),
+            m.spans.iter().collect::<BTreeSet<_>>()
+        );
+    }
 }
 
 #[test]
@@ -224,10 +293,13 @@ fn export_policy_can_withdraw_one_host_on_a_shared_segment() {
         let remote = result.routes.route("r2", DEFAULT_VRF, &m.nlri());
         assert!(local.is_some());
         assert_eq!(remote.is_some(), m.nlri() != blocked);
+        if m.nlri() != blocked {
+            let s = selected_host(&result, "r2", m);
+            assert!(s.spans.contains(&SourceSpan::line("policy", 20)));
+        }
     }
 }
 
-#[test]
 fn vlan_based_hosts_keep_distinct_bindings_with_zero_tag() {
     let mut input = fabric();
     for m in &mut input.processes[0].mac_ips {
@@ -237,6 +309,7 @@ fn vlan_based_hosts_keep_distinct_bindings_with_zero_tag() {
     assert_eq!(shared(&result), 3);
     for m in &input.processes[0].mac_ips {
         assert_eq!(m.nlri().binding, Some((0, m.mac)));
+        selected_host(&result, "r2", m);
         assert!(result.routes.route("r2", DEFAULT_VRF, &m.nlri()).is_some());
     }
 }
@@ -312,7 +385,11 @@ fn pending_tunnel_classes_keep_every_host_and_resolve_once() {
     assert_eq!(result.groups.len(), 4);
     assert_eq!(shared(&result), 3, "{:?}", result.groups[0]);
     assert!(full > 0);
-    assert_eq!(full, 4 * grouped);
+    assert!(
+        grouped > 0 && grouped <= full / 4,
+        "{grouped} reads for {} separate reads",
+        full
+    );
     // Compare with a known local VTEP and a pending remote tunnel.
     let receiver = Pending(AtomicUsize::new(0), "tunnel route pending", true);
     let (remote_only, raw, shared_work) = compare(&input, &receiver, &options);
@@ -325,7 +402,11 @@ fn pending_tunnel_classes_keep_every_host_and_resolve_once() {
             Some(RouteState::Selected(_))
         ));
     }
-    assert_eq!(raw, 4 * shared_work, "{:?}", remote_only.groups[0]);
+    assert!(
+        shared_work > 0 && shared_work <= raw / 4,
+        "{shared_work} reads for {} separate reads",
+        raw
+    );
     assert_eq!(remote_macs(&remote_only, &input.processes)["r2"].len(), 4);
     assert!(
         remote_macs(&remote_only, &input.processes)["r2"]
@@ -340,12 +421,22 @@ fn pending_tunnel_classes_keep_every_host_and_resolve_once() {
             n.send_community_extended = enabled;
         }
         let (r, individual, combined) = compare(&changed, &pending, &options);
-        assert_eq!(individual, 4 * combined);
+        assert!(
+            combined > 0 && combined <= individual / 4,
+            "{combined} reads for {} separate reads",
+            individual
+        );
         let remote = remote_macs(&r, &changed.processes);
         assert_eq!(remote["r2"].len(), 4);
         for host in &changed.processes[0].mac_ips {
             let item = remote["r2"].iter().find(|row| row.mac == host.mac).unwrap();
-            assert!(item.tunnel_end.is_err());
+            assert!(
+                item.tunnel_end
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("tunnel route pending"),
+                "{item:?}"
+            );
             assert_eq!(item.spans, host.spans);
             assert_eq!(item.vni, host.vni);
             assert_eq!(

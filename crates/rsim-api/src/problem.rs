@@ -15,6 +15,8 @@ pub struct Problem {
     pub code: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<Box<rsim_contract::error::ModelCapacity>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_count: Option<Box<usize>>,
     pub rsim_json: u32,
 }
 
@@ -73,6 +75,7 @@ pub fn problem(status: u16, code: &str, detail: String) -> Problem {
         detail,
         code: code.to_string(),
         capacity: None,
+        node_count: None,
         rsim_json: rsim_contract::json::VERSION,
     }
 }
@@ -95,6 +98,24 @@ impl Problem {
 mod tests {
     use crate::handler::from_query_error;
     use rsim_contract::error::{ErrorCode, ModelCapacity, ModelPhase, QueryError};
+
+    #[test]
+    fn only_oversized_topology_filters_include_the_node_count() {
+        use rsim_cli::topology::check_nodes;
+        assert!(check_nodes(2000).is_ok());
+        let problem = from_query_error(check_nodes(2001).unwrap_err());
+        assert_eq!(problem.status, 422);
+        assert_eq!(problem.code, "invalid_filter");
+        let body: serde_json::Value = serde_json::from_slice(&problem.response().body).unwrap();
+        assert_eq!(body["node_count"], 2001);
+        let other = from_query_error(QueryError::new(ErrorCode::InvalidFilter, "bad level"));
+        assert!(
+            serde_json::to_value(other)
+                .unwrap()
+                .get("node_count")
+                .is_none()
+        );
+    }
 
     #[test]
     fn only_temporary_model_pressure_advises_retry() {

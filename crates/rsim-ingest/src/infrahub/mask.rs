@@ -101,12 +101,30 @@ mod tests {
             "custom": {"owner": "FAKEOWNER", "name": "FAKENAME"},
             "interfaces": [{"id": "if-1", "name": "Ethernet1/1", "password": "FAKEPASSWORD"}],
         }]);
-        check::masked(
+        let lines = check::masked(
             "infrahub",
             Format::Json,
             v.to_string().as_bytes(),
             &[],
             &["leaf1", "FDO0001", "192.0.2.11/32", "Ethernet1/1"],
+        );
+        let masked = lines.join("\n");
+        assert!(!masked.contains("owner"));
+        let expected = json!([{
+            "id":"d-leaf1","source_kind":"DcimPhysicalDevice","name":"leaf1","serial":"FDO0001",
+            "primary_address":"192.0.2.11/32","api_token":"<secret>","comment":"<secret>",
+            "custom":{"<secret>":"<secret>"},"interfaces":[{"id":"if-1","name":"Ethernet1/1","password":"<secret>"}]
+        }]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&masked).unwrap(),
+            expected
+        );
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l.contains("\"<secret>\": \"<secret>\""))
+                .count(),
+            2
         );
     }
 
@@ -152,6 +170,14 @@ mod tests {
                         "id": "fp-1", "panel_id": "pp-1", "port_id": "rk-1:PP1:F1"}]}]),
         ] {
             let lines = check::masked("infrahub", Format::Json, v.to_string().as_bytes(), &[], &[]);
+            let expected = rsim_store::canonical(Format::Json, v.to_string().as_bytes()).unwrap();
+            assert_eq!(
+                lines,
+                String::from_utf8(expected)
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>()
+            );
             assert!(!lines.join("\n").contains(crate::mask::MASKED), "{lines:?}");
         }
     }

@@ -2,6 +2,8 @@
 // The entry point picker of the ingress field: the stage of a text, the
 // device list with the found entry point first, the entry interfaces of a
 // device, the table requests, and the answer whose ingress is not found.
+import { inBrowser } from "./browser";
+import { checkCases } from "./cases";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { PathAnswer } from "../src/api/types";
@@ -10,13 +12,11 @@ import { BASE_FIELDS } from "../src/page/fields";
 import {
   ENTRY_FORMS,
   FOUND,
-  PICKER_CLOSED,
   deviceOptions,
   entryInterface,
   ingressRequests,
   ingressStage,
   interfaceOptions,
-  pickerKey,
 } from "../src/page/pick";
 
 function golden(name: string): PathAnswer {
@@ -42,9 +42,21 @@ const FUNCTIONS = [
 ];
 
 describe("ingress field", () => {
-  it("is not a base field", () => {
+  it("opens the advanced ingress input on request and writes the selected entry", async () => {
     expect(BASE_FIELDS.has("ingress")).toBe(false);
-  });
+    await inBrowser(async (page) => {
+      await page.evaluate(() => window.fixtures.query());
+      const input = page.getByLabel("ingress", { exact: true });
+      expect(await input.count()).toBe(0);
+      await page.evaluate(() => window.fixtures.query(1));
+      await input.waitFor();
+      await page.waitForSelector("#q-ingress:focus");
+      await input.fill("r1/eth0");
+      await input.press("Tab");
+      expect(await input.inputValue()).toBe("r1/eth0");
+      expect(JSON.parse(await page.locator("output").innerText())).toMatchObject({ ingress: "r1/eth0" });
+    });
+  }, 30_000);
 });
 
 describe("ingress stage", () => {
@@ -83,12 +95,17 @@ describe("device list", () => {
 });
 
 describe("interface list", () => {
-  it("is the part after <device>/in/ of the functions of the device, each once, in name order", () => {
-    const list = interfaceOptions(FUNCTIONS, "r1/");
-    expect(list.map((o) => o.name)).toEqual(["eth0", "eth1", "ge-0/0/1"]);
-    expect(list.map((o) => o.value)).toEqual(["r1/eth0", "r1/eth1", "r1/ge-0/0/1"]);
-    expect(list.every((o) => o.done && o.detail === "")).toBe(true);
-  });
+  it("is the part after <device>/in/ of the functions of the device, each once, in name order", checkCases([
+    ["is the part after <device>/in/ of the functions of the device, each once, in name order", () => {
+      const list = interfaceOptions(FUNCTIONS, "r1/");
+      expect(list.map((o) => o.name)).toEqual(["eth0", "eth1", "ge-0/0/1"]);
+      expect(list.map((o) => o.value)).toEqual(["r1/eth0", "r1/eth1", "r1/ge-0/0/1"]);
+      expect(list.every((o) => o.done && o.detail === "")).toBe(true);
+    }],
+    ["is empty in the device stage", () => {
+      expect(interfaceOptions(FUNCTIONS, "r1")).toEqual([]);
+    }],
+  ]));
 
   it("is the part after <device>/host/ of the host functions of a switch port or a wireless network", () => {
     expect(interfaceOptions(FUNCTIONS, "sw1/").map((o) => o.value)).toEqual(["sw1/port/1", "sw1/port/12"]);
@@ -99,10 +116,6 @@ describe("interface list", () => {
   it("filters by the text after the slash, and an interface name keeps its slashes", () => {
     expect(interfaceOptions(FUNCTIONS, "r1/ge").map((o) => o.value)).toEqual(["r1/ge-0/0/1"]);
     expect(interfaceOptions(FUNCTIONS, "r1/ge-0/0").map((o) => o.value)).toEqual(["r1/ge-0/0/1"]);
-  });
-
-  it("is empty in the device stage", () => {
-    expect(interfaceOptions(FUNCTIONS, "r1")).toEqual([]);
   });
 });
 
@@ -132,41 +145,31 @@ describe("ingress table request", () => {
   });
 });
 
-describe("keys of the entry point list", () => {
-  it("move down and up, choose with Enter and close with Escape, as in the endpoint picker", () => {
-    let s = pickerKey(PICKER_CLOSED, "ArrowDown", 3).state;
-    expect(s).toEqual({ open: true, active: 0 });
-    s = pickerKey(s, "ArrowDown", 3).state;
-    expect(s.active).toBe(1);
-    const enter = pickerKey(s, "Enter", 3);
-    expect(enter.action).toBe("choose");
-    expect(pickerKey({ open: true, active: 0 }, "Escape", 3).state).toEqual(PICKER_CLOSED);
-  });
-});
-
 describe("no ingress", () => {
-  it("is false for an answer whose runs found their entry point", () => {
-    const a = golden("mini-enterprise").answer;
-    expect(noIngress(a)).toBe(false);
-    expect(ingressHint(a)).not.toBeNull();
-  });
 
-  it("is true for an answer with a run whose ingress is not found", () => {
-    const a = golden("mini-enterprise").answer;
-    const missing = {
-      ...a.ingress[0]!,
-      found: false,
-      device: null,
-      interface: null,
-      function: null,
-      resolved_by: null,
-      reason: { code: "unknown_attribute", detail: "no ingress: no attachment record and no edge network holds the source address" },
-    };
-    const b = { ...a, ingress: [missing] };
-    expect(noIngress(b)).toBe(true);
-    expect(ingressHint(b)).toBeNull();
-    expect(noIngress({ ...a, ingress: [...a.ingress, missing] })).toBe(true);
-  });
+  it("is true for an answer with a run whose ingress is not found", checkCases([
+    ["is true for an answer with a run whose ingress is not found", () => {
+      const a = golden("mini-enterprise").answer;
+      const missing = {
+        ...a.ingress[0]!,
+        found: false,
+        device: null,
+        interface: null,
+        function: null,
+        resolved_by: null,
+        reason: { code: "unknown_attribute", detail: "no ingress: no attachment record and no edge network holds the source address" },
+      };
+      const b = { ...a, ingress: [missing] };
+      expect(noIngress(b)).toBe(true);
+      expect(ingressHint(b)).toBeNull();
+      expect(noIngress({ ...a, ingress: [...a.ingress, missing] })).toBe(true);
+    }],
+    ["is false for an answer whose runs found their entry point", () => {
+      const a = golden("mini-enterprise").answer;
+      expect(noIngress(a)).toBe(false);
+      expect(ingressHint(a)).not.toBeNull();
+    }],
+  ]));
 });
 
 it("keeps a device with slashes separate from its port hierarchy", () => {
@@ -175,5 +178,6 @@ it("keeps a device with slashes separate from its port hierarchy", () => {
     expect(ingressStage(entry.value)).toEqual({ stage: "interface", device, text: "" });
     const port = interfaceOptions([{ function: `${device}/host/port/4` }], entry.value)[0]!;
     expect(ingressStage(port.value)).toEqual({ stage: "interface", device, text: "port/4" });
+    expect(port.value).toBe((device === "Core/SW1" ? "Core%2FSW1" : device) + "/port/4");
   }
 });

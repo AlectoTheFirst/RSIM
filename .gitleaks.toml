@@ -28,3 +28,12 @@ condition = "AND"
 paths = ['''^docs/contributing/engineering\.md$''']
 regexTarget = "line"
 regexes = ['''^\n?\Q- Keep `ring` disabled in the TLS and SSH dependencies. Pin `russh` exactly. Preserve the first key exchange offers, `X25519MLKEM768` for TLS and `mlkem768x25519-sha256` for SSH. Enable legacy SSH algorithms only for devices that require them.\E$''']
+
+[[rules]]
+id = "jwt"
+
+[[rules.allowlists]]
+description = "The offline ES256 example for idp.example.net in the OIDC verification test expired in 1970."
+condition = "AND"
+paths = ['''^crates/rsim-api/src/oidc\.rs$''']
+regexes = ['''^eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUifQ\.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLm5ldC9jb3JwIiwiYXVkIjoicnNpbS1jbGllbnQiLCJzdWIiOiJhY2NvdW50LTciLCJub25jZSI6ImZpeHR1cmUiLCJleHAiOjIwMDAsImdyb3VwcyI6WyJyZWFkZXJzIl19\.m7J9kTX1Ab12I5b_33Jjm0CI8Y31M\-ZSM03UKkWFBQ3Iv8Vqea5FTDLwDhlDJ_DziqEi4heC6rSclwzSW7zsLw$''']

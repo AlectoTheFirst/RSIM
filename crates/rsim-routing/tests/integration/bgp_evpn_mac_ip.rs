@@ -125,6 +125,13 @@ fn state(r: &BgpResult, device: &str, vrf: &str, key: &RouteKey) -> Option<Route
 
 #[test]
 fn a_remote_leaf_imports_a_mac_ip_route_with_a_router_mac_as_a_host_route_of_its_vrf() {
+    crate::cases::check!(
+        a_remote_leaf_imports_a_mac_ip_route_with_a_router_mac_as_a_host_route_of_its_vrf_case,
+        a_mac_ip_route_with_no_router_mac_is_not_imported_into_a_vrf,
+    );
+}
+
+fn a_remote_leaf_imports_a_mac_ip_route_with_a_router_mac_as_a_host_route_of_its_vrf_case() {
     let m = mac_ip(Some("203.0.113.1"), true);
     let r = compute(&fabric(m.clone()), &View).unwrap();
     let Some(RouteState::Selected(s)) = state(&r, "l2", "default", &m.key) else {
@@ -169,7 +176,6 @@ fn a_remote_leaf_imports_a_mac_ip_route_with_a_router_mac_as_a_host_route_of_its
     );
 }
 
-#[test]
 fn a_mac_ip_route_with_no_router_mac_is_not_imported_into_a_vrf() {
     let m = mac_ip(Some("203.0.113.1"), false);
     let r = compute(&fabric(m.clone()), &View).unwrap();
@@ -191,6 +197,27 @@ fn a_mac_ip_route_with_no_tunnel_end_is_unknown() {
         ),
         "{:?}",
         r.routes
+    );
+    for d in ["l1", "s1", "l2"] {
+        let Some(RouteState::Unknown(u)) = state(&r, d, "default", &m.nlri()) else {
+            panic!("{d} {:?}", r.routes)
+        };
+        assert!(
+            u.details.iter().any(|d| d.contains("vni 10010 at l1")),
+            "{u}"
+        );
+    }
+    let complete = mac_ip(Some("203.0.113.1"), true);
+    let input = fabric(complete.clone());
+    let restored = compute(&input, &View).unwrap();
+    for d in ["l1", "s1", "l2"] {
+        assert!(
+            matches!(state(&restored,d,"default",&complete.nlri()),Some(RouteState::Selected(s)) if s.best.next_hop==Some(ip("203.0.113.1")))
+        );
+    }
+    assert_eq!(
+        remote_macs(&restored, &input.processes)["l2"][0].tunnel_end,
+        Ok(ip("203.0.113.1"))
     );
 }
 
@@ -228,6 +255,12 @@ fn two_macs_with_the_same_rd_and_host_ip_keep_their_own_bindings() {
             .push(second.clone());
         let r = compute(&input, &View).unwrap();
         let macs = remote_macs(&r, &input.processes);
+        assert_eq!(macs["l2"].len(), 2);
+        for m in [&a, &b] {
+            assert!(
+                matches!(state(&r,"l2","default",&m.nlri()),Some(RouteState::Selected(s)) if s.best.mac_vni==Some(m.vni))
+            );
+        }
         let got: BTreeSet<_> = macs["l2"].iter().map(|m| (m.mac, m.vni)).collect();
         assert_eq!(got, BTreeSet::from([(a.mac, a.vni), (b.mac, b.vni)]));
         assert!(state(&r, "l2", "default", &a.key).is_none());
@@ -265,15 +298,29 @@ fn an_ordinary_ibgp_gateway_is_never_an_evpn_tunnel_end() {
         for row in overlays.get(&k).into_iter().flatten() {
             assert!(!row.tunnel_ends.contains(&ip("198.51.100.1")), "{row:?}");
         }
+        assert!(
+            overlays
+                .get(&k)
+                .into_iter()
+                .flatten()
+                .all(|row| row.prefix != pfx(HOST))
+        );
+        let Some(RouteState::Selected(sel)) = state(&result, "l2", "A", &key(HOST)) else {
+            panic!()
+        };
+        assert_eq!(
+            sel.multipath()
+                .map(|p| (p.next_hop.unwrap(), p.leaked.is_some()))
+                .collect::<BTreeSet<_>>(),
+            [(ip("198.51.100.1"), false), (ip("203.0.113.1"), true)].into()
+        );
         let plain = install_candidates(&result, &input.processes);
         for row in plain.get(&k).into_iter().flatten() {
             assert!(!row.gateways.contains(&ip("203.0.113.1")), "{row:?}");
         }
-        assert!(
-            plain[&k]
-                .iter()
-                .any(|c| c.prefix == pfx(HOST) && c.route.unknown_reason().is_some())
-        );
+        assert!(plain[&k].iter().any(|c| c.prefix == pfx(HOST)
+            && c.route.unknown_reason()
+                == Some("BGP multipath with different next-hop resolution contexts")));
         assert!(
             matches!(state(&result, "l2", "A", &key(HOST)), Some(RouteState::Selected(s)) if s.mixed_resolution())
         );
@@ -306,7 +353,33 @@ fn duplicate_type_two_rows_merge_sources_and_disputed_bindings_remain_unknown() 
             let got = state(&r, "l2", "default", &a.nlri()).unwrap();
             if conflict {
                 assert!(matches!(got, RouteState::Unknown(_)), "{got:?}");
-                assert!(remote["l2"].iter().all(|m| m.tunnel_end.is_err()));
+                assert!(!remote["l2"].is_empty());
+                let spans = remote["l2"]
+                    .iter()
+                    .flat_map(|m| m.spans.iter().cloned())
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    spans,
+                    [SourceSpan::line("mac", 1), SourceSpan::line("mac", 2)].into()
+                );
+                for mac in &remote["l2"] {
+                    assert_eq!((mac.mac, mac.vni), (a.mac, a.vni));
+                    assert!(
+                        mac.tunnel_end
+                            .as_ref()
+                            .unwrap_err()
+                            .contains("conflicting MAC/IP observations"),
+                        "{mac:?}"
+                    );
+                }
+                for isolated in [&a, &b] {
+                    let i = fabric(isolated.clone());
+                    let result = compute(&i, &View).unwrap();
+                    assert_eq!(
+                        remote_macs(&result, &i.processes)["l2"][0].tunnel_end,
+                        Ok(isolated.next_hop.unwrap())
+                    );
+                }
             } else {
                 assert!(matches!(got, RouteState::Selected(_)));
                 assert_eq!(remote["l2"].len(), 1);

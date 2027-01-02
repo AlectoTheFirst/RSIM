@@ -84,6 +84,7 @@ fn edge_twin(e: Estate) -> rsim_engine::Twin {
 
 fn check(t: &rsim_engine::Twin, expected: &str, kind: Option<VerdictKind>) {
     let a = packet(t, "198.51.100.130");
+    assert_eq!(a.branch_count(), 1);
     let route = a
         .branches()
         .flat_map(|b| b.steps)
@@ -100,6 +101,38 @@ fn check(t: &rsim_engine::Twin, expected: &str, kind: Option<VerdictKind>) {
             "{:?}",
             route.provenance
         );
+    }
+    if expected == "alternatives not collected" {
+        assert!(route.reason.detail.contains("203.0.113.3"), "{route:?}");
+    }
+    if expected == "no route" {
+        assert_eq!(route.reason.code, rsim_core::ReasonCode::NoRoute);
+        assert_eq!(
+            a.branches()
+                .next()
+                .unwrap()
+                .steps
+                .last()
+                .unwrap()
+                .function
+                .as_str(),
+            "n1/route"
+        );
+    }
+    if let Some(hop) = expected.strip_prefix("via ") {
+        assert!(
+            route
+                .reason
+                .detail
+                .contains(&format!("via {hop} on Ethernet1/2")),
+            "{route:?}"
+        );
+        assert!(
+            matches!(a.verdict(),Some(rsim_core::Verdict::Unknown(r)) if r.code==rsim_core::ReasonCode::IncompleteTable&&r.detail.contains(hop)),
+            "{:?}",
+            a.verdict()
+        );
+        assert!(a.reply_of(0).is_none());
     }
     if let Some(k) = kind {
         assert_eq!(a.verdict().unwrap().kind(), k);
@@ -164,6 +197,9 @@ fn outside_peer_requires_the_same_presented_as() {
             config.replace("description isp", "description upstream")
         };
         for e in builds(devices.clone(), tables.clone(), &[replace("n1", new)]) {
+            let b = e.bgp_routing.as_ref().unwrap();
+            let process = b.input.processes.iter().find(|p| p.device == "n1").unwrap();
+            assert_eq!(process.asn.0, if changed { 64503 } else { 64501 });
             if changed {
                 let why = "the AS of the session differs from the base";
                 assert!(
@@ -215,6 +251,10 @@ fn recursive_gateway_requires_proven_med() {
             let installed = &b.installed[&("n1".into(), "default".into())];
             let prefix = q.parse().unwrap();
             assert!(installed.routes.contains_key(&prefix));
+            assert_eq!(
+                installed.next_hops[&prefix],
+                BTreeSet::from([ip("203.0.113.2")])
+            );
             let retry = rsim_ingest::bgp_build::resolving(&b.installed);
             assert_eq!(
                 retry
@@ -228,6 +268,8 @@ fn recursive_gateway_requires_proven_med() {
             );
             let t = edge_twin(e);
             let direct = packet(&t, "192.0.2.9");
+            assert_eq!(direct.branch_count(), 1);
+            assert!(direct.reply_of(0).is_none());
             assert!(
                 direct
                     .branches()
@@ -457,7 +499,14 @@ fn removing_redistribution_checks_the_other_border() {
         for e in builds(devices.clone(), tables, std::slice::from_ref(&layer)) {
             let t = edge_twin(e);
             let local = xr_packet(&t);
-            assert_eq!(local.verdict().unwrap().kind(), VerdictKind::Drop);
+            assert_eq!(local.branch_count(), 1);
+            let branch = local.branches().next().unwrap();
+            let end = branch.steps.last().unwrap();
+            assert_eq!(end.function.as_str(), "x1/route");
+            assert!(
+                matches!(branch.verdict, rsim_core::Verdict::Drop(r) if r.code == rsim_core::ReasonCode::NullRoute && r.detail.contains(P)),
+                "{branch:?}"
+            );
             assert!(local.reply_of(0).is_none());
             check(&t, expected, kind);
         }
@@ -497,6 +546,18 @@ fn an_omitted_next_hop_column_of_a_received_row_is_not_the_peer_address() {
         .find(|g| g.prefix.to_string() == "198.51.100.128/25")
         .unwrap();
     assert_ne!(g.category, Category::Match);
+    let affected = seeds.iter().find(|s| s.key.prefix.to_string() == P);
+    assert!(affected.is_none());
+    assert_eq!(g.category, Category::NotComputed, "{g:?} {:?}", b.gaps);
+    assert!(
+        g.reason.contains("next hop not collected")
+            || g.computed
+                .as_ref()
+                .and_then(|c| c.unknown.as_ref())
+                .is_some_and(|s| s.contains("next hop not collected")),
+        "{g:?} {:?}",
+        b.gaps
+    );
 }
 
 #[test]

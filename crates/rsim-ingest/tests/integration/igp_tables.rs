@@ -265,6 +265,10 @@ fn static_ipv4(rules: &BTreeMap<String, rsim_routing::DefaultRules>) -> ThroughD
 #[test]
 fn the_ios_xe_rules_of_a_computed_next_hop_through_a_default_route() {
     let rules = iosxe_rules("", "", "");
+    assert_eq!(
+        rules.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["MGMT", "RED", "default"]
+    );
     for (vrf, r) in &rules {
         assert_eq!(
             *r,
@@ -280,6 +284,10 @@ fn the_ios_xe_rules_of_a_computed_next_hop_through_a_default_route() {
         "ip route static install-routes-recurse-via-nexthop\nipv6 route static resolve default\n",
         "",
         "",
+    );
+    assert_eq!(
+        rules.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["MGMT", "RED", "default"]
     );
     for (vrf, r) in &rules {
         assert_eq!(r.static_ipv4, ThroughDefault::NotKnown, "{vrf}");

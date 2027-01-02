@@ -1815,6 +1815,43 @@ mod tests {
     #[test]
     fn the_upsert_names_each_settings_column_once() {
         let sql = upsert("devices", &["name", "device_group"]);
+        let fields = [
+            "credential",
+            "route",
+            "ssh_algorithms",
+            "ssh_mode",
+            "ssh_channels",
+            "nxos_json",
+            "tls_trust",
+            "tls_ca_file",
+            "capture_bgp",
+            "timeout_seconds",
+            "section_timeout_seconds",
+            "request_timeout_seconds",
+            "paged_section_timeout_seconds",
+            "retries",
+            "ha",
+            "interval_seconds",
+            "orchestrator_release",
+            "api_base",
+            "concurrency",
+            "refresh_seconds",
+            "network_edge",
+            "page_size",
+            "collection",
+            "branch",
+            "schema_profile",
+            "facility_filter",
+            "import_sites",
+        ];
+        assert_eq!(SETTINGS, fields);
+        for col in fields {
+            assert_eq!(
+                sql.matches(&format!("{col} = EXCLUDED.{col}")).count(),
+                1,
+                "{col}"
+            );
+        }
         assert!(sql.starts_with("INSERT INTO devices (name, device_group, credential, route,"));
         assert!(sql.contains("VALUES ($1, $2, $3,"));
         assert!(sql.contains(&format!("${})", 2 + SETTINGS.len())));
@@ -1826,6 +1863,60 @@ mod tests {
             settings_params(&Settings::default()).unwrap().len(),
             SETTINGS.len()
         );
+    }
+
+    #[tokio::test]
+    async fn settings_upsert_persists_each_populated_column() {
+        let Some(db) = crate::test_database("inventory_settings_upsert").await else {
+            return;
+        };
+        let group = Group {
+            name: "core".into(),
+            vendor: "nxos".into(),
+            description: None,
+            settings: Settings::default(),
+        };
+        db.apply(
+            "admin",
+            &[
+                Change::PutCredential(
+                    Credential::env("account", CredentialSource::Env, "CORE"),
+                    None,
+                ),
+                Change::PutRoute(Route {
+                    name: "path".into(),
+                    proxy: None,
+                    proxy_credential: None,
+                    jumps: vec![],
+                }),
+                Change::PutGroup(group.clone()),
+            ],
+        )
+        .await
+        .unwrap();
+        let wanted = serde_json::json!({
+            "credential":"account","route":"path","ssh_algorithms":"legacy","ssh_mode":"shell",
+            "ssh_channels":3,"nxos_json":"native","tls_trust":"ca","tls_ca_file":"/ca.pem",
+            "capture_bgp":"all","timeout_seconds":11,"section_timeout_seconds":12,
+            "request_timeout_seconds":13,"paged_section_timeout_seconds":14,"retries":5,
+            "ha":"one","interval_seconds":120,"orchestrator_release":"6.4.0","api_base":"/api/v2",
+            "concurrency":7,"refresh_seconds":320,"network_edge":"on","page_size":25,
+            "collection":"manual","branch":"lab","schema_profile":"core-profile",
+            "facility_filter":"west","import_sites":"on"
+        });
+        let changed = Group {
+            settings: serde_json::from_value(wanted.clone()).unwrap(),
+            ..group
+        };
+        db.apply("admin", &[Change::PutGroup(changed.clone())])
+            .await
+            .unwrap();
+        assert_eq!(db.load().await.unwrap().groups, [changed]);
+        // Check the physical column names independently of the row decoder.
+        let mut slot = db.client.lock().await;
+        let client = db.client(&mut slot).await.unwrap();
+        let actual:serde_json::Value=client.query_one("SELECT to_jsonb(g)-'name'-'vendor'-'description' FROM device_groups g WHERE name='core'",&[]).await.unwrap().get(0);
+        assert_eq!(actual, wanted);
     }
 
     #[test]
@@ -1884,6 +1975,19 @@ mod tests {
 
     #[test]
     fn a_unique_violation_is_a_conflict_with_the_constraint_and_the_table() {
+        crate::cases::check!(
+            a_unique_violation_is_a_conflict_with_the_constraint_and_the_table_case,
+            a_foreign_key_violation_is_a_conflict_with_the_constraint_and_the_table,
+            a_check_violation_is_an_invalid_record_with_the_constraint_and_the_table,
+            a_violation_with_no_constraint_name_gives_the_kind_of_the_constraint,
+            a_not_null_violation_is_an_invalid_record_with_the_column_and_the_table,
+            a_value_too_long_is_an_invalid_record_with_the_column_where_present,
+            an_undefined_table_is_a_schema_error_with_the_migrate_command,
+            a_sqlstate_with_no_text_of_its_own_is_a_database_error_with_the_code,
+        );
+    }
+
+    fn a_unique_violation_is_a_conflict_with_the_constraint_and_the_table_case() {
         let e = db_error(
             &SqlState::UNIQUE_VIOLATION,
             Some("devices_pkey"),
@@ -1899,7 +2003,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_foreign_key_violation_is_a_conflict_with_the_constraint_and_the_table() {
         let e = db_error(
             &SqlState::FOREIGN_KEY_VIOLATION,
@@ -1917,7 +2020,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_check_violation_is_an_invalid_record_with_the_constraint_and_the_table() {
         let e = db_error(
             &SqlState::CHECK_VIOLATION,
@@ -1935,7 +2037,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_violation_with_no_constraint_name_gives_the_kind_of_the_constraint() {
         assert_eq!(
             db_error(&SqlState::UNIQUE_VIOLATION, None, None, None),
@@ -1947,7 +2048,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_not_null_violation_is_an_invalid_record_with_the_column_and_the_table() {
         assert_eq!(
             db_error(
@@ -1964,7 +2064,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_value_too_long_is_an_invalid_record_with_the_column_where_present() {
         assert_eq!(
             db_error(
@@ -1981,7 +2080,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn an_undefined_table_is_a_schema_error_with_the_migrate_command() {
         assert_eq!(
             db_error(&SqlState::UNDEFINED_TABLE, None, None, None),
@@ -1995,7 +2093,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_sqlstate_with_no_text_of_its_own_is_a_database_error_with_the_code() {
         assert_eq!(
             db_error(&SqlState::from_code("22P02"), None, Some("devices"), None),
@@ -2011,6 +2108,44 @@ mod tests {
     fn the_migrations_are_in_order() {
         assert!(MIGRATIONS.windows(2).all(|w| w[0].0 < w[1].0));
         assert_eq!(MIGRATIONS[0].0, 1);
+        let expected = [
+            (1, "inventory"),
+            (2, "auth"),
+            (3, "managed_credentials"),
+            (4, "collection"),
+            (5, "interval"),
+            (6, "tls_public"),
+            (7, "orchestrator"),
+            (8, "equinix"),
+            (9, "manual_collection"),
+            (10, "access_tiers_and_sso"),
+            (11, "whatif_storage"),
+            (12, "github_api_base"),
+            (13, "infrahub"),
+            (14, "sites"),
+            (15, "twin_config_scope"),
+            (16, "ignored_devices"),
+            (17, "pin_replacement"),
+            (18, "other_names"),
+            (19, "long_queries"),
+            (20, "scenario_roots"),
+        ];
+        assert_eq!(
+            MIGRATIONS
+                .iter()
+                .map(|&(v, name, _)| (v, name))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        for ((version, name), (_, _, sql)) in expected.into_iter().zip(MIGRATIONS) {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join(format!("migrations/{version:04}_{name}.sql"));
+            assert_eq!(
+                *sql,
+                std::fs::read_to_string(path).unwrap(),
+                "{version} {name}"
+            );
+        }
     }
 
     #[test]

@@ -300,6 +300,74 @@ fn main() {
         t.elapsed().as_secs_f64(),
         peak_above(start)
     ));
+    // These checks run after measurement. Count every speaker, including
+    // isolated roots, and compare the selected paths with the wire layout.
+    assert_eq!(jobs.len(), inputs.len());
+    assert_eq!(sequential.len(), inputs.len());
+    let by_root = sequential
+        .iter()
+        .map(|c| (c.router_id, c))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(by_root.len(), routers);
+    for i in 0..routers {
+        let c = by_root[&loopback(i)];
+        assert_eq!(c.version, Version::V2);
+        assert!(c.gaps.is_empty(), "{i} {:?}", c.gaps);
+        assert_eq!(c.router_costs.len(), routers - 1, "{i}");
+    }
+    for source in [0, routers / 2, routers - 1] {
+        let c = by_root[&loopback(source)];
+        for destination in [0, routers / 2, routers - 1] {
+            if source == destination {
+                continue;
+            }
+            let star = shape == "star";
+            let distance = |i: usize, j: usize| {
+                if star {
+                    usize::from(i != j) * (1 + usize::from(i != 0 && j != 0))
+                } else {
+                    (i / columns).abs_diff(j / columns) + (i % columns).abs_diff(j % columns)
+                }
+            };
+            let hops = distance(source, destination);
+            let cost = 10 * u32::try_from(hops).unwrap();
+            let rid = loopback(destination);
+            assert_eq!(c.router_costs[&(BACKBONE, rid)], cost);
+            let route = c.route(rsim_core::Prefix::host(IpAddr::V4(rid))).unwrap();
+            assert_eq!(
+                (route.path_type, route.metric),
+                (rsim_routing::ospf::PathType::IntraArea, cost + 1)
+            );
+            assert!(route.unknown.is_none());
+            let mut first = Vec::new();
+            for neighbor in 0..routers {
+                if distance(source, neighbor) != 1 || 1 + distance(neighbor, destination) != hops {
+                    continue;
+                }
+                let near = source.min(neighbor);
+                let far = source.max(neighbor);
+                let k = if star {
+                    far - 1
+                } else {
+                    // Count the horizontal and vertical /31s in the
+                    // preceding cells, then the right edge in this cell.
+                    let before = near - near / columns + near.min(routers.saturating_sub(columns));
+                    before + usize::from(far - near == columns && near % columns + 1 < columns)
+                };
+                let (low, high) = link(k);
+                first.push(IpAddr::V4(if neighbor == near { low } else { high }));
+            }
+            first.sort();
+            assert!(!first.is_empty());
+            let mut actual = route
+                .next_hops
+                .iter()
+                .map(|hop| hop.gateway)
+                .collect::<Vec<_>>();
+            actual.sort();
+            assert_eq!(actual, first, "{shape} {source} -> {destination}");
+        }
+    }
     assert!(
         parallel == sequential,
         "the 2 runs give the same calculations"

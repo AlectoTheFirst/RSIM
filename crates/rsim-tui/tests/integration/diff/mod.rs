@@ -205,13 +205,42 @@ fn the_changed_rows_fade_from_selected_to_their_colour_in_400_ms() {
 #[test]
 fn the_load_of_a_newer_snapshot_marks_the_rows_that_changed() {
     let dir = folder("diff-load");
-    fixture_store::write(&dir);
+    fixture_store::write_triangle(&dir);
     let local = Arc::new(Local::with_store(&dir));
     let (mut a, api) = started_arc(local.clone(), false);
     command(&mut a, &api, "devices show");
     let old = a.view.as_ref().unwrap().grid.clone().unwrap().rows;
     let first = a.pinned.clone().unwrap();
-    let second = remove_device(&dir, "site1");
+    let store = rsim_store::Store::open(dir.join("store"), fixture_store::keys(&dir)).unwrap();
+    let snap = store.latest().unwrap().unwrap();
+    let r3 = &snap.devices["r3"];
+    let mut cycle = store
+        .begin(store.head_manifest().unwrap().unwrap().time + 1000)
+        .unwrap();
+    cycle.remove("r1");
+    cycle
+        .add(rsim_store::DeviceUpdate {
+            device: r3.device.clone(),
+            vendor: r3.vendor.clone(),
+            collected_at: r3.collected_at,
+            sections: r3.sections.clone(),
+            tables: Default::default(),
+            management_address: Some("192.0.2.3".into()),
+            ssh_host_key: r3.ssh_host_key.clone(),
+            other_names: r3.other_names.clone(),
+            ha: r3.ha,
+        })
+        .unwrap();
+    let second = rsim_contract::twin::snapshot_name(
+        cycle
+            .prepare()
+            .unwrap()
+            .unwrap()
+            .publish()
+            .unwrap()
+            .manifest
+            .time,
+    );
     let jobs = a.tick(POLL);
     assert_eq!(jobs.len(), 1);
     run(&mut a, &api, jobs);
@@ -220,14 +249,33 @@ fn the_load_of_a_newer_snapshot_marks_the_rows_that_changed() {
     assert_eq!(jobs.len(), 1);
     run(&mut a, &api, jobs);
     assert_eq!(a.newer.as_deref(), Some(second.as_str()), "{first}");
+    assert_eq!(a.pinned.as_deref(), Some(first.as_str()));
+    let before = a.view.as_ref().unwrap();
+    assert_eq!(before.grid.as_ref().unwrap().rows, old);
+    assert_eq!(
+        old.iter()
+            .map(|r| r[0].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["r1", "r2", "r3"]
+    );
+    assert!(before.changed.is_empty());
     press_run(&mut a, &api, KeyCode::Char('L'));
     assert_eq!(a.error, None);
     assert_eq!(a.pinned.as_deref(), Some(second.as_str()));
     let v = a.view.as_ref().unwrap();
     let rows = &v.grid.as_ref().unwrap().rows;
-    let changed: Vec<usize> = (0..rows.len())
-        .filter(|&i| !old.contains(&rows[i]))
-        .collect();
-    assert_eq!(v.changed, changed);
-    assert!(rows.len() < old.len());
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0], old[1]);
+    assert_eq!(rows[1][0], "r3");
+    let address = v
+        .grid
+        .as_ref()
+        .unwrap()
+        .columns
+        .iter()
+        .position(|c| c == "management_address")
+        .unwrap();
+    assert_ne!(old[2][address], "192.0.2.3");
+    assert_eq!(rows[1][address], "192.0.2.3");
+    assert_eq!(v.changed, [1]);
 }

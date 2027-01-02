@@ -57,7 +57,13 @@ fn the_product_counts_installed_choices_only_after_local_effects_collapse() {
             );
             if equal == n {
                 assert!(matches!(group.convergence, Convergence::Converged { .. }));
-                for candidates in install_candidates(&result, &lab.input.processes).values() {
+                let installed = install_candidates(&result, &lab.input.processes);
+                assert_eq!(installed.len(), n);
+                for i in 0..n {
+                    let candidates = &installed[&(format!("edge{i:02}"), "default".into())];
+                    assert_eq!(candidates.len(), 1);
+                    assert_eq!(candidates[0].prefix, pfx(P));
+                    assert_eq!(candidates[0].gateways.len(), 2);
                     assert_eq!(
                         candidates[0]
                             .gateways
@@ -80,6 +86,13 @@ fn the_product_counts_installed_choices_only_after_local_effects_collapse() {
             let mut witnessed = BTreeSet::new();
             for outcome in outcomes {
                 assert_eq!(outcome.routes.len(), n);
+                for i in 0..n {
+                    let at = result
+                        .routes
+                        .at(&format!("edge{i:02}"), "default", &key(P))
+                        .unwrap();
+                    assert!(outcome.routes.contains_key(&at));
+                }
                 let mut vector = Vec::new();
                 for (&at, state) in &outcome.routes {
                     let owner = result.routes.resolve(at).unwrap();

@@ -26,6 +26,13 @@ fn seed() -> (BgpInput, Seed, usize) {
 
 #[test]
 fn the_retained_receipt_and_endpoint_names_count_toward_domain_bytes() {
+    crate::cases::check!(
+        the_retained_receipt_and_endpoint_names_count_toward_domain_bytes_case,
+        repeated_provenance_counts_both_logical_file_names_in_the_domain,
+    );
+}
+
+fn the_retained_receipt_and_endpoint_names_count_toward_domain_bytes_case() {
     let (input, mut seed, base) = seed();
     let process = &input.processes[0];
     seed.path.peer.asn = process.asn;
@@ -36,7 +43,6 @@ fn the_retained_receipt_and_endpoint_names_count_toward_domain_bytes() {
     boundary(&seed.path, cost);
 }
 
-#[test]
 fn repeated_provenance_counts_both_logical_file_names_in_the_domain() {
     let (_, mut seed, base) = seed();
     let name = "edge/received";

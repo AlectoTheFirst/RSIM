@@ -137,12 +137,33 @@ def selection(suite, suites):
     return args + ["-E", filterset(tests)]
 
 
-def check_list(suite, suites, report):
+def read_report(data):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate entry in compiled inventory: {key}")
+            result[key] = value
+        return result
+
+    return json.loads(data, object_pairs_hook=unique)
+
+
+def matched_tests(report):
     matched = {}
     for binary, details in report["rust-suites"].items():
         for name, case in details["testcases"].items():
             if case["filter-match"]["status"] == "matches":
+                if type(case["ignored"]) is not bool:
+                    raise ValueError(f"invalid ignore status for {binary} {name}")
                 matched[binary, name] = case["ignored"]
+    return matched
+
+
+def check_list(suite, suites, report):
+    matched = matched_tests(report)
+    if not matched:
+        raise ValueError(f"{suite} matched no tests")
     if suite == "inventory":
         ignored = {test for test, flag in matched.items() if flag}
         check("compiled ignored tests", suites["slow"] | suites["evpn"], ignored)
@@ -173,7 +194,7 @@ def main():
     report = subprocess.check_output(
         ["cargo", "nextest", "list", "--message-format", "json", *args], env=env
     )
-    check_list(suite, suites, json.loads(report))
+    check_list(suite, suites, read_report(report))
     if suite != "inventory":
         if suite == "evpn":
             args.extend(["--test-threads", "1"])

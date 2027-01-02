@@ -20,3 +20,7 @@ pub mod server;
 pub mod sso;
 pub mod ui;
 pub mod whatif_store;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

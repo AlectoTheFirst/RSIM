@@ -619,6 +619,27 @@ impl Fib {
         )
     }
 
+    /// Used and reserved bytes of each compacted allocation, in order of
+    /// prefix index, route entries, next-hop groups and source file handles.
+    /// The group and file counts exclude allocations behind their handles.
+    pub fn storage_bytes(&self) -> [(usize, usize); 4] {
+        fn storage<T>(values: &Vec<T>) -> (usize, usize) {
+            (
+                std::mem::size_of_val(values.as_slice()),
+                values.capacity() * std::mem::size_of::<T>(),
+            )
+        }
+        [
+            (
+                self.trie.compact_index_bytes::<()>(0),
+                self.trie.heap_bytes(),
+            ),
+            storage(&self.entries),
+            storage(&self.groups),
+            storage(&self.files),
+        ]
+    }
+
     fn route_bytes(&self) -> usize {
         self.trie.heap_bytes()
             + self.computed_only.capacity() * std::mem::size_of::<Prefix>()
@@ -1086,10 +1107,14 @@ mod tests {
         }
         let mut reference: Fib = [(prefix, version(127))].into_iter().collect();
         reference.shrink_to_fit();
-        table.shrink_to_fit();
+        check_compaction(&mut table, &reference);
         assert_eq!(table, reference);
-        assert_eq!(table.heap_bytes(), reference.heap_bytes());
-        assert_eq!(table.spare_capacity(), 0);
+        assert_eq!(table.get(&prefix), Some(version(127)));
+        assert_eq!(table.groups().len(), 1);
+        assert_eq!(table.files.len(), 1);
+        assert_eq!(&*table.files[0], "routes-127");
+        assert_eq!(table.file_ids.len(), 1);
+        assert_eq!(table.group_ids.len(), 1);
     }
 
     #[test]
@@ -1141,6 +1166,7 @@ mod tests {
     fn prefix_walk_matches_sorted_entries_in_both_families() {
         let mut f = Fib::new();
         assert_eq!(f.prefixes().next(), None);
+        let mut inserted = std::collections::BTreeSet::new();
         for raw in [
             "2001:db8::1/128",
             "192.0.2.0/25",
@@ -1154,7 +1180,10 @@ mod tests {
             "192.0.2.0/32",
             "198.51.100.10/32",
         ] {
-            f.insert(raw.parse().unwrap(), route("out"));
+            let prefix: Prefix = raw.parse().unwrap();
+            inserted.insert(prefix);
+            f.insert(prefix, route("out"));
+            assert!(f.prefixes().eq(inserted.iter().copied()));
             assert_eq!(
                 f.prefixes().collect::<Vec<_>>(),
                 f.entries().into_iter().map(|(p, _)| p).collect::<Vec<_>>()
@@ -1182,7 +1211,14 @@ mod tests {
         .into_iter()
         .map(|(p, i)| (p.parse().unwrap(), route(i)))
         .collect();
-        let (groups, _, _) = f.split(&set("10.1.0.0/16"), 5);
+        let one = set("10.1.0.0/16");
+        let (groups, missed, unknown) = f.split(&one, 5);
+        assert!(missed.is_empty() && unknown.is_empty());
+        assert_eq!(groups[0].packets, one);
+        assert_eq!(groups[0].sample, ["10.1.0.0/16".parse().unwrap()]);
+        if groups[0].exact {
+            assert_eq!(groups[0].count, 1);
+        }
         assert_eq!(groups.len(), 1);
         let g = &groups[0];
         let names: Vec<String> = g.sample.iter().map(ToString::to_string).collect();
@@ -1191,16 +1227,51 @@ mod tests {
         assert!(g.exact || g.count >= names.len());
 
         // All of 10/8: both groups, each with its own routes.
-        let (groups, unmatched, _) = f.split(&set("10.0.0.0/8"), 5);
+        let all = set("10.0.0.0/8");
+        let (groups, unmatched, unknown) = f.split(&all, 5);
+        assert!(unknown.is_empty());
+        check_routes(&groups, &all);
         assert!(unmatched.is_empty());
         assert_eq!(groups.len(), 2);
         let total: usize = groups.iter().map(|g| g.count).sum();
         assert!(total >= 4, "{total}");
     }
 
+    fn check_routes(groups: &[GroupRoutes<'_>], input: &PacketSet) {
+        let special = input.in_prefix(AddrField::Dst, &"10.3.0.0/16".parse().unwrap());
+        let ordinary = input.difference(&special);
+        assert_eq!(groups.len(), 2);
+        for (port, packets, prefixes) in [
+            (
+                "eth1",
+                ordinary,
+                vec!["10.0.0.0/8", "10.1.0.0/16", "10.2.0.0/16"],
+            ),
+            ("eth2", special, vec!["10.3.0.0/16"]),
+        ] {
+            let g = groups
+                .iter()
+                .find(|g| g.group.next_hops[0].interface.as_str() == port)
+                .unwrap();
+            assert_eq!(g.packets, packets);
+            assert_eq!(
+                g.sample,
+                prefixes
+                    .iter()
+                    .map(|p| p.parse::<Prefix>().unwrap())
+                    .collect::<Vec<_>>()
+            );
+            if g.exact {
+                assert_eq!(g.count, prefixes.len());
+            } else {
+                assert!(g.count >= prefixes.len());
+            }
+        }
+    }
+
     #[test]
     fn a_whole_subtree_keeps_routes_for_translated_packets() {
-        let f: Fib = [
+        let mut f: Fib = [
             ("10.0.0.0/8", "eth1"),
             ("10.1.0.0/16", "eth1"),
             ("10.2.0.0/16", "eth1"),
@@ -1209,6 +1280,15 @@ mod tests {
         .into_iter()
         .map(|(p, i)| (p.parse().unwrap(), route(i)))
         .collect();
+        for (i, prefix) in ["10.0.0.0/8", "10.1.0.0/16", "10.2.0.0/16", "10.3.0.0/16"]
+            .into_iter()
+            .enumerate()
+        {
+            let p = prefix.parse().unwrap();
+            let mut r = f.get(&p).unwrap();
+            r.spans = vec![SourceSpan::line("routes", i as u32 + 1)];
+            f.insert(p, r);
+        }
         let translated = set("10.0.0.0/8").rewrite(&Rewrite {
             src_ip: Some(FieldValue::Known("198.51.100.1".parse().unwrap())),
             dscp: Some(FieldValue::Unknown),
@@ -1217,9 +1297,19 @@ mod tests {
         let (groups, unmatched, uncertain) = f.split(&translated, 5);
         assert!(unmatched.is_empty() && uncertain.is_empty());
         assert_eq!(groups.len(), 2);
+        check_routes(&groups, &translated);
         for g in &groups {
-            assert!(!g.sample.is_empty());
-            assert!(!g.spans.is_empty());
+            let lines = if g.group.next_hops[0].interface.as_str() == "eth1" {
+                1..=3
+            } else {
+                4..=4
+            };
+            assert_eq!(
+                g.spans,
+                lines
+                    .map(|n| SourceSpan::line("routes", n))
+                    .collect::<Vec<_>>()
+            );
         }
     }
 
@@ -1267,6 +1357,26 @@ mod tests {
         assert_eq!(f.groups().len(), 3);
         let p: Prefix = "10.3.0.0/16".parse().unwrap();
         assert_eq!(f.get(&p).unwrap().unknown_reason(), Some("b"));
+        let (groups, _, uncertain) = f.split(&set("10.0.0.0/8"), 5);
+        assert!(uncertain.is_empty());
+        assert_eq!(groups.len(), 3);
+        for (why, prefixes) in [
+            (Some("a"), vec!["10.1.0.0/16", "10.2.0.0/16"]),
+            (Some("b"), vec!["10.3.0.0/16"]),
+            (None, vec!["10.4.0.0/16"]),
+        ] {
+            let g = groups
+                .iter()
+                .find(|g| g.group.unknown.as_ref().map(|(_, text)| text.as_str()) == why)
+                .unwrap();
+            assert_eq!(
+                g.sample,
+                prefixes
+                    .into_iter()
+                    .map(|p| p.parse::<Prefix>().unwrap())
+                    .collect::<Vec<_>>()
+            );
+        }
     }
 
     #[test]
@@ -1387,8 +1497,13 @@ mod tests {
         for (prefix, flag, line) in inputs {
             let p = prefix.parse().unwrap();
             let packets = whole.in_prefix(AddrField::Dst, &p);
-            let one = f.split(&packets, 1).0;
+            let (one, unselected, uncertain) = f.split(&packets, 1);
+            assert!(unselected.is_empty() && uncertain.is_empty());
             assert_eq!(one.len(), 1);
+            assert_eq!(one[0].packets, packets);
+            assert_eq!(one[0].sample, [p]);
+            assert_eq!(one[0].guards, [flag]);
+            assert_eq!(one[0].spans, [SourceSpan::line("r1/routes", line)]);
             let both = groups.iter().find(|g| g.sample == [p]).unwrap();
             assert_eq!(both.packets, packets);
             assert_eq!(both.guards, [flag]);
@@ -1396,14 +1511,39 @@ mod tests {
             assert_eq!(both.differs, one[0].differs);
             assert_eq!(both.matches_collected, one[0].matches_collected);
             assert_eq!(both.differs, flag == RibGuardFlag::DiffersFromCollected);
+            assert_eq!(
+                both.matches_collected,
+                flag == RibGuardFlag::MatchesCollected
+            );
+            let host = if line == 7 {
+                "192.0.2.127/32"
+            } else {
+                "192.0.2.128/32"
+            };
+            let single = set(host);
+            let (selected, missed, unknown) = f.split(&single, 1);
+            assert!(missed.is_empty() && unknown.is_empty());
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].packets, single);
+            assert_eq!(selected[0].sample, [p]);
+            assert_eq!(selected[0].guards, [flag]);
+            assert_eq!(selected[0].spans, both.spans);
+            assert_eq!(selected[0].group, both.group);
         }
         f.set_guard(
             &"192.0.2.128/25".parse().unwrap(),
             RibGuardFlag::MatchesCollected,
         );
-        let (groups, _, _) = f.split(&whole, 1);
+        let (groups, missed, unknown) = f.split(&whole, 1);
+        assert!(missed.is_empty() && unknown.is_empty());
         assert_eq!(groups.len(), 1);
-        assert!(groups[0].matches_collected);
+        let merged = &groups[0];
+        assert_eq!(merged.packets, whole);
+        assert_eq!(merged.count, 2);
+        assert_eq!(merged.sample, ["192.0.2.0/25".parse().unwrap()]);
+        assert_eq!(merged.spans, [SourceSpan::line("r1/routes", 7)]);
+        assert_eq!(merged.guards, [RibGuardFlag::MatchesCollected]);
+        assert!(merged.matches_collected && !merged.differs);
     }
 
     #[test]
@@ -1445,9 +1585,34 @@ mod tests {
         assert_eq!(groups[0].guards, vec![RibGuardFlag::MatchesCollected]);
     }
 
+    fn check_compaction(table: &mut Fib, reference: &Fib) {
+        table.entries.reserve(4096);
+        table.groups.reserve(4096);
+        table.files.reserve(4096);
+        let staging = table.storage_bytes();
+        assert!(staging[1..].iter().all(|(used, held)| held > used));
+        table.shrink_to_fit();
+        for (i, ((used, held), (live, compact))) in table
+            .storage_bytes()
+            .into_iter()
+            .zip(reference.storage_bytes())
+            .enumerate()
+        {
+            assert_eq!(used, live, "allocation {i}");
+            assert!(
+                held >= used && held <= compact,
+                "allocation {i} holds {held} bytes, compact {compact}, used {used}"
+            );
+            if staging[i].1 > compact {
+                assert!(held < staging[i].1);
+            }
+        }
+        assert!(table.heap_bytes() <= reference.heap_bytes());
+    }
+
     #[test]
-    fn an_entry_has_16_bytes_and_a_shrunk_table_has_no_spare_room() {
-        assert_eq!(std::mem::size_of::<Entry>(), 16);
+    fn compact_entries_retain_every_ipv4_and_ipv6_mapping() {
+        assert!(std::mem::size_of::<Entry>() <= 16);
         let mut f = Fib::new();
         for i in 0..=255u8 {
             for net in [[192, 0, 2], [198, 51, 100], [203, 0, 113]] {
@@ -1457,10 +1622,14 @@ mod tests {
             let b = std::net::Ipv6Addr::from((0x2001_0db8_u128 << 96) | (u128::from(i) << 64));
             f.insert(Prefix::new(b.into(), 64), route("eth2"));
         }
-        assert!(f.spare_capacity() > 0);
         let before = f.entries();
-        f.shrink_to_fit();
-        assert_eq!(f.spare_capacity(), 0);
+        let mut compact: Fib = before.iter().cloned().collect();
+        compact.shrink_to_fit();
+        check_compaction(&mut f, &compact);
+        for (prefix, route) in &before {
+            assert_eq!(f.get(prefix).as_ref(), Some(route));
+            assert_eq!(f.lookup(prefix.addr()).unwrap().0, *prefix);
+        }
         assert_eq!(f.entries(), before);
         assert_eq!(f.len(), 1024);
     }
@@ -1503,6 +1672,11 @@ mod tests {
         let mut all = Vec::new();
         f.each_span(&mut |s| all.push(s.clone()));
         assert_eq!(all.len(), 4);
+        let mut expected = r.spans;
+        expected.extend(route("eth1").spans);
+        all.sort();
+        expected.sort();
+        assert_eq!(all, expected);
     }
 
     #[test]
@@ -1552,6 +1726,11 @@ mod tests {
             .unwrap()
             .sample;
         assert_eq!(s1, s2);
-        assert_eq!(s1[0], "10.1.0.0/16".parse().unwrap());
+        assert_eq!(
+            s1,
+            &(1..=5)
+                .map(|i| format!("10.{i}.0.0/16").parse::<Prefix>().unwrap())
+                .collect::<Vec<_>>()
+        );
     }
 }

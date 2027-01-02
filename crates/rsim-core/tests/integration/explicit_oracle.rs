@@ -151,6 +151,21 @@ fn dummy() -> Header {
     Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_UDP)
 }
 
+fn winner(ps: &[&str], a: IpAddr) -> Option<Prefix> {
+    ps.iter()
+        .map(|p| p.parse::<Prefix>().unwrap())
+        .filter(|p| match (p.addr(), a) {
+            (IpAddr::V4(x), IpAddr::V4(y)) => {
+                (u32::from(x) ^ u32::from(y)).leading_zeros() >= u32::from(p.len())
+            }
+            (IpAddr::V6(x), IpAddr::V6(y)) => {
+                (u128::from(x) ^ u128::from(y)).leading_zeros() >= u32::from(p.len())
+            }
+            _ => false,
+        })
+        .max_by_key(|p| p.len())
+}
+
 fn arena() -> Arc<SetArena> {
     SetArena::standalone()
 }
@@ -246,6 +261,36 @@ fn with_flow(h: &Header, f: Flow) -> Header {
     h
 }
 
+/// Construct one fully stated reply member while preserving the original
+/// request's protocol and family through a change in the outer header.
+fn reply_member(original: &Header, mut current: Header) -> PacketPair {
+    current.dscp = FieldValue::Known(0);
+    current.ecn = FieldValue::Known(0);
+    if current.tcp_flags.is_unstated() {
+        current.tcp_flags = FieldValue::Known(0x10);
+    }
+    if current.icmp_type.is_unstated() {
+        current.icmp_type = FieldValue::Known(0);
+    }
+    if current.icmp_code.is_unstated() {
+        current.icmp_code = FieldValue::Known(0);
+    }
+    let mut original = original.clone();
+    std::mem::swap(&mut original.src_ip, &mut original.dst_ip);
+    std::mem::swap(&mut original.src_port, &mut original.dst_port);
+    std::mem::swap(&mut original.src_mac, &mut original.dst_mac);
+    original.dscp = current.dscp;
+    original.ecn = current.ecn;
+    if original.tcp_flags.is_present() && current.tcp_flags.is_present() {
+        original.tcp_flags = current.tcp_flags;
+    }
+    if original.icmp_type.is_present() && current.icmp_type.is_present() {
+        original.icmp_type = current.icmp_type;
+        original.icmp_code = current.icmp_code;
+    }
+    PacketPair { original, current }
+}
+
 fn oracle_config(cases: u32) -> ProptestConfig {
     ProptestConfig {
         max_global_rejects: 16_384,
@@ -278,6 +323,16 @@ proptest! {
             prop_assert!(ea.contains(&w), "{:?}", w);
         }
         prop_assert_eq!(sa.project_original(), sa.clone());
+        prop_assert_eq!(sa.witness().is_none(),ea.is_empty());
+        prop_assert_eq!(sb.witness().is_none(),eb.is_empty());
+        let make = |n| PacketSet::single(&ar,&stated(ip("192.0.2.11"),ip("203.0.113.1"),n));
+        let shared=make(101);
+        let left=sa.union(&shared).union(&make(102));
+        let right=sb.union(&shared).union(&make(103));
+        prop_assert_eq!(left.intersect(&right),set(&ar,&inter).union(&shared));
+        prop_assert_eq!(left.difference(&right),set(&ar,&diff).union(&make(102)));
+        prop_assert_eq!(right.difference(&left),sb.difference(&sa).union(&make(103)));
+        prop_assert_eq!(ar.fault(),None);
     }
 
     #[test]
@@ -287,6 +342,9 @@ proptest! {
         let inverted = pred.definite() != pred.upper() && pred.upper().fields().dscp != ValueCond::Any;
         let built = SetBase::build([&pred]);
         prop_assert_eq!(built.is_err(), inverted);
+        if inverted {
+            prop_assert!(matches!(&built,Err(rsim_core::DdError::InvariantBroken(_))));
+        }
         let ar = match built {
             Ok(b) if base => SetArena::new(&b, None),
             _ => arena(),
@@ -330,8 +388,8 @@ proptest! {
         let mut uncertain = Vec::new();
         for p in &ea {
             match addr(&p.current) {
-                FieldValue::Known(a) => match t.longest_match(a) {
-                    Some((pfx, _)) => match want.iter_mut().find(|(q, _)| *q == pfx) {
+                FieldValue::Known(a) => match winner(&ps,a) {
+                    Some(pfx) => match want.iter_mut().find(|(q, _)| *q == pfx) {
                         Some((_, v)) => v.push(p.clone()),
                         None => want.push((pfx, vec![p.clone()])),
                     },
@@ -376,7 +434,6 @@ proptest! {
         for p in &ea {
             let mut c = p.current.clone();
             rw.apply_to(&mut c);
-            prop_assume!(c.src_ip != FieldValue::Unknown || c.dst_ip != FieldValue::Unknown);
             want_cur = want_cur.union(&PacketSet::single(&ar, &c.reply()));
         }
         let r = s.reply();
@@ -387,35 +444,7 @@ proptest! {
         for p in &ea {
             let mut c = p.current.clone();
             rw.apply_to(&mut c);
-            let mut rep = c.reply();
-            rep.dscp = FieldValue::Known(0);
-            rep.ecn = FieldValue::Known(0);
-            if rep.tcp_flags.is_unstated() {
-                rep.tcp_flags = FieldValue::Known(0x10);
-            }
-            if rep.icmp_type.is_unstated() {
-                rep.icmp_type = FieldValue::Known(0);
-            }
-            if rep.icmp_code.is_unstated() {
-                rep.icmp_code = FieldValue::Known(0);
-            }
-            let mut orig = p.original.clone();
-            std::mem::swap(&mut orig.src_ip, &mut orig.dst_ip);
-            std::mem::swap(&mut orig.src_port, &mut orig.dst_port);
-            std::mem::swap(&mut orig.src_mac, &mut orig.dst_mac);
-            orig.dscp = rep.dscp;
-            orig.ecn = rep.ecn;
-            if orig.tcp_flags.is_present() && rep.tcp_flags.is_present() {
-                orig.tcp_flags = rep.tcp_flags;
-            }
-            if orig.icmp_type.is_present() && rep.icmp_type.is_present() {
-                orig.icmp_type = rep.icmp_type;
-                orig.icmp_code = rep.icmp_code;
-            }
-            let pair = PacketPair {
-                original: orig,
-                current: rep,
-            };
+            let pair = reply_member(&p.original, c.reply());
             prop_assert!(r.contains(&pair));
         }
         prop_assert!(r.has_free_levels() && r.has_valid_tags());
@@ -426,9 +455,306 @@ proptest! {
         a in headers(),
         rw in rewrite(),
         later in headers(),
+        source in 1024u16..40000,
     ) {
         prop_assume!(same_family(&rw, &a));
         check_session(explicit(&a), rw, explicit(&later))?;
+        check_translated_session(source, false)?;
+    }
+}
+
+fn check_translated_session(source: u16, wrapped: bool) -> Result<(), TestCaseError> {
+    use FieldValue::Known;
+    let ar = arena();
+    let original = stated(ip("192.0.2.10"), ip("203.0.113.53"), 53).with_src_port(source);
+    let mut entry = original.clone();
+    if wrapped {
+        let src = ip("198.51.100.1");
+        let dst = ip("198.51.100.2");
+        let mut outer = stated(src, dst, 4789).with_src_port(49152);
+        outer.encap.push(Encap::Vxlan { src, dst, vni: 77 });
+        entry = original.encapsulate(&outer).unwrap();
+    }
+    let row = |original: &Header, current: &Header| {
+        PacketSet::pair(
+            &ar,
+            &PacketPair {
+                original: original.clone(),
+                current: current.clone(),
+            },
+        )
+    };
+    let lookup = row(&original, &entry);
+    let mut wire = entry.clone().with_src_port(52000);
+    wire.src_ip = Known(ip("198.51.100.99"));
+    let commit = row(&original, &wire);
+    let (left, right) = lookup.session_binding(&commit);
+    let forward = lookup.session_lookup_binding(&left, &right, SessionDirection::Forward);
+    prop_assert!(!commit.is_empty());
+    prop_assert_eq!(forward.matched, commit.clone());
+    prop_assert!(
+        forward.unmatched.is_empty()
+            && forward.ambiguous.is_empty()
+            && forward.uncertain.is_empty()
+    );
+
+    let reply = |src: &str, sport, dst: &str, dport| {
+        let mut h = stated(ip(src), ip(dst), dport).with_src_port(sport);
+        h.src_mac = Known(Mac([0, 0, 0x5e, 0, 0x53, 2]));
+        h.dst_mac = Known(Mac([0, 0, 0x5e, 0, 0x53, 1]));
+        h
+    };
+    let key = reply("203.0.113.53", 53, "192.0.2.10", source);
+    let (peer, port, restored) = if wrapped {
+        (
+            "198.51.100.2",
+            4789,
+            reply("198.51.100.2", 4789, "198.51.100.1", 49152),
+        )
+    } else {
+        ("203.0.113.53", 53, key.clone())
+    };
+    let reversed = reply(peer, port, "198.51.100.99", 52000);
+    let hit = row(&key, &reversed);
+    let mut bad_mac = key.clone();
+    bad_mac.dst_mac = Known(Mac([0, 0, 0x5e, 0, 0x53, 3]));
+    let mut bad_addr = reversed.clone();
+    bad_addr.dst_ip = Known(ip("198.51.100.100"));
+    let mut miss = row(&key, &reversed.clone().with_dst_port(52001))
+        .union(&row(&bad_mac, &reversed))
+        .union(&row(&key, &bad_addr));
+    if wrapped {
+        miss = miss.union(&row(&key, &key));
+    }
+    let varied = key.clone().with_dscp(46);
+    let probes = hit.union(&row(&varied, &reversed)).union(&miss);
+    let expected = row(&key, &restored).union(&row(&varied, &restored));
+    prop_assert!(!expected.is_empty() && !hit.is_empty() && !miss.is_empty());
+    let result = probes.session_lookup_binding(&left, &right, SessionDirection::Reply);
+    prop_assert_eq!(result.matched, expected);
+    prop_assert_eq!(result.unmatched, miss);
+    prop_assert!(result.ambiguous.is_empty() && result.uncertain.is_empty());
+
+    let other = entry.with_src_port(50001);
+    let multi = lookup.union(&row(&original, &other));
+    let (left, right) = multi.session_binding(&commit);
+    let result = hit.session_lookup_binding(&left, &right, SessionDirection::Reply);
+    prop_assert_eq!(result.ambiguous, hit);
+    prop_assert!(
+        result.matched.is_empty() && result.unmatched.is_empty() && result.uncertain.is_empty()
+    );
+    prop_assert!(ar.fault().is_none());
+    Ok(())
+}
+
+#[test]
+fn the_two_rewrites_and_reverse_pairs_keep_their_owners() {
+    let ar = arena();
+    let mut input = PacketSet::single(&ar, &dummy()).empty();
+    let mut expected = input.empty();
+    let mut returns = input.empty();
+    let mut crossed = input.empty();
+    let mut wrong_returns = input.empty();
+    let mut rows = Vec::new();
+    let reverse = |addr, port, peer, service| {
+        let mut h = stated(ip(peer), ip(addr), port).with_src_port(service);
+        std::mem::swap(&mut h.src_mac, &mut h.dst_mac);
+        h.dscp = FieldValue::Unstated;
+        h.ecn = FieldValue::Unstated;
+        h
+    };
+    for (client, source, other) in [("192.0.2.1", 40001, 40002), ("192.0.2.2", 40002, 40001)] {
+        let h = stated(ip(client), ip("203.0.113.53"), 53).with_src_port(source);
+        input = input.union(&PacketSet::single(&ar, &h));
+        let current = stated(ip("198.51.100.1"), ip("203.0.113.53"), 53).with_src_port(source);
+        let row = PacketPair {
+            original: h.clone(),
+            current: current.clone(),
+        };
+        expected = expected.union(&PacketSet::pair(&ar, &row));
+        rows.push(row);
+        crossed = crossed.union(&PacketSet::pair(
+            &ar,
+            &PacketPair {
+                original: h,
+                current: current.with_src_port(other),
+            },
+        ));
+        let one = PacketSet::single(&ar, &reverse(client, source, "203.0.113.53", 53));
+        let back = |port| {
+            one.rewrite(&Rewrite {
+                dst_ip: Some(FieldValue::Known(ip("198.51.100.1"))),
+                dst_port: Some(FieldValue::Known(port)),
+                ..Default::default()
+            })
+        };
+        returns = returns.union(&back(source));
+        wrong_returns = wrong_returns.union(&back(other));
+    }
+    let wire = input.rewrite(&Rewrite {
+        src_ip: Some(FieldValue::Known(ip("198.51.100.1"))),
+        ..Default::default()
+    });
+    assert_eq!(wire, expected);
+    assert!(!crossed.is_empty() && wire.intersect(&crossed).is_empty());
+    assert_eq!(wire.reply(), returns);
+    assert!(!wrong_returns.is_empty() && returns.intersect(&wrong_returns).is_empty());
+    exact_description(&rows, &wire.describe()).unwrap();
+    let members = wire.describe();
+    assert!(
+        !members
+            .iter()
+            .any(|m| member_contains(m, &crossed.witness().unwrap()))
+    );
+    assert_eq!(ar.fault(), None);
+}
+
+#[test]
+fn opposing_inner_and_outer_addresses_and_ports_select_only_the_outer_flow() {
+    let ar = arena();
+    let inner = stated(ip("10.0.0.1"), ip("10.0.0.2"), 53);
+    let mut input = PacketSet::single(&ar, &inner).empty();
+    let mut expected = input.empty();
+    let mut responses = input.empty();
+    let mut members = Vec::new();
+    for (index, dest) in ["198.51.100.2", "198.51.100.3"].into_iter().enumerate() {
+        let inner = inner.clone().with_src_port(40000 + index as u16);
+        let src = ip("198.51.100.1");
+        let dst = ip(dest);
+        let mut outer = stated(src, dst, 4789).with_src_port(49000 + index as u16);
+        outer.encap.push(Encap::Vxlan {
+            src,
+            dst,
+            vni: 100 + index as u32,
+        });
+        let mut current = outer.clone();
+        current.inner = Some(Box::new(inner.clone()));
+        let row = PacketPair {
+            original: inner.clone(),
+            current: current.clone(),
+        };
+        members.push(row.clone());
+        input = input.union(&PacketSet::pair(&ar, &row));
+        current.dst_port = FieldValue::Known(8472);
+        expected = expected.union(&PacketSet::pair(
+            &ar,
+            &PacketPair {
+                original: inner.clone(),
+                current,
+            },
+        ));
+        let mut back =
+            stated(ip("10.0.0.2"), ip("10.0.0.1"), 40000 + index as u16).with_src_port(53);
+        std::mem::swap(&mut back.src_mac, &mut back.dst_mac);
+        back.dscp = FieldValue::Unstated;
+        back.ecn = FieldValue::Unstated;
+        let response = PacketSet::single(&ar, &back).rewrite(&Rewrite {
+            src_ip: Some(FieldValue::Known(dst)),
+            dst_ip: Some(FieldValue::Known(src)),
+            src_port: Some(FieldValue::Known(4789)),
+            dst_port: Some(FieldValue::Known(49000 + index as u16)),
+            ..Default::default()
+        });
+        responses = responses.union(&response);
+    }
+    assert_eq!(
+        input.rewrite(&Rewrite {
+            dst_port: Some(FieldValue::Known(8472)),
+            ..Default::default()
+        }),
+        expected
+    );
+    assert_eq!(input.reply(), responses);
+    let no_ips = Rewrite {
+        src_ip: Some(FieldValue::Unknown),
+        dst_ip: Some(FieldValue::Unknown),
+        ..Default::default()
+    };
+    let anonymous = input.rewrite(&no_ips).reply();
+    assert_eq!(anonymous, responses.rewrite(&no_ips));
+    // Both owners have a possible outer response. The two crossed
+    // assignments must stay impossible even after hiding both addresses.
+    let known = input.reply();
+    for (client, wire, dest, other) in [
+        (40000, 49000, "198.51.100.2", 40001),
+        (40001, 49001, "198.51.100.3", 40000),
+    ] {
+        let mut current = stated(ip(dest), ip("198.51.100.1"), wire).with_src_port(4789);
+        let mut original = stated(ip("10.0.0.2"), ip("10.0.0.1"), client).with_src_port(53);
+        std::mem::swap(&mut current.src_mac, &mut current.dst_mac);
+        std::mem::swap(&mut original.src_mac, &mut original.dst_mac);
+        for (answers, hide) in [(&known, false), (&anonymous, true)] {
+            if hide {
+                current.src_ip = FieldValue::Unknown;
+                current.dst_ip = FieldValue::Unknown;
+            }
+            let mut reply = PacketPair {
+                original: original.clone(),
+                current: current.clone(),
+            };
+            assert!(answers.contains(&reply), "{reply:?}");
+            reply.original.dst_port = FieldValue::Known(other);
+            assert!(!answers.contains(&reply), "{reply:?}");
+        }
+    }
+    let p = |port| {
+        RulePredicate::exact(MatchFields {
+            dst_port: PortCond::one(port),
+            ..MatchFields::any()
+        })
+    };
+    assert_eq!(input.split(&p(53)).unmatched, input);
+    assert_eq!(input.split(&p(4789)).matched, input);
+    let mut table = TriePrefixTable::new();
+    for (prefix, key) in [
+        ("10.0.0.0/8", 0),
+        ("198.51.100.0/24", 1),
+        ("198.51.100.3/32", 2),
+    ] {
+        table.insert(prefix.parse().unwrap(), key);
+    }
+    let part = input.partition_by_prefix(AddrField::Dst, &table);
+    assert!(part.uncertain.is_empty() && part.unmatched.is_empty());
+    assert_eq!(part.matched.len(), 2);
+    for (_, key, set) in part.matched {
+        assert_eq!(set, PacketSet::pair(&ar, &members[*key - 1]));
+    }
+    let members_desc = input.describe();
+    exact_description(&members, &members_desc).unwrap();
+    let mut crossed = members[0].clone();
+    crossed.current.encap = members[1].current.encap.clone();
+    assert!(!members_desc.iter().any(|m| member_contains(m, &crossed)));
+    let mut crossed = members[0].clone();
+    crossed.current.inner = members[1].current.inner.clone();
+    assert!(!members_desc.iter().any(|m| member_contains(m, &crossed)));
+    assert_eq!(ar.fault(), None);
+}
+
+#[test]
+fn split_bounds_keep_hit_miss_and_uncertainty_separate() {
+    let upper = Match::from(MatchFields {
+        protocol: ValueCond::one(PROTO_UDP),
+        dst_port: PortCond::one(53),
+        ..MatchFields::any()
+    });
+    let pred = RulePredicate::bounded(upper.clone().with_dscp(ValueCond::one(46)), upper);
+    let base = SetBase::build([&pred]).unwrap();
+    for ar in [arena(), SetArena::new(&base, None)] {
+        let one = |port, dscp| {
+            PacketSet::single(
+                &ar,
+                &stated(ip("192.0.2.1"), ip("192.0.2.2"), port).with_dscp(dscp),
+            )
+        };
+        let yes = one(53, 46);
+        let no = one(54, 46);
+        let maybe = one(53, 0);
+        let parts = yes.union(&no).union(&maybe).split(&pred);
+        assert_eq!(
+            (parts.matched, parts.unmatched, parts.uncertain),
+            (yes, no, maybe)
+        );
+        assert_eq!(ar.fault(), None);
     }
 }
 
@@ -568,6 +894,24 @@ fn an_unknown_port_matches_its_own_session_and_is_uncertain_against_a_known_port
         ..Rewrite::default()
     });
     let r = known.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
+    assert_eq!(r.uncertain, known);
+    assert!(r.unmatched.is_empty() && r.ambiguous.is_empty());
+    for allocated in [5000, 5001] {
+        let wire = commit.rewrite(&Rewrite {
+            src_port: Some(FieldValue::Known(allocated)),
+            ..Default::default()
+        });
+        let (entry, actual) = lookup.session_binding(&wire);
+        let split = known.session_lookup_binding(&entry, &actual, SessionDirection::Reply);
+        assert!(split.uncertain.is_empty() && split.ambiguous.is_empty());
+        if allocated == 5000 {
+            assert_eq!(split.matched, lookup.reply());
+            assert!(split.unmatched.is_empty());
+        } else {
+            assert_eq!(split.unmatched, known);
+            assert!(split.matched.is_empty());
+        }
+    }
     assert!(r.matched.is_empty());
     assert!(!r.uncertain.is_empty());
     let other = known.rewrite(&Rewrite {
@@ -576,18 +920,25 @@ fn an_unknown_port_matches_its_own_session_and_is_uncertain_against_a_known_port
     });
     let r = other.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty() && r.uncertain.is_empty());
+    assert_eq!(r.unmatched, other);
+    assert!(r.ambiguous.is_empty());
     let wrong_sport = known.rewrite(&Rewrite {
         src_port: Some(FieldValue::Known(80)),
         ..Rewrite::default()
     });
     let r = wrong_sport.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty() && r.uncertain.is_empty());
+    assert_eq!(r.unmatched, wrong_sport);
+    assert!(r.ambiguous.is_empty());
     let unk_ip = known.rewrite(&Rewrite {
         src_ip: Some(FieldValue::Unknown),
         ..Rewrite::default()
     });
     let r = unk_ip.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.matched.is_empty() && !r.uncertain.is_empty() && r.unmatched.is_empty());
+    assert_eq!(r.uncertain, unk_ip);
+    assert!(r.ambiguous.is_empty());
+    assert_eq!(ar.fault(), None);
 }
 
 #[test]
@@ -711,7 +1062,13 @@ fn a_definite_match_outside_the_upper_bound_is_uncertain() {
     let pred = RulePredicate::bounded(udp, dns);
     let web = stated(ip("192.0.2.1"), ip("198.51.100.1"), 80);
     assert_eq!(pred.classify(&web), MatchClass::Uncertain);
-    let s = PacketSet::single(&arena(), &web).split(&pred);
+    let ar = arena();
+    let s = PacketSet::single(&ar, &web).split(&pred);
+    assert!(
+        matches!(ar.fault(), Some(rsim_core::DdError::InvariantBroken(_))),
+        "{:?}",
+        ar.fault()
+    );
     assert!(s.matched.is_empty() && s.unmatched.is_empty());
     assert!(!s.uncertain.is_empty());
     let dns_request = stated(ip("192.0.2.1"), ip("198.51.100.1"), 53);
@@ -722,37 +1079,16 @@ fn a_definite_match_outside_the_upper_bound_is_uncertain() {
 }
 
 #[test]
-fn a_split_by_a_definite_match_outside_the_upper_bound_leaves_a_fault_on_the_arena() {
-    let udp: Match = MatchFields {
-        protocol: ValueCond::one(PROTO_UDP),
-        ..MatchFields::any()
-    }
-    .into();
-    let dns: Match = MatchFields {
-        protocol: ValueCond::one(PROTO_UDP),
-        dst_port: PortCond::one(53),
-        ..MatchFields::any()
-    }
-    .into();
-    let ar = arena();
-    let web = stated(ip("192.0.2.1"), ip("198.51.100.1"), 80);
-    let s = PacketSet::single(&ar, &web).split(&RulePredicate::bounded(udp, dns));
-    assert!(s.matched.is_empty() && s.unmatched.is_empty() && !s.uncertain.is_empty());
-    assert!(
-        matches!(ar.fault(), Some(rsim_core::DdError::InvariantBroken(_))),
-        "{:?}",
-        ar.fault()
-    );
-}
-
-#[test]
 fn a_header_with_2_address_families_gives_the_empty_set() {
-    let ar = arena();
     for (src, dst) in [("192.0.2.1", "2001:db8::1"), ("2001:db8::1", "192.0.2.1")] {
+        let ar = arena();
         let h = stated(ip(src), ip(dst), 53);
         assert!(PacketSet::single(&ar, &h).is_empty(), "{src} {dst}");
         assert!(!PacketSet::single(&ar, &dummy()).contains(&request_pair(&h)));
+        assert!(!PacketSet::single(&ar, &stated(ip(src), ip(src), 53)).is_empty());
+        assert_eq!(ar.fault(), None);
     }
+    let ar = arena();
     let inner = stated(ip("198.51.100.1"), ip("198.51.100.2"), 53);
     let mut outer = Header::request(ip("192.0.2.1"), ip("192.0.2.2"), 47).untagged();
     outer.dscp = FieldValue::Known(0);
@@ -765,6 +1101,17 @@ fn a_header_with_2_address_families_gives_the_empty_set() {
     }];
     let s = PacketSet::single(&ar, &inner).encapsulate(&outer);
     assert!(s.done.is_empty() && s.nested.is_empty());
+    outer.encap = vec![Encap::Gre {
+        src: ip("192.0.2.1"),
+        dst: ip("192.0.2.2"),
+    }];
+    assert!(
+        !PacketSet::single(&ar, &inner)
+            .encapsulate(&outer)
+            .done
+            .is_empty()
+    );
+    assert_eq!(ar.fault(), None);
 }
 
 #[test]
@@ -800,6 +1147,19 @@ fn a_rewrite_of_an_unstated_tag_keeps_the_untagged_frames() {
     let rewritten = PacketSet::single(&ar, &h).rewrite(&rw);
     let after = PacketSet::single(&ar, &after).forget_original();
     assert!(rewritten.forget_original().is_subset(&after));
+    let plain = PacketSet::single(&ar, &h.clone().untagged());
+    assert_eq!(rewritten.filter_original(&plain), plain);
+    let mut tag = h.clone().untagged();
+    tag.vlan = FieldValue::Known(10);
+    tag.l2_priority = FieldValue::Known(5);
+    tag.vlan_tpid = FieldValue::Known(0x8100);
+    let original = PacketSet::single(&ar, &h);
+    assert_eq!(rewritten.project_original(), original);
+    assert_eq!(
+        rewritten.difference(&plain).forget_original(),
+        PacketSet::single(&ar, &tag).forget_original()
+    );
+    assert_eq!(ar.fault(), None);
 }
 
 #[test]
@@ -822,6 +1182,19 @@ fn a_correlated_session_binding_restores_many_to_one_snat_replies() {
     let reply = commit.reply();
     let r = reply.session_lookup_binding(&entry_flow, &commit_flow, SessionDirection::Reply);
     assert!(r.uncertain.is_empty() && r.ambiguous.is_empty() && r.unmatched.is_empty());
+    let reverse = |addr, port| {
+        PacketSet::single(
+            &ar,
+            &Header::request(ip("192.0.2.9"), ip(addr), PROTO_UDP)
+                .with_src_port(53)
+                .with_dst_port(port),
+        )
+    };
+    let expected = reverse("10.0.0.1", 40000).union(&reverse("10.0.0.2", 40001));
+    assert_eq!(r.matched, expected);
+    assert!(r.matched.intersect(&reverse("10.0.0.1", 40001)).is_empty());
+    assert!(r.matched.intersect(&reverse("10.0.0.2", 40000)).is_empty());
+    assert_eq!(ar.fault(), None);
     assert!(
         r.matched
             .intersects_prefix(AddrField::Dst, &"10.0.0.1/32".parse().unwrap())
@@ -843,7 +1216,6 @@ fn sets_of_two_queries_give_a_fault_and_then_empty_sets() {
     assert!(b.fault().is_none());
 }
 
-#[test]
 fn a_copy_to_another_arena_has_the_same_members() {
     let (a, b) = (arena(), arena());
     let x =
@@ -858,6 +1230,13 @@ fn a_copy_to_another_arena_has_the_same_members() {
 
 #[test]
 fn a_copy_to_an_arena_of_another_base_has_the_same_members() {
+    crate::cases::check!(
+        a_copy_to_an_arena_of_another_base_has_the_same_members_case,
+        a_copy_to_another_arena_has_the_same_members,
+    );
+}
+
+fn a_copy_to_an_arena_of_another_base_has_the_same_members_case() {
     let port = |p: u16| {
         RulePredicate::exact(MatchFields {
             dst_port: PortCond::one(p),
@@ -937,6 +1316,14 @@ fn holds(v: &Values, x: FieldValue<u128>, addr: Option<IpAddr>, orig: FieldValue
         (Values::Absent, FieldValue::Absent) => true,
         (Values::Unknown, FieldValue::Unknown) => true,
         (Values::Original, x) => x == orig,
+        (Values::Translated(prefix), FieldValue::Known(x)) => {
+            let width = if prefix.is_ipv4() { 32 } else { 128 };
+            let mask = u128::MAX
+                .checked_shr(128 - (width - u32::from(prefix.len())))
+                .unwrap_or(0);
+            addr.is_some_and(|a| prefix.contains(a))
+                && orig.known().is_some_and(|o| x & mask == o & mask)
+        }
         (Values::Ranges(rs), FieldValue::Known(x)) => rs.iter().any(|&(lo, hi)| lo <= x && x <= hi),
         (Values::Prefixes(ps), FieldValue::Known(_)) => {
             addr.is_some_and(|a| ps.iter().any(|p| p.contains(a)))
@@ -1006,6 +1393,7 @@ fn encap_holds(d: &Option<rsim_core::EncapDesc>, h: &Header) -> bool {
                 ),
             };
             d.kind == kind
+                && d.ipv6 == h.ipv6
                 && r(&d.src, src)
                 && r(&d.dst, dst)
                 && r(&d.vni, vni)
@@ -1013,6 +1401,57 @@ fn encap_holds(d: &Option<rsim_core::EncapDesc>, h: &Header) -> bool {
         }
         _ => false,
     }
+}
+
+/// Count a Cartesian product independently of the diagram. A reference to
+/// the original or a host-preserving translation adds no independent choice.
+fn header_population(header: &rsim_core::HeaderDesc) -> u128 {
+    fn choices(value: &Values) -> u128 {
+        match value {
+            Values::Absent | Values::Unknown | Values::Original | Values::Translated(_) => 1,
+            Values::Ranges(rs) => rs.iter().fold(0u128, |n, &(lo, hi)| {
+                n.saturating_add((hi - lo).saturating_add(1))
+            }),
+            Values::Prefixes(ps) => ps.iter().fold(0u128, |n, p| {
+                let width = if p.is_ipv4() { 32 } else { 128 };
+                n.saturating_add(
+                    1u128
+                        .checked_shl(width - u32::from(p.len()))
+                        .unwrap_or(u128::MAX),
+                )
+            }),
+        }
+    }
+    let mut size = header
+        .fields
+        .iter()
+        .map(|(_, v)| choices(v))
+        .fold(1, u128::saturating_mul);
+    if let Some(encap) = &header.encap {
+        for v in [&encap.src, &encap.dst, &encap.vni, &encap.label] {
+            size = size.saturating_mul(choices(v));
+        }
+    }
+    if let Some(inner) = &header.inner {
+        size = size.saturating_mul(header_population(inner));
+    }
+    size
+}
+
+fn exact_description(rows: &[PacketPair], members: &[Member]) -> Result<(), TestCaseError> {
+    prop_assert_eq!(rows.is_empty(), members.is_empty());
+    for pair in rows {
+        let hits = members.iter().filter(|m| member_contains(m, pair)).count();
+        prop_assert_eq!(hits, 1, "{:?} in {:?}", pair, members);
+    }
+    for member in members {
+        let hits = rows.iter().filter(|p| member_contains(member, p)).count();
+        let size =
+            header_population(&member.original).saturating_mul(header_population(&member.current));
+        prop_assert!(hits > 0);
+        prop_assert_eq!(size, hits as u128, "{:?}", member);
+    }
+    Ok(())
 }
 
 proptest! {
@@ -1035,16 +1474,8 @@ proptest! {
         want.sort();
         want.dedup();
         let s = set(&ar, &want);
-        let members = s.describe();
-        for p in &want {
-            let n = members.iter().filter(|m| member_contains(m, p)).count();
-            prop_assert_eq!(n, 1, "{:?} in {:?}", p, members);
-        }
-        // The set of the explicit pairs has as many pairs as the members
-        // hold: each member of these sets holds exactly the pairs in it.
-        for m in &members {
-            prop_assert!(want.iter().any(|p| member_contains(m, p)), "{:?}", m);
-        }
+        exact_description(&want, &s.describe())?;
+        prop_assert!(ar.fault().is_none());
     }
 }
 
@@ -1354,15 +1785,25 @@ proptest! {
                 PacketPair { original: p.original.clone(), current: c }
             })
             .collect());
-        let r = set(&ar, &ea).rewrite(&rw);
+        let input = set(&ar,&ea);
+        let r = input.rewrite(&rw);
         prop_assert_eq!(&r, &set(&ar, &want));
+        prop_assert_eq!(r.project_original(),input.project_original());
+        for p in &ea {
+            let one = PacketSet::pair(&ar,p).rewrite(&rw);
+            let image = one.witness().unwrap();
+            prop_assert_eq!(&image.original,&p.original);
+            prop_assert_eq!(&image.current.inner,&p.current.inner);
+        }
+        prop_assert_eq!(ar.fault(),None);
         prop_assert!(r.has_free_levels() && r.has_valid_tags());
     }
 
     #[test]
     fn a_split_of_an_encapsulated_pair_reads_the_outer_header(ea in pairs(), pred in predicate()) {
         let ar = arena();
-        let inverted = SetBase::build([&pred]).is_err();
+        let inverted = pred.definite()!=pred.upper() && pred.upper().fields().dscp!=ValueCond::Any;
+        prop_assert_eq!(SetBase::build([&pred]).is_err(),inverted);
         let class = |c: MatchClass| -> Explicit {
             ea.iter().filter(|p| pred.classify(&p.current) == c).cloned().collect()
         };
@@ -1414,8 +1855,8 @@ proptest! {
                 }
                 continue;
             };
-            match t.longest_match(a) {
-                Some((pfx, _)) => add_to(&mut want, pfx, p),
+            match winner(&ps,a) {
+                Some(pfx) => add_to(&mut want, pfx, p),
                 None => unmatched.push(p.clone()),
             }
         }
@@ -1433,10 +1874,8 @@ proptest! {
         let s = set(&ar, &ea);
         let mut want_cur = s.empty();
         for p in &ea {
-            // A reply with 2 unknown addresses does not record the address
-            // family, so the explicit model cannot state it.
+            // The outer header retains its family even with both addresses unknown.
             let r = p.current.reply();
-            prop_assume!(r.src_ip != FieldValue::Unknown || r.dst_ip != FieldValue::Unknown);
             want_cur = want_cur.union(&PacketSet::single(&ar, &r));
         }
         let r = s.reply();
@@ -1444,7 +1883,12 @@ proptest! {
             r.project(&rsim_core::HEADER_FIELDS),
             want_cur.project(&rsim_core::HEADER_FIELDS)
         );
+        for p in &ea {
+            let pair = reply_member(&p.original,p.current.reply());
+            prop_assert!(r.contains(&pair),"{:?}",pair);
+        }
         prop_assert!(r.has_free_levels() && r.has_valid_tags());
+        prop_assert_eq!(ar.fault(), None);
     }
 
     #[test]
@@ -1452,6 +1896,7 @@ proptest! {
         lookup in pairs(),
         rw in rewrite(),
         probe in pairs(),
+        source in 1024u16..40000,
     ) {
         prop_assume!(same_family(&rw, &currents(&lookup)));
         // The relation joins the lookup and the commit by the original
@@ -1460,6 +1905,7 @@ proptest! {
         let mut lookup = lookup;
         lookup.dedup_by(|a, b| a.original == b.original);
         check_session(lookup, rw, probe)?;
+        check_translated_session(source, true)?;
     }
 
     /// Each pair of the set is in exactly 1 member of its description, and
@@ -1469,14 +1915,7 @@ proptest! {
         let ar = arena();
         let s = set(&ar, &ea);
         let members = s.describe();
-        prop_assert_eq!(members.is_empty(), ea.is_empty());
-        for p in &ea {
-            let n = members.iter().filter(|m| member_contains(m, p)).count();
-            prop_assert_eq!(n, 1, "{:?} in {:?}", p, members);
-        }
-        for m in &members {
-            prop_assert!(ea.iter().any(|p| member_contains(m, p)), "{:?}", m);
-        }
+        exact_description(&ea, &members)?;
         prop_assert!(ar.fault().is_none());
     }
 }
@@ -1501,6 +1940,13 @@ fn a_single_encapsulated_request_has_the_inner_header_as_its_original_request() 
     let h = inner.encapsulate(&o).unwrap();
     let s = PacketSet::single(&ar, &h);
     assert_eq!(s, PacketSet::single(&ar, &inner).encapsulate(&o).done);
+    assert_eq!(s.project_original(), PacketSet::single(&ar, &inner));
+    let mut outer = o.clone();
+    outer.encap.clear();
+    assert!(
+        s.filter_original(&PacketSet::single(&ar, &outer))
+            .is_empty()
+    );
     let w = s.witness().unwrap();
     assert_eq!(w.current.encap, o.encap);
     assert!(PacketSet::single(&ar, &w.original).contains(&PacketPair {
@@ -1514,11 +1960,24 @@ fn a_single_encapsulated_request_has_the_inner_header_as_its_original_request() 
 #[should_panic(expected = "no unstated field")]
 fn an_outer_header_with_an_unstated_field_is_refused() {
     let ar = arena();
-    let mut o = Header::request(ip("198.51.100.1"), ip("198.51.100.2"), PROTO_UDP);
+    let mut o = Header::request(ip("198.51.100.1"), ip("198.51.100.2"), 47)
+        .untagged()
+        .with_dscp(0)
+        .with_ecn(0);
+    o.src_mac = FieldValue::Unknown;
+    o.dst_mac = FieldValue::Unknown;
     o.encap = vec![Encap::Gre {
         src: ip("198.51.100.1"),
         dst: ip("198.51.100.2"),
     }];
+    assert!(
+        !PacketSet::single(&ar, &dummy())
+            .encapsulate(&o)
+            .done
+            .is_empty()
+    );
+    assert_eq!(ar.fault(), None);
+    o.dscp = FieldValue::Unstated;
     let _ = PacketSet::single(&ar, &dummy()).encapsulate(&o);
 }
 
@@ -1659,7 +2118,9 @@ proptest! {
             sa.project(&[HeaderField::DstIp]),
         ];
         let split = sb.split(&pred);
-        let garbage = sa.intersect(&sb).rewrite(&rw).reply();
+        let independent = arena();
+        let roots:Vec<_> = kept.iter().chain([&split.matched,&split.uncertain,&split.unmatched]).map(|s|s.copy_to(&independent)).collect();
+        let garbage = sa.intersect(&sb).rewrite(&rw).reply().union(&PacketSet::single(&ar,&stated(ip("203.0.113.99"),ip("198.51.100.99"),64537)));
         prop_assert!(ar.fault().is_none());
         let swept = ar.sweep(|root| {
             for s in kept.iter().chain([&split.matched, &split.uncertain, &split.unmatched]) {
@@ -1669,6 +2130,11 @@ proptest! {
         drop(garbage);
         prop_assert!(ar.fault().is_none(), "{:?}", ar.fault());
         prop_assert_eq!(ar.freed_nodes(), swept);
+        prop_assert!(swept>0);
+        for (root,expected) in kept.iter().chain([&split.matched,&split.uncertain,&split.unmatched]).zip(roots) {
+            prop_assert_eq!(root.copy_to(&independent),expected);
+        }
+        prop_assert_eq!(independent.fault(),None);
         for round in 0..2 {
             let (sa, sb) = (set(&ar, &ea), set(&ar, &eb));
             prop_assert_eq!(&kept[0], &set(&ar, &union), "round {}", round);

@@ -21,6 +21,8 @@ When the external metric type is unreadable, rsim evaluates both types under [RF
 
 A [change to OSPF cost](/RSIM/rsim/what-if/#semantic) recalculates the path in the scenario. A direct path costing 22 beats a detour costing 30. If another edit reduces that detour to 21, the detour wins. A change to the selected cost needs a new comparison even when the next hop stays the same. The snapshot continues to use the collected forwarding table. If lowering the cost of a backup link changes the winner only under the collected metrics, the scenario reports `Unknown` with the database conflict. A metric discrepancy cannot supply a new forwarding route.
 
+For a direct link failure in a single OSPFv2 area, rsim compares the surviving paths under each observed set of link metrics. A higher cost in the reverse direction can leave the forward path unchanged. An isolated router advertising only stub networks cannot form an adjacency. Both discrepancies remain visible in the database guard. If the observations disagree on a usable path or omit a required transit network LSA, the affected route remains `Unknown`.
+
 For a UniFi wireless client, a unique neighbour entry on the connected router can confirm the WLAN VLAN even when the client reports a different network. The router interface, client IP and MAC must match. Conflicting entries for the client IP prevent confirmation.
 
 If there is no entry for the client's IPv4 address, rsim can use an IPv6 link-local neighbour to confirm the station's MAC on the VLAN. This applies only when the client reports the site's unique native network and the tag of its active WLAN. The router interface must have a matching IPv4 subnet. Duplicate client addresses or MACs, an ambiguous neighbour entry or a usable observation of the MAC on another interface prevent confirmation.
@@ -63,6 +65,8 @@ The [Nexus 9000 NX-OS 10.3(x) command reference](https://www.cisco.com/c/en/us/t
 
 ## Policy and QoS
 
+With VyOS strict IPv4 source validation, rsim checks the most specific return route to the source. When all known next hops agree on the receiving interface and the route is complete, the packet continues. Other IPv4 sources remain uncertain. This check uses the default VRF.
+
 On VyOS, IPv4 policy routing checks the original destination before destination NAT. A policy can select a routing table for the packet. IPv6 packets on an interface with `policy route6` return `Unknown`.
 
 On NX-OS, `service-policy type pbr` on an interface makes affected traffic `Unknown`. An ePBR binding applies to incoming packets of the selected family. The `reverse` keyword selects the reverse chain on that same ingress. rsim reports an unsupported service chain for these packets and continues to evaluate the other family and outgoing traffic.
@@ -92,6 +96,10 @@ The orchestrator alone does not provide the Edge ARP table. The [collector](/RSI
 The [VeloCloud 6.4 ARP states](https://www.arista.com/en/admin-guide-vc-6-4/sd-wan-6-4-configure-device-settings-for-profiles) determine whether the edge forwards the current packet. Both ALIVE and REFRESH allow forwarding. DEAD drops the packet that triggers resolution. On a LAN with no further modelled link the trace identifies the observed neighbour as the endpoint and records the ownership assumption. A missing or contradictory entry leaves only traffic that needs that entry unresolved.
 
 ## Documented vendor rules
+
+When a VyOS version section includes an explicit FRRouting 10.7.1 banner, [BGP marks eligible paths in best-path order](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_route.c#L3690-L3739). The [multipath limit counts path records](https://github.com/FRRouting/frr/blob/frr-10.7.1/bgpd/bgp_mpath.c#L477-L544) before identical forwarding next hops are combined. [FRR 9.1 sorts alternate next hops first](https://github.com/FRRouting/frr/blob/frr-9.1/bgpd/bgp_mpath.c#L190-L258). A custom package does not establish a build limit.
+
+For FRR-based platforms, rsim follows [FRR 10.7.1 Zebra route selection](https://github.com/FRRouting/frr/blob/frr-10.7.1/zebra/zebra_rib.c#L1243-L1286). When a static route and a BGP route have equal administrative distance, the lower metric wins. If the metrics also tie, the oldest eligible RIB entry wins. [Zebra inserts new entries at the head of the list](https://github.com/FRRouting/frr/blob/frr-10.7.1/zebra/zebra_rib.c#L4070). When the observations cannot establish which entry is older, rsim returns `Unknown`. Candidate input order and snapshot timestamps do not establish RIB insertion order. The [later default protocol distance comparison](https://github.com/FRRouting/frr/blob/28081339/zebra/zebra_rib.c#L1398-L1411) is outside the 10.7.1 model.
 
 The [VeloCloud 7.0.1 firewall guide](https://www.arista.com/en/admin-guide-vc-7-0-1/sd-wan-7-0-1-firewall-overview) distinguishes transit from traffic addressed to an edge. A plain datagram addressed to the edge reaches its network stack even when an unrelated port forward exists. Delivery to that stack makes no claim that an application replied. Edge Access still controls SSH, the web UI, ICMP echo and SNMP. A matching inbound translation uses the destination in the rule. An unmatched packet to an alternate translation address cannot use a local service.
 
@@ -148,6 +156,7 @@ These behaviours have no live device capture in the project and follow the curre
 | Area | Platform | Current assumption |
 |---|---|---|
 | OSPF external order | NX-OS | Uses `Type5First` (RFC 1587 order) when a Type-5 LSA and a Type-7 LSA with distinct forwarding addresses have equal cost. NX-OS documentation cites RFC 3101 section 2.5(3) for NSSA defaults and omits the tie-breaker across different forwarding addresses. |
+| Equal administrative distance | NX-OS | rsim follows the deterministic protocol ranking inherited from HST `simul/rib.py`. Static wins over BGP at the same administrative distance, regardless of metric or route age. Cisco’s Nexus 9000 NX-OS 9.3(x) documentation does not establish this tie-breaker. Hardware parity remains unverified. |
 | Static discard recursion | NX-OS, IOS-XR, IOS-XE | A recursive static route whose next-hop IP resolves only through a `Null0` discard route does not resolve as a candidate route. |
 | Mixed discard and forwarding paths | NX-OS, IOS-XR, IOS-XE, VyOS | Each selected forwarding path remains an alternative. An active discard at the same preference adds a `Drop` alternative. The summary gives `depends_on_path` when the verdicts differ. |
 | Plain underlay to LAN | VeloCloud | The WAN table contains local addresses and host routes for published translations. A plain packet arriving on a private WAN interface for an unmatched LAN address drops with `NoRoute`. |
