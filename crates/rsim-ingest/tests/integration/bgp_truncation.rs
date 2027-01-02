@@ -149,6 +149,7 @@ fn check(e: Estate, expected: &[&str], paths: &[rsim_routing::bgp::BgpPath]) -> 
             panic!("{state:?} {group:?}")
         };
         assert_eq!(s.best.peer.address, Some(ip(expected[0])));
+        assert_eq!(s.multipath().count(), expected.len());
         assert_eq!(
             s.multipath()
                 .map(|p| p.next_hop.unwrap())
@@ -164,7 +165,7 @@ fn check(e: Estate, expected: &[&str], paths: &[rsim_routing::bgp::BgpPath]) -> 
     let q = Query::path(&t, &h).with_ingress("v", "eth1");
     let answer = Executor::new(&t).run(&q).unwrap();
     let mut gateways = BTreeSet::new();
-    assert!(answer.branch_count() > 0);
+    assert_eq!(answer.branch_count(), expected.len().max(1));
     for (index, branch) in answer.branches().enumerate() {
         let route = branch
             .steps
@@ -188,7 +189,7 @@ fn check(e: Estate, expected: &[&str], paths: &[rsim_routing::bgp::BgpPath]) -> 
                 "{:?}",
                 branch.verdict
             );
-            gateways.insert(ip(hop));
+            assert!(gateways.insert(ip(hop)));
         }
         assert!(answer.reply_of(index).is_none());
     }
@@ -232,6 +233,51 @@ fn vyos_ecmp_truncation_requires_ids_even_with_a_collected_best_peer() {
         assert!(paths.iter().all(|p| p.peer.router_id.is_none()));
         if reverse {
             paths.reverse();
+        }
+        let mut with_ids = paths.clone();
+        let process = snapshot
+            .bgp_routing
+            .as_ref()
+            .unwrap()
+            .input
+            .processes
+            .iter()
+            .find(|p| p.device == "v")
+            .unwrap();
+        let mut options = process.options.of_family(key.family).into_owned();
+        options.maximum_paths_ebgp = Some(2);
+        for order in [[1, 2, 3], [3, 2, 1]] {
+            for (p, id) in with_ids.iter_mut().zip(order) {
+                p.peer.router_id = Some(std::net::Ipv4Addr::new(192, 0, 2, id));
+            }
+            let decision = decide(&with_ids, &options, process.profile().as_ref());
+            assert!(
+                matches!(decision,Decision::Unknown(ref u) if u.reason==Reason::VendorRuleNotKnown && u.details.iter().any(|d|d.contains("path order"))),
+                "{decision:?}"
+            );
+            let mut specified = options.clone();
+            specified.compare_routerid = true;
+            specified.frr_release = Some((9, 1));
+            let decision = decide(&with_ids, &specified, process.profile().as_ref());
+            let Decision::Best {
+                best, multipath, ..
+            } = decision
+            else {
+                panic!("{decision:?}")
+            };
+            assert_eq!(
+                with_ids[best].peer.router_id,
+                Some(std::net::Ipv4Addr::new(192, 0, 2, 1))
+            );
+            let winner = with_ids[best].next_hop.unwrap();
+            let second = PEERS.into_iter().map(ip).find(|h| *h != winner).unwrap();
+            assert_eq!(
+                multipath
+                    .iter()
+                    .map(|&i| with_ids[i].next_hop.unwrap())
+                    .collect::<Vec<_>>(),
+                [winner, second]
+            );
         }
         let twin = snapshot.builder.build().unwrap();
         let base = estate::assemble_base(devices.clone(), &tables, &twin).unwrap();

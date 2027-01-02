@@ -19,3 +19,6 @@ mod bgp_reflector_oracle;
 mod bgp_stage_reads;
 mod ospf_build_oracle;
 mod ospf_oracle;
+
+#[path = "../../../../tests/cases.rs"]
+mod cases;

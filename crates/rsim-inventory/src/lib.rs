@@ -96,3 +96,7 @@ pub async fn test_database(name: &str) -> Option<Db> {
     db.migrate().await.expect("the migrations");
     Some(db)
 }
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

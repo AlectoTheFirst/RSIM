@@ -1,6 +1,8 @@
 mod api;
 mod auth;
 mod blast;
+#[path = "../../../../tests/cases.rs"]
+mod cases;
 mod config;
 mod drafts;
 mod github;

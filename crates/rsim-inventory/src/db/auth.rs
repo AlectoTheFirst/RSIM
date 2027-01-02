@@ -2981,15 +2981,47 @@ mod tests {
         assert!(verify_password(&p, &h));
         assert!(!verify_password(&p[..p.len() - 1], &h));
         assert!(hash_password(&p[..MIN_PASSWORD - 1]).is_err());
+        let exact = &p[..MIN_PASSWORD];
+        assert!(verify_password(exact, &hash_password(exact).unwrap()));
     }
 
-    #[test]
-    fn a_secret_has_its_prefix_and_its_hash() {
+    #[tokio::test]
+    async fn a_secret_has_its_prefix_and_its_hash() {
         let (t, h) = new_secret(TOKEN_PREFIX).unwrap();
         assert!(t.starts_with("rsim_") && t.len() == 5 + 64);
+        assert!(t[5..].bytes().all(|b| matches!(b,b'0'..=b'9'|b'a'..=b'f')));
         assert_eq!(h, secret_hash(&t));
         let (u, _) = new_secret(TOKEN_PREFIX).unwrap();
         assert_ne!(t, u);
+        let Some(db) = crate::test_database("inventory_token_lookup").await else {
+            return;
+        };
+        let (_, session) = new_secret("").unwrap();
+        let admin = db
+            .setup(
+                "admin",
+                &hash_password(&test_password()).unwrap(),
+                &session,
+                "192.0.2.1",
+            )
+            .await
+            .unwrap();
+        db.create_token(
+            &admin,
+            &CreateTokenInput {
+                name: "query",
+                scopes: &[SCOPE_TWIN_QUERY.into()],
+                allowed_tables: None,
+                expires_days: None,
+                token_hash: &h,
+            },
+        )
+        .await
+        .unwrap();
+        let resolved = db.api_token(&secret_hash(&t)).await.unwrap().unwrap();
+        assert_eq!(resolved.user_id, admin.user_id);
+        assert_eq!(resolved.scopes, [SCOPE_TWIN_QUERY]);
+        assert!(db.api_token(&secret_hash(&u)).await.unwrap().is_none());
     }
 
     fn hex(b: &[u8]) -> String {

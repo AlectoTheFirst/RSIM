@@ -150,7 +150,7 @@ pub(crate) fn envelope(result: FullResult, trace: TraceDictionary) -> CompactTra
 mod tests {
     use super::*;
     use crate::service::{Execution, Request};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn same_dictionary(execution: &Execution<'_>) {
         let expected = compact(execution.full().unwrap()).unwrap();
@@ -170,21 +170,115 @@ mod tests {
         let execution = Request::Set(&query).execute(&model).unwrap();
         assert!(!execution.answer.replies.is_empty());
         let compact = execution.compact().unwrap();
-        assert!(
-            compact
-                .trace
-                .steps
-                .iter()
-                .any(|s| s.reason.code == "translated")
+        let answer = compact.result.answer();
+        let trace = &compact.trace;
+        assert_eq!(trace.branches.len(), 3);
+        let [dns, blocked] = answer.branches.as_slice() else {
+            panic!("one DNS and one blocked branch")
+        };
+        let [reply] = answer.replies.as_slice() else {
+            panic!("only DNS has a reply")
+        };
+        assert_eq!((dns.index, blocked.index), (0, 1));
+        assert_eq!(
+            (reply.forward_branch, reply.session, reply.ran),
+            (0, Some(0), true)
         );
-        assert!(!compact.trace.sources.is_empty());
-        assert!(
-            compact
-                .result
-                .answer()
-                .replies
+        let [back] = reply.answer.as_ref().unwrap().branches.as_slice() else {
+            panic!("one return to the guest")
+        };
+        assert_eq!(back.index, 0);
+        assert_eq!(json!(dns.verdict)["destination"]["endpoint"], "fra01-dns");
+        assert_eq!(json!(blocked.verdict)["reason"]["code"], "denied");
+        assert_eq!(
+            json!(back.verdict)["destination"]["endpoint"],
+            "guest-client"
+        );
+        // Both client ports follow these same two decisions. Only the DNS
+        // pair acquires a translation, a session and a return path.
+        let ports = json!({"in":[[40000,40001]]});
+        let known = |n: u16| json!({"known":n});
+        let check = |member: &Value, src: &str, sport: Value, dst: &str, dport: Value| {
+            assert_eq!(member["source.ip"], json!({"known":src}));
+            assert_eq!(member["destination.ip"], json!({"known":dst}));
+            assert_eq!(member["source.port"], sport);
+            assert_eq!(member["destination.port"], dport);
+        };
+        let single = |packets: &PacketSetJson| {
+            assert_eq!(packets.members.len(), 1);
+            json!(packets.members[0])
+        };
+        let (client, translated, server) = ("172.31.10.20", "10.20.0.254", "10.20.0.53");
+        for (branch, port) in [(dns, 53), (blocked, 54)] {
+            let packet = single(&branch.packets);
+            check(
+                &packet["original"],
+                client,
+                ports.clone(),
+                server,
+                known(port),
+            );
+        }
+        let step = |branch: usize, index: usize| &trace.steps[trace.branches[branch][index]];
+        let nat = step(0, 8);
+        let deny = step(1, 7);
+        let lookup = step(2, 12);
+        for (step, kind, start, end) in [
+            (nat, "translated", 140, 146),
+            (deny, "denied", 100, 130),
+            (lookup, "session_matched", 1, 1),
+        ] {
+            assert_eq!(step.reason.code, kind);
+            let spans: Vec<_> = step
+                .provenance
                 .iter()
-                .any(|r| r.session.is_some())
+                .map(|i| &trace.sources[*i])
+                .map(|s| (s.file.as_str(), s.first_line, s.last_line))
+                .collect();
+            assert_eq!(spans, [("fra01-fgt-01.conf", start, end)], "{kind}");
+        }
+        let packet = |id: usize| single(&trace.packets[id]);
+        check(
+            &packet(nat.output)["original"],
+            client,
+            ports.clone(),
+            server,
+            known(53),
+        );
+        check(
+            &packet(nat.output)["current"],
+            translated,
+            json!("original"),
+            server,
+            known(53),
+        );
+        check(
+            &packet(deny.output)["original"],
+            client,
+            ports.clone(),
+            server,
+            known(54),
+        );
+        check(
+            &packet(lookup.input)["current"],
+            server,
+            known(53),
+            translated,
+            json!("original"),
+        );
+        check(
+            &packet(lookup.output)["current"],
+            server,
+            known(53),
+            client,
+            json!("original"),
+        );
+        check(
+            &single(&back.packets)["original"],
+            server,
+            known(53),
+            client,
+            ports,
         );
         same_dictionary(&execution);
     }

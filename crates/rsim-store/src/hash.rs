@@ -124,6 +124,11 @@ mod tests {
     fn a_hash_has_a_hex_text_form() {
         let k = Keys::new([1; 32], [2; 32]);
         let h = k.hash(b"abc");
+        assert_eq!(
+            h.to_string(),
+            "fd0cd066404430a0bad0856943f34088acda391e01cfbdf10a54794a1a51d684"
+        );
+        assert_eq!(h.to_string().len(), 64);
         assert_eq!(h.to_string().parse::<Hash>().unwrap(), h);
         assert!("AB".repeat(32).parse::<Hash>().is_err());
         assert!("+1".repeat(32).parse::<Hash>().is_err());
@@ -134,6 +139,8 @@ mod tests {
     fn keys_come_from_2_hex_lines() {
         let text = format!("{}\n{}\n", "01".repeat(32), "02".repeat(32));
         let k = Keys::from_hex(&text).unwrap();
+        assert_eq!(k.naming_key(), &[1; 32]);
+        assert_eq!(k.encryption_key(), &[2; 32]);
         assert_eq!(k.hash(b"x"), Keys::new([1; 32], [2; 32]).hash(b"x"));
         assert!(Keys::from_hex(&"01".repeat(32)).is_err());
         let same = format!("{}\n{}\n", "01".repeat(32), "01".repeat(32));

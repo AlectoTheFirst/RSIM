@@ -372,17 +372,24 @@ impl TopologyView {
     }
 }
 
-/// The node count of the 422 of `GET .../topology` for a view of more than
-/// 2000 nodes, whose detail starts with "the view has <n> nodes".
+/// Use the structured count and retain the detail fallback for older servers.
 pub(crate) fn node_count(e: &ApiError) -> Option<usize> {
     let ApiError::Problem {
         status: 422,
+        code,
+        node_count,
         detail,
         ..
     } = e
     else {
         return None;
     };
+    if code != "invalid_filter" {
+        return None;
+    }
+    if let Some(count) = node_count {
+        return Some(*count);
+    }
     let rest = detail.strip_prefix("the view has ")?;
     let (n, rest) = rest.split_once(' ')?;
     if !rest.starts_with("nodes") {

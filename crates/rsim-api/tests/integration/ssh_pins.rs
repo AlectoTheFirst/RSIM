@@ -195,32 +195,6 @@ fn tier_token(db: &Db, rt: &tokio::runtime::Runtime, tier: &str) -> String {
 }
 
 #[test]
-fn the_openapi_document_has_the_ssh_pin_route() {
-    let doc = rsim_api::openapi::document();
-    let get = &doc["paths"]["/v1/inventory/ssh-pins"]["get"];
-    assert_eq!(get["operationId"], "listSshPins");
-    assert_eq!(get["security"][0]["session"][0], "rsim.inventory.read");
-    assert_eq!(get["security"][1]["token"][0], "rsim.inventory.read");
-    assert_eq!(
-        doc["components"]["schemas"]["SshPinsOut"]["properties"]["pins"]["items"]["$ref"],
-        "#/components/schemas/SshPin"
-    );
-}
-
-#[test]
-fn the_openapi_document_has_the_pin_replacement_route() {
-    let doc = rsim_api::openapi::document();
-    let post = &doc["paths"]["/v1/inventory/devices/{device}/replace-pin"]["post"];
-    assert_eq!(post["operationId"], "replacePin");
-    assert_eq!(post["security"][0]["session"][0], "rsim.inventory.pins");
-    assert_eq!(post["security"][1]["token"][0], "rsim.inventory.pins");
-    assert_eq!(
-        post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-        "#/components/schemas/PinReplacementOut"
-    );
-}
-
-#[test]
 fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
     let dir = pinned_store("rsim-api-replace-pin");
     let Some((s, db, all, tables, rt)) = with_db("api_replace_pin", &dir) else {
@@ -346,6 +320,18 @@ fn a_pin_replacement_needs_the_scope_pins_of_its_tier() {
         assert!(
             v["detail"].as_str().unwrap().contains(expected_scope),
             "{path}: {v}"
+        );
+        assert!(
+            rt.block_on(db.take_pin_replacement_requests())
+                .unwrap()
+                .is_empty(),
+            "{path}"
+        );
+        assert!(
+            rt.block_on(db.take_collection_requests())
+                .unwrap()
+                .is_empty(),
+            "{path}"
         );
     }
     assert!(

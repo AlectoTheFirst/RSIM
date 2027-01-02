@@ -30,6 +30,7 @@ url = "2.5.9"
 webpki-roots = "=1.0.12"
 
 [dev-dependencies]
+parquet = { version = "60.1.0", default-features = false, features = ["arrow", "snap"] }
 rsim-test-support.workspace = true
 rsim-cli = { workspace = true, features = ["test-fixtures"] }
 boon = "=0.6.1"
@@ -38,6 +39,7 @@ rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"
 rsim-collect.workspace = true
 rsim-store.workspace = true
 tokio = { version = "1.54.1", features = ["io-util"] }
+miniz_oxide = "0.9.1"
 
 [lints]
 workspace = true

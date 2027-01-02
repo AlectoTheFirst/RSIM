@@ -90,21 +90,35 @@ pub fn preflight(answer: &Answer, replies: bool) -> Work {
         return work;
     }
     assert!(!answer.replies.is_empty(), "expected replies");
+    let mut owners = BTreeSet::new();
+    for reply in &answer.replies {
+        assert!(
+            owners.insert((reply.run, reply.end)),
+            "duplicate reply owner"
+        );
+    }
+    let mut delivered = BTreeSet::new();
+    for branch in answer.branches() {
+        let expects = matches!(branch.verdict, Verdict::Deliver(_));
+        assert_eq!(expects, answer.reply_for(&branch).is_some());
+        if expects {
+            delivered.insert((branch.run, branch.end.expect("delivery edge")));
+            work.associations += 1;
+        }
+    }
+    assert!(!delivered.is_empty());
+    assert_eq!(owners, delivered, "reply ownership");
     let mut unique = BTreeSet::new();
     for reply in &answer.replies {
         let ReplyResult::Ran(a) = &reply.result else {
             panic!("expected a completed reply, got {:?}", reply.result);
         };
+        assert!(a.replies.is_empty(), "nested replies");
         if unique.insert(Arc::as_ptr(a)) {
             record(a, &mut work.reply, &mut work.reply_summary);
             work.unique_replies += 1;
             work.reply_branches += a.checked_branch_count().expect("reply branch count");
         }
-    }
-    for branch in answer.branches() {
-        let delivered = matches!(branch.verdict, Verdict::Deliver(_));
-        assert_eq!(delivered, answer.reply_for(&branch).is_some());
-        work.associations += usize::from(delivered);
     }
     assert!(work.associations >= answer.replies.len());
     work

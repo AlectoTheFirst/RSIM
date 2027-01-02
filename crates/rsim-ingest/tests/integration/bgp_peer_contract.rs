@@ -348,6 +348,69 @@ router bgp 64500
             let e = read(vendor, text);
             let b = e.bgp_routing.as_ref().unwrap();
             let keyword = option.split_whitespace().next().unwrap();
+            let parsed = if vendor == "iosxe" {
+                use rsim_ingest::iosxe as v;
+                let doc = v::read_text(text.as_bytes());
+                let table = v::table(&rsim_ingest::route_tables::RouteTables::uniform(
+                    true,
+                    v::dynamic_vrfs(&doc),
+                ));
+                v::read(&doc, &table).bgp_routing
+            } else {
+                use rsim_ingest::nxos as v;
+                let doc = v::read_text(text.as_bytes());
+                let table = v::table(&rsim_ingest::route_tables::RouteTables::uniform(
+                    true,
+                    v::dynamic_vrfs(&doc),
+                ));
+                v::read(&doc, &table).bgp_routing
+            };
+            let matching = parsed
+                .gaps
+                .iter()
+                .filter(|g| g.text.contains(keyword))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                matching.len(),
+                usize::from(restricted),
+                "{vendor} {option} {:?}",
+                parsed.gaps
+            );
+            if restricted {
+                let gap = matching[0];
+                assert_eq!(gap.vrf, "default");
+                assert!(gap.text.contains(option), "{gap:?}");
+                let owner = parsed
+                    .processes
+                    .iter()
+                    .find(|p| p.vrf == "default")
+                    .unwrap();
+                assert_eq!(owner.neighbors.len(), 1);
+                assert!(
+                    owner
+                        .neighbors
+                        .contains_key(&PEER.parse::<std::net::IpAddr>().unwrap())
+                );
+                let stanza = text.split_once(option).unwrap().0;
+                assert!(
+                    stanza
+                        .lines()
+                        .rev()
+                        .find(|line| line.contains("neighbor "))
+                        .unwrap()
+                        .contains(PEER)
+                );
+                assert!(gap.families.contains(&Family::Ipv4Unicast), "{gap:?}");
+                let line = text.lines().position(|l| l.contains(option)).unwrap() as u32 + 1;
+                assert!(
+                    gap.spans
+                        .iter()
+                        .any(|s| s.first_line == line && s.last_line == line),
+                    "{gap:?}"
+                );
+            } else {
+                check(&e, true, None);
+            }
             assert_eq!(
                 b.gaps.values().flatten().any(|g| g.contains(keyword)),
                 restricted,

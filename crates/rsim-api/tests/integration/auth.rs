@@ -31,6 +31,10 @@ fn settings() -> Settings {
 }
 
 fn with_db(name: &str) -> Option<(State, tokio::runtime::Runtime)> {
+    with_settings(name, settings())
+}
+
+fn with_settings(name: &str, options: Settings) -> Option<(State, tokio::runtime::Runtime)> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -38,7 +42,7 @@ fn with_db(name: &str) -> Option<(State, tokio::runtime::Runtime)> {
         .unwrap();
     let db = rt.block_on(rsim_inventory::test_database(name))?;
     let key = rsim_inventory::SecretKey::parse(&"ab".repeat(32)).unwrap();
-    let s = State::new(settings()).with_inventory(
+    let s = State::new(options).with_inventory(
         InventoryHandle::new(Arc::new(db), rt.handle().clone()).with_secret_key(key),
     );
     Some((s, rt))
@@ -175,22 +179,33 @@ fn each_route_except_the_open_routes_needs_a_user() {
     let Some((s, _rt)) = with_db("api_auth_gate") else {
         return;
     };
+    let public = [
+        ("POST", "/v1/auth/login"),
+        ("GET", "/v1/auth/setup"),
+        ("POST", "/v1/auth/setup"),
+        ("POST", "/v1/webhooks/github/{slug}"),
+    ];
+    let mut seen = std::collections::BTreeSet::new();
     let mut checked = 0;
     for r in all_routes() {
         let m = r.method.to_ascii_uppercase();
         let res = handle(&s, &req(&m, &concrete(r.path)));
-        if gate_of(r) == Gate::Open {
+        let open = public.contains(&(m.as_str(), r.path));
+        assert_eq!(gate_of(r) == Gate::Open, open, "{m} {}", r.path);
+        if open {
+            assert!(seen.insert((m.clone(), r.path)));
             assert_ne!(res.status, 401, "{m} {}", r.path);
         } else {
             assert_eq!(res.status, 401, "{m} {}", r.path);
             checked += 1;
         }
     }
+    assert_eq!(seen.len(), public.len());
     assert!(checked > 40, "{checked}");
     let mcp = handle(&s, &req("POST", "/mcp"));
     assert_eq!(mcp.status, 401);
     for open in ["/", "/healthz", "/readyz", "/v1/auth/setup"] {
-        assert_ne!(handle(&s, &req("GET", open)).status, 401, "{open}");
+        assert_eq!(handle(&s, &req("GET", open)).status, 200, "{open}");
     }
 }
 
@@ -225,6 +240,13 @@ fn the_setup_makes_one_admin_and_then_closes() {
 
 #[test]
 fn a_sign_in_gives_a_session_that_ends_at_sign_out() {
+    crate::cases::check!(
+        a_sign_in_gives_a_session_that_ends_at_sign_out_case,
+        a_cookie_request_that_changes_data_needs_its_origin,
+    );
+}
+
+fn a_sign_in_gives_a_session_that_ends_at_sign_out_case() {
     let Some((s, _rt)) = with_db("api_auth_sign_in") else {
         return;
     };
@@ -245,6 +267,11 @@ fn a_sign_in_gives_a_session_that_ends_at_sign_out() {
         ),
     );
     assert_eq!(json(&unknown)["detail"], json(&bad)["detail"]);
+    assert_eq!(unknown.status, 401);
+    assert_eq!(unknown.body, bad.body);
+    for failure in [&bad, &unknown] {
+        assert!(failure.header("set-cookie").is_none());
+    }
     let ok = handle(
         &s,
         &with_body(
@@ -301,6 +328,25 @@ fn a_token_has_only_its_scopes_and_cannot_manage_tokens() {
     let c = setup(&s);
     let read = new_token(&s, &c, &["rsim.twin.query"]);
     assert!(read.starts_with("rsim_"));
+    let create = bearer(
+        with_body(
+            req("POST", "/v1/twins/builtin.leaf-spine/queries"),
+            json!({
+                "source.ip":"10.1.0.10","destination.ip":"10.2.0.10","network.transport":"tcp",
+                "source.port":40000,"destination.port":22,"reply":false
+            }),
+        ),
+        &read,
+    );
+    let redirect = handle(&s, &create);
+    assert_eq!(redirect.status, 303);
+    let query = redirect.header("location").unwrap();
+    assert!(query.starts_with("/v1/twins/builtin.leaf-spine/queries/"));
+    let get = bearer(req("GET", query), &read);
+    let result = handle(&s, &get);
+    assert_eq!(result.status, 200);
+    assert_eq!(json(&result)["twin"]["id"], "builtin.leaf-spine");
+    assert!(json(&result)["answer"].is_object());
     assert_eq!(
         handle(&s, &bearer(req("GET", "/v1/twins"), &read)).status,
         200
@@ -328,6 +374,11 @@ fn a_token_has_only_its_scopes_and_cannot_manage_tokens() {
         ),
     );
     assert_eq!(mint.status, 403);
+    assert_eq!(json(&mint)["code"], "forbidden");
+    assert_eq!(
+        json(&mint)["detail"],
+        "this route needs a browser session, not an API token"
+    );
     let events = json(&handle(&s, &cookie(req("GET", "/v1/admin/events"), &c)));
     let refused: Vec<&Value> = events["events"]
         .as_array()
@@ -345,6 +396,8 @@ fn a_token_has_only_its_scopes_and_cannot_manage_tokens() {
         &cookie(req("DELETE", &format!("/v1/auth/tokens/{id}")), &c),
     );
     assert_eq!(del.status, 204);
+    assert_eq!(handle(&s, &get).status, 401);
+    assert_eq!(handle(&s, &create).status, 401);
     assert_eq!(
         handle(&s, &bearer(req("GET", "/v1/twins"), &read)).status,
         401
@@ -479,6 +532,56 @@ fn a_scenario_write_needs_its_scope_and_a_session_write_needs_its_origin() {
         );
     }
     assert!(!folder.join("a.json").exists());
+
+    // Exercise successful writes with a real base as well as the no-store
+    // route guards above. Each transport reads the other's revision.
+    let data = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-api-auth-write");
+    let _ = std::fs::remove_dir_all(&data);
+    rsim_test_support::fixture_store::write_triangle(&data);
+    let (writer, _runtime) = with_settings(
+        "api_auth_write",
+        Settings {
+            store: Some(data.display().to_string()),
+            ..settings()
+        },
+    )
+    .unwrap();
+    let writer = writer.with_scenarios(rsim_cli::scenarios::Scenarios::memory());
+    let session = setup(&writer);
+    let token = new_token(
+        &writer,
+        &session,
+        &["rsim.whatif.read", "rsim.whatif.write", "rsim.mcp"],
+    );
+    let create = with_body(req("POST", "/v1/scenarios"), json!({"name":"drain"}));
+    let created = handle(&writer, &bearer(create, &token));
+    assert_eq!(created.status, 201, "{}", json(&created));
+    assert_eq!(json(&created)["revision"], "r1");
+    let read = mcp_call(&writer, &token, "get_scenario", json!({"scenario":"drain"}));
+    assert_eq!(read["structuredContent"]["revision"], "r1");
+    let change = mcp_call(
+        &writer,
+        &token,
+        "add_layer",
+        json!({"scenario":"drain",
+        "edits":[{"kind":"state","text":"link-down r1:Ethernet1/1"}]}),
+    );
+    assert_eq!(change["isError"], false, "{change}");
+    let result = &change["structuredContent"];
+    assert_eq!(result["revision"], "r2");
+    let current = handle(&writer, &bearer(req("GET", "/v1/scenarios/drain"), &token));
+    assert_eq!(current.status, 200);
+    let v = json(&current);
+    assert_eq!(v["twin"], result["twin"]);
+    assert_eq!(v["revision"], "r2");
+    assert_eq!(v["layers"][0]["edits"], json!(["link-down r1:Ethernet1/1"]));
+    let post = with_body(req("POST", "/v1/scenarios"), json!({"name":"browser"}));
+    let mut missing = cookie(post.clone(), &session);
+    missing.headers.remove("origin");
+    assert_eq!(handle(&writer, &missing).status, 403);
+    let ok = handle(&writer, &cookie(post, &session));
+    assert_eq!(ok.status, 201);
+    assert_eq!(json(&ok)["revision"], "r1");
     let _ = std::fs::remove_dir_all(&folder);
 }
 
@@ -539,6 +642,22 @@ fn custom_tier_table_allowlist_and_whatif_isolation_are_enforced() {
         403
     );
 
+    let mint = handle(
+        &s,
+        &cookie(
+            with_body(
+                req("POST", "/v1/auth/tokens"),
+                json!({"name":"table","scopes":["rsim.twin.tables"]}),
+            ),
+            &uc,
+        ),
+    );
+    assert_eq!(mint.status, 403);
+    assert_eq!(json(&mint)["code"], "forbidden");
+    assert_eq!(
+        json(&mint)["detail"],
+        "this route needs the scope rsim.tokens.own"
+    );
     // GET /v1/tables returns only `fib`.
     let tables = json(&handle(&s, &cookie(req("GET", "/v1/tables"), &uc)));
     let names: Vec<&str> = tables["tables"]
@@ -607,6 +726,40 @@ fn custom_tier_table_allowlist_and_whatif_isolation_are_enforced() {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["table"], "fib");
+    assert_eq!(lines[0]["twin"]["id"], "builtin.mini-enterprise");
+    assert_eq!(
+        lines[0]["rows"][0],
+        json!([
+            "fra01-core-01",
+            "corp",
+            "10.20.0.0/24",
+            "connected",
+            "fra01-core-01/route",
+            ["vlan100"],
+            ["fra01-core-01.conf:60-60"],
+            null
+        ])
+    );
+    for (problem, detail) in [
+        (&lines[1], "access to table devices is not permitted"),
+        (&lines[2], "batch claim requires the scope rsim.twin.claims"),
+    ] {
+        assert_eq!(problem["status"], 403);
+        assert_eq!(problem["detail"], detail);
+        let mut keys: Vec<_> = problem
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            ["code", "detail", "rsim_json", "status", "title", "type"]
+        );
+    }
     assert_eq!(lines[0]["kind"], "table_rows");
     assert_eq!(lines[1]["code"], "forbidden");
     assert_eq!(lines[2]["code"], "forbidden");
@@ -690,7 +843,13 @@ fn a_disabled_user_loses_the_session_and_the_tokens() {
         handle(&s, &cookie(req("GET", "/v1/admin/users"), &ops)).status,
         403
     );
-    handle(
+    assert_eq!(ok.status, 200);
+    assert_eq!(
+        handle(&s, &cookie(req("GET", "/v1/twins"), &ops)).status,
+        200
+    );
+    assert_eq!(handle(&s, &bearer(req("GET", "/v1/twins"), &t)).status, 200);
+    let disabled = handle(
         &s,
         &cookie(
             with_body(
@@ -700,6 +859,7 @@ fn a_disabled_user_loses_the_session_and_the_tokens() {
             &c,
         ),
     );
+    assert_eq!(disabled.status, 200);
     assert_eq!(
         handle(&s, &cookie(req("GET", "/v1/twins"), &ops)).status,
         401
@@ -707,7 +867,6 @@ fn a_disabled_user_loses_the_session_and_the_tokens() {
     assert_eq!(handle(&s, &bearer(req("GET", "/v1/twins"), &t)).status, 401);
 }
 
-#[test]
 fn a_cookie_request_that_changes_data_needs_its_origin() {
     let Some((s, _rt)) = with_db("api_auth_origin") else {
         return;

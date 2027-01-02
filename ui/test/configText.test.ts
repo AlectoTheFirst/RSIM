@@ -1,6 +1,7 @@
 // The full config in the config dialog: the files of the config sections,
 // the read of the sections and of the pages of a section by the scope of the
 // user, and the text of a `replace-section` edit.
+import { checkCases } from "./cases";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,21 +25,22 @@ const me = (scopes: string[]): Me => ({
 const section = (s: Partial<ConfigSection>): ConfigSection => ({ section: "config", file: "r1/config@0123456789ab", format: "text", lines: 3, ...s });
 
 describe("the files of the config sections", () => {
-  it("have the section, the hash and each line of the section as the range, in the order of the answer", () => {
-    const files = sectionFiles([
-      section({ section: "devices", file: "site-1/devices@aaaaaaaaaaaa", format: "json", lines: 2600 }),
-      section({ section: "networks", file: "site-1/networks@bbbbbbbbbbbb", format: "json", lines: 1 }),
-    ]);
-    expect(files).toEqual([
-      { file: "site-1/devices@aaaaaaaaaaaa", section: "devices", hash: "aaaaaaaaaaaa", ranges: [[1, 2600]] },
-      { file: "site-1/networks@bbbbbbbbbbbb", section: "networks", hash: "bbbbbbbbbbbb", ranges: [[1, 1]] },
-    ]);
-  });
-
-  it("have no range for a section with no line", () => {
-    expect(sectionFiles([section({ lines: 0 })])).toEqual([{ file: "r1/config@0123456789ab", section: "config", hash: "0123456789ab", ranges: [] }]);
-    expect(sectionFiles([])).toEqual([]);
-  });
+  it("have the section, the hash and each line of the section as the range, in the order of the answer", checkCases([
+    ["have the section, the hash and each line of the section as the range, in the order of the answer", () => {
+      const files = sectionFiles([
+        section({ section: "devices", file: "site-1/devices@aaaaaaaaaaaa", format: "json", lines: 2600 }),
+        section({ section: "networks", file: "site-1/networks@bbbbbbbbbbbb", format: "json", lines: 1 }),
+      ]);
+      expect(files).toEqual([
+        { file: "site-1/devices@aaaaaaaaaaaa", section: "devices", hash: "aaaaaaaaaaaa", ranges: [[1, 2600]] },
+        { file: "site-1/networks@bbbbbbbbbbbb", section: "networks", hash: "bbbbbbbbbbbb", ranges: [[1, 1]] },
+      ]);
+    }],
+    ["have no range for a section with no line", () => {
+      expect(sectionFiles([section({ lines: 0 })])).toEqual([{ file: "r1/config@0123456789ab", section: "config", hash: "0123456789ab", ranges: [] }]);
+      expect(sectionFiles([])).toEqual([]);
+    }],
+  ]));
 });
 
 describe("the text of a replace-section edit", () => {
@@ -62,8 +64,12 @@ describe("the scope of the full config in the forms of a tier and of a token", (
   });
 
   it("is one of 16 scopes, each in the list one time", () => {
-    expect(TOKEN_SCOPES).toHaveLength(16);
-    expect(new Set(TOKEN_SCOPES).size).toBe(16);
+    expect([...TOKEN_SCOPES].sort()).toEqual([
+      "rsim.admin", "rsim.inventory.collect", "rsim.inventory.pins", "rsim.inventory.read", "rsim.inventory.write",
+      "rsim.mcp", "rsim.twin.claims", "rsim.twin.config", "rsim.twin.coverage", "rsim.twin.export", "rsim.twin.query",
+      "rsim.twin.sources", "rsim.twin.tables", "rsim.twin.topology", "rsim.whatif.read", "rsim.whatif.write",
+    ]);
+    expect(TOKEN_SCOPES).not.toContain("rsim.tokens.own");
   });
 
   it("is a scope of a new token of a user who has it", () => {
@@ -93,14 +99,14 @@ function serve(answer: (path: string) => Response) {
 const text = (n: number) => (n === 1 ? "hostname r1" : n === 2001 ? "router bgp 64512" : n === 2002 ? "  neighbor 192.0.2.2" : n === 2003 ? "    password 3 fake-secret-1" : `vlan ${n}`);
 
 /** The answer of the config text of a section of `total` lines for the parameter `lines` of `path`. */
-function page(path: string, file: string, total: number): Response {
+function page(path: string, file: string, total: number, cursor?: number | null): Response {
   const q = new URLSearchParams(path.slice(path.indexOf("?") + 1));
   const [first, last] = q.get("lines")!.split("-").map(Number) as [number, number];
   const end = Math.min(last, first + CONFIG_PAGE - 1, total);
   const lines: ConfigLine[] = [];
   for (let n = first; n <= end; n++) lines.push({ number: n, text: text(n) });
   const config = { device: q.get("device"), section: q.get("section"), file, format: "text", total_lines: total, first_line: first, last_line: last, lines, next_line: first <= end && end < total ? end + 1 : null };
-  return json({ config });
+  return json({ config: cursor === undefined ? config : { ...config, next_line: cursor } });
 }
 
 const R1 = "r1/config@0123456789ab";
@@ -163,6 +169,19 @@ describe("the read of the config dialog by the scope of the user", () => {
     expect(read.lines.some((_, i) => afterGap(read.lines, i))).toBe(false);
     expect(read.whole).toBe(true);
     expect(read.truncated).toBe(false);
+  });
+
+  it.each([null, 1, 2002])("refuses an incomplete section at cursor %s and reloads all lines", async (cursor) => {
+    serve((path) => path === SECTIONS ? r1(path) : page(path, R1, TOTAL, cursor));
+    await settle(me(["rsim.twin.config"]));
+    expect(sent).toEqual([SECTIONS, pageUrl(1)]);
+    expect(read).toMatchObject({ lines: [], whole: false, error: "Incomplete config section" });
+    serve(r1);
+    await act(() => read.reload());
+    await vi.waitFor(() => expect(read.whole).toBe(true));
+    expect(sent).toEqual([SECTIONS, pageUrl(1), pageUrl(2001)]);
+    expect(read.lines).toEqual(Array.from({ length: TOTAL }, (_, i) => ({ number: i + 1, text: text(i + 1) })));
+    expect(read.error).toBeNull();
   });
 
   it("has each line of each page in the search, and the whole section as the text of a replace-section edit", async () => {

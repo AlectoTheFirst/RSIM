@@ -762,7 +762,16 @@ impl App {
             self.error = Some("The query reference does not match this request.".into());
             return Vec::new();
         }
-        if self.query_resource(&want) && !self.query_answer_matches(&want, &value) {
+        if (self.query_resource(&want)
+            || matches!(
+                want,
+                Want::Claim {
+                    stage: ClaimStage::Run,
+                    ..
+                }
+            ))
+            && !self.query_answer_matches(&want, &value)
+        {
             self.error = Some("The query answer belongs to another twin or resource.".into());
             return Vec::new();
         }

@@ -95,38 +95,81 @@ fn snippet(device: &str, text: &str) -> Value {
     json!({"kind": "merge-snippet", "device": device, "section": "config", "text": text})
 }
 
-/// The devices of the one path of the answer to the test query on a twin.
-fn path_devices(s: &State, twin: &str) -> (Vec<String>, String) {
-    let body = json!({
-        "ingress": "r1/Ethernet1/3",
-        "source.ip": "203.0.113.10",
-        "destination.ip": "203.0.113.74",
-        "network.transport": "tcp",
-        "source.port": 40000,
-        "destination.port": 22,
-        "reply": false
-    });
-    let r = post(s, &format!("/v1/twins/{twin}/queries"), &body);
-    assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
-    let location = r.header("location").unwrap().to_string();
-    let r = get(s, &format!("{location}?form=full"));
-    let v = expect(r, 200);
-    assert_eq!(v["twin"]["id"], twin);
-    let branches = v["answer"]["branches"].as_array().unwrap();
-    assert_eq!(branches.len(), 1, "{v:#}");
-    let mut out: Vec<String> = Vec::new();
-    for step in branches[0]["steps"].as_array().unwrap() {
-        let d = step["function"]
-            .as_str()
-            .unwrap()
-            .split('/')
-            .next()
-            .unwrap();
-        if out.last().map(String::as_str) != Some(d) {
-            out.push(d.to_string());
+pub(super) fn triangle_query(destination: &str) -> Value {
+    json!({
+        "ingress":"r1/Ethernet1/3", "source.ip":"203.0.113.10", "destination.ip":destination,
+        "network.transport":"tcp","source.port":40000,"destination.port":22,"reply":false
+    })
+}
+
+/// The triangle has no link to host .74. Check its actual output interface
+/// and separately prove delivery to the address of r2 on that same LAN.
+pub(super) fn triangle_paths(
+    twin: &str,
+    mut run: impl FnMut(&str) -> Value,
+) -> (Vec<String>, String) {
+    let devices = |v: &Value, delivered: bool| {
+        assert_eq!(v["twin"]["id"], twin);
+        let branches = v["answer"]["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 1, "{v:#}");
+        assert!(v["answer"]["branches_cut"].is_null());
+        let branch = &branches[0];
+        let steps = branch["steps"].as_array().unwrap();
+        let last = steps.last().unwrap();
+        if delivered {
+            assert_eq!(
+                branch["verdict"],
+                json!({"kind":"deliver","destination":{"device":"r2","endpoint":null},"reason":null})
+            );
+            assert_eq!(last["function"], "r2/deliver");
+            assert_eq!(last["outcome"]["kind"], "deliver");
+            assert_eq!(last["outcome"]["destination"]["device"], "r2");
+        } else {
+            assert_eq!(
+                branch["verdict"],
+                json!({"kind":"unknown","destination":null,
+                "reason":{"code":"no_link","detail":"no link on interface Ethernet1/3"}})
+            );
+            assert_eq!(last["function"], "r2/out/Ethernet1/3");
+            assert_eq!(last["outcome"]["kind"], "unknown");
         }
-    }
-    (out, v.to_string())
+        let mut path: Vec<_> = steps
+            .iter()
+            .map(|step| {
+                let device = step["function"]
+                    .as_str()
+                    .unwrap()
+                    .split_once('/')
+                    .unwrap()
+                    .0;
+                assert_eq!(step["device"], device);
+                device.to_string()
+            })
+            .collect();
+        path.dedup();
+        path
+    };
+    let host = run("203.0.113.74");
+    let path = devices(&host, false);
+    assert_eq!(devices(&run("203.0.113.65"), true), path);
+    (path, host.to_string())
+}
+
+fn path_devices(s: &State, twin: &str) -> (Vec<String>, String) {
+    triangle_paths(twin, |destination| {
+        let r = post(
+            s,
+            &format!("/v1/twins/{twin}/queries"),
+            &triangle_query(destination),
+        );
+        assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
+        let location = r.header("location").unwrap();
+        assert!(
+            location.starts_with(&format!("/v1/twins/{twin}/queries/")),
+            "{location}"
+        );
+        expect(get(s, &format!("{location}?form=full")), 200)
+    })
 }
 
 /// Each file below `dir` with its bytes.
@@ -250,6 +293,7 @@ fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
     keep(&v);
     assert_eq!(v["twin"]["id"], empty.as_str());
     assert_eq!(v["revisions"][3]["action"], "disable layer 1");
+    assert_eq!(path_devices(&s, &empty).0, ["r1", "r2"]);
     // The ETag of the layer before the change is refused.
     let r = send(
         &s,
@@ -322,8 +366,10 @@ fn a_scenario_has_layers_toggles_revisions_a_revert_and_a_clone() {
     assert_eq!(v["twin"]["id"], down.as_str());
     assert_eq!(v["layers"].as_array().unwrap().len(), 1);
     assert_eq!(v["revisions"].as_array().unwrap().len(), 6);
+    assert_eq!(path_devices(&s, &down).0, ["r1", "r3", "r2"]);
     let at = expect(get(&s, "/v1/scenarios/dc-move?revision=r5"), 200);
     assert_eq!(at["twin"]["id"], cost_twin.as_str());
+    assert_eq!(path_devices(&s, &cost_twin).0, ["r1", "r3", "r2"]);
     assert_eq!(at["revisions"].as_array().unwrap().len(), 5);
     let r = get(&s, "/v1/scenarios/dc-move?revision=r9");
     assert_eq!(expect(r, 422)["code"], "invalid_query");
@@ -792,9 +838,14 @@ fn the_scenario_tools_write_only_scenario_files_and_share_the_twins() {
         "reply": false,
         "form": "full"
     });
-    let r = mcp_call(&s, "path_query", query.clone());
-    assert_eq!(r["isError"], false, "{r:#}");
-    assert_eq!(r["structuredContent"]["twin"]["id"], twin.as_str());
+    let (path, _) = triangle_paths(&twin, |destination| {
+        let mut body = query.clone();
+        body["destination.ip"] = json!(destination);
+        let r = mcp_call(&s, "path_query", body);
+        assert_eq!(r["isError"], false, "{r:#}");
+        r["structuredContent"].clone()
+    });
+    assert_eq!(path, ["r1", "r3", "r2"]);
     let mut both = query;
     both["down"] = json!(["r1:Ethernet1/2"]);
     let r = mcp_call(&s, "path_query", both);
@@ -1070,7 +1121,32 @@ fn legacy_shared_names_and_private_drafts_select_different_twins() {
     let at = query.header("location").unwrap();
     let diff = expect(get(&s, &format!("{at}/diff?against={other}")), 200);
     assert_eq!(diff["against"]["id"], other);
+    assert_eq!(diff["diff"]["branches"], json!([]));
+    let cut = expect(
+        post(
+            &s,
+            &format!("{draft}/layers"),
+            &state_layer("link-down r1:Ethernet1/1"),
+        ),
+        201,
+    );
+    let revised = cut["twin"]["id"].as_str().unwrap();
+    assert_ne!(revised, other);
+    assert_eq!(path_devices(&s, revised).0, ["r1", "r3", "r2"]);
+    assert_eq!(path_devices(&s, id).0, ["r1", "r2"]);
+    let diff = expect(get(&s, &format!("{at}/diff?against={revised}")), 200);
+    assert_eq!(diff["against"]["id"], revised);
+    assert_eq!(diff["twin"]["id"], id);
+    assert_eq!(diff["diff"]["counts"]["changed"], 1);
+    let rows = diff["diff"]["branches"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["change"], "changed");
+    assert_ne!(rows[0]["branch"]["step"], rows[0]["before"]["step"]);
     assert_eq!(send(&s, "DELETE", &draft, None, &[]).status, 204);
+    assert_eq!(
+        get(&s, &format!("/v1/twins/{revised}/tables/devices")).status,
+        404
+    );
     assert_eq!(
         get(&s, &format!("/v1/twins/{other}/tables/devices")).status,
         404
@@ -1111,6 +1187,8 @@ fn v0_1_26_folder_and_postgres_history_survive_upgrade_rejection_and_restart() {
         "keys":{"replay":{"request":"0123456789abcdef0123456789abcdef","revision":0}}
     });
     let exercise = |open: &dyn Fn() -> Scenarios| {
+        let keys = || serde_json::to_value(open().file(name).unwrap().keys).unwrap();
+        assert_eq!(keys(), old["keys"]);
         let first = store_state(&data, open());
         let path = format!("/v1/scenarios/{name}");
         let before = expect(get(&first, &path), 200);
@@ -1127,9 +1205,11 @@ fn v0_1_26_folder_and_postgres_history_survive_upgrade_rejection_and_restart() {
             &[],
         );
         assert_eq!(expect(rejected, 422)["code"], "invalid_query");
+        assert_eq!(keys(), old["keys"]);
         drop(first);
         let reopened = store_state(&data, open());
         assert_eq!(expect(get(&reopened, &path), 200), before);
+        assert_eq!(keys(), old["keys"]);
         let edit = send(
             &reopened,
             "PATCH",
@@ -1162,20 +1242,47 @@ fn v0_1_26_folder_and_postgres_history_survive_upgrade_rejection_and_restart() {
         .enable_all()
         .build()
         .unwrap();
-    let Some(db) = rt.block_on(rsim_inventory::test_database("api_upgrade_026")) else {
+    let Ok(url) = std::env::var(rsim_inventory::TEST_URL_VAR) else {
         return;
     };
-    rt.block_on(async {
-        let mut cfg: tokio_postgres::Config = std::env::var(rsim_inventory::TEST_URL_VAR)
-            .unwrap()
-            .parse()
-            .unwrap();
-        cfg.options(format!(
-            "-c search_path=t_api_upgrade_026_{}",
-            std::process::id()
-        ));
+    let db = rt.block_on(async {
+        let schema = format!(
+            "t_api_upgrade_026_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_micros()
+        );
+        let mut cfg: tokio_postgres::Config = url.parse().unwrap();
+        cfg.options(format!("-c search_path={schema}"));
         let (client, connection) = cfg.connect(tokio_postgres::NoTls).await.unwrap();
         tokio::spawn(connection);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema};
+            CREATE TABLE schema_migrations(version integer PRIMARY KEY,name text NOT NULL,
+            applied_at timestamptz NOT NULL DEFAULT now())"
+            ))
+            .await
+            .unwrap();
+        for &(version, label, sql) in &rsim_inventory::MIGRATIONS[..19] {
+            client.batch_execute(sql).await.unwrap();
+            client
+                .execute(
+                    "INSERT INTO schema_migrations(version,name) VALUES($1,$2)",
+                    &[&(version as i32), &label],
+                )
+                .await
+                .unwrap();
+        }
+        let version: i32 = client
+            .query_one("SELECT max(version) FROM schema_migrations", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(version, 19);
+        let db = rsim_inventory::Db::with_config(cfg, None).unwrap();
         client
             .execute(
                 "INSERT INTO scenarios (name,origin,description,body,updated_by)
@@ -1184,7 +1291,12 @@ fn v0_1_26_folder_and_postgres_history_survive_upgrade_rejection_and_restart() {
             )
             .await
             .unwrap();
+        assert_eq!(
+            db.migrate().await.unwrap(),
+            (20..=rsim_inventory::schema_version()).collect::<Vec<_>>()
+        );
         assert!(db.migrate().await.unwrap().is_empty());
+        db
     });
     let open = || PgScenarioStore::new(&db, rt.handle().clone());
     exercise(&|| Scenarios::with_store(Arc::new(open())));

@@ -38,7 +38,7 @@ function FactValue(props: { name: string; c: CellText; v: unknown; onCopy?: (tex
 }
 
 /** The source spans of the row: the lines of the open span, and each other span as a button that opens it. */
-function SourceLines(props: { spans: { text: string; span: Span | null }[]; load?: (s: Span, signal?: AbortSignal) => Promise<SourceText> }) {
+export function SourceLines(props: { spans: { text: string; span: Span | null }[]; load?: (s: Span, signal?: AbortSignal) => Promise<SourceText> }) {
   const { spans, load } = props;
   const loadable = (s: Span | null): s is Span => load !== undefined && s !== null && !isRowSpan(s);
   const [open, setOpen] = useState<number | null>(() => {

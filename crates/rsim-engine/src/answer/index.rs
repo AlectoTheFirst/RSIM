@@ -53,6 +53,13 @@ impl<'a> BranchIndex<'a> {
 
     /// The same path and global index as [Answer::branch_at].
     pub fn get(&self, index: usize) -> Option<BranchView<'a>> {
+        self.get_with_work(index).map(|(branch, _)| branch)
+    }
+
+    /// The selected walk and the number of edge count comparisons and
+    /// trailing steps visited after finding the run.
+    pub fn get_with_work(&self, index: usize) -> Option<(BranchView<'a>, usize)> {
+        let mut examined = 0;
         let mut rank = index as u128;
         let r = self.runs.partition_point(|run| run.past <= rank);
         let run = self.runs.get(r)?;
@@ -63,7 +70,10 @@ impl<'a> BranchIndex<'a> {
         while rank != 0 {
             let (node, next) = cursor.stack.last_mut()?;
             let past = &run.edges[run.offsets[*node]..run.offsets[*node + 1]];
-            let i = past.partition_point(|&n| n <= rank);
+            let i = past.partition_point(|&n| {
+                examined += 1;
+                n <= rank
+            });
             *next = i;
             if i > 0 {
                 rank -= past[i - 1];
@@ -75,9 +85,11 @@ impl<'a> BranchIndex<'a> {
                 cursor.stack.push((edge.next?, 0));
             }
         }
+        let prefix = cursor.path.len();
         let mut branch = cursor.next()?;
+        examined += branch.steps.len() - prefix;
         branch.index = index;
-        Some(branch)
+        Some((branch, examined))
     }
 }
 

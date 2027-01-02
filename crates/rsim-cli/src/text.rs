@@ -705,10 +705,17 @@ mod tests {
         other.original.tcp_flags = FieldJson::Known(18);
         packets_json.members.push(other);
         let text = packets(&packets_json);
-        assert!(
-            text.contains("tcp_flags=2") && text.contains("tcp_flags=18"),
-            "{text}"
-        );
+        let legs: Vec<_> = text
+            .split("; ")
+            .map(|leg| {
+                leg.split_whitespace()
+                    .filter_map(|field| field.strip_prefix("tcp_flags="))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        // The middle member is the untouched tagged range. Only the two
+        // untagged copies have explicit SYN and SYN-ACK flags.
+        assert_eq!(legs, [vec!["2"], vec!["{0-255}"], vec!["18"]], "{text}");
     }
 
     #[test]

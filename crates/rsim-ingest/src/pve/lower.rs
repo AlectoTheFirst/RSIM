@@ -1018,34 +1018,57 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
     let mut conflicts = BTreeMap::<BridgeDomainId, BTreeSet<Mac>>::new();
     let mut down = BTreeMap::<(BridgeDomainId, Mac), Vec<String>>::new();
 
+    let mut has_ingress = false;
     for (name, (m, span)) in &lay.uplinks {
         let up_down = is_port_down(name);
         let pid = PortId::new(name);
+        if up_down {
+            let reason = if node_off {
+                format!("device {} is down", l.dev)
+            } else {
+                format!("port {name} is down")
+            };
+            let mut evidence = vec![span.clone()];
+            if let Some(s) = sc {
+                evidence.extend_from_slice(s.spans);
+            }
+            for direction in ["in", "out"] {
+                let meta = l.meta(&format!("{name}/{direction}"), evidence.clone());
+                l.push(HostPort {
+                    table: Default::default(),
+                    meta,
+                    port: pid.clone(),
+                    state: PortState::Down(reason.clone()),
+                    addresses: vec![],
+                    next: None,
+                });
+            }
+            egress.insert(pid, l.id(&format!("{name}/out")));
+            continue;
+        }
         let meta = l.meta(&format!("{name}/in"), vec![span.clone()]);
         l.push(m.ingress(meta, pid.clone(), l.id("mac")));
+        has_ingress = true;
         // Without guest inventory the MAC lookup is terminal. It cannot
         // supply the bridge domain to an uplink egress.
         if l.cluster.resources_gap.is_some() {
             continue;
         }
-        let peers: Vec<PortPeer> = if up_down {
-            Vec::new()
-        } else {
-            ext.and_then(|e| e.peers.get(name))
-                .into_iter()
-                .flatten()
-                .map(|p| PortPeer {
-                    target: p.target.clone(),
-                    link: Some(LinkFacts {
-                        local: LinkEnd {
-                            spans: p.provenance.clone(),
-                            ..LinkEnd::default()
-                        },
-                        remote: p.remote.clone(),
-                    }),
-                })
-                .collect()
-        };
+        let peers: Vec<PortPeer> = ext
+            .and_then(|e| e.peers.get(name))
+            .into_iter()
+            .flatten()
+            .map(|p| PortPeer {
+                target: p.target.clone(),
+                link: Some(LinkFacts {
+                    local: LinkEnd {
+                        spans: p.provenance.clone(),
+                        ..LinkEnd::default()
+                    },
+                    remote: p.remote.clone(),
+                }),
+            })
+            .collect();
         let out_id = l.id(&format!("{name}/out"));
         let meta = l.meta(&format!("{name}/out"), vec![span.clone()]);
         l.push(PortEgress {
@@ -1064,19 +1087,34 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
             hosts: BTreeMap::new(),
         });
         egress.insert(pid.clone(), out_id.clone());
-        if !up_down {
-            for d in m.domains() {
-                flood
-                    .entry(d.clone())
-                    .or_default()
-                    .push((pid.clone(), out_id.clone()));
-            }
+        for d in m.domains() {
+            flood
+                .entry(d.clone())
+                .or_default()
+                .push((pid.clone(), out_id.clone()));
         }
     }
 
     // The MAC rows of the segment of each bridge domain: each host of the
     // networks of the segment and the gateway, toward the uplink.
-    for (d, (seg, uplink)) in &segment {
+    // The failed uplink still owns the known destinations of the base
+    // segment. Direct them to its down gate, without treating that segment
+    // as live or flooding a known unicast to unrelated guest ports.
+    let mut destinations = segment.clone();
+    if let Some(scenario) = sc {
+        for (port, (membership, _)) in &lay.uplinks {
+            if is_port_down(port) {
+                for d in membership.domains() {
+                    if let Some(base) = scenario.base_segments.get(&(l.dev.clone(), d.clone())) {
+                        destinations
+                            .entry(d.clone())
+                            .or_insert_with(|| (base, port.clone()));
+                    }
+                }
+            }
+        }
+    }
+    for (d, (seg, uplink)) in &destinations {
         let row = tables.entry(d.clone()).or_default();
         let in_local = |a: IpAddr| seg.local.iter().any(|p| p.contains(a));
         let mut add = |mac: Mac, spans: &[SourceSpan]| {
@@ -1301,6 +1339,7 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         if up && let Some(m) = &p.membership {
             let meta = l.meta(&format!("{}/in", p.port), vec![p.nic.span.clone()]);
             l.push(m.ingress(meta, pid.clone(), l.id("mac")));
+            has_ingress = true;
             let meta = l.meta(&format!("{}/out", p.port), vec![p.nic.span.clone()]);
             l.push(PortEgress {
                 transparent: m.transparent,
@@ -1465,7 +1504,9 @@ fn lower_node(l: &mut L<'_>, joins: Joins<'_>, facts: &GuestFacts) {
         }
     }
 
-    if !lay.bridges.is_empty() {
+    // When every bridge port is down, no ingress can supply the
+    // forwarding context. All paths terminate at their own port gate.
+    if has_ingress {
         let bridges: Vec<SourceSpan> = lay.bridges.iter().map(|b| b.span.clone()).collect();
         if let Some(reason) = &l.cluster.resources_gap {
             let meta = l.meta("mac", bridges);

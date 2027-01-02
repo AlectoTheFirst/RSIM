@@ -128,7 +128,10 @@ route-map IN {fallback} 20"
             assert!(matches!(hit, PolicyResult::Permit(_)), "{hit:?}");
             assert!(matches!(miss, PolicyResult::Permit(_)), "{miss:?}");
         } else {
-            assert!(matches!(hit, PolicyResult::Unknown(_)), "{hit:?}");
+            assert!(
+                matches!(hit, PolicyResult::Unknown(ref u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && !u.details.is_empty()),
+                "{hit:?}"
+            );
             assert_eq!(miss, PolicyResult::Deny);
         }
     }
@@ -136,21 +139,32 @@ route-map IN {fallback} 20"
 
 #[test]
 fn conflicting_route_map_sequences_cannot_be_settled_by_snapshot_order() {
+    crate::cases::check!(
+        conflicting_route_map_sequences_cannot_be_settled_by_snapshot_order_case,
+        conflicting_prefix_list_sequences_cannot_be_settled_by_snapshot_order,
+    );
+}
+
+fn conflicting_route_map_sequences_cannot_be_settled_by_snapshot_order_case() {
     for (a, b) in [("permit", "permit"), ("permit", "deny"), ("deny", "permit")] {
         let set = read(&format!("route-map IN {a} 10\nroute-map IN {b} 10"));
         let result = run(&set, "192.0.2.0/24", 64502);
+        let spans = &set.policies["IN"].spans;
+        assert_eq!(
+            spans.iter().map(|s| s.first_line).collect::<Vec<_>>(),
+            [2, 3]
+        );
         if a == b {
             assert!(matches!(result, PolicyResult::Permit(_)), "{result:?}");
         } else {
             assert!(
-                matches!(result, PolicyResult::Unknown(_)),
+                matches!(result, PolicyResult::Unknown(ref u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && u.details.iter().any(|s|s.contains("conflicting route-map sequence"))),
                 "{a} {b} {result:?}"
             );
         }
     }
 }
 
-#[test]
 fn conflicting_prefix_list_sequences_cannot_be_settled_by_snapshot_order() {
     for (a, b) in [("permit", "permit"), ("permit", "deny"), ("deny", "permit")] {
         let set = read(&format!(
@@ -160,11 +174,20 @@ route-map IN permit 10
  match ip address prefix-list P"
         ));
         let result = run(&set, "192.0.2.0/24", 64502);
+        let entries = &set.prefix_lists["ip P"].entries;
+        assert_eq!(
+            entries
+                .iter()
+                .map(|r| (r.seq, r.permit))
+                .collect::<Vec<_>>(),
+            [(5, a == "permit"), (5, b == "permit")]
+        );
+        assert_eq!(run(&set, "198.51.100.0/24", 64502), PolicyResult::Deny);
         if a == b {
             assert!(matches!(result, PolicyResult::Permit(_)), "{result:?}");
         } else {
             assert!(
-                matches!(result, PolicyResult::Unknown(_)),
+                matches!(result, PolicyResult::Unknown(ref u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && !u.details.is_empty()),
                 "{a} {b} {result:?}"
             );
         }
@@ -173,6 +196,14 @@ route-map IN permit 10
 
 #[test]
 fn invalid_ge_and_le_limits_cannot_become_a_permit_or_deny() {
+    let control = read(
+        "ip prefix-list P seq 5 permit 192.0.2.0/24 ge 25 le 32\nroute-map IN permit 10\n match ip address prefix-list P",
+    );
+    assert!(matches!(
+        run(&control, "192.0.2.1/32", 64502),
+        PolicyResult::Permit(_)
+    ));
+    assert_eq!(run(&control, "192.0.2.0/24", 64502), PolicyResult::Deny);
     for bounds in ["ge 30 le 29", "ge 33", "le 33", "ge 16", "le 23"] {
         let set = read(&format!(
             "ip prefix-list P seq 5 permit 192.0.2.0/24 {bounds}
@@ -181,7 +212,7 @@ route-map IN permit 10
         ));
         let result = run(&set, "192.0.2.1/32", 64502);
         assert!(
-            matches!(result, PolicyResult::Unknown(_)),
+            matches!(result, PolicyResult::Unknown(ref u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && !u.details.is_empty()),
             "{bounds} {result:?}"
         );
     }
@@ -236,7 +267,7 @@ route-map IN deny 10
         let set = read(lines);
         assert!(matches!(
             run(&set, "192.0.2.0/24", 64502),
-            PolicyResult::Unknown(_)
+            PolicyResult::Unknown(ref u) if u.reason==rsim_routing::bgp::Reason::PolicyClauseNotEvaluated && !u.details.is_empty()
         ));
         assert!(matches!(
             run(&set, "198.51.100.0/24", 64502),
@@ -255,4 +286,16 @@ fn a_repeated_continue_retains_both_spans_and_adds_the_metric_once() {
     };
     assert_eq!(path.med, Some(5));
     assert_eq!(set.policies["IN"].spans.len(), 3);
+    let spans = &set.policies["IN"].spans;
+    assert_eq!(
+        spans
+            .iter()
+            .map(|s| (s.file.as_ref(), s.first_line, s.last_line))
+            .collect::<Vec<_>>(),
+        [
+            ("edge/config", 2, 4),
+            ("edge/config", 5, 7),
+            ("edge/config", 8, 8)
+        ]
+    );
 }

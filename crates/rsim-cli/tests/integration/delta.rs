@@ -76,54 +76,139 @@ fn a_scenario_on_a_held_twin_gives_the_bytes_of_the_full_build() {
         section: "config".into(),
         text: "ip access-list LAN-IN\n  10 deny tcp any any eq 22\n  20 permit ip any any\ninterface Ethernet1/3\n  ip access-group LAN-IN out\n".into(),
     });
-    let cases = [
-        vec![Layer::link_down("r1:Ethernet1/1").unwrap()],
-        vec![snippet.clone()],
-        vec![Layer::parse("device-down r3").unwrap(), snippet],
-    ];
-    for layers in cases {
-        let full = commands::load_store_at(&folder, None, &layers).unwrap();
-        let on = commands::load_on(&base, &folder, &layers, None).unwrap();
-        assert_eq!(on.identity.id, full.identity.id);
-        assert_eq!(answers(&topology, &on), answers(&topology, &full));
-        let all = on.functions().count();
-        let new = on.twin.not_shared_with(&base.twin).len();
-        assert!(new < all, "{new} of {all} functions are not shared");
-        assert_eq!(full.twin.not_shared_with(&base.twin).len(), all);
-    }
-    // No layer gives the functions of the base.
-    let none = commands::load_on(&base, &folder, &[], None).unwrap();
-    assert_eq!(none.twin.not_shared_with(&base.twin), []);
-    assert_eq!(answers(&topology, &none), answers(&topology, &base));
-}
-
-#[test]
-fn a_cost_layer_and_a_macro_on_a_held_twin_give_the_bytes_of_the_full_build() {
-    let folder = store("delta-semantic");
-    let topology = format!("store:{folder}");
-    let base = commands::load_store_at(&folder, None, &[]).unwrap();
     let layer = |text: &str| Layer::parse(text).unwrap();
     let cost = layer("ospf-cost r1:Ethernet1/1 100");
-    // The layers of each case, and true if the path to the LAN of r2 goes
-    // through r3.
-    let cases = [
-        (vec![cost.clone()], true),
-        (vec![cost, layer("drain-device r3")], false),
-        (vec![layer("fail-selector links r1,r2")], true),
-        (vec![layer("fail-selector devices r2,r3")], false),
-    ];
-    assert!(!answers(&topology, &base)[0].contains("\"r3/"));
-    for (layers, through_r3) in cases {
+    let before = answers(&topology, &base);
+    let path = |text: &str| {
+        let v: Value = serde_json::from_str(text).unwrap();
+        let branches = v["answer"]["branches"].as_array().unwrap();
+        assert_eq!(branches.len(), 1);
+        let b = &branches[0];
+        let steps = b["steps"].as_array().unwrap();
+        let mut devices = steps
+            .iter()
+            .filter_map(|s| s["device"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>();
+        devices.dedup();
+        let routes = steps
+            .iter()
+            .filter_map(|s| {
+                s["function"]
+                    .as_str()
+                    .filter(|n| n.ends_with("/route"))
+                    .map(str::to_owned)
+            })
+            .collect::<Vec<_>>();
+        (
+            b["verdict"]["kind"].as_str().unwrap().to_string(),
+            devices,
+            routes,
+        )
+    };
+    let (_, direct, owners) = path(&before[0]);
+    assert_eq!(direct, ["r1", "r2"]);
+    assert_eq!(owners, ["r1/route", "r2/route"]);
+    let check = |layers: Vec<Layer>, detour: bool, denied: bool, disconnected: bool| {
         let full = commands::load_store_at(&folder, None, &layers).unwrap();
         let on = commands::load_on(&base, &folder, &layers, None).unwrap();
         assert_eq!(on.identity.id, full.identity.id);
         let after = answers(&topology, &on);
         assert_eq!(after, answers(&topology, &full));
-        assert_eq!(after[0].contains("\"r3/"), through_r3, "{layers:?}");
+        let (verdict, devices, routes) = path(&after[0]);
+        if detour {
+            assert_eq!(devices, ["r1", "r3", "r2"]);
+            assert_eq!(routes, ["r1/route", "r3/route", "r2/route"]);
+        } else if disconnected {
+            assert_eq!(devices, ["r1"]);
+            assert_eq!(routes, ["r1/route"]);
+        } else {
+            assert_eq!(devices, direct);
+            assert_eq!(routes, owners);
+        }
+        if !disconnected {
+            let v: Value = serde_json::from_str(&after[0]).unwrap();
+            let steps = v["answer"]["branches"][0]["steps"].as_array().unwrap();
+            let route = steps.iter().find(|s| s["function"] == "r1/route").unwrap();
+            let via = if detour {
+                "198.51.100.6 on Ethernet1/2"
+            } else {
+                "198.51.100.2 on Ethernet1/1"
+            };
+            assert_eq!(
+                route["reason"]["detail"],
+                format!("203.0.113.64/26 (ospf) in VRF default via {via}")
+            );
+        }
+        if denied {
+            assert_eq!(verdict, "drop");
+            let v: Value = serde_json::from_str(&after[0]).unwrap();
+            assert_eq!(
+                v["answer"]["branches"][0]["verdict"]["reason"]["code"],
+                "denied"
+            );
+        } else if !disconnected {
+            assert_eq!(verdict, path(&before[0]).0);
+        }
+        let changed = on.twin.not_shared_with(&base.twin);
         let all = on.functions().count();
-        let new = on.twin.not_shared_with(&base.twin).len();
-        assert!(new < all, "{new} of {all} functions are not shared");
-    }
+        assert!(changed.len() < all, "{layers:?}");
+        assert_eq!(full.twin.not_shared_with(&base.twin).len(), all);
+        if detour {
+            assert!(changed.iter().any(|id| id.as_str() == "r1/route"));
+            assert!(!changed.iter().any(|id| id.as_str() == "r2/in/Ethernet1/3"));
+            assert!(
+                on.functions()
+                    .any(|f| f.id().as_str() == "r2/in/Ethernet1/3")
+            );
+        }
+    };
+    crate::cases::run(&[
+        ("cut r1 Ethernet1/1", &|| {
+            check(
+                vec![Layer::link_down("r1:Ethernet1/1").unwrap()],
+                true,
+                false,
+                false,
+            )
+        }),
+        ("LAN-IN", &|| {
+            check(vec![snippet.clone()], false, true, false)
+        }),
+        ("r3 down and LAN-IN", &|| {
+            check(
+                vec![layer("device-down r3"), snippet.clone()],
+                false,
+                true,
+                false,
+            )
+        }),
+        ("r1 Ethernet1/1 cost 100", &|| {
+            check(vec![cost.clone()], true, false, false)
+        }),
+        ("drain r3", &|| {
+            check(
+                vec![cost.clone(), layer("drain-device r3")],
+                false,
+                false,
+                false,
+            )
+        }),
+        ("r1-r2 link selector", &|| {
+            check(vec![layer("fail-selector links r1,r2")], true, false, false)
+        }),
+        ("r2 and r3 device selector", &|| {
+            check(
+                vec![layer("fail-selector devices r2,r3")],
+                false,
+                false,
+                true,
+            )
+        }),
+    ]);
+    let none = commands::load_on(&base, &folder, &[], None).unwrap();
+    assert_eq!(none.twin.not_shared_with(&base.twin), []);
+    assert_eq!(answers(&topology, &none), before);
+    assert_eq!(answers(&topology, &base), before);
 }
 
 #[test]
@@ -610,6 +695,13 @@ fn recursive_discard_compares_the_winning_distance_and_rechecks_rip() {
 
 #[test]
 fn distance_only_edits_reconsider_backups() {
+    crate::cases::check!(
+        distance_only_edits_reconsider_backups_case,
+        distance_edit_with_missing_selected_distance,
+    );
+}
+
+fn distance_only_edits_reconsider_backups_case() {
     use ReasonCode::{IncompleteTable, NullRoute};
     let mut input = backup_router("rip", Some("eth2"), None);
     let Input::Vyos {
@@ -666,7 +758,6 @@ fn unknown_backup_propagates_to_new_recursive_static() {
     }
 }
 
-#[test]
 fn distance_edit_with_missing_selected_distance() {
     use ReasonCode::{IncompleteTable, NullRoute};
     let mut input = backup_router("rip", Some("eth2"), None);

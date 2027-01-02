@@ -492,6 +492,7 @@ impl QueryForm {
         let at = items.iter().position(|i| *i == self.item).unwrap_or(0) as isize;
         let n = items.len() as isize;
         self.item = items[(at + by).rem_euclid(n) as usize];
+        self.generation += 1;
         self.popup = None;
         self.pending = None;
     }
@@ -724,6 +725,8 @@ impl App {
                 Item::Field(i),
             ) if text => {
                 if f.edit(i, code) {
+                    // Invalidate a response already in flight during the new debounce interval.
+                    f.generation += 1;
                     f.popup = None;
                     f.pending = (i < 2 || i == INGRESS).then_some((i, Duration::ZERO));
                 }
@@ -915,8 +918,18 @@ impl App {
                 Style::new().fg(t.ink_muted)
             }
         };
-        // The tabs of the mode.
-        if y < bottom {
+        // Scroll the focus into short forms, including the single visible row at 24x5.
+        let items = self.form.items(!self.recent.is_empty());
+        let target = match self.form.item {
+            Item::Clear => Item::Run,
+            item => item,
+        };
+        let index = items
+            .iter()
+            .position(|item| *item == target)
+            .unwrap_or_default();
+        let start = (index + 1).saturating_sub(usize::from(inner.height));
+        if start == 0 && y < bottom {
             let on = focus(Item::Mode, &self.form);
             let mut x = inner.x + 1;
             for (name, set) in [("path", false), ("set", true)] {
@@ -939,8 +952,7 @@ impl App {
                 .push((Item::Mode, Rect::new(inner.x, y, inner.width, 1)));
             y += 1;
         }
-        let items = self.form.items(!self.recent.is_empty());
-        for item in items {
+        for item in items.into_iter().skip(start) {
             if y >= bottom {
                 break;
             }
@@ -949,8 +961,16 @@ impl App {
             match item {
                 Item::Mode | Item::Recent => continue,
                 Item::Field(i) => {
-                    put(buf, inner.x + 1, y, right, FIELDS[i].label, label_style(on));
-                    let vx = inner.x + 1 + LABEL_W;
+                    let label_width = LABEL_W.min(inner.width.saturating_sub(7));
+                    let vx = inner.x + 1 + label_width;
+                    put(
+                        buf,
+                        inner.x + 1,
+                        y,
+                        vx - 1,
+                        FIELDS[i].label,
+                        label_style(on),
+                    );
                     let (text, empty) = self.form.shown(i);
                     let bad = self.form.invalid(i).filter(|_| !on || self.form.tried);
                     let fg = if empty { t.ink_muted } else { t.ink };
@@ -1217,11 +1237,15 @@ fn preserve_set() {
         ]
         .map(String::from);
         let (body, _) = crate::command::query_body(true, &args).unwrap();
+        let expected = serde_json::json!({
+            "mode":"set", "network.transport":"tcp,udp", "l2_priority":"3,4", "tcp_flags":value
+        });
+        assert_eq!(body, *expected.as_object().unwrap());
         let mut form = QueryForm::default();
         form.fill(true, &body);
         assert_eq!(
             crate::command::query_body(true, &form.args()).unwrap().0,
-            body
+            *expected.as_object().unwrap()
         );
     }
 }

@@ -558,8 +558,16 @@ async fn devices_of_one_orchestrator_with_2_tokens_read_the_aggregates_each() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_page_token_goes_back_as_the_only_parameter() {
+#[test]
+fn a_page_token_goes_back_as_the_only_parameter() {
+    crate::cases::check!(
+        a_page_token_goes_back_as_the_only_parameter_case,
+        a_bare_array_is_one_page
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn a_page_token_goes_back_as_the_only_parameter_case() {
     let v = Vco::small(Duration::ZERO);
     let d = v.dev(0);
     let row = |ip: &str| json!({"edge": {"logicalId": "edge-branch"}, "neighborIp": ip, "state": "ESTABLISHED"});
@@ -594,7 +602,7 @@ async fn a_page_token_goes_back_as_the_only_parameter() {
     assert_eq!(v.count("/bgpSessions"), 2);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn a_bare_array_is_one_page() {
     let v = Vco::small(Duration::ZERO);
     let d = v.dev(0);
@@ -715,8 +723,16 @@ async fn a_200_with_an_error_member_or_no_rows_is_a_gap() {
     }
 }
 
-#[tokio::test(start_paused = true)]
-async fn an_edge_gap_falls_back_to_the_api_v2_edges_with_no_module_read() {
+#[test]
+fn an_edge_gap_falls_back_to_the_api_v2_edges_with_no_module_read() {
+    crate::cases::check!(
+        an_edge_gap_falls_back_to_the_api_v2_edges_with_no_module_read_case,
+        an_error_of_the_api_v2_edges_fails_the_device
+    );
+}
+
+#[tokio::main(flavor = "current_thread", start_paused = true)]
+async fn an_edge_gap_falls_back_to_the_api_v2_edges_with_no_module_read_case() {
     let v = Vco::small(Duration::ZERO);
     v.t.reply_status(&v.dev(0), &post(EDGES, edges_body(12)), 403, "forbidden");
     let (src, _) = bare(&v, orchestrator());
@@ -737,7 +753,7 @@ async fn an_edge_gap_falls_back_to_the_api_v2_edges_with_no_module_read() {
     assert!(section(&s, "profiles").result.is_ok());
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::main(flavor = "current_thread", start_paused = true)]
 async fn an_error_of_the_api_v2_edges_fails_the_device() {
     let v = Vco::small(Duration::ZERO);
     let d = v.dev(0);
@@ -1760,7 +1776,8 @@ fn check_overlay(folder: &str, device: &str, cycle: u64, stale: bool) {
             let valid = if proto == 47 {
                 matches!(b.verdict, Verdict::Drop(_))
             } else if remote && stale {
-                matches!(b.verdict,Verdict::Unknown(r) if r.detail.contains("stale"))
+                matches!(b.verdict, Verdict::Unknown(r) if r.code == rsim_core::ReasonCode::NotCollected
+                    && r.detail == format!("stale edge modules on {hub}, WAN settings may allow or prevent the tunnel to e-hub"))
             } else {
                 matches!(b.verdict, Verdict::Deliver(_))
             };
@@ -1777,8 +1794,33 @@ fn check_overlay(folder: &str, device: &str, cycle: u64, stale: bool) {
                 let reply = a
                     .reply_of(b.index)
                     .expect("reply for the delivered request");
-                assert!(reply.branches().all(|r|matches!(r.verdict,Verdict::Unknown(reason) if
-                    if remote {reason.detail.contains("tunnel state to e-br")} else {reason.detail.contains("10.10.10.20")})));
+                assert!(
+                    reply.branch_count() > 0,
+                    "missing return paths for {}",
+                    b.index
+                );
+                let (code, detail) = if remote {
+                    (
+                        rsim_core::ReasonCode::NotCollected,
+                        "tunnel state to e-br not collected".to_owned(),
+                    )
+                } else {
+                    (
+                        rsim_core::ReasonCode::IncompleteTable,
+                        format!(
+                            "10.10.10.20 not in the ARP table of {br} on users, table incomplete"
+                        ),
+                    )
+                };
+                for r in reply.branches() {
+                    assert!(
+                        matches!(r.verdict,Verdict::Unknown(reason) if reason.code==code && reason.detail==detail),
+                        "forward {} return {}: {:?}",
+                        b.index,
+                        r.index,
+                        r.verdict
+                    );
+                }
             } else {
                 assert!(a.reply_for(&b).is_none());
             }
@@ -2660,10 +2702,23 @@ async fn a_cluster_and_segment_move_with_a_missing_return_peer_keeps_the_forward
         let q = Query::path(&model.twin, &h).with_ingress(format!("{d}/edge/e-hub"), "users");
         let answer = Executor::new(&model.twin).run(&q).unwrap();
         assert_eq!(answer.branch_count(), 1);
-        assert!(matches!(answer.verdict(), Some(Verdict::Deliver(_))));
+        let hub = format!("{d}/edge/e-hub");
+        assert!(
+            matches!(answer.verdict(),Some(Verdict::Deliver(rsim_core::Destination::Device(id))) if id.as_str()==hub)
+        );
         let reply = answer.reply_of(0).unwrap();
         assert_eq!(reply.branch_count(), 1);
-        assert!(matches!(reply.verdict(), Some(Verdict::Deliver(_))));
+        let owner = format!("{hub}/neighbour/users/10.20.20.20/00:00:5e:00:53:20");
+        assert!(
+            matches!(reply.verdict(),Some(Verdict::Deliver(rsim_core::Destination::Endpoint(id))) if id.as_str()==owner),
+            "{:?}",
+            reply.verdict()
+        );
+        let path = reply.branches().next().unwrap();
+        assert_eq!(
+            reply.runs[path.run].return_target(path.end),
+            rsim_engine::ReturnTarget::Sender
+        );
     }
 }
 

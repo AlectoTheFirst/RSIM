@@ -1,3 +1,4 @@
+import { checkCases } from "./cases";
 import { describe, expect, it } from "vitest";
 import { stepUrl } from "../src/api/client";
 import { explainCommand, rsimCommand as queryRsimCommand } from "../src/page/query";
@@ -148,6 +149,7 @@ describe("scenario names and session twin resolution", () => {
     expect(sessionEditable(workspace, false)).toBe(false);
     expect(sessionEditable(workspace, true)).toBe(true);
     expect(sessionEditable(pr, true)).toBe(false);
+    expect(sessionEditable(sessionOf({ ...sampleScenario([]), origin: "github_branch" }), true)).toBe(false);
     expect(sessionEditable(null, true)).toBe(false);
   });
 
@@ -239,7 +241,11 @@ describe("the layer composer", () => {
       "replace-section",
       "add-device",
     ]);
-    expect(EDIT_GROUPS.flatMap((g) => g.items).length).toBe(15);
+    expect(EDIT_GROUPS.map((g) => [g.label, g.items.map((item) => item.kind)])).toEqual([
+      ["State", ["link-down", "device-down", "link-add", "link-override", "session-down", "session-up", "external-route"]],
+      ["Semantic & macro", ["ospf-cost", "drain-device", "fail-devices", "fail-links"]],
+      ["Config & topology", ["merge-snippet", "patch-stanza", "replace-section", "add-device"]],
+    ]);
   });
 
   it("loads each edit of a layer back into the form and builds the same edit", () => {
@@ -269,6 +275,15 @@ describe("the layer composer", () => {
       { kind: "patch-stanza", device: "fw-01", section: "config", path: [{ key: "firewall" }], op: "delete", text: null },
       { kind: "add-device", device: "sw-new", vendor: "nxos", text: "hostname sw-new\n" },
     ];
+    const decoded = edits.map(draftFromEdit);
+    expect(decoded[2]).toMatchObject({ device: "r1", iface: "eth1", farDevice: "r2", farIface: "eth2" });
+    expect(decoded[6]).toMatchObject({ routeVerb: "inject", prefix: "203.0.113.0/24", routeAttrs: "local-pref 200" });
+    expect(decoded[7]).toMatchObject({ routeVerb: "withdraw", prefix: "203.0.113.0/24", routeAttrs: "" });
+    expect(decoded[13]).toMatchObject({ device: "fw-01", section: "config", baseHash: "abc123" });
+    expect(decoded[14]).toMatchObject({
+      patchOp: "set", pathSteps: [{ key: "interface Ethernet1/1" }, { key: "rule 20", index: 1 }],
+    });
+    expect(decoded[15]).toMatchObject({ patchOp: "delete", pathSteps: [{ key: "firewall" }] });
     for (const e of edits) {
       const d = draftFromEdit(e);
       expect(d).not.toBeNull();
@@ -276,33 +291,40 @@ describe("the layer composer", () => {
     }
   });
 
-  it("keeps the order of a layer when its first edit changes", () => {
-    const edits: EditIn[] = [
-      { kind: "state", text: "link-down r1:eth0" },
-      { kind: "state", text: "device-down r2" },
-      { kind: "macro", text: "drain-device r3" },
-    ];
-    const form = { ...draftFromEdit(edits[0]!)!, iface: "eth9" };
-    expect(assembleLayer(edits, 0, form, true)).toEqual({
-      edits: [{ kind: "state", text: "link-down r1:eth9" }, edits[1], edits[2]],
-    });
-  });
+  it("keeps the order of a layer when its first edit changes", checkCases([
+    ["keeps the order of a layer when its first edit changes", () => {
+      const edits: EditIn[] = [
+        { kind: "state", text: "link-down r1:eth0" },
+        { kind: "state", text: "device-down r2" },
+        { kind: "macro", text: "drain-device r3" },
+      ];
+      const form = { ...draftFromEdit(edits[0]!)!, iface: "eth9" };
+      expect(assembleLayer(edits, 0, form, true)).toEqual({
+        edits: [{ kind: "state", text: "link-down r1:eth9" }, edits[1], edits[2]],
+      });
+    }],
+    ["refuses a layer whose loaded edit no longer builds", () => {
+      const edits: EditIn[] = [
+        { kind: "state", text: "link-down r1:eth0" },
+        { kind: "state", text: "device-down r2" },
+      ];
+      const form = { ...draftFromEdit(edits[1]!)!, device: "" };
+      expect(assembleLayer(edits, 1, form, true)).toEqual({ error: "device required" });
+    }],
+  ]));
 
-  it("refuses a layer whose loaded edit no longer builds", () => {
-    const edits: EditIn[] = [
-      { kind: "state", text: "link-down r1:eth0" },
-      { kind: "state", text: "device-down r2" },
-    ];
-    const form = { ...draftFromEdit(edits[1]!)!, device: "" };
-    expect(assembleLayer(edits, 1, form, true)).toEqual({ error: "device required" });
-  });
-
-  it("passes an edit with no form through unchanged", () => {
-    const shutdown: EditIn = { kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" };
-    const edits: EditIn[] = [shutdown, { kind: "state", text: "device-down r2" }];
-    const form = { ...draftFromEdit(edits[1]!)!, device: "r3" };
-    expect(assembleLayer(edits, 1, form, true)).toEqual({ edits: [shutdown, { kind: "state", text: "device-down r3" }] });
-  });
+  it("passes an edit with no form through unchanged", checkCases([
+    ["passes an edit with no form through unchanged", () => {
+      const shutdown: EditIn = { kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" };
+      const edits: EditIn[] = [shutdown, { kind: "state", text: "device-down r2" }];
+      const form = { ...draftFromEdit(edits[1]!)!, device: "r3" };
+      expect(assembleLayer(edits, 1, form, true)).toEqual({ edits: [shutdown, { kind: "state", text: "device-down r3" }] });
+    }],
+    ["keeps an edit with no form out of the form", () => {
+      expect(draftFromEdit({ kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" })).toBeNull();
+      expect(draftFromEdit({ kind: "state", text: "link-down core1" })).toBeNull();
+    }],
+  ]));
 
   it("leaves out an unchanged form with no slot after the first edit", () => {
     const edits: EditIn[] = [{ kind: "state", text: "device-down r2" }];
@@ -311,11 +333,6 @@ describe("the layer composer", () => {
       edits: [...edits, { kind: "state", text: "device-down r3" }],
     });
     expect(assembleLayer([], null, emptyDraft("link-down", "r1", ""), false)).toEqual({ error: "device and interface required" });
-  });
-
-  it("keeps an edit with no form out of the form", () => {
-    expect(draftFromEdit({ kind: "semantic", text: "bgp-graceful-shutdown r1 default 198.51.100.1" })).toBeNull();
-    expect(draftFromEdit({ kind: "state", text: "link-down core1" })).toBeNull();
   });
 
   it("uses a typed stanza path once the loaded path text changes", () => {
@@ -395,7 +412,8 @@ describe("topology overlay extraction and impact summaries", () => {
   it("extracts downed links, downed devices and edited devices from enabled layers only", () => {
     const sc = sampleScenario([
       { layer: 1, title: null, enabled: true, author: "a", etag: "1", edits: ["link-down core1:eth0", "ospf-cost core2:eth1 50"] },
-      { layer: 2, title: null, enabled: false, author: "a", etag: "2", edits: ["device-down edge1"] },
+      { layer: 2, title: null, enabled: true, author: "a", etag: "2", edits: ["merge-snippet fw-01/config abc"] },
+      { layer: 4, title: null, enabled: false, author: "a", etag: "4", edits: ["device-down edge1"] },
       { layer: 3, title: null, enabled: true, author: "a", etag: "3", edits: ["fail-selector links sw1,sw2", "drain-device acc1"] },
     ]);
     const ov = parseEditsOverlay({ kind: "named", scenario: sc });
@@ -404,6 +422,8 @@ describe("topology overlay extraction and impact summaries", () => {
     expect(ov.downDevices.has("edge1")).toBe(false);
     expect(ov.editedDevices.has("core2")).toBe(true);
     expect(ov.editedDevices.has("fw-01")).toBe(true);
+    const disabled = { ...sc, layers: sc.layers.map((l) => l.layer === 2 ? { ...l, enabled: false } : l) };
+    expect(parseEditsOverlay({ kind: "named", scenario: disabled }).editedDevices.has("fw-01")).toBe(false);
 
     expect(isPairDown(ov, "core1", "core2", [{ a: { port: "eth0" }, b: { port: "eth1" } }])).toBe(true);
     expect(isPairDown(ov, "core1", "core2", [{ a: { port: "eth9" }, b: { port: "eth1" } }])).toBe(false);
@@ -481,6 +501,16 @@ describe("topology overlay extraction and impact summaries", () => {
     };
     const c = impactCounts(report);
     expect(c.confirmedRoutes).toBe(1);
+    const varied = impactCounts({ ...report,
+      confirmed: { ...report.confirmed, routes_total: 9, symmetry: [
+        ...report.confirmed.symmetry, { ...report.confirmed.symmetry[0]!, regression: false },
+      ] },
+      uncertain: [{ ...report.uncertain[0]!, routes_total: 4 }],
+    });
+    expect(varied).toMatchObject({
+      confirmedRoutes: 9, confirmedAssertions: 1, confirmedSymmetry: 2, confirmedTotal: 12, regressions: 2,
+      uncertainRoutes: 4, uncertainItems: 6,
+    });
     expect(c.confirmedAssertions).toBe(1);
     expect(c.confirmedSymmetry).toBe(1);
     expect(c.confirmedTotal).toBe(3);
@@ -534,6 +564,12 @@ describe("blast radius and sweep helpers", () => {
         limit: 25,
       },
     });
+
+    const selective = (links: string) => buildBlastQueryBody({ ...emptyBlastDraft(), destinationIp: "192.0.2.1", links }, "sweep");
+    expect(selective('"AP, East":"port,1", sw:eth1')).toEqual({
+      body: { "destination.ip": "192.0.2.1", unstated: "defaults", links: ['"AP, East":"port,1"', "sw:eth1"] },
+    });
+    for (const invalid of ['"AP, East:eth1', '"AP:East"', 'r1:"p1"x', 'r1:']) expect(selective(invalid)).toHaveProperty("error");
 
     const sweep = buildBlastQueryBody(
       {
@@ -595,7 +631,8 @@ describe("blast radius and sweep helpers", () => {
       mpls_tc: "unknown",
       encap: [],
     } as unknown as PacketSetJson["members"][number]["original"];
-    const packetSet: PacketSetJson = { members: [{ original: sampleHeader, current: sampleHeader }] };
+    const translated = { ...sampleHeader, "source.ip": { known: "198.51.100.7" } };
+    const packetSet: PacketSetJson = { members: [{ original: sampleHeader, current: translated }] };
     expect(packetSetSummary(packetSet)).toBe(
       "source.ip=10.0.0.0/24, destination.ip=10.20.0.0/24, network.transport=tcp, destination.port=443",
     );
@@ -757,13 +794,17 @@ describe("blast radius summary grouping and filters", () => {
   const compared = pkt("192.0.2.0/24");
 
   it("reserves recovery for delivery and distinguishes an absent flow from a broken path", () => {
-    for (const before of ["drop", "unknown", "none"]) {
-      expect(impactKindOf(before, "exit")).toBe("changed");
-      expect(impactKindOf(before, "deliver")).toBe("recovered");
-    }
-    for (const before of ["exit", "deliver"]) {
-      expect(impactKindOf(before, "none")).toBe("changed");
-      expect(impactKindOf(before, "drop")).toBe("broken");
+    const transitions = [
+      ["drop", "deliver", "recovered"], ["unknown", "deliver", "recovered"], ["none", "deliver", "recovered"],
+      ["drop", "exit", "changed"], ["unknown", "exit", "changed"], ["none", "exit", "changed"],
+      ["exit", "none", "changed"], ["deliver", "none", "changed"],
+      ["exit", "drop", "broken"], ["deliver", "drop", "broken"],
+      ["exit", "unknown", "unverified"], ["deliver", "unknown", "unverified"],
+      ["deliver", "deliver", "changed"], ["unknown", "unknown", "changed"],
+      ["deliver", "exit", "changed"], ["drop", "unknown", "changed"],
+    ] as const;
+    for (const [before, after, impact] of transitions) {
+      expect.soft(impactKindOf(before, after), before + " to " + after).toBe(impact);
     }
   });
 
@@ -776,18 +817,6 @@ describe("blast radius summary grouping and filters", () => {
       packets: compared, before: r("group OFFICE"), after: r("group SALES")
     }]);
     expect(grouped[0]!.impact).toBe("reason_changed");
-  });
-
-  it("classifies verdict transitions by impact severity", () => {
-    expect(impactKindOf("deliver", "drop")).toBe("broken");
-    expect(impactKindOf("exit", "none")).toBe("changed");
-    expect(impactKindOf("exit", "unknown")).toBe("unverified");
-    // Verdict kinds alone do not distinguish a reason change from a reroute.
-    expect(impactKindOf("deliver", "deliver")).toBe("changed");
-    expect(impactKindOf("unknown", "unknown")).toBe("changed");
-    expect(impactKindOf("deliver", "exit")).toBe("changed");
-    expect(impactKindOf("drop", "deliver")).toBe("recovered");
-    expect(impactKindOf("drop", "unknown")).toBe("changed");
   });
 
   it("groups ResultChange rows by verdict transition ordered by severity", () => {

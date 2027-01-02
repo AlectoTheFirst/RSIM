@@ -419,45 +419,55 @@ mod tests {
     fn connection_defaults_apply_only_to_present_headers() {
         let arena = SetArena::standalone();
         let protocols = [PROTO_TCP, PROTO_UDP, PROTO_ICMP, PROTO_ICMPV6, 47];
-        let query = SetSpec {
-            src_ip: Some(vec![pfx("192.0.2.0/24")]),
-            protocol: Some(protocols.map(|p| (p, p)).to_vec()),
-            ..SetSpec::default()
-        };
-        let packets = PacketSet::from_query_spec(&arena, &query, Unstated::default());
-        let all = PacketSet::from_spec(&arena, &query);
-        assert!(packets.is_subset(&all));
-        assert_ne!(packets, all);
-        for p in protocols {
-            let one = SetSpec {
-                protocol: Some(vec![(p, p)]),
-                ..query.clone()
+        for source in ["192.0.2.0/24", "2001:db8::/64"] {
+            let query = SetSpec {
+                src_ip: Some(vec![pfx(source)]),
+                protocol: Some(protocols.map(|p| (p, p)).to_vec()),
+                ..SetSpec::default()
             };
-            let subset = PacketSet::from_query_spec(&arena, &one, Unstated::default());
-            assert!(!subset.is_empty());
-            assert!(subset.is_subset(&packets));
-            for m in subset.describe() {
-                let field = |key| m.original.get(key);
-                assert_eq!(field(HeaderField::Vlan), &Values::Absent);
-                assert_eq!(field(HeaderField::Dscp).single(), Some(0));
-                assert_eq!(field(HeaderField::Ecn).single(), Some(0));
-                if p == PROTO_TCP {
-                    assert_eq!(field(HeaderField::TcpFlags).single(), Some(2));
-                }
-                if matches!(p, PROTO_TCP | PROTO_UDP) {
-                    assert_eq!(
-                        field(HeaderField::SrcPort),
-                        &Values::Ranges(vec![(49152, 65535)])
-                    );
-                }
-                if matches!(p, PROTO_ICMP | PROTO_ICMPV6) {
-                    assert_eq!(
-                        field(HeaderField::IcmpType).single(),
-                        Some(if p == PROTO_ICMP { 8 } else { 128 })
-                    );
-                    assert_eq!(field(HeaderField::IcmpCode).single(), Some(0));
+            let packets = PacketSet::from_query_spec(&arena, &query, Unstated::default());
+            let all = PacketSet::from_spec(&arena, &query);
+            assert!(packets.is_subset(&all));
+            assert_ne!(packets, all);
+            let mut covered = packets.empty();
+            for p in protocols {
+                let one = SetSpec {
+                    protocol: Some(vec![(p, p)]),
+                    ..query.clone()
+                };
+                let subset = PacketSet::from_query_spec(&arena, &one, Unstated::default());
+                assert!(!subset.is_empty());
+                assert!(subset.is_subset(&packets));
+                assert!(covered.intersect(&subset).is_empty());
+                covered = covered.union(&subset);
+                for m in subset.describe() {
+                    let field = |key| m.original.get(key);
+                    assert_eq!(field(HeaderField::Vlan), &Values::Absent);
+                    assert_eq!(field(HeaderField::Dscp).single(), Some(0));
+                    assert_eq!(field(HeaderField::Ecn).single(), Some(0));
+                    if p == PROTO_TCP {
+                        assert_eq!(field(HeaderField::TcpFlags).single(), Some(2));
+                    }
+                    if matches!(p, PROTO_TCP | PROTO_UDP) {
+                        assert_eq!(
+                            field(HeaderField::SrcPort),
+                            &Values::Ranges(vec![(49152, 65535)])
+                        );
+                    }
+                    if !matches!(p, PROTO_TCP | PROTO_UDP) {
+                        assert_eq!(field(HeaderField::SrcPort), &Values::Absent);
+                        assert_eq!(field(HeaderField::DstPort), &Values::Absent);
+                    }
+                    if matches!(p, PROTO_ICMP | PROTO_ICMPV6) {
+                        assert_eq!(
+                            field(HeaderField::IcmpType).single(),
+                            Some(if p == PROTO_ICMP { 8 } else { 128 })
+                        );
+                        assert_eq!(field(HeaderField::IcmpCode).single(), Some(0));
+                    }
                 }
             }
+            assert_eq!(covered, packets);
         }
     }
 
@@ -531,8 +541,27 @@ mod tests {
         h.l2_priority = crate::field::FieldValue::Absent;
         assert!(s.contains(&PacketPair {
             original: h.clone(),
-            current: h
+            current: h.clone()
         }));
+        for protocol in [PROTO_TCP, PROTO_UDP, PROTO_ICMP, 47] {
+            let frame = crate::Header::request(
+                "10.0.0.9".parse().unwrap(),
+                "192.0.2.1".parse().unwrap(),
+                protocol,
+            );
+            if matches!(protocol, PROTO_TCP | PROTO_UDP) {
+                let dns = PacketSet::single(&a, &frame.clone().with_dst_port(53));
+                assert!(!dns.is_empty() && dns.is_subset(&s));
+                assert!(
+                    PacketSet::single(&a, &frame.with_dst_port(54))
+                        .intersect(&s)
+                        .is_empty()
+                );
+            } else {
+                assert!(PacketSet::single(&a, &frame).intersect(&s).is_empty());
+            }
+        }
+        assert_eq!(a.fault(), None);
     }
 
     #[test]
@@ -553,6 +582,18 @@ mod tests {
                 ..SetSpec::default()
             },
         );
+        for (src, dst, set) in [
+            ("192.0.2.1", "192.0.2.2", &v4),
+            ("2001:db8::1", "2001:db8::2", &v6),
+        ] {
+            for protocol in [PROTO_ICMP, PROTO_ICMPV6, PROTO_TCP, PROTO_UDP, 47] {
+                let probe = PacketSet::single(
+                    &a,
+                    &crate::Header::request(src.parse().unwrap(), dst.parse().unwrap(), protocol),
+                );
+                assert!(!probe.is_empty() && probe.is_subset(set));
+            }
+        }
         assert_eq!(v4.union(&v6), all);
         assert!(v4.intersect(&v6).is_empty());
         // Mixed families of source and destination give no packet.

@@ -236,7 +236,7 @@ fn metadata_response<T: Serialize>(v: &T) -> Response {
     if !crate::server::needs_size() {
         return json_response(v);
     }
-    if let Err(e) = checkpoint() {
+    if let Err(e) = checkpoint("metadata") {
         return e.response();
     }
     let mut counter = JsonSize::default();
@@ -272,9 +272,9 @@ impl std::io::Write for JsonSize {
     }
 }
 
-fn checkpoint() -> Result<(), Problem> {
+fn checkpoint(_phase: &'static str) -> Result<(), Problem> {
     #[cfg(test)]
-    crate::server::memory_tests::boundary();
+    crate::server::memory_tests::boundary(_phase);
     if crate::server::cancelled() {
         Err(problem(503, "time_limit", "request cancelled".into()))
     } else {
@@ -287,7 +287,7 @@ fn json_response<T: Serialize>(v: &T) -> Response {
 }
 
 fn encode_response<T: Serialize>(v: &T, limit: usize) -> Response {
-    if let Err(e) = checkpoint() {
+    if let Err(e) = checkpoint("encode") {
         return e.response();
     }
     #[cfg(test)]
@@ -342,6 +342,7 @@ pub(crate) fn from_query_error(e: QueryError) -> Problem {
     };
     let mut result = problem(status, e.code.as_str(), e.detail);
     result.capacity = e.capacity;
+    result.node_count = e.node_count.map(Box::new);
     result
 }
 
@@ -1126,7 +1127,7 @@ fn route(
                     "what-if twins require the scope rsim.whatif.read".into(),
                 ));
             }
-            checkpoint()?;
+            checkpoint("resolve")?;
             #[cfg(test)]
             let resolving = std::time::Instant::now();
             // Capture the revision once. Execution reserves preparation
@@ -1165,7 +1166,7 @@ fn route(
             };
             #[cfg(test)]
             crate::server::memory_tests::resolved(resolving.elapsed());
-            checkpoint()?;
+            checkpoint("resolved")?;
             // Resolve an alias once. Retain the same model for authorization,
             // the validator and the comparison, including through a rollover.
             let compares = matches!(
@@ -1196,7 +1197,7 @@ fn route(
                     "the parameter against is missing".into(),
                 ));
             }
-            checkpoint()?;
+            checkpoint("compared")?;
             if t.named.is_some() && !down.is_empty() {
                 return Err(problem(
                     422,
@@ -1212,7 +1213,7 @@ fn route(
                 topology: t.topology,
                 named: t.named,
             };
-            checkpoint()?;
+            checkpoint("layered")?;
             let restricted_search =
                 rest == ["search"] && user.is_some_and(|u| u.allowed_tables.is_some());
             let etag =
@@ -1226,7 +1227,11 @@ fn route(
                 } else {
                     Some(format!("{}.{contract}", t.loaded.identity.id))
                 };
-            if let Some(res) = etag.as_deref().and_then(|e| not_modified(req, e)) {
+            // Query IDs can expire independently of the snapshot. A validator
+            // also cannot establish that the requested branch or step exists.
+            if !matches!(rest, ["queries", ..])
+                && let Some(res) = etag.as_deref().and_then(|e| not_modified(req, e))
+            {
                 return Ok(res);
             }
             let res = twin_route(state, req, &t, rest, user, compared.as_ref())?;
@@ -1501,28 +1506,28 @@ fn twin_route(
                 }
                 service::Request::Path(&path_input)
             };
-            checkpoint()?;
+            checkpoint("execute")?;
             let execution = query.execute(l).map_err(err)?;
-            checkpoint()?;
+            checkpoint("executed")?;
             let drawing = (p.get("drawing") == Some(&"true"))
                 .then(|| rsim_cli::topology::drawing(top, l, &execution.answer));
-            checkpoint()?;
+            checkpoint("drawing")?;
             let compact = p.get("compact") == Some(&"true");
             if compact {
                 let answer = execution.compact().map_err(err)?;
                 drop(execution);
-                checkpoint()?;
+                checkpoint("compact")?;
                 let comparison = if let Some((_, other)) = compared {
                     let before;
                     let baseline = if std::ptr::eq(l, other.as_ref()) {
                         &answer
                     } else {
                         let execution = query.execute(other).map_err(err)?;
-                        checkpoint()?;
+                        checkpoint("compact baseline")?;
                         before = execution.compact().map_err(err)?;
                         &before
                     };
-                    checkpoint()?;
+                    checkpoint("compact comparison")?;
                     Some(
                         diff::compact_query(
                             top,
@@ -1545,7 +1550,7 @@ fn twin_route(
             }
             let answer = execution.full().map_err(err)?;
             drop(execution);
-            checkpoint()?;
+            checkpoint("full")?;
             let comparison = if let Some((_, other)) = compared {
                 let identity = &other.identity;
                 let before;
@@ -1553,11 +1558,11 @@ fn twin_route(
                     answer.answer()
                 } else {
                     let execution = query.execute(other).map_err(err)?;
-                    checkpoint()?;
+                    checkpoint("full baseline")?;
                     before = execution.full().map_err(err)?;
                     before.answer()
                 };
-                checkpoint()?;
+                checkpoint("full comparison")?;
                 Some(diff::query(
                     top,
                     q,
@@ -1624,9 +1629,9 @@ fn twin_route(
                 })
             };
             let before = answer(other_top, other)?;
-            checkpoint()?;
+            checkpoint("diff before")?;
             let after = answer(top, l)?;
-            checkpoint()?;
+            checkpoint("diff after")?;
             Ok(json_response(&diff::query(
                 top,
                 q,
@@ -1897,9 +1902,9 @@ fn twin_route(
                 })
             };
             let before = claims::run(other_top, other, &a(other_top)?).map_err(err)?;
-            checkpoint()?;
+            checkpoint("claim before")?;
             let after = claims::run(top, l, &a(top)?).map_err(err)?;
-            checkpoint()?;
+            checkpoint("claim after")?;
             Ok(json_response(&diff::claim(&before, after)))
         }
         ["claims", claim] => {
@@ -1990,7 +1995,7 @@ fn batch(
     use std::io::Write;
     let mut out = service::Buffer::new(crate::server::MAX_RESPONSE_BYTES);
     for item in items {
-        checkpoint()?;
+        checkpoint("batch item")?;
         let line = (|| -> Result<serde_json::Result<()>, Problem> {
             let err = from_query_error;
             match item["op"].as_str() {
@@ -2337,6 +2342,11 @@ mod tests {
         };
         let first = handle(&state, &fetch);
         assert_eq!(first.status, 200);
+        let mut conditional = fetch.clone();
+        conditional
+            .headers
+            .insert("if-none-match".into(), first.header("etag").unwrap().into());
+        assert_eq!(handle(&state, &conditional).status, 304);
         // Fill the same in-memory store without repeatedly posting large
         // requests. The second insert evicts the original query.
         let mut m = state.long_queries.lock().unwrap();
@@ -2363,6 +2373,12 @@ mod tests {
         assert_eq!(
             problem["detail"],
             "The stored query is no longer available."
+        );
+        let expired = handle(&state, &conditional);
+        assert_eq!(expired.status, 404);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&expired.body).unwrap(),
+            problem
         );
         let resubmitted = handle(&state, &create);
         assert_eq!(resubmitted.status, 303);

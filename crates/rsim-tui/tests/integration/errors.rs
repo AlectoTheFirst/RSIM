@@ -2,7 +2,7 @@
 //! responses.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -53,26 +53,29 @@ impl Transport for Script {
 const SLOW: &str = r#"{"type":"about:blank","title":"Too many requests","status":429,"detail":"wait","code":"rate_limited","rsim_json":2}"#;
 const SIGN_IN: &str = r#"{"type":"about:blank","title":"Sign-in needed","status":401,"detail":"no token","code":"unauthorized","rsim_json":2}"#;
 
-static WAITED: AtomicU64 = AtomicU64::new(0);
+static WAITED: Mutex<Vec<Duration>> = Mutex::new(Vec::new());
 
 fn record(d: Duration) {
-    WAITED.fetch_add(d.as_secs(), Ordering::SeqCst);
+    WAITED.lock().unwrap().push(d);
 }
 
 fn never(_: Duration) {}
 
 #[test]
 fn a_429_waits_for_retry_after_and_sends_the_request_again() {
-    let s = Script::new(&[
-        (429, Some(2), SLOW),
-        (429, None, SLOW),
-        (200, None, "{\"a\":1}"),
-    ]);
-    let api = Api::new(s.clone()).with_wait(record);
-    let v: Value = api.json("/v1/twins", &[]).unwrap();
-    assert_eq!(v["a"], 1);
-    assert_eq!(s.calls.load(Ordering::SeqCst), 3);
-    assert_eq!(WAITED.load(Ordering::SeqCst), 3);
+    for (first, second, expected) in [(2, None, [2, 1]), (0, Some(61), [1, 60])] {
+        WAITED.lock().unwrap().clear();
+        let s = Script::new(&[
+            (429, Some(first), SLOW),
+            (429, second, SLOW),
+            (200, None, r#"{"a":1}"#),
+        ]);
+        let api = Api::new(s.clone()).with_wait(record);
+        let v: Value = api.json("/v1/twins", &[]).unwrap();
+        assert_eq!(v["a"], 1);
+        assert_eq!(s.calls.load(Ordering::SeqCst), 3);
+        assert_eq!(*WAITED.lock().unwrap(), expected.map(Duration::from_secs));
+    }
 }
 
 #[test]
@@ -87,7 +90,6 @@ fn a_429_after_3_waits_gives_the_problem() {
     assert_eq!(s.calls.load(Ordering::SeqCst), 4);
 }
 
-#[test]
 fn a_401_gives_the_problem_title() {
     let api = Api::new(Script::new(&[(401, None, SIGN_IN)]));
     let r = api.json::<Value>("/v1/twins", &[]);
@@ -101,6 +103,13 @@ fn a_401_gives_the_problem_title() {
 
 #[test]
 fn a_401_stops_the_app_with_the_problem_title() {
+    crate::cases::check!(
+        a_401_stops_the_app_with_the_problem_title_case,
+        a_401_gives_the_problem_title,
+    );
+}
+
+fn a_401_stops_the_app_with_the_problem_title_case() {
     let api = Api::new(Script::new(&[(401, None, SIGN_IN), (401, None, SIGN_IN)]));
     let mut a = App::new(Options {
         theme: Theme::new(Scheme::Mono, Depth::Indexed),

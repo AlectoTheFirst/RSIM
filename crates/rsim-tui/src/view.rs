@@ -291,8 +291,11 @@ impl App {
             return None;
         }
         let top = Rect::new(area.x, area.y, area.width, 1);
-        let main = Rect::new(area.x, area.y + 1, area.width, area.height - 3);
-        let row = |i: u16| Rect::new(area.x, area.y + area.height - 2 + i, area.width, 1);
+        // Keep one editable row between the borders on a five-line terminal.
+        let compact = area.height == 5;
+        let footer = if compact { 1 } else { 2 };
+        let main = Rect::new(area.x, area.y + 1, area.width, area.height - 1 - footer);
+        let row = |i: u16| Rect::new(area.x, area.y + area.height - footer + i, area.width, 1);
         let tables = matches!(self.screen, Screen::Tables | Screen::Table) && main.width >= 80;
         let side_w = if tables {
             SIDEBAR_W.min(main.width / 2)
@@ -353,8 +356,14 @@ impl App {
         }
         let main = main_all;
         self.draw_top(buf, top);
-        self.draw_keys(buf, row(0));
-        self.draw_gauge(buf, row(1));
+        if compact && (self.error.is_some() || self.note.is_some()) {
+            self.draw_gauge(buf, row(0));
+        } else {
+            self.draw_keys(buf, row(0));
+            if !compact {
+                self.draw_gauge(buf, row(1));
+            }
+        }
         if self.keys_open {
             self.draw_key_list(buf, main);
         }

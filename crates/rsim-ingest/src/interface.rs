@@ -175,13 +175,16 @@ mod tests {
 
     #[test]
     fn one_conflicting_bandwidth_never_overrides_another_by_order() {
-        for numbers in [[10, 20, 10], [20, 10, 20], [10; 3]] {
+        for numbers in [[10, 20, 10], [20, 10, 20], [10, 10, 20], [10; 3], [20; 3]] {
             let mut rows = vec![("independent".to_owned(), 30)];
             rows.extend(numbers.map(|n| ("uplink".to_owned(), n)));
             let result = bandwidths(rows);
             assert_eq!(
                 result.get("uplink").copied(),
-                (numbers[0] == numbers[1]).then_some(10)
+                numbers
+                    .iter()
+                    .all(|n| *n == numbers[0])
+                    .then_some(numbers[0])
             );
             assert_eq!(result["independent"], 30);
         }

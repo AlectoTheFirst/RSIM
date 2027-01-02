@@ -37,6 +37,12 @@ impl<'a> ScenarioSweep<'a> {
         }
     }
 
+    /// Number of members that restored an already prepared set of source edits.
+    /// The first preparation and builds that bypass the cache do not count.
+    pub fn source_reuses(&self) -> usize {
+        self.cache.source_reuses.get()
+    }
+
     /// The full layer list also determines the member's identity and
     /// attribution. A different prefix takes the ordinary build path.
     pub fn build(
@@ -76,6 +82,7 @@ impl<'a> ScenarioSweep<'a> {
 #[derive(Default)]
 pub(super) struct Cache {
     source: OnceCell<Result<Saved, Refused>>,
+    source_reuses: Cell<usize>,
     pub edited: OnceCell<(Arc<BaseParts>, TwinBuilder)>,
     pub checks: OnceCell<Checks>,
 }
@@ -195,6 +202,9 @@ pub(super) fn sources(
         })?;
     if ready {
         saved.restore(inputs);
+        cache
+            .source_reuses
+            .set(cache.source_reuses.get().saturating_add(1));
     }
     at.set(None);
     Ok(saved.state.clone())
@@ -390,12 +400,35 @@ fn prepare(
                 .iter()
                 .flat_map(|p| preview::domains(stack.impact, p))
                 .collect();
+            // The fallback invalidates caches in every domain. It provides
+            // no evidence that a bridge port, cost or VLAN actually changed.
+            // Keep unknown descendants of a topology stanza conservative.
             if affects_routes && domains.contains(&ImpactDomain::L2Topology) {
-                stp.source(device, *n);
-                if d.leaves.iter().any(|path| {
-                    preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
-                }) {
-                    opaque_topology.insert(*n);
+                for path in &d.leaves {
+                    let topology = |path: &[String]| {
+                        let d = preview::domains(stack.impact, path);
+                        d.len() != ImpactDomain::ALL.len() && d.contains(&ImpactDomain::L2Topology)
+                    };
+                    // Creating an administratively disabled VyOS interface
+                    // cannot change the active bridge graph.
+                    if let [interfaces, ethernet, name, ..] = path.as_slice()
+                        && interfaces == "interfaces"
+                        && ethernet == "ethernet"
+                        && roots[i].at(&["interfaces", "ethernet", name]).is_none()
+                        && roots[i + 1]
+                            .at(&["interfaces", "ethernet", name, "disable"])
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    if topology(path) {
+                        stp.source(device, *n);
+                    } else if preview::domains(stack.impact, path).len() == ImpactDomain::ALL.len()
+                        && (1..path.len()).any(|end| topology(&path[..end]))
+                    {
+                        stp.source(device, *n);
+                        opaque_topology.insert(*n);
+                    }
                 }
             }
             if stack.rules.is_some() {

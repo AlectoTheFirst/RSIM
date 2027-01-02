@@ -35,6 +35,9 @@ fn a_segment_selects_only_the_packets_of_its_segment() {
     let plain = PacketSet::single(&a, &inner());
     let s0 = plain.encapsulate(&outer(0)).done;
     let s7 = plain.encapsulate(&outer(7)).done;
+    assert!(!s0.is_empty() && !s7.is_empty() && s0.intersect(&s7).is_empty());
+    assert!(s0.has_free_levels() && s0.has_valid_tags());
+    assert_eq!(a.fault(), None);
     let all = s0.union(&s7).union(&plain);
     assert_eq!(all.vcmp(), s0.union(&s7));
     assert_eq!(all.vcmp_segment(0), s0);
@@ -45,7 +48,6 @@ fn a_segment_selects_only_the_packets_of_its_segment() {
     assert!(all.vcmp_segment(7).has_valid_tags());
 }
 
-#[test]
 fn a_vcmp_packet_is_not_a_vxlan_packet_of_the_same_number() {
     let a = SetArena::standalone();
     let e = PacketSet::single(&a, &inner()).encapsulate(&outer(7)).done;
@@ -55,6 +57,13 @@ fn a_vcmp_packet_is_not_a_vxlan_packet_of_the_same_number() {
 
 #[test]
 fn a_vcmp_packet_has_its_kind_its_addresses_and_its_segment() {
+    crate::cases::check!(
+        a_vcmp_packet_has_its_kind_its_addresses_and_its_segment_case,
+        a_vcmp_packet_is_not_a_vxlan_packet_of_the_same_number,
+    );
+}
+
+fn a_vcmp_packet_has_its_kind_its_addresses_and_its_segment_case() {
     let a = SetArena::standalone();
     let plain = PacketSet::single(&a, &inner());
     let e = plain.encapsulate(&outer(7)).done;

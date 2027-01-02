@@ -158,6 +158,13 @@ fn a_routing_failure_keeps_its_code_and_sources_across_the_guard() {
 
 #[test]
 fn a_prefix_whose_computed_route_does_not_change_keeps_its_collected_route() {
+    crate::cases::check!(
+        a_prefix_whose_computed_route_does_not_change_keeps_its_collected_route_case,
+        a_bgp_route_that_is_the_same_in_the_base_and_the_scenario_keeps_its_collected_route,
+    );
+}
+
+fn a_prefix_whose_computed_route_does_not_change_keeps_its_collected_route_case() {
     let t = run(
         &[(
             "192.0.2.0/24",
@@ -180,6 +187,13 @@ fn a_prefix_whose_computed_route_does_not_change_keeps_its_collected_route() {
 
 #[test]
 fn a_changed_prefix_with_a_matching_base_takes_the_route_of_the_scenario_with_the_layer() {
+    crate::cases::check!(
+        a_changed_prefix_with_a_matching_base_takes_the_route_of_the_scenario_with_the_layer_case,
+        a_bgp_route_that_changes_takes_the_computed_route_of_the_scenario,
+    );
+}
+
+fn a_changed_prefix_with_a_matching_base_takes_the_route_of_the_scenario_with_the_layer_case() {
     let t = run(
         &[(
             "192.0.2.0/24",
@@ -246,6 +260,14 @@ fn an_unchanged_prefix_whose_base_differs_from_the_collected_route_is_unknown() 
 
 #[test]
 fn an_ospf_route_of_the_scenario_in_an_area_whose_database_differs_is_unknown() {
+    crate::cases::check!(
+        an_ospf_route_of_the_scenario_in_an_area_whose_database_differs_is_unknown_case,
+        an_ospf_prefix_in_doubt_that_the_scenario_withdraws_is_unknown,
+        an_ospf_prefix_in_doubt_that_falls_back_to_a_floating_static_route_is_unknown,
+    );
+}
+
+fn an_ospf_route_of_the_scenario_in_an_area_whose_database_differs_is_unknown_case() {
     let t = run_doubt(
         &[(
             "192.0.2.0/24",
@@ -278,6 +300,16 @@ fn an_entry_of_the_lowering_with_no_collected_route_and_no_computed_route_stays(
     );
     let r = t.get(&p("2001:db8::/32")).unwrap();
     assert_eq!(r.unknown_reason(), None);
+    assert_eq!(r.kind, RouteKind::Static);
+    assert!(r.next_hops().is_empty());
+    assert!(!r.has_discard());
+    assert_eq!(
+        t.entries(),
+        vec![(
+            p("2001:db8::/32"),
+            Route::new(RouteKind::Static, vec![], vec![])
+        )]
+    );
 }
 
 #[test]
@@ -639,7 +671,6 @@ fn a_sub_interface_of_a_down_interface_is_down() {
     assert!(!is_down(&down, "eth2.1"));
 }
 
-#[test]
 fn a_bgp_route_that_is_the_same_in_the_base_and_the_scenario_keeps_its_collected_route() {
     let route = |file: &str| via(BGP, "eth2", "198.51.100.2", file);
     let t = run(
@@ -654,7 +685,6 @@ fn a_bgp_route_that_is_the_same_in_the_base_and_the_scenario_keeps_its_collected
     assert_eq!(files(&r), ["collected"]);
 }
 
-#[test]
 fn a_bgp_route_that_changes_takes_the_computed_route_of_the_scenario() {
     let t = run(
         &[(
@@ -859,7 +889,6 @@ fn a_seeded_route_through_a_gateway_with_no_connected_route_is_unknown_when_the_
     assert_eq!(r.next_hops(), [hop("eth2", "203.0.113.1")]);
 }
 
-#[test]
 fn an_ospf_prefix_in_doubt_that_the_scenario_withdraws_is_unknown() {
     let t = run_doubt(
         &[(
@@ -877,7 +906,6 @@ fn an_ospf_prefix_in_doubt_that_the_scenario_withdraws_is_unknown() {
     assert_eq!(r.unknown_reason(), Some(OSPF_DATABASE_DIFFERS));
 }
 
-#[test]
 fn an_ospf_prefix_in_doubt_that_falls_back_to_a_floating_static_route_is_unknown() {
     let t = run_doubt(
         &[(
@@ -1085,6 +1113,13 @@ fn unseen_import_ranges_preserve_longer_winners_and_other_families() {
         let (prefix, group) = routes.lookup(dst.parse().unwrap()).unwrap();
         assert_eq!(prefix, p(expected), "{dst}");
         assert_eq!(group.unknown.is_some(), unknown, "{dst}");
+        let winner = routes.get(&prefix).unwrap();
+        assert_eq!(winner.unknown_reason(), unknown.then_some("missing import"));
+        assert_eq!(
+            winner.spans.contains(&SourceSpan::line("change", 1)),
+            unknown
+        );
+        assert_eq!(winner.next_hops().is_empty(), unknown);
     }
 }
 
@@ -1110,10 +1145,25 @@ fn an_independent_change_keeps_usable_uncomputed_routes_without_promoting_the_gu
             Some(RibGuardFlag::MatchesCollected)
         );
         let changed = run_with(&collected, &class, &[], &[], true);
-        assert!(changed.get(&p(prefix)).unwrap().unknown_reason().is_some());
+        let changed = changed.get(&p(prefix)).unwrap();
+        assert_eq!(
+            changed.unknown_reason(),
+            Some(if name == "bgp" {
+                "bgp route not computed: outside calculation"
+            } else {
+                "routing not recomputed"
+            })
+        );
+        assert!(changed.next_hops().is_empty());
         let down = [(prefix, via(kind, "eth1", "198.51.100.2", "collected"))];
         let table = run_with(&down, &class, &[], &[], false);
-        assert!(table.get(&p(prefix)).unwrap().unknown_reason().is_some());
+        let lost = table.get(&p(prefix)).unwrap();
+        assert_eq!(lost.unknown_reason(), Some(GUARD_MISMATCH));
+        assert!(lost.next_hops().is_empty());
+        assert_eq!(
+            table.guard(&p(prefix)),
+            Some(RibGuardFlag::DiffersFromCollected)
+        );
     }
 }
 

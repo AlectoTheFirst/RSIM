@@ -555,6 +555,20 @@ fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
                 }
             }
         }
+        // A shutdown community can only demote a path. A clean path
+        // with greater weight beats it with either community value.
+        let clean_weight = if step == DecisionStep::GracefulShutdown {
+            tied.iter()
+                .filter(|p| {
+                    p.communities_known
+                        && p.scalars().weight.resolved()
+                        && !p.communities.contains(&super::Community::GRACEFUL_SHUTDOWN)
+                })
+                .map(|p| p.weight)
+                .max()
+        } else {
+            None
+        };
         let missing = |p: &BgpPath| {
             let e = p.scalars();
             match step {
@@ -565,7 +579,9 @@ fn evidence_gap(cmp: &Comparator<'_>, paths: &[BgpPath]) -> Option<Unknown> {
                         GshutReceive::EbgpLowest => p.peer.kind == SessionKind::Ebgp,
                         GshutReceive::NotKnown => true,
                     };
-                    (reads_community && !p.communities_known)
+                    let dominated =
+                        e.weight.resolved() && clean_weight.is_some_and(|weight| weight > p.weight);
+                    (reads_community && !p.communities_known && !dominated)
                         || (shutdown && (!e.weight.resolved() || !e.local_pref.resolved()))
                 }
                 DecisionStep::Weight => !e.weight.resolved(),
@@ -1005,6 +1021,10 @@ fn multipath(
     let path_count = eligible.len() + 1;
     let legacy_frr =
         cmp.profile.frr_multipath() && options.frr_release.is_some_and(|v| v <= (9, 1));
+    // FRR 10.7.1 bgp_route.c:3697-3739 marks equal paths in best-path
+    // order. bgp_mpath.c:477-542 counts marked records, even two which
+    // project onto the same forwarding next hop. FRR 9.1 sorted by next hop.
+    let ordered_frr = cmp.profile.frr_multipath() && options.frr_release == Some((10, 7));
     eligible.sort_by_key(|&j| {
         let p = &c[j];
         (
@@ -1016,14 +1036,25 @@ fn multipath(
         )
     });
     let mut hops = BTreeSet::from([(b.next_hop, b.leaked.as_deref())]);
-    for j in eligible {
+    for &j in &eligible {
         if hops.insert((c[j].next_hop, c[j].leaked.as_deref())) {
             out.push(j);
         }
     }
     if let Some(n) = limit {
         let n = n.max(1) as usize;
-        if n > 1 && out.len() > n && !legacy_frr {
+        if n > 1
+            && !legacy_frr
+            && (out.len() > n || (ordered_frr && path_count > n && out.len() > 1))
+        {
+            let order = if ordered_frr {
+                std::iter::once(base)
+                    .chain(eligible.iter().copied())
+                    .collect::<Vec<_>>()
+            } else {
+                out.clone()
+            };
+            let out = &order;
             if out[1..]
                 .iter()
                 .any(|&j| !c[j].reflection().originator_id.resolved())
@@ -1049,7 +1080,21 @@ fn multipath(
                 ));
             }
         }
-        if n > 1 && path_count > n && out.len() > 1 && cmp.profile.frr_multipath() && !legacy_frr {
+        if ordered_frr && path_count > n {
+            let mut used = BTreeSet::from([(b.next_hop, b.leaked.as_deref())]);
+            out.truncate(1);
+            out.extend(
+                eligible
+                    .into_iter()
+                    .take(n - 1)
+                    .filter(|&j| used.insert((c[j].next_hop, c[j].leaked.as_deref()))),
+            );
+        } else if n > 1
+            && path_count > n
+            && out.len() > 1
+            && cmp.profile.frr_multipath()
+            && !legacy_frr
+        {
             // FRR 9.1 cuts a next-hop ordered list. Newer builds can
             // count path records before eliminating duplicate next hops.
             return Err(Unknown::new(
@@ -1110,16 +1155,17 @@ mod tests {
     use crate::platform::Platform;
 
     #[test]
-    fn a_wide_tie_needs_two_linear_scans_for_the_smith_set() {
-        let n = 10_000;
-        let mut comparisons = 0;
-        let members = smith_set(n, |i, j| {
-            assert_ne!(i, j);
-            comparisons += 1;
-            Rank::Same(DecisionStep::OldestPath)
-        });
-        assert_eq!(members, (0..n).collect::<Vec<_>>());
-        assert_eq!(comparisons, 2 * (n - 1));
+    fn a_wide_tie_has_a_linear_bound_for_the_smith_set() {
+        for n in [2, 17, 256, 10_000] {
+            let mut comparisons = 0;
+            let members = smith_set(n, |i, j| {
+                assert_ne!(i, j);
+                comparisons += 1;
+                Rank::Same(DecisionStep::OldestPath)
+            });
+            assert_eq!(members, (0..n).collect::<Vec<_>>());
+            assert!(comparisons <= 2 * (n - 1), "{n}: {comparisons}");
+        }
     }
 
     #[test]
@@ -1354,6 +1400,13 @@ mod tests {
 
     #[test]
     fn order_winners_keeps_both_sides_of_oldest_path_tie() {
+        crate::cases::check!(
+            order_winners_keeps_both_sides_of_oldest_path_tie_case,
+            decide_mixed_session_classes_in_med_cycle_tie,
+        );
+    }
+
+    fn order_winners_keeps_both_sides_of_oldest_path_tie_case() {
         let p0 = make_path(
             SessionKind::Ebgp,
             Ipv4Addr::new(192, 0, 2, 1),
@@ -1400,7 +1453,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn decide_mixed_session_classes_in_med_cycle_tie() {
         let p0 = make_path(
             SessionKind::Ibgp,
@@ -1534,10 +1586,37 @@ mod tests {
             maximum_paths_ebgp: Some(2),
             ..BgpOptions::default()
         };
-        let d = decide(&[e0, e1, i2, i3, e4, e5], &options, Some(&profile));
+        let mut paths = [e0, e1, i2, i3, e4, e5];
+        let choose = |paths: &[BgpPath]| decide(paths, &options, Some(&profile));
+        let d = choose(&paths);
         assert!(
-            matches!(d, Decision::Unknown(ref u) if u.reason == Reason::RouterIdNotKnown),
+            matches!(d, Decision::Unknown(ref u) if u.reason == Reason::RouterIdNotKnown && u.details.contains("path from 192.0.2.6")),
             "{d:?}"
         );
+        // The first tied winner is internal and has no multipath cut.
+        // Putting the external winner first exposes its second gateway.
+        for (rid, alternate) in [(0, 5), (6, 0)] {
+            paths[5].peer.router_id = Some(Ipv4Addr::new(192, 0, 2, rid));
+            assert_eq!(
+                choose(&paths),
+                Decision::Tie {
+                    tied: vec![3, 4, 5],
+                    step: DecisionStep::OldestPath,
+                    multipath: vec![3],
+                    multipath_limit: Some(1),
+                }
+            );
+            paths.swap(2, 3);
+            assert_eq!(
+                choose(&paths),
+                Decision::Tie {
+                    tied: vec![4, 5],
+                    step: DecisionStep::OldestPath,
+                    multipath: vec![4, alternate],
+                    multipath_limit: Some(2),
+                }
+            );
+            paths.swap(2, 3);
+        }
     }
 }

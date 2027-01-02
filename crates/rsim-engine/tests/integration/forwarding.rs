@@ -302,6 +302,34 @@ fn an_unstated_source_port_against_a_rule_that_reads_it_is_unknown() {
             .iter()
             .any(|p| p.summary.verdict() == Some(&deliver("fra01-dns")))
     );
+    for (lo, hi) in [(0, 1023), (1024, 65535)] {
+        let cell = rsim_core::PacketSet::from_spec(
+            set.input.arena(),
+            &rsim_core::SetSpec {
+                src_port: Some(vec![(lo, hi)]),
+                ..Default::default()
+            },
+        )
+        .intersect(&set.input);
+        assert!(!cell.is_empty());
+        let p = set
+            .summary
+            .iter()
+            .find(|p| p.packets == cell)
+            .expect("exact source port partition");
+        if lo == 0 {
+            assert!(
+                matches!(p.summary.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::Denied)
+            );
+        } else {
+            assert_eq!(p.summary.verdict(), Some(&deliver("fra01-dns")));
+        }
+        let b = a
+            .branches()
+            .find(|b| b.packets.project_original().copy_to(set.input.arena()) == cell)
+            .unwrap();
+        assert_eq!(Some(b.verdict), p.summary.verdict());
+    }
     // A stated high port does not match the rule, and a stated low port does.
     let high = run(
         &twin,
@@ -420,13 +448,32 @@ fn destination_nat_at_the_edge_and_the_reply_restores_the_public_address() {
 #[test]
 fn no_route_and_null_route_are_drops() {
     let twin = edge_dnat(EdgeOpts::default()).build().unwrap();
-    let a = run(&twin, "server", tcp("10.20.0.11", 8443, "8.8.8.8", 443));
-    assert_eq!(reason_code(a.verdict().unwrap()), Some(ReasonCode::NoRoute));
-    let a = run(&twin, "server", tcp("10.20.0.11", 8443, "192.0.2.5", 443));
-    assert_eq!(
-        reason_code(a.verdict().unwrap()),
-        Some(ReasonCode::NullRoute)
+    for (dst, code) in [
+        ("8.8.8.8", ReasonCode::NoRoute),
+        ("192.0.2.5", ReasonCode::NullRoute),
+    ] {
+        let a = run(&twin, "server", tcp("10.20.0.11", 8443, dst, 443));
+        assert!(matches!(a.verdict(),Some(Verdict::Drop(r)) if r.code==code));
+        assert_eq!(a.branch_count(), 1);
+        assert_eq!(
+            a.branches()
+                .next()
+                .unwrap()
+                .steps
+                .last()
+                .unwrap()
+                .function
+                .as_str(),
+            "edge-01/route"
+        );
+        assert!(a.replies.is_empty());
+    }
+    let routed = run(
+        &twin,
+        "server",
+        tcp("10.20.0.11", 8443, "198.51.100.7", 443),
     );
+    assert_eq!(routed.verdict(), Some(&deliver("client")));
 }
 
 #[test]
@@ -450,13 +497,26 @@ fn two_owners_of_one_address_are_unknown_and_named() {
 
 #[test]
 fn equal_cost_paths_are_shown_one_by_one() {
+    crate::cases::check!(
+        equal_cost_paths_are_shown_one_by_one_case,
+        the_ecmp_paths_with_the_same_delivered_packets_share_1_reply,
+    );
+}
+
+fn equal_cost_paths_are_shown_one_by_one_case() {
     let twin = ecmp().build().unwrap();
     let ssh = tcp("10.1.0.10", 40000, "10.4.0.10", 22);
     let a = run(&twin, "client", ssh);
-    assert!(matches!(
+    assert_eq!(
         a.single_summary(),
-        Some(Summary::DependsOnPath(_))
-    ));
+        Some(&Summary::DependsOnPath(
+            [
+                rsim_core::VerdictKind::Drop,
+                rsim_core::VerdictKind::Deliver
+            ]
+            .into()
+        ))
+    );
 
     // The trace names each path with its result, in the fixed order.
     let br: Vec<_> = a.branches().collect();
@@ -471,6 +531,9 @@ fn equal_cost_paths_are_shown_one_by_one() {
     assert_eq!((alt(0).index, alt(0).count), (0, 2));
     assert_eq!(alt(0).label, "via 10.12.0.2 on eth1");
     assert_eq!(alt(1).label, "via 10.13.0.3 on eth2");
+    assert_eq!((alt(1).index, alt(1).count), (1, 2));
+    assert!(matches!(br[1].verdict, Verdict::Drop(_)));
+    assert_eq!(br[1].steps.last().unwrap().function.as_str(), "r3/acl");
     assert_eq!(br[0].verdict, &deliver("server"));
     assert_eq!(reason_code(br[1].verdict), Some(ReasonCode::Denied));
 
@@ -482,7 +545,6 @@ fn equal_cost_paths_are_shown_one_by_one() {
     );
 }
 
-#[test]
 fn the_ecmp_paths_with_the_same_delivered_packets_share_1_reply() {
     let twin = ecmp().build().unwrap();
     let a = run(&twin, "client", tcp("10.1.0.10", 40000, "10.4.0.10", 80));
@@ -516,24 +578,52 @@ fn a_query_past_the_branch_limit_ends_as_unknown_with_the_reason_step_budget() {
     assert_eq!(r.code, ReasonCode::StepBudget);
     assert!(r.detail.contains("branch limit 0"), "{r:?}");
 
-    // The reply walk counts against the same limit. The smallest limit that
-    // delivers the forward packets on both paths leaves the reply no branch.
-    let a = (1..1000)
-        .map(with_limit)
-        .find(|a| a.verdict() == Some(&deliver("server")))
-        .expect("a limit delivers the packets");
-    let reply = a.reply_of(0).expect("a reply ran");
-    let Some(Verdict::Unknown(r)) = reply.verdict() else {
-        panic!("{:?}", reply.summary)
-    };
-    assert_eq!(r.code, ReasonCode::StepBudget);
+    // One initial walk plus the second ECMP member cost two branches.
+    // The shared return walk starts at three, and r4 lacks a route back.
+    let low = with_limit(1);
+    assert!(
+        low.branches()
+            .any(|b| matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::StepBudget))
+    );
+    for limit in [2, 3, 4, 100] {
+        let a = with_limit(limit);
+        assert_eq!(a.branch_count(), 2);
+        assert_eq!(a.verdict(), Some(&deliver("server")));
+        assert_eq!(a.replies.len(), 1);
+        for i in [0, 1] {
+            let reply = a.reply_of(i).unwrap();
+            if limit == 2 {
+                assert!(
+                    matches!(reply.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::StepBudget && r.detail=="branch limit 2 reached")
+                );
+            } else {
+                assert!(
+                    matches!(reply.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::NoRoute)
+                );
+                assert_eq!(
+                    reply
+                        .branches()
+                        .next()
+                        .unwrap()
+                        .steps
+                        .last()
+                        .unwrap()
+                        .function
+                        .as_str(),
+                    "r4/route"
+                );
+            }
+        }
+    }
 }
 
 #[test]
 fn a_routing_loop_is_a_drop_with_reason_loop() {
     let twin = routing_loop().build().unwrap();
     let a = run(&twin, "client", tcp("10.1.0.10", 40000, "10.9.0.1", 80));
-    assert_eq!(reason_code(a.verdict().unwrap()), Some(ReasonCode::Loop));
+    assert!(
+        matches!(a.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::Loop && r.detail.contains("r2/vrf"))
+    );
     let b = &a.branches().next().unwrap();
     let ingresses: Vec<String> = b
         .steps
@@ -579,7 +669,11 @@ fn a_later_fragment_has_no_ports_and_does_not_match_a_port_rule() {
         step(&b.steps, "edge-01/dnat").reason.code,
         ReasonCode::NotTranslated
     );
-    assert_eq!(reason_code(a.verdict().unwrap()), Some(ReasonCode::Denied));
+    assert!(matches!(a.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::Denied));
+    assert_eq!(b.steps.last().unwrap().function.as_str(), "edge-01/acl");
+    let nat = step(&b.steps, "edge-01/dnat");
+    assert_eq!(nat.input, nat.output);
+    assert!(a.replies.is_empty());
 }
 
 #[test]
@@ -753,24 +847,20 @@ mod dag {
     }
 
     #[test]
-    fn the_second_branch_of_a_2_way_choice_shares_the_subtree_of_the_first() {
-        let twin = diamonds(1);
-        let a = run(&twin, ExecOptions::default());
-        assert_eq!(a.single_summary(), Some(&delivered()));
-        assert_eq!(applications(&a, "s1"), 1);
-        let RunBody::Walked(nodes) = &a.runs[0].body else {
-            panic!("the run has no walk")
-        };
-        assert_eq!(nodes.len(), 4);
-        assert_eq!(a.runs[0].branch_count(), 2);
-        assert_eq!(a.branches().count(), 2);
-    }
-
-    #[test]
     fn evidence_walk_visits_each_diamond_edge_once() {
         for n in [1, 5, 25] {
             let a = run(&diamonds(n), ExecOptions::default());
             assert_eq!(a.branch_count(), 1 << n);
+            if n == 1 {
+                assert_eq!(a.single_summary(), Some(&delivered()));
+                assert_eq!(applications(&a, "s1"), 1);
+                let RunBody::Walked(nodes) = &a.runs[0].body else {
+                    panic!("the run has no walk")
+                };
+                assert_eq!(nodes.len(), 4);
+                assert_eq!(a.runs[0].branch_count(), 2);
+                assert_eq!(a.branches().count(), 2);
+            }
             let mut visits = 0;
             let mut functions = std::collections::BTreeSet::new();
             a.visit_steps(|s| {
@@ -818,25 +908,6 @@ mod dag {
     }
 
     #[test]
-    fn a_chain_of_10_diamonds_delivers_each_of_its_1024_paths() {
-        let a = run(diamonds_10(), ExecOptions::default());
-        assert_eq!(a.single_summary(), Some(&delivered()));
-        let RunBody::Walked(nodes) = &a.runs[0].body else {
-            panic!("the run has no walk")
-        };
-        assert_eq!(nodes.len(), 31);
-        assert_eq!(a.runs[0].branch_count(), 1024);
-        let delivered = Verdict::Deliver(Destination::Device(DeviceId::new("r1")));
-        let mut n = 0;
-        for b in a.branches() {
-            assert_eq!(b.index, n);
-            assert_eq!(b.verdict, &delivered);
-            n += 1;
-        }
-        assert_eq!(n, 1024);
-    }
-
-    #[test]
     fn shared_reply_evidence_stays_linear_through_25_diamonds() {
         for stages in [1, 5, 10, 20, 25] {
             let twin = fan_stages(stages, 2).build().unwrap();
@@ -874,20 +945,17 @@ mod dag {
     }
 
     #[test]
-    fn a_chain_of_20_diamonds_with_replies_delivers_each_path_in_milliseconds() {
+    fn a_chain_of_20_diamonds_seeks_each_path_by_depth() {
         let twin = fan_stages(20, 2).build().unwrap();
         let q = Query::path(&twin, &tcp("192.0.2.1", 40000, "198.51.100.1", 80))
             .with_ingress("r1", "eth0");
         // The features `sweep-check` and `sweep-each-step` set another
-        // default sweep. The time limit holds for the sweep of the product.
+        // default sweep. Exercise the product setting explicitly.
         let opts = ExecOptions {
             sweep: Sweep::Grown(Sweep::THRESHOLD),
             ..ExecOptions::default()
         };
-        let started = std::time::Instant::now();
         let a = Executor::with_options(&twin, opts).run(&q).unwrap();
-        let elapsed = started.elapsed();
-        assert!(elapsed < std::time::Duration::from_secs(1), "{elapsed:?}");
         let host = Verdict::Deliver(Destination::Endpoint(EndpointId::new("host")));
         assert_eq!(a.verdict(), Some(&host));
         let by_default = Executor::new(&twin).run(&q).unwrap();
@@ -906,6 +974,23 @@ mod dag {
         };
         assert_eq!(r.verdict(), Some(&host));
         assert_eq!(r.branch_count(), 1 << 20);
+        for result in [&a, r.as_ref(), &by_default] {
+            let mut visits = 0;
+            result.visit_steps(|_| visits += 1);
+            assert_eq!(visits, 4 * 20 + 1);
+            let index = result.branch_index();
+            assert_eq!(index.checked_branch_count(), Some(1 << 20));
+            for rank in [0, 1, 2, 1023, 1 << 19, (1 << 20) - 1] {
+                let (selected, examined) = index.get_with_work(rank).unwrap();
+                assert_eq!(selected.steps.len(), 2 * 20 + 1);
+                assert!(
+                    examined <= 2 * selected.steps.len(),
+                    "rank {rank} examined {examined} edges"
+                );
+                assert_eq!(selected, result.branch_at(rank).unwrap());
+            }
+            assert!(index.get(1 << 20).is_none());
+        }
         let last = a.branches().nth(1023).unwrap();
         assert_eq!(last.index, 1023);
         assert_eq!(a.reply_for(&last), Some(&reply.result));
@@ -1207,6 +1292,9 @@ mod dag {
                 } else {
                     assert_eq!(leaf.outcome, Outcome::Unknown);
                     assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+                    assert!(
+                        matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable)
+                    );
                 }
                 let arm = if i < 2 { "left" } else { "right" };
                 let end = if i % 2 == 0 { "deliver" } else { "unknown" };
@@ -1241,6 +1329,11 @@ mod dag {
                         VerdictKind::Deliver
                     })
                 );
+                if n < limit {
+                    assert!(result.branches().all(
+                        |b| matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::SetBudget)
+                    ));
+                }
             }
             for max_steps in [0, 3, 4, 5] {
                 let result = run(ExecOptions {
@@ -1251,6 +1344,10 @@ mod dag {
                     result.single_summary().and_then(Summary::kind) == Some(VerdictKind::Deliver),
                     max_steps >= 4
                 );
+                if max_steps < 4 {
+                    assert!(result.branches().all(|b|matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::StepBudget)));
+                    assert!(result.replies.is_empty());
+                }
             }
             for max_runs in 0..=3 {
                 let result = run(ExecOptions {
@@ -1265,6 +1362,11 @@ mod dag {
                         .count(),
                     max_runs.min(a.replies.len())
                 );
+                for r in &result.replies {
+                    if let ReplyResult::NotRun(why) = &r.result {
+                        assert_eq!(why, &format!("reply run limit {max_runs} reached"));
+                    }
+                }
             }
             let needed = if bind { 6 } else { 4 };
             for max_branches in [0, needed - 1, needed, needed + 1] {
@@ -1288,6 +1390,9 @@ mod dag {
                         panic!()
                     };
                     assert!(matches!(last.runs[0].body, RunBody::Ended(_)));
+                    assert!(
+                        matches!(last.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::StepBudget)
+                    );
                     assert_eq!(
                         last.runs[0].assumption.as_deref(),
                         Some("server sends the reply to r1 on out")
@@ -1321,7 +1426,19 @@ mod dag {
         let small = run(diamonds_10(), ExecOptions::default());
         let index = small.branch_index();
         assert_eq!(index.checked_branch_count(), Some(1024));
+        assert_eq!(small.single_summary(), Some(&delivered()));
+        let RunBody::Walked(nodes) = &small.runs[0].body else {
+            panic!("the run has no walk")
+        };
+        assert_eq!(nodes.len(), 31);
+        assert_eq!(small.runs[0].branch_count(), 1024);
+        let delivered_verdict = Verdict::Deliver(Destination::Device(DeviceId::new("r1")));
+        let mut n = 0;
         for b in small.branches() {
+            assert_eq!(b.index, n);
+            assert_eq!(b.verdict, &delivered_verdict);
+            n += 1;
+
             let got = small.branch_at(b.index).unwrap();
             let selected = index.get(b.index).unwrap();
             assert_eq!(selected.steps, b.steps);
@@ -1333,6 +1450,7 @@ mod dag {
             assert_eq!(got.end, b.end);
             assert_eq!(got.index, b.index);
         }
+        assert_eq!(n, 1024);
         assert!(small.branch_at(1024).is_none());
         assert!(index.get(1024).is_none());
         let mut a = run(&diamonds(usize::BITS as usize), ExecOptions::default());

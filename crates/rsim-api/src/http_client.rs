@@ -372,6 +372,13 @@ mod tests {
 
     #[test]
     fn a_pinned_request_goes_only_to_its_host_over_https() {
+        crate::cases::check!(
+            a_pinned_request_goes_only_to_its_host_over_https_case,
+            a_pinned_request_in_test_mode_allows_plain_http_to_loopback,
+        );
+    }
+
+    fn a_pinned_request_goes_only_to_its_host_over_https_case() {
         let p = Policy::Pinned {
             host: "api.github.com",
             test: false,
@@ -411,7 +418,6 @@ mod tests {
         assert_eq!(check(&doc, p), Ok(true));
     }
 
-    #[test]
     fn a_pinned_request_in_test_mode_allows_plain_http_to_loopback() {
         let p = Policy::Pinned {
             host: "127.0.0.1",

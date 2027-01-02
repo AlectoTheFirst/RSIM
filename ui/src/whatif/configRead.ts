@@ -83,13 +83,21 @@ export function useConfigRead(twin: string, device: string, full = false): Confi
   /** Each line of the section `f`, page after page, while the read `id` is the newest read. A page of another file than the file of `f` is a failed read. */
   const sectionLines = async (f: ConfigFileSpans, id: number): Promise<ConfigLine[]> => {
     const out: ConfigLine[] = [];
+    const total = f.ranges[0]?.[1] ?? 0;
     let first: number | null = 1;
     while (first !== null && id === read.current) {
       const page = await getConfigText(served.current, device.trim(), f.section, first, controller.current?.signal);
       if (page.file !== f.file) throw new Error(`${f.section} changed during the read`);
+      if (page.total_lines !== total || page.lines.length > total - out.length ||
+          page.lines.some((line, i) => line.number !== out.length + i + 1)) {
+        throw new Error("Incomplete config section");
+      }
       for (const l of page.lines) out.push({ number: l.number, text: l.text });
-      const next: number | null = page.next_line ?? null;
-      first = next !== null && next > first ? next : null;
+      const next = page.next_line ?? null;
+      if (next !== (out.length < total ? out.length + 1 : null) || (next !== null && next <= first)) {
+        throw new Error("Incomplete config section");
+      }
+      first = next;
     }
     return out;
   };

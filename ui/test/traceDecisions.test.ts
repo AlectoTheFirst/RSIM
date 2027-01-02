@@ -37,7 +37,17 @@ const branches = [sources.filter((_, i) => i % 10 !== 0), ...sources.filter((_, 
   }));
 const trace = {
   ...answer, input, branches, forwarding_groups: [],
-  replies: answer.replies.map((r) => ({ ...r, forward_branch: 21 })),
+  replies: [20, 22].map((owner) => {
+    const reply = answer.replies[0]!;
+    const returned = reply.answer!;
+    const client = owner === 20 ? "192.0.2.90" : "192.0.2.100";
+    const member = returned.input.members[0]!;
+    const header = { ...member.original, "destination.ip": { known: client } };
+    const input = { members: [{ original: header, current: header }] };
+    return { ...reply, forward_branch: owner, answer: {
+      ...returned, input, branches: returned.branches.map((b) => ({ ...b, packets: input })),
+    } };
+  }),
   summary: [deliver, drop].map((b, i) => ({
     packets: packets(subnet, i ? other : address), result: { kind: "same", verdict: b.verdict },
   })),
@@ -56,9 +66,14 @@ it("shows two decisions for 54 paths with both UDP and TCP SYN in each path", ()
     expect(decisionCoverage(trace, row)).toBe(trace.summary[j]!.packets);
   }
   expect(packetScope(input, packets(subnet, other))).toBe("192.0.2.0/24 to 198.51.100.0/24 except 198.51.100.1, udp 53 or tcp 53 SYN");
-  const selected = partAnswer(trace, 21);
-  expect(selected.branches).toEqual([branches[21]]);
-  expect(selected.replies.map((r) => r.forward_branch)).toEqual([21]);
+  for (const [owner, client] of [[20, "192.0.2.90"], [22, "192.0.2.100"]] as const) {
+    const selected = partAnswer(trace, owner);
+    expect(selected.branches).toEqual([branches[owner]]);
+    expect(selected.replies).toMatchObject([{ forward_branch: owner, answer: {
+      input: { members: [{ original: { "destination.ip": { known: client } } }] },
+    } }]);
+  }
+  expect(partAnswer(trace, 21).replies).toEqual([]);
   expect(packetColumns(input, branches[0]!.packets)?.source).toBe("230 addresses");
   expect(includesSource(branches[0]!.packets, "192.0.2.92")).toBe(true);
   expect(includesSource(branches[0]!.packets, "192.0.2.0")).toBe(false);
@@ -73,13 +88,22 @@ it("keeps address and service pairs intact even if their projections look identi
   expect(packetColumns(input, paired)).toBeNull();
   expect(packetColumns(input, { members: [first.members[0]!, packets(["192.0.2.1"], other).members[1]!] })).toBeNull();
   const listed = [paired, first, { members: [second.members[1]!] }].map((packets, index) => ({ ...deliver, index, packets }));
-  expect(decisionParts({ ...trace, branches: listed })).toHaveLength(3);
+  const rows = decisionParts({ ...trace, branches: listed });
+  expect(rows.map((p) => [p.branches, p.packets])).toEqual([
+    [[0], paired], [[1], first], [[2], { members: [second.members[1]] }],
+  ]);
 });
 
 it("separates policies and never infers complete coverage from a partial listing", () => {
   const steps = deliver.steps.map((s) => s.kind === "firewall_policy" ? { ...s, reason: { ...s.reason, detail: "other policy" } } : s);
   const paths = [branches[0]!, { ...branches[2]!, steps }];
-  expect(decisionParts({ ...trace, branches: paths })).toHaveLength(2);
-  expect(decisionParts({ ...trace, branches_cut: { listed: 54, total: 60 } })).toHaveLength(54);
-  expect(decisionParts({ ...trace, branches_overflow: true })).toHaveLength(54);
+  const changed = { ...trace, branches: paths };
+  const rows = decisionParts(changed);
+  expect(rows.map((r) => r.branches)).toEqual([[0], [2]]);
+  expect(rows.map((r) => partAnswer(changed, r.branch).branches[0]!.steps.find((s) => s.kind === "firewall_policy")!.reason.detail))
+    .toEqual(["permitted, policy fgt:root:policy rule guest-to-dns, line 100", "other policy"]);
+  expect(rows.map((r) => r.policy)).toEqual(Array(2).fill("permitted, ACL nxos:users-in rule dns-from-fgt, line 41"));
+  for (const cut of [{ branches_cut: { listed: 54, total: 60 } }, { branches_overflow: true }]) {
+    expect(decisionParts({ ...trace, ...cut }).map((r) => r.branch)).toEqual(Array.from({ length: 54 }, (_, i) => i));
+  }
 });

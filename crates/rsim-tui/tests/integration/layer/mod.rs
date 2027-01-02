@@ -46,16 +46,31 @@ fn a_link_down_layer_changes_the_path_and_names_the_scenario_twin() {
 #[test]
 fn a_table_and_a_claim_run_on_the_scenario() {
     let (mut a, api) = triangle("layer-table");
+    let check_route = |a: &App, next: &str| {
+        let grid = a.view.as_ref().unwrap().grid.as_ref().unwrap();
+        let routes: Vec<_> = grid
+            .rows
+            .iter()
+            .filter(|r| r[0] == "r1" && r[1] == "default" && r[2] == "203.0.113.64/26")
+            .collect();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0][3], "ospf");
+        assert_eq!(grid.columns[5], "next_hops");
+        assert_eq!(routes[0][5], serde_json::json!([next]));
+    };
+    command(&mut a, &api, "fib show --device r1");
+    check_route(&a, "198.51.100.2@Ethernet1/1");
     command(&mut a, &api, "down r1:Ethernet1/1");
     command(&mut a, &api, "fib show --device r1");
     let id = a.scenario.clone().unwrap();
     assert!(id.contains("~~"), "{id}");
     assert_eq!(a.view.as_ref().unwrap().table, "fib");
+    check_route(&a, "198.51.100.6@Ethernet1/2");
     command(&mut a, &api, "claim run path-mtu");
     assert_eq!(a.scenario.as_deref(), Some(id.as_str()));
     let o = a.claim.as_ref().unwrap().out.as_ref().unwrap();
     assert_eq!(o.twin.id, id);
-    assert_eq!(o.twin.layers.len(), 1);
+    assert_eq!(o.twin.layers, ["link-down r1:Ethernet1/1"]);
 }
 
 /// The parameters `down` of a job.

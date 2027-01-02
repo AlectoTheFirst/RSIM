@@ -454,7 +454,7 @@ struct Shared {
 /// including both original and current headers. Equal sets need only one
 /// bounded description even on different branches or after a rewrite.
 #[derive(Default)]
-struct RenderedPackets(HashMap<PacketSet, Arc<PacketSetJson>>);
+struct RenderedPackets(HashMap<PacketSet, Arc<PacketSetJson>>, #[cfg(test)] usize);
 
 impl RenderedPackets {
     fn owned(&mut self, set: &PacketSet) -> Render<PacketSetJson> {
@@ -464,6 +464,10 @@ impl RenderedPackets {
     fn describe(&mut self, set: &PacketSet) -> Render<Arc<PacketSetJson>> {
         if let Some(value) = self.0.get(set) {
             return Ok(Arc::clone(value));
+        }
+        #[cfg(test)]
+        {
+            self.1 += 1;
         }
         let value = Arc::new(packet_json(set)?);
         self.0.insert(set.clone(), Arc::clone(&value));
@@ -1175,13 +1179,45 @@ mod tests {
     fn equal_packets_share_one_description_only_within_the_same_arena() {
         let a = SetArena::standalone();
         let b = SetArena::standalone();
-        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80);
+        let h = rsim_topologies::tcp("192.0.2.1", 40000, "198.51.100.1", 80).untagged();
         let mut rendered = RenderedPackets::default();
-        let first = rendered.describe(&PacketSet::single(&a, &h)).unwrap();
-        let other = rendered.describe(&PacketSet::single(&b, &h)).unwrap();
-        let again = rendered.describe(&PacketSet::single(&a, &h)).unwrap();
-        assert!(Arc::ptr_eq(&first, &again));
-        assert!(!Arc::ptr_eq(&first, &other));
+        let different = rsim_topologies::tcp("192.0.2.2", 40001, "198.51.100.1", 443).untagged();
+        for (arena, packet, src, sport, dport) in [
+            (&a, &h, "192.0.2.1", 40000, 80),
+            (&b, &different, "192.0.2.2", 40001, 443),
+            (&a, &h, "192.0.2.1", 40000, 80),
+        ] {
+            let got = rendered
+                .describe(&PacketSet::single(arena, packet))
+                .unwrap();
+            let members = serde_json::to_value(&got.members).unwrap();
+            assert_eq!(members.as_array().unwrap().len(), 1);
+            let original = &members[0]["original"];
+            let current = &members[0]["current"];
+            for key in [
+                "source.ip",
+                "source.port",
+                "destination.ip",
+                "destination.port",
+                "network.iana_number",
+            ] {
+                assert_eq!(current[key], original[key], "{key}");
+            }
+            assert_eq!(original["network.iana_number"]["known"], 6);
+            assert_eq!(original["source.ip"]["known"], src);
+            assert_eq!(original["destination.ip"]["known"], "198.51.100.1");
+            assert_eq!(original["source.port"]["known"], sport);
+            assert_eq!(original["destination.port"]["known"], dport);
+        }
+        assert_eq!(rendered.1, 2, "one description per distinct packet");
+        assert_eq!(rendered.0.len(), 2);
+        let same = rendered.describe(&PacketSet::single(&b, &h)).unwrap();
+        let other = rendered.describe(&PacketSet::single(&a, &h)).unwrap();
+        assert_eq!(
+            serde_json::to_value(&same.members).unwrap(),
+            serde_json::to_value(&other.members).unwrap()
+        );
+        assert_eq!(rendered.1, 3);
     }
 
     #[test]
@@ -1215,6 +1251,53 @@ mod tests {
             .run(&rsim_engine::Query::path(&twin, &h))
             .unwrap();
         let json = try_answer_json(&answer).unwrap();
+        let check = |step: &TraceStepJson,
+                     name: &str,
+                     original: (&str, u16, &str, u16),
+                     incoming,
+                     outgoing| {
+            assert_eq!(step.function, name);
+            let wire = |(src, sport, dst, dport): (&str, u16, &str, u16)| {
+                serde_json::json!([src, sport, dst, dport])
+            };
+            for (packets, expected) in [(&step.input, incoming), (&step.output, outgoing)] {
+                assert_eq!(packets.members.len(), 2, "{name}");
+                for (member, vlan) in packets.members.iter().zip([
+                    serde_json::json!("absent"),
+                    serde_json::json!({"in": [[0, 4095]]}),
+                ]) {
+                    let packet = serde_json::json!(member);
+                    assert_eq!(packet["original"]["network.vlan.id"], vlan, "{name}");
+                    for (field, tuple) in [("original", original), ("current", expected)] {
+                        let actual = [
+                            "source.ip",
+                            "source.port",
+                            "destination.ip",
+                            "destination.port",
+                        ]
+                        .map(|k| &packet[field][k]["known"]);
+                        assert_eq!(serde_json::json!(actual), wire(tuple), "{name} {field}");
+                    }
+                }
+            }
+        };
+        let request = ("172.31.10.20", 40000, "10.20.0.53", 53);
+        let reply = ("10.20.0.53", 53, "172.31.10.20", 40000);
+        check(
+            &json.branches[0].steps[8],
+            "fra01-fgt-01/snat",
+            request,
+            request,
+            ("10.20.0.254", 40000, "10.20.0.53", 53),
+        );
+        assert_eq!(json.replies[0].forward_branch, 0);
+        check(
+            &json.replies[0].answer.as_ref().unwrap().branches[0].steps[12],
+            "fra01-fgt-01/session-lookup",
+            reply,
+            ("10.20.0.53", 53, "10.20.0.254", 40000),
+            reply,
+        );
         for (leg, rendered) in [
             (&answer, &json),
             (

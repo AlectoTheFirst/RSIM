@@ -535,6 +535,33 @@ fn the_vxlan_lines_are_handled_and_read() {
         assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
         assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
     }
+    use rsim_ingest::{State, nxos, route_tables::RouteTables};
+    for n in 1..=2 {
+        let config = config(n, &Opts::default());
+        let doc = nxos::read_text(config.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        for (path, line) in [
+            (vec!["vlan 10", "vn-segment 10010"], 6),
+            (vec!["interface nve1", "member vni 10010"], 11),
+            (
+                vec![
+                    "interface nve1",
+                    "member vni 10010",
+                    "ingress-replication protocol bgp",
+                ],
+                12,
+            ),
+        ] {
+            assert_eq!(
+                doc.root.at(&path).unwrap().first_line,
+                line,
+                "leaf{n}: {path:?}"
+            );
+            assert_eq!(table.state(&path), State::Handled, "leaf{n}: {path:?}");
+            assert!(cfg.read.contains(&line), "leaf{n}: {path:?}");
+        }
+    }
 }
 
 #[test]
@@ -543,6 +570,14 @@ fn a_frame_to_a_remote_mac_crosses_the_tunnel_and_the_reply_comes_back() {
         .builder
         .build()
         .expect("the twin builds");
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("leaf1/vxlan/encap/192.0.2.2", "leaf1/config", 7, 12),
+            ("leaf2/vxlan/encap/192.0.2.1", "leaf2/config", 7, 12),
+        ],
+    );
     let a = run(&t, "198.51.100.11", "198.51.100.12");
     let branches = show(&a);
     assert_eq!(branches.len(), 1, "{branches:#?}");
@@ -621,6 +656,27 @@ fn a_tunnel_end_with_an_option_that_is_not_lowered_is_unknown() {
         has(&branches[0].1, "source-interface hold-down-time 30"),
         "{branches:#?}"
     );
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert!(a.replies.is_empty());
+    let b = a.branches().next().unwrap();
+    let stop = b.steps.last().unwrap();
+    assert_eq!(
+        stop.function.as_str(),
+        "leaf1/vxlan/unknown",
+        "{branches:?}"
+    );
+    assert!(
+        stop.reason
+            .detail
+            .contains("source-interface hold-down-time 30"),
+        "{branches:?}"
+    );
+    assert!(
+        stop.provenance
+            .contains(&rsim_core::SourceSpan::new("leaf1/config", 7, 13)),
+        "{:?}",
+        stop.provenance
+    );
 }
 
 /// The flood copies of leaf1 into the tunnel for a frame to a MAC that it
@@ -678,6 +734,25 @@ fn with_no_vni_section_the_tunnel_end_is_unknown() {
             .any(|(v, s)| *v == VerdictKind::Unknown && has(s, "no NVE VNI section")),
         "{branches:#?}"
     );
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert!(a.replies.is_empty());
+    let b = a.branches().next().unwrap();
+    let stop = b.steps.last().unwrap();
+    assert_eq!(
+        stop.function.as_str(),
+        "leaf1/vxlan/unknown",
+        "{branches:?}"
+    );
+    assert!(
+        stop.reason.detail.contains("no NVE VNI section"),
+        "{branches:?}"
+    );
+    assert!(
+        stop.provenance
+            .contains(&rsim_core::SourceSpan::new("leaf1/config", 7, 12)),
+        "{:?}",
+        stop.provenance
+    );
 }
 
 #[test]
@@ -698,6 +773,27 @@ fn a_vni_that_is_down_has_no_tunnel() {
     let a = run(&t, "198.51.100.11", "198.51.100.12");
     let branches = show(&a);
     assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert!(a.replies.is_empty());
+    let b = a.branches().next().unwrap();
+    let stop = b.steps.last().unwrap();
+    assert_eq!(
+        stop.function.as_str(),
+        "leaf1/vxlan/encap/192.0.2.2",
+        "{branches:?}"
+    );
+    assert!(
+        stop.reason
+            .detail
+            .contains("VNI 10010: collected state not up"),
+        "{branches:?}"
+    );
+    assert!(
+        stop.provenance
+            .contains(&rsim_core::SourceSpan::row("leaf1/nve_vnis", 1)),
+        "{:?}",
+        stop.provenance
+    );
 }
 
 #[test]
@@ -736,6 +832,31 @@ fn an_ingress_replication_peer_that_is_down_gets_no_copy() {
         ..Opts::default()
     });
     assert!(copies.is_empty(), "{copies:#?}");
+    let o = Opts {
+        peers: Some("Down"),
+        leaf1_knows_host2: false,
+        leaf1_extra: "interface Ethernet1/6\n  switchport\n  switchport access vlan 10\n  no shutdown\n",
+        ..Default::default()
+    };
+    let t = estate(&o).builder.build().unwrap();
+    let answer = run(&t, "198.51.100.11", "198.51.100.12");
+    let paths = show(&answer);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    for (port, kind) in [
+        ("Ethernet1/6", VerdictKind::Unknown),
+        ("svi/Vlan10", VerdictKind::Drop),
+    ] {
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|(k, path)| *k == kind
+                    && has(path, &format!("flood copy to port {port}"))
+                    && !has(path, "flood copy to port nve1"))
+                .count(),
+            1,
+            "{paths:?}"
+        );
+    }
 }
 
 #[test]
@@ -803,10 +924,36 @@ fn an_output_acl_on_the_egress_of_the_outer_header_is_unknown() {
         has(&branches[0].1, "leaf1/vxlan/acl-out/Ethernet1/49"),
         "{branches:#?}"
     );
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert!(a.replies.is_empty());
+    let b = a.branches().next().unwrap();
+    let stop = b.steps.last().unwrap();
+    assert_eq!(
+        stop.function.as_str(),
+        "leaf1/vxlan/acl-out/Ethernet1/49",
+        "{branches:?}"
+    );
+    assert!(
+        stop.reason.detail.contains("output ACL FABRIC"),
+        "{branches:?}"
+    );
+    assert!(
+        stop.provenance
+            .contains(&rsim_core::SourceSpan::new("leaf1/config", 18, 18)),
+        "{:?}",
+        stop.provenance
+    );
 }
 
 #[test]
 fn a_nat_role_on_the_egress_of_the_outer_header_is_unknown() {
+    crate::cases::check!(
+        a_nat_role_on_the_egress_of_the_outer_header_is_unknown_case,
+        a_nat_role_on_the_underlay_makes_a_vxlan_packet_to_the_tunnel_end_unknown,
+    );
+}
+
+fn a_nat_role_on_the_egress_of_the_outer_header_is_unknown_case() {
     let o = Opts {
         uplink_extra: "  ip nat outside\n",
         ..Opts::default()
@@ -848,7 +995,6 @@ fn an_input_acl_on_the_underlay_makes_a_vxlan_packet_to_the_tunnel_end_unknown()
     );
 }
 
-#[test]
 fn a_nat_role_on_the_underlay_makes_a_vxlan_packet_to_the_tunnel_end_unknown() {
     let o = Opts {
         uplink_extra: "  ip nat outside\n",
@@ -898,6 +1044,22 @@ fn an_empty_vni_section_is_an_empty_table() {
             .any(|n| n.contains("VNI 10010: not in the collected VNIs")),
         "{:?}",
         e.notes["leaf2"]
+    );
+    let t = e.builder.build().unwrap();
+    let empty = decap_of(&t, "192.0.2.2", 10010);
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].outcome, Outcome::Drop);
+    assert_eq!(empty[0].reason.code, rsim_core::ReasonCode::NoSegment);
+    let sibling = two_vnis(r#"{"vni":"10020","vni-state":"Up"}"#);
+    let absent = decap_of(&sibling, "192.0.2.2", 10010);
+    assert_eq!(absent.len(), 1);
+    assert_eq!(absent[0].outcome, Outcome::Drop);
+    assert_eq!(absent[0].reason.code, rsim_core::ReasonCode::NoSegment);
+    let live = decap_of(&sibling, "192.0.2.2", 10020);
+    assert_eq!(live.len(), 1);
+    assert_eq!(
+        live[0].outcome,
+        Outcome::Forward(FunctionId::new("leaf2/mac-tunnel"))
     );
 }
 
@@ -1126,6 +1288,21 @@ fn with_no_mac_table_a_frame_out_of_the_tunnel_finds_the_router_at_the_far_end_o
         ),
         "{branches:#?}"
     );
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    let (kind, steps) = &branches[0];
+    assert_eq!(*kind, VerdictKind::Deliver, "{steps:?}");
+    for proof in [
+        "leaf1/vxlan/encap/192.0.2.2 VXLAN VNI 10010 from 192.0.2.1 to 192.0.2.2",
+        "leaf2/vxlan-decap VXLAN VNI 10010, bridge domain leaf2/vlan10",
+        "r3/in/GigabitEthernet0/0/0/1",
+        "r3/route 198.51.100.13/32",
+    ] {
+        assert!(has(steps, proof), "{proof} {steps:?}");
+    }
+    assert!(
+        steps.last().unwrap().starts_with("r3/deliver to r3"),
+        "{steps:?}"
+    );
 }
 
 #[test]
@@ -1204,6 +1381,16 @@ fn a_tunnel_end_with_its_source_interface_in_another_vrf_uses_that_vrf_as_the_un
         b.iter()
             .all(|x| x.outcome != Outcome::Forward(FunctionId::new("leaf2/mac-tunnel"))),
         "{b:#?}"
+    );
+    assert_eq!(b.len(), 1);
+    assert_eq!(
+        b[0].outcome,
+        Outcome::Forward(FunctionId::new("leaf2/local")),
+        "{b:?}"
+    );
+    assert_eq!(
+        b[0].reason.detail,
+        "VXLAN packets outside the VRF UNDERLAY or to no tunnel end of leaf2"
     );
 }
 
@@ -1326,7 +1513,34 @@ fn a_frame_out_of_the_tunnel_comes_in_on_the_tunnel_port_from_each_underlay_ingr
                 .function(&FunctionId::new(f))
                 .expect("the function is in the twin")
                 .apply(&x.packets, &x.ctx, &x.state);
-            assert!(!out.is_empty(), "{interface} {f}");
+            check_partition(&x.packets, &out).unwrap();
+            if f == "leaf2/flood-tunnel" {
+                assert_eq!(out.len(), 2, "{interface} {f}: {out:?}");
+                for (port, target) in [
+                    ("Ethernet1/5", "leaf2/port/Ethernet1/5/out"),
+                    ("svi/Vlan10", "leaf2/svi/Vlan10/out"),
+                ] {
+                    let branch = out
+                        .iter()
+                        .find(|br| br.flood_copy.as_ref().unwrap().port.as_str() == port)
+                        .unwrap();
+                    assert_eq!(branch.outcome, Outcome::Forward(FunctionId::new(target)));
+                    assert_eq!(branch.flood_copy.as_ref().unwrap().count, 2);
+                }
+            } else {
+                assert_eq!(out.len(), 1, "{interface} {f}: {out:?}");
+                assert_eq!(
+                    out[0].outcome,
+                    Outcome::Forward(FunctionId::new("leaf2/port/Ethernet1/5/out")),
+                    "{interface} {f}: {out:?}"
+                );
+                assert!(
+                    out[0]
+                        .reason
+                        .detail
+                        .contains("00:00:5e:00:53:12 on port Ethernet1/5")
+                );
+            }
             assert!(
                 out.iter().all(|y| y.outcome != Outcome::Unknown),
                 "{interface} {f}: {out:#?}"
@@ -1405,16 +1619,6 @@ fn a_unicast_frame_to_a_peer_tunnel_end_that_is_not_up_is_unknown() {
 
 use rsim_test_support::spans;
 
-#[test]
-fn each_function_of_the_vxlan_leaves_has_a_source_span() {
-    spans::assert_spans(
-        &estate(&Opts::default())
-            .builder
-            .build()
-            .expect("the twin builds"),
-    );
-}
-
 /// The branches of a routed packet from host1 to `dst` that enters leaf1 on
 /// Vlan10.
 fn routed_by_leaf1(t: &Twin, dst: &str) -> Answer {
@@ -1454,7 +1658,50 @@ fn the_ip_unnumbered_and_medium_p2p_lines_are_handled_and_read() {
         assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
         assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
     }
-    spans::assert_spans(&e.builder.build().expect("the twin builds"));
+    let t = e.builder.build().unwrap();
+    spans::assert_spans(&t);
+    use rsim_ingest::{State, nxos, route_tables::RouteTables};
+    for n in 1..=2 {
+        let config = config(
+            n,
+            &Opts {
+                unnumbered: Some("loopback0"),
+                ..Default::default()
+            },
+        );
+        let doc = nxos::read_text(config.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        for (line, word) in [(19, "medium p2p"), (20, "ip unnumbered loopback0")] {
+            let path = ["interface Ethernet1/49", word];
+            assert_eq!(
+                doc.root.at(&path).unwrap().first_line,
+                line,
+                "leaf{n} {path:?}"
+            );
+            assert_eq!(table.state(&path), State::Handled);
+            assert!(cfg.read.contains(&line));
+        }
+        let port = cfg
+            .interfaces
+            .iter()
+            .find(|i| i.name == "Ethernet1/49")
+            .unwrap();
+        let (borrowed, lines) = port.unnumbered.as_ref().unwrap();
+        assert_eq!(
+            (borrowed.as_str(), lines.first, lines.last),
+            ("loopback0", 20, 20)
+        );
+        crate::binding_spans(
+            &t,
+            &[(
+                &format!("leaf{n}/in/Ethernet1/49"),
+                &format!("leaf{n}/config"),
+                17,
+                22,
+            )],
+        );
+    }
 }
 
 #[test]
@@ -1597,6 +1844,53 @@ fn gateway_flood_needs_an_operational_vni_and_replication() {
             );
             if let Some(reason) = reason {
                 assert!(why.unwrap().contains(reason), "{d} {why:?}");
+            }
+        }
+        let t = estate.builder.build().unwrap();
+        for n in 1..=2 {
+            let dev = format!("leaf{n}");
+            let mut h = Header::request(
+                ip(&format!("198.51.100.1{n}")),
+                ip("198.51.100.254"),
+                PROTO_TCP,
+            )
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .untagged();
+            h.dst_mac = FieldValue::Known("00:00:0c:9f:f0:0a".parse().unwrap());
+            h.src_mac = FieldValue::Known(if n == 1 { HOST1 } else { HOST2 }.parse().unwrap());
+            let a = Executor::new(&t)
+                .run(
+                    &Query::path(&t, &h)
+                        .with_ingress(dev.as_str(), "Ethernet1/5")
+                        .without_reply(),
+                )
+                .unwrap();
+            let paths = show(&a);
+            assert!(!paths.is_empty());
+            if reason.is_some() {
+                assert!(
+                    paths.iter().all(|(k, _)| *k != VerdictKind::Deliver),
+                    "{vni} {ir:?} {dev}: {paths:?}"
+                );
+                assert!(
+                    paths
+                        .iter()
+                        .any(|(k, p)| *k == VerdictKind::Unknown && has(p, "HSRP group 10")),
+                    "{vni} {ir:?} {dev}: {paths:?}"
+                );
+            } else {
+                let [(kind, steps)] = paths.as_slice() else {
+                    panic!("{vni} {ir:?} {dev}: {paths:?}")
+                };
+                assert_eq!(*kind, VerdictKind::Deliver, "{vni} {ir:?} {dev}: {steps:?}");
+                assert!(
+                    steps
+                        .last()
+                        .unwrap()
+                        .starts_with(&format!("{dev}/deliver ")),
+                    "{steps:?}"
+                );
             }
         }
     }

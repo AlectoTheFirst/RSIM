@@ -315,11 +315,14 @@ fn vcmp_peer_node(v: &VcmpEncap) -> TopoNode {
     }
 }
 
-fn check_nodes(count: usize) -> Result<(), QueryError> {
+/// Refuse topology views that exceed the node limit, including their size in the error.
+pub fn check_nodes(count: usize) -> Result<(), QueryError> {
     if count > MAX_NODES {
-        return Err(invalid(format!(
+        let mut error = invalid(format!(
             "the view has {count} nodes, more than {MAX_NODES}; use the level device, the filter devices or around"
-        )));
+        ));
+        error.node_count = Some(count);
+        return Err(error);
     }
     Ok(())
 }
@@ -1812,7 +1815,10 @@ mod tests {
             ..Default::default()
         };
         let out = super::topology("vpn", &twin(), &args).unwrap();
-        assert!(out.nodes.iter().all(|n| n.kind == "device"));
+        assert_eq!(out.nodes.len(), 1);
+        assert_eq!(out.nodes[0].id, "r2");
+        assert_eq!(out.nodes[0].kind, "device");
+        assert!(out.edges.is_empty());
     }
 
     #[test]
@@ -2102,7 +2108,6 @@ mod tests {
         t
     }
 
-    #[test]
     fn the_layer_underlay_is_not_a_default_layer() {
         let out = super::topology("underlay", &bgp_twin(), &TopologyViewArgs::default()).unwrap();
         assert_eq!(out.layers, ["physical", "overlay"]);
@@ -2114,6 +2119,13 @@ mod tests {
 
     #[test]
     fn an_underlay_edge_has_the_bgp_sessions_of_a_device_pair() {
+        crate::cases::check!(
+            an_underlay_edge_has_the_bgp_sessions_of_a_device_pair_case,
+            the_layer_underlay_is_not_a_default_layer,
+        );
+    }
+
+    fn an_underlay_edge_has_the_bgp_sessions_of_a_device_pair_case() {
         let out = super::topology("underlay", &bgp_twin(), &view(&["underlay"], &[], &[])).unwrap();
         let edges = underlay_edges(&out);
         let ids: Vec<&str> = edges.iter().map(|e| e.id.as_str()).collect();

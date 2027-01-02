@@ -37,12 +37,8 @@ fn json(r: &Response) -> Value {
     serde_json::from_slice(&r.body).unwrap()
 }
 
-#[test]
-fn query_diff_serializes_changed_reply_causes_and_ingress() {
-    use rsim_contract::json::{AnswerJson, PathAnswerOut};
-
-    let s = state();
-    let mut post = request("/v1/twins/builtin.leaf-spine/queries?form=full");
+fn leaf_query(s: &State) -> String {
+    let mut post = request("/v1/twins/builtin.leaf-spine/queries");
     post.method = "POST".into();
     post.body = json!({
         "source.ip":"10.1.0.10","destination.ip":"10.2.0.10",
@@ -50,8 +46,19 @@ fn query_diff_serializes_changed_reply_causes_and_ingress() {
     })
     .to_string()
     .into_bytes();
-    let response = handle(&s, &post);
-    let answer = get(&s, response.header("location").unwrap());
+    let response = handle(s, &post);
+    assert_eq!(response.status, 303);
+    let location = response.header("location").unwrap();
+    assert!(location.starts_with("/v1/twins/builtin.leaf-spine/queries/q"));
+    location.to_owned()
+}
+
+#[test]
+fn query_diff_serializes_changed_reply_causes_and_ingress() {
+    use rsim_contract::json::{AnswerJson, PathAnswerOut};
+
+    let s = state();
+    let answer = get(&s, &format!("{}?form=full", leaf_query(&s)));
     let path: PathAnswerOut = serde_json::from_slice(&answer.body).unwrap();
     let compare = |before: &AnswerJson, after: &AnswerJson| {
         let result =
@@ -163,7 +170,7 @@ fn redirect_selects_the_full_answer_and_drawing_without_changing_the_query_id() 
 #[test]
 fn a_query_only_reader_cannot_revalidate_a_drawing() {
     let s = state();
-    let user = Principal {
+    let mut user = Principal {
         user_id: 1,
         name: "reader".into(),
         auth_source: rsim_inventory::AuthSource::Local,
@@ -172,15 +179,18 @@ fn a_query_only_reader_cannot_revalidate_a_drawing() {
         allowed_tables: None,
         via: rsim_inventory::Via::Session,
     };
-    let mut r = request("/v1/twins/builtin.leaf-spine/queries/q?form=full&drawing=true");
+    let mut r = request(&format!("{}?form=full&drawing=true", leaf_query(&s)));
+    let parts: Vec<_> = r.path.trim_start_matches('/').split('/').collect();
+    user.scopes.push(rsim_inventory::SCOPE_TWIN_TOPOLOGY.into());
+    let drawing = route(&s, &r, &parts, Some(&user)).unwrap();
+    assert_eq!(drawing.status, 200);
+    assert!(json(&drawing)["drawing"].is_object());
     r.headers.insert(
         "if-none-match".into(),
-        format!(
-            "\"builtin.leaf-spine.{}.drawing\"",
-            super::contract_version()
-        ),
+        drawing.header("etag").unwrap().into(),
     );
-    let parts: Vec<_> = r.path.trim_start_matches('/').split('/').collect();
+    assert_eq!(route(&s, &r, &parts, Some(&user)).unwrap().status, 304);
+    user.scopes.pop();
     assert_eq!(route(&s, &r, &parts, Some(&user)).unwrap_err().status, 403);
     let bad = request("/v1/twins/builtin.leaf-spine/queries/q?form=steps&drawing=true");
     assert_eq!(handle(&s, &bad).status, 422);
@@ -200,18 +210,73 @@ fn one_neighbourhood_matches_the_induced_graph_including_cross_links() {
     let s = state();
     let root = "/v1/twins/builtin.leaf-spine/topology?layer=physical,overlay,underlay&claims=link-speed-duplex";
     let read = |params: &str| get(&s, &format!("{root}&{params}")).body;
-    let both = read("around=leaf1&around=leaf2&around=leaf1&hops=1");
-    assert_eq!(both, read("device=leaf1,leaf2,spine1,spine2"));
-    assert_eq!(
-        read("around=leaf1&around=leaf2&hops=0"),
-        read("device=leaf1,leaf2")
+    let check = |params: &str, nodes: &[&str], links: &[(&str, &str, &str)]| {
+        let body = read(params);
+        assert_eq!(
+            body,
+            read(&format!("device={}", nodes.join(","))),
+            "{params}"
+        );
+        let graph: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(graph["layers"], json!(["physical", "overlay", "underlay"]));
+        let ids: Vec<_> = graph["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| {
+                assert_eq!(n["kind"], "device");
+                assert_eq!(n["device"], n["id"]);
+                n["id"].as_str().unwrap()
+            })
+            .collect();
+        assert_eq!(ids, nodes, "{params}");
+        let edges = graph["edges"].as_array().unwrap();
+        assert_eq!(edges.len(), links.len(), "{params}: {edges:?}");
+        for (edge, &(layer, from, to)) in edges.iter().zip(links) {
+            let (separator, claims) = match layer {
+                "physical" => ("|", json!({"link-speed-duplex":"unknown"})),
+                "overlay" => (">", json!({})),
+                _ => panic!("unexpected layer {layer}"),
+            };
+            assert_eq!(
+                edge["id"],
+                format!("{layer}:{from}{separator}{to}"),
+                "{params}"
+            );
+            assert_eq!(edge["layer"], layer);
+            assert_eq!(edge["from"], from);
+            assert_eq!(edge["to"], to);
+            assert_eq!(edge["claims"], claims, "{edge}");
+        }
+    };
+    let links = [
+        ("overlay", "leaf1", "leaf2"),
+        ("overlay", "leaf2", "leaf1"),
+        ("physical", "leaf1", "spine1"),
+        ("physical", "leaf1", "spine2"),
+        ("physical", "leaf2", "spine1"),
+        ("physical", "leaf2", "spine2"),
+    ];
+    check(
+        "around=leaf1&around=leaf2&around=leaf1&hops=1",
+        &["leaf1", "leaf2", "spine1", "spine2"],
+        &links,
     );
-    assert_eq!(
-        read("around=leaf2&around=leaf1&device=leaf1,leaf3,spine1"),
-        read("device=leaf1,spine1")
+    check(
+        "around=leaf1&around=leaf2&hops=0",
+        &["leaf1", "leaf2"],
+        &links[..2],
+    );
+    check(
+        "around=leaf2&around=leaf1&device=leaf1,leaf3,spine1",
+        &["leaf1", "spine1"],
+        &links[2..3],
     );
     let bad = request(&format!("{root}&around=missing&around=leaf2"));
-    assert_eq!(handle(&s, &bad).status, 422);
+    let error = handle(&s, &bad);
+    assert_eq!(error.status, 422);
+    assert_eq!(json(&error)["code"], "invalid_filter");
+    assert_eq!(json(&error)["detail"], "missing is not a device");
 }
 
 fn expand_trace(answer: &mut Value, trace: &Value, rows: &mut std::slice::Iter<'_, Value>) {
@@ -249,7 +314,14 @@ fn hidden_exact_matches_cannot_change_visible_search_results_or_validate_a_cache
     };
     let mut r = request("/v1/twins/builtin.leaf-spine/search?q=eth9");
     let full = get(&s, "/v1/twins/builtin.leaf-spine/search?q=eth9");
-    assert_eq!(json(&full)["groups"].as_array().unwrap().len(), 2);
+    let unrestricted = json(&full);
+    let tables: Vec<_> = unrestricted["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|group| group["table"].as_str().unwrap())
+        .collect();
+    assert_eq!(tables, ["attachments", "edge-interfaces"]);
     r.headers
         .insert("if-none-match".into(), full.header("etag").unwrap().into());
     let parts: Vec<_> = r.path.trim_start_matches('/').split('/').collect();
@@ -259,7 +331,35 @@ fn hidden_exact_matches_cannot_change_visible_search_results_or_validate_a_cache
     let groups = json(&response)["groups"].clone();
     assert_eq!(groups.as_array().unwrap().len(), 1);
     assert_eq!(groups[0]["table"], "functions");
-    assert!(!groups[0]["rows"].as_array().unwrap().is_empty());
+    assert_eq!(
+        groups[0]["filters"],
+        json!([{"column":"function","op":"contains","value":"eth9","rows":8}])
+    );
+    assert_eq!(groups[0]["total"], 8);
+    assert_eq!(
+        groups[0]["columns"],
+        json!(["function", "device", "kind", "provenance"])
+    );
+    let rows: Vec<_> = ["leaf1", "leaf2", "leaf3", "leaf4"]
+        .into_iter()
+        .flat_map(|leaf| {
+            [
+                json!([
+                    format!("{leaf}/in/eth9"),
+                    leaf,
+                    "ingress",
+                    [format!("{leaf}.conf:1-1")]
+                ]),
+                json!([
+                    format!("{leaf}/out/eth9"),
+                    leaf,
+                    "egress",
+                    [format!("{leaf}.conf:50-50")]
+                ]),
+            ]
+        })
+        .collect();
+    assert_eq!(groups[0]["rows"], json!(rows));
 }
 
 #[test]
@@ -285,20 +385,55 @@ fn table_and_masked_step_permissions_apply_before_revalidation() {
     assert_eq!(route(&s, &r, &parts, Some(&user)).unwrap_err().status, 403);
     user.allowed_tables = Some(vec!["devices".into()]);
     assert_eq!(route(&s, &r, &parts, Some(&user)).unwrap().status, 304);
-    let mut step =
-        request("/v1/twins/builtin.leaf-spine/queries/q/branches/0/steps/0?source_lines=true");
-    step.headers.insert(
-        "if-none-match".into(),
-        format!(
-            "\"builtin.leaf-spine.{}.sources\"",
-            super::contract_version()
-        ),
-    );
+    let location = leaf_query(&s);
+    let full = json(&get(&s, &format!("{location}?form=full")));
+    assert!(full["answer"]["branches"][0]["steps"][0].is_object());
+    let suffix = "/branches/0/steps/0?source_lines=true";
+    let mut step = request(&format!("{location}{suffix}"));
     let parts: Vec<_> = step.path.trim_start_matches('/').split('/').collect();
+    user.scopes.push(rsim_inventory::SCOPE_TWIN_SOURCES.into());
+    let first = route(&s, &step, &parts, Some(&user)).unwrap();
+    assert_eq!(first.status, 200);
+    let tag = first.header("etag").unwrap();
+    step.headers.insert("if-none-match".into(), tag.into());
+    user.scopes.pop();
     assert_eq!(
         route(&s, &step, &parts, Some(&user)).unwrap_err().status,
         403
     );
     user.scopes.push(rsim_inventory::SCOPE_TWIN_SOURCES.into());
-    assert_eq!(route(&s, &step, &parts, Some(&user)).unwrap().status, 304);
+    let hit = route(&s, &step, &parts, Some(&user)).unwrap();
+    assert_eq!(hit.status, 304);
+    assert_eq!(hit.header("etag"), Some(tag));
+    assert!(hit.body.is_empty());
+    step.headers
+        .insert("if-none-match".into(), "\"older\"".into());
+    let miss = route(&s, &step, &parts, Some(&user)).unwrap();
+    assert_eq!(miss.status, 200);
+    assert_eq!(miss.body, first.body);
+
+    for id in ["q", "h00000000000000000000000000000000"] {
+        for (resource, validator) in [
+            (suffix, tag),
+            ("", get(&s, &location).header("etag").unwrap()),
+        ] {
+            let mut absent = request(&format!(
+                "/v1/twins/builtin.leaf-spine/queries/{id}{resource}"
+            ));
+            let parts: Vec<_> = absent.path.trim_start_matches('/').split('/').collect();
+            for conditional in [false, true] {
+                if conditional {
+                    absent
+                        .headers
+                        .insert("if-none-match".into(), validator.into());
+                }
+                let problem = route(&s, &absent, &parts, Some(&user)).unwrap_err();
+                assert_eq!(
+                    problem.status, 404,
+                    "{id}{resource} conditional={conditional}"
+                );
+                assert_eq!(problem.code, "no_such_query");
+            }
+        }
+    }
 }

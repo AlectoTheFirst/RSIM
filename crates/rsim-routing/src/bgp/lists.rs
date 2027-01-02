@@ -745,7 +745,11 @@ mod tests {
     #[test]
     fn pattern_work_includes_the_last_input_position_and_is_shared() {
         let pattern = Pattern::parse("^[0-9]+$").unwrap();
-        let width = pattern.work_per_position();
+        assert_eq!(SUBJECT_BYTES, 65536);
+        assert_eq!(ListWork::default().remaining, 16 * 1024 * 1024);
+        // Start, class, repetition split, end, accept and eight source bytes.
+        let width = 5 + 8;
+        assert_eq!(pattern.work_per_position(), width);
         for bytes in [SUBJECT_BYTES - 1, SUBJECT_BYTES, SUBJECT_BYTES + 1] {
             let mut work = ListWork::default();
             let subject = "1".repeat(bytes);

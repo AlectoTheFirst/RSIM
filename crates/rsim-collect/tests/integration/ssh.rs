@@ -24,6 +24,7 @@ struct Stats {
     connections: AtomicUsize,
     open: AtomicUsize,
     max_open: AtomicUsize,
+    release: tokio::sync::Notify,
 }
 
 #[derive(Clone)]
@@ -164,6 +165,9 @@ impl russh::server::Handler for Server {
             if !out.is_empty() {
                 let _ = handle.data(channel, out).await;
             }
+            if command == "hold" {
+                stats.release.notified().await;
+            }
             if !err.is_empty() {
                 let _ = handle.extended_data(channel, 1, err).await;
             }
@@ -187,6 +191,7 @@ async fn respond(command: &str) -> (Vec<u8>, Vec<u8>, u32) {
             tokio::time::sleep(Duration::from_millis(ms)).await;
             (words.next().unwrap_or("").as_bytes().to_vec(), vec![], 0)
         }
+        Some("hold") => (vec![b'x'; 900], vec![], 0),
         Some("big") => {
             let n: usize = words.next().unwrap().parse().unwrap();
             (vec![b'x'; n], vec![], 0)
@@ -526,6 +531,27 @@ async fn the_commands_of_a_transport_share_one_output_limit() {
         matches!(&e, TransportError::Command(m) if m.contains("at one time")),
         "{e}"
     );
+    // Neither command gets EOF before one is rejected. Each one fits in
+    // isolation, so a per-command budget would hang until the deadline.
+    let first = t.run(&d, "hold");
+    let second = t.run(&d, "hold");
+    tokio::pin!(first, second);
+    let remaining = tokio::time::timeout(Duration::from_secs(5), async {
+        let (failed, remaining) = tokio::select! {
+            result = &mut first => (result, second),
+            result = &mut second => (result, first),
+        };
+        assert!(
+            matches!(failed, Err(TransportError::Command(ref m)) if m.contains("at one time")),
+            "{failed:?}"
+        );
+        f.stats.release.notify_waiters();
+        remaining.await
+    })
+    .await
+    .expect("overlapping commands must share their cap");
+    assert_eq!(remaining.unwrap(), vec![b'x'; 900]);
+    assert_eq!(f.stats.max_open.load(Ordering::SeqCst), 2);
     for _ in 0..3 {
         assert_eq!(t.run(&d, "big 900").await.unwrap().len(), 900);
     }

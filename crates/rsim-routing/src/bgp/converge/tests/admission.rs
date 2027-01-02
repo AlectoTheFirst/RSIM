@@ -78,6 +78,49 @@ fn verify_fabric(input: &BgpInput, prefixes: usize, keys: usize, rejected: usize
         .filter(|(_, r)| matches!(r.as_ref(), RouteState::Unknown(_)))
         .count();
     assert_eq!((result.routes.len(), unknown), (prefixes * 2, rejected * 2));
+    let rds = input.processes.len() / 3;
+    let first = prefixes - rejected;
+    let mut actual = BTreeSet::new();
+    for (at, row) in result.routes.iter() {
+        let k = result.routes.key(at).unwrap();
+        let std::net::IpAddr::V6(ip) = k.prefix.addr() else {
+            panic!("{k:?}")
+        };
+        let id = usize::from(ip.segments()[2]);
+        assert!(id < prefixes);
+        let rd = 1 + id % rds;
+        let device = format!("leaf-{rd}");
+        assert_eq!(result.routes.device(at).unwrap(), device);
+        let vrf = result.routes.vrf(at).unwrap();
+        let prefix: Prefix = format!("2001:db8:{id:x}::/48").parse().unwrap();
+        let expected = match vrf {
+            "tenant" => RouteKey::unicast(prefix),
+            DEFAULT_VRF => RouteKey::evpn_ip_prefix(
+                RouteDistinguisher(format!("65100:{rd}").parse().unwrap()),
+                prefix,
+            ),
+            _ => panic!("{vrf}"),
+        };
+        assert_eq!(k, expected);
+        assert!(actual.insert((id, vrf)));
+        if id >= first {
+            assert!(
+                matches!(row.as_ref(),RouteState::Unknown(u) if u.reason==Reason::ResourceLimit && u.details.contains("prefix group admission")),
+                "{k:?}: {row:?}"
+            );
+        } else {
+            assert!(
+                matches!(row.as_ref(), RouteState::Selected(_)),
+                "{k:?}: {row:?}"
+            );
+        }
+    }
+    assert_eq!(actual.len(), 2 * prefixes);
+    if rejected > 0 {
+        assert!(result.affected.contains(&RouteKey::unicast(
+            format!("2001:db8:{first:x}::/48").parse().unwrap()
+        )));
+    }
     let projection = installation(&result, input, true);
     assert_eq!(
         projection.overlay,
@@ -88,17 +131,37 @@ fn verify_fabric(input: &BgpInput, prefixes: usize, keys: usize, rejected: usize
         projection.unicast,
         install_candidates(&result, &input.processes)
     );
-    let mut limited = 0;
+    // Every key of a rejected group is affected, including route
+    // distinguishers that have no local installation in this fabric.
+    let rejected_keys = result.routes.keys().iter().filter(|k| {
+        let std::net::IpAddr::V6(ip) = k.prefix.addr() else {
+            panic!("{k:?}")
+        };
+        usize::from(ip.segments()[2]) >= first
+    });
+    assert!(rejected_keys.eq(result.affected.iter()));
+    let mut limited = BTreeSet::new();
     for ((device, vrf), candidates) in projection.unicast {
         for c in candidates {
             let Some((code, detail)) = c.route.unknown_code() else {
                 continue;
             };
-            limited += 1;
+            let std::net::IpAddr::V6(ip) = c.prefix.addr() else {
+                panic!("{c:?}")
+            };
+            let id = usize::from(ip.segments()[2]);
+            assert_eq!(device, format!("leaf-{}", 1 + id % rds));
+            assert_eq!(vrf, "tenant");
+            assert_eq!(
+                c.prefix,
+                format!("2001:db8:{id:x}::/48").parse::<Prefix>().unwrap()
+            );
+            assert!(limited.insert(id), "duplicate limit for {}", c.prefix);
             assert_eq!(code, rsim_core::ReasonCode::RoutingBudget);
             assert!(detail.contains(UNEXAMINED));
             assert!(detail.contains(&format!("{device} {vrf} {}", c.prefix)));
-            assert_eq!(c.route.spans.len(), 1);
+            let source = SourceSpan::line(format!("{device}/config"), (id + 1) as u32);
+            assert_eq!(c.route.spans.as_slice(), std::slice::from_ref(&source));
             let p = c.prefix;
             let fib = crate::install(vec![c], false);
             let (found, group) = fib.lookup(p.addr()).unwrap();
@@ -107,10 +170,20 @@ fn verify_fabric(input: &BgpInput, prefixes: usize, keys: usize, rejected: usize
                 group.unknown.as_ref().unwrap().0,
                 rsim_core::ReasonCode::RoutingBudget
             );
-            assert_eq!(fib.get(&p).unwrap().spans.len(), 1);
+            assert_eq!(fib.get(&p).unwrap().spans, [source]);
         }
     }
-    assert_eq!(limited, rejected);
+    assert!(limited.iter().copied().eq(first..prefixes), "{limited:?}");
+    if prefixes == 64 && rejected == 1 {
+        assert_eq!(limited, BTreeSet::from([63]));
+        let p: Prefix = "2001:db8:3f::/48".parse().unwrap();
+        let k = RouteKey::evpn_ip_prefix(RouteDistinguisher("65100:4".parse().unwrap()), p);
+        assert!(result.affected.contains(&k));
+        let row = result.routes.route("leaf-4", DEFAULT_VRF, &k).unwrap();
+        assert!(
+            matches!(row.as_ref(), RouteState::Unknown(u) if u.reason == Reason::ResourceLimit && u.details.contains("prefix group admission"))
+        );
+    }
 }
 
 #[test]

@@ -48,7 +48,7 @@ In an open forwarding group, restrict the [query map](../../../crates/rsim-tui/s
 
 ## Tests and stored frames
 
-Keep `RSIM_BLESS` unset for verification. [The frame comparison](../../../crates/rsim-tui/tests/integration/common/mod.rs) overwrites the [stored frames](../../../crates/rsim-tui/tests/frames/) whenever the variable exists, even with the value `0`. Inspect the symbols and cell styles in the `FRAME|` output before any approved update.
+Keep `RSIM_BLESS` unset for verification. [The frame comparison](../../../crates/rsim-tui/tests/integration/common/mod.rs) overwrites the [stored frames](../../../crates/rsim-tui/tests/frames/) only when `RSIM_BLESS=1`. Inspect the symbols and cell styles in the `FRAME|` output before any approved update.
 
 Run `cargo test --locked -p rsim-tui --test integration query::` for the query view. The [integration modules](../../../crates/rsim-tui/tests/integration/main.rs) are siblings. The filter `frames::` runs only the [table and frame tests](../../../crates/rsim-tui/tests/integration/frames.rs). Run `cargo test --locked -p rsim-tui` for the whole crate.
 

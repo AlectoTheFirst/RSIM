@@ -90,6 +90,7 @@ jobs:
           (
             set -e
             npm --prefix ui run api:check
+            ui/node_modules/.bin/playwright-core install --with-deps --only-shell chromium
             npm --prefix ui test
             npm --prefix ui run build
           ) &
@@ -110,7 +111,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked
       - name: Lint the routing calibration workloads
         if: needs.changes.outputs.version == 'false'
-        run: cargo clippy -p rsim-routing --all-targets --features bgp-metrics --locked
+        run: >-
+          cargo clippy -p rsim-routing -p rsim-ingest --all-targets
+          --features rsim-routing/bgp-metrics,rsim-ingest/routing-metrics --locked
       - name: Tests
         if: needs.changes.outputs.version == 'false'
         id: full
@@ -121,6 +124,14 @@ jobs:
       - name: Run the agent examples against both demo stores
         if: needs.changes.outputs.version == 'false'
         run: python3 tests/agents/test_skills.py Demo
+      - name: Verify combined routing and request workloads on two sites
+        if: needs.changes.outputs.version == 'false'
+        env:
+          RSIM_COMBINED: verify
+        run: |
+          set -euo pipefail
+          cargo bench --profile dev -p rsim-cli --locked --bench combined | tee "$RUNNER_TEMP/combined"
+          grep -Fx 'combined complete mode=verify sites=2' "$RUNNER_TEMP/combined"
       - name: Verify the EVPN packet path with one host per leaf
         if: needs.changes.outputs.version == 'false'
         env:
@@ -202,10 +213,12 @@ jobs:
       - name: Lint and render the chart with the Helm of the runner
         run: |
           helm version
+          set -euo pipefail
           chart=deploy/helm/rsim
           for instance in rsim rsim-dev rsim-demo; do
             helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"
-            helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" > /dev/null
+            helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" |
+              yq -N -o=json | jq -se --arg instance "$instance" -f .github/ci/chart.jq
           done
 
   audit:

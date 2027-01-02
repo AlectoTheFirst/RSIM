@@ -97,6 +97,14 @@ fn interfaces(vendor: &str) -> [&'static str; 2] {
 fn each_vendor_gives_each_ospfv2_lsa_type_and_the_same_routes() {
     for vendor in VENDORS {
         let d = ospf::read(vendor, &sections(vendor));
+        let reordered = sections(vendor).into_iter().rev().collect();
+        assert_eq!(d, ospf::read(vendor, &reordered), "{vendor}");
+        let d = &d;
+        let costs = BTreeMap::from([
+            (([0, 0, 0, 0].into(), [198, 51, 100, 2].into()), 10),
+            (([0, 0, 0, 0].into(), [198, 51, 100, 3].into()), 20),
+            (([0, 0, 0, 1].into(), [198, 51, 100, 4].into()), 10),
+        ]);
         let o = &d.outcomes[&Version::V2];
         assert_eq!(o.outcome, Outcome::Complete, "{vendor}: {:?}", o.detail);
         assert!(o.scope.covers("default", "ipv4"), "{vendor}");
@@ -119,7 +127,7 @@ fn each_vendor_gives_each_ospfv2_lsa_type_and_the_same_routes() {
         );
         assert_eq!(db.interfaces.len(), 2, "{vendor}");
         assert_eq!(db.neighbors.len(), 2, "{vendor}");
-        let c = calc(vendor, &d, Version::V2);
+        let c = calc(vendor, d, Version::V2);
         assert!(
             c.gaps.is_empty() && c.notes.is_empty(),
             "{vendor}: {:?} {:?}",
@@ -147,13 +155,25 @@ fn each_vendor_gives_each_ospfv2_lsa_type_and_the_same_routes() {
         };
         assert_eq!(hop("198.51.100.2/32").as_deref(), Some(if1), "{vendor}");
         assert_eq!(hop("203.0.113.0/26").as_deref(), Some(if2), "{vendor}");
-    }
-}
-
-#[test]
-fn each_vendor_gives_each_ospfv3_lsa_type_and_the_same_routes() {
-    for vendor in VENDORS {
-        let d = ospf::read(vendor, &sections(vendor));
+        assert_eq!(c.router_costs, costs, "{vendor} V2");
+        if let Some((first, last)) = match vendor {
+            "iosxe" => Some((6, 16)),
+            "nxos" => Some((10, 26)),
+            _ => None,
+        } {
+            let net = db
+                .lsas
+                .values()
+                .find(|l| l.lsa_type == LsaType::Network)
+                .unwrap();
+            assert_eq!(
+                net.span,
+                SourceSpan::new("r1/ospf_lsdb_network", first, last)
+            );
+            assert_eq!(net.seq, Some(0x8000_0001));
+            assert_eq!(net.age, Some(100));
+            assert_attached(&net.body);
+        }
         let o = &d.outcomes[&Version::V3];
         assert_eq!(o.outcome, Outcome::Complete, "{vendor}: {:?}", o.detail);
         assert!(o.scope.covers("default", "ipv6"), "{vendor}");
@@ -176,7 +196,7 @@ fn each_vendor_gives_each_ospfv3_lsa_type_and_the_same_routes() {
             ],
             "{vendor}"
         );
-        let c = calc(vendor, &d, Version::V3);
+        let c = calc(vendor, d, Version::V3);
         assert!(
             c.gaps.is_empty() && c.notes.is_empty(),
             "{vendor}: {:?} {:?}",
@@ -203,40 +223,26 @@ fn each_vendor_gives_each_ospfv3_lsa_type_and_the_same_routes() {
         };
         assert_eq!(hop("2001:db8:ff::2/128").as_deref(), Some(if1), "{vendor}");
         assert_eq!(hop("2001:db8:ff::4/128").as_deref(), Some(if2), "{vendor}");
+        assert!(c.area_border_router, "{vendor}");
+        assert_eq!(db.interfaces.len(), 2, "{vendor}");
+        assert_eq!(db.neighbors.len(), 2, "{vendor}");
+        assert_eq!(c.router_costs, costs, "{vendor} V3");
     }
 }
 
-#[test]
-fn a_dual_stack_router_gives_the_same_graph_for_ospfv2_and_ospfv3() {
-    for vendor in VENDORS {
-        let d = ospf::read(vendor, &sections(vendor));
-        let v2 = calc(vendor, &d, Version::V2);
-        let v3 = calc(vendor, &d, Version::V3);
-        assert_eq!(v2.router_costs, v3.router_costs, "{vendor}");
-    }
-}
-
-#[test]
-fn an_lsa_keeps_the_span_of_its_lines() {
-    let d = ospf::read("iosxe", &sections("iosxe"));
-    let db = d.of(Version::V2, "default").next().unwrap();
-    let net = db
-        .lsas
-        .values()
-        .find(|l| l.lsa_type == LsaType::Network)
-        .unwrap();
-    assert_eq!(net.span, SourceSpan::new("r1/ospf_lsdb_network", 6, 16));
-    assert_eq!(net.seq, Some(0x8000_0001));
-    assert_eq!(net.age, Some(100));
-    let d = ospf::read("nxos", &sections("nxos"));
-    let db = d.of(Version::V2, "default").next().unwrap();
-    let net = db
-        .lsas
-        .values()
-        .find(|l| l.lsa_type == LsaType::Network)
-        .unwrap();
-    assert_eq!(net.span.file.as_ref(), "r1/ospf_lsdb_network");
-    assert!(net.span.first_line < net.span.last_line);
+fn assert_attached(body: &Body) {
+    let Body::Network { attached, .. } = body else {
+        panic!("expected network LSA")
+    };
+    let mut ids = attached.clone();
+    ids.sort();
+    assert_eq!(
+        ids,
+        [
+            "198.51.100.2".parse::<std::net::Ipv4Addr>().unwrap(),
+            "198.51.100.3".parse().unwrap()
+        ]
+    );
 }
 
 #[test]
@@ -329,18 +335,35 @@ fn an_lsa_that_is_not_read_makes_the_database_partial_and_its_router_a_gap() {
 }
 
 #[test]
-fn the_same_sections_give_the_same_databases() {
-    for vendor in VENDORS {
-        let a = ospf::read(vendor, &sections(vendor));
-        let b = ospf::read(vendor, &sections(vendor));
-        assert_eq!(a, b);
-    }
-}
-
-#[test]
 fn the_sections_of_each_vendor() {
-    assert_eq!(ospf::sections("nxos").len(), 20);
-    assert_eq!(ospf::sections("iosxe").len(), 21);
+    for vendor in VENDORS {
+        let mut expected = vec![
+            "ospf",
+            "ospf_interfaces",
+            "ospf_neighbors",
+            "ospf_lsdb_router",
+            "ospf_lsdb_network",
+            "ospf_lsdb_summary",
+            "ospf_lsdb_asbr_summary",
+            "ospf_lsdb_external",
+            "ospf_lsdb_nssa_external",
+            "ospfv3",
+            "ospfv3_interfaces",
+            "ospfv3_neighbors",
+            "ospfv3_lsdb_router",
+            "ospfv3_lsdb_network",
+            "ospfv3_lsdb_inter_area_prefix",
+            "ospfv3_lsdb_inter_area_router",
+            "ospfv3_lsdb_external",
+            "ospfv3_lsdb_nssa",
+            "ospfv3_lsdb_link",
+            "ospfv3_lsdb_intra_area_prefix",
+        ];
+        if vendor == "iosxe" {
+            expected.push("config");
+        }
+        assert_eq!(ospf::sections(vendor), expected);
+    }
     assert!(ospf::sections("unifi").is_empty());
 }
 
@@ -370,18 +393,50 @@ fn the_ospf_candidates_leave_out_ospfv3_on_request_and_a_vrf_with_no_database_is
     assert!(v4.iter().all(Prefix::is_ipv4));
     assert_eq!(prefixes(&routes, true).len(), 12);
 
+    let expected = [
+        ("192.0.2.64/26", "192.0.2.2", 0),
+        ("198.51.100.2/32", "192.0.2.2", 0),
+        ("198.51.100.3/32", "192.0.2.2", 0),
+        ("198.51.100.4/32", "192.0.2.10", 1),
+        ("203.0.113.0/26", "192.0.2.10", 1),
+        ("203.0.113.64/26", "192.0.2.2", 0),
+        ("2001:db8:23::/64", "fe80::2", 0),
+        ("2001:db8:98::/64", "fe80::2", 0),
+        ("2001:db8:99::/64", "fe80::4", 1),
+        ("2001:db8:ff::2/128", "fe80::2", 0),
+        ("2001:db8:ff::3/128", "fe80::2", 0),
+        ("2001:db8:ff::4/128", "fe80::4", 1),
+    ];
+    for (v3, count) in [(false, 6), (true, 12)] {
+        let all = routes.candidates(Platform::Nxos, v3, &hop, &none);
+        assert_eq!(all.len(), count);
+        for &(prefix, gateway, port) in &expected[..count] {
+            let c = all.iter().find(|c| c.prefix.to_string() == prefix).unwrap();
+            assert_eq!(
+                c.route.next_hops(),
+                &[hop(
+                    interfaces("nxos")[port],
+                    Some(gateway.parse().unwrap())
+                )],
+                "{prefix}"
+            );
+        }
+    }
     let red = OspfRoutes::of(Some(&d), "RED", Platform::Nxos);
     assert_eq!(
         red.class("192.0.2.64/26".parse().unwrap()),
         rsim_guard::Class::NotComputed("no OSPF database of the VRF".into())
     );
 
+    assert!(prefixes(&red, true).is_empty());
     let mut second = d.of(Version::V2, "default").next().unwrap().clone();
     second.process = "2".into();
     d.databases.push(second);
     let two = OspfRoutes::of(Some(&d), "default", Platform::Nxos);
     let c = two.candidates(Platform::Nxos, false, &hop, &none);
     assert_eq!(c.len(), 6);
+    assert_eq!(prefixes(&two, false), v4);
+    assert!(c.iter().all(|c| c.route.next_hops().is_empty()));
     assert!(c.iter().all(|c| c.route.unknown_reason()
         == Some("more than one OSPF process gives the route")));
 }
@@ -437,6 +492,13 @@ fn detail(d: &DeviceOspf, version: Version) -> String {
 
 #[test]
 fn an_intra_area_prefix_with_no_metric_makes_its_lsa_not_read() {
+    crate::cases::check!(
+        an_intra_area_prefix_with_no_metric_makes_its_lsa_not_read_case,
+        an_ospfv3_inter_area_router_lsa_with_no_destination_router_is_not_read,
+    );
+}
+
+fn an_intra_area_prefix_with_no_metric_makes_its_lsa_not_read_case() {
     let s = edited(
         "iosxr",
         "ospfv3_lsdb_intra_area_prefix",
@@ -449,7 +511,6 @@ fn an_intra_area_prefix_with_no_metric_makes_its_lsa_not_read() {
     assert_eq!(count(&d, Version::V3, LsaType::IntraAreaPrefix), 5);
 }
 
-#[test]
 fn an_ospfv3_inter_area_router_lsa_with_no_destination_router_is_not_read() {
     let s = edited(
         "iosxr",
@@ -485,10 +546,37 @@ fn an_nxos_e_bit_is_not_read_as_a_metric_type() {
             ..
         }
     ));
+    use rsim_routing::ospf::PathType;
+    let p = "203.0.113.64/26".parse().unwrap();
+    let result = calc("nxos", &d, Version::V2);
+    let r = result.route(p).unwrap();
+    assert_eq!(r.next_hops.len(), 1);
+    assert_eq!(r.next_hops[0].gateway.to_string(), "192.0.2.2");
+    assert_eq!(
+        r.alternatives
+            .iter()
+            .flatten()
+            .map(|r| (r.path_type, r.metric))
+            .collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(PathType::External1, 40), (PathType::External2, 20)])
+    );
+    let clear = calc("nxos", &ospf::read("nxos", &sections("nxos")), Version::V2);
+    assert_eq!(clear.route(p).unwrap().known_metric(), Some(40));
+    assert_eq!(
+        clear.route(p).unwrap().known_type(),
+        Some(PathType::External1)
+    );
 }
 
 #[test]
 fn a_prefix_row_with_no_prefix_makes_its_lsa_not_read() {
+    crate::cases::check!(
+        a_prefix_row_with_no_prefix_makes_its_lsa_not_read_case,
+        an_attached_router_row_with_no_router_makes_its_lsa_not_read,
+    );
+}
+
+fn a_prefix_row_with_no_prefix_makes_its_lsa_not_read_case() {
     let s = edited(
         "nxos",
         "ospfv3_lsdb_intra_area_prefix",
@@ -501,7 +589,6 @@ fn a_prefix_row_with_no_prefix_makes_its_lsa_not_read() {
     assert_eq!(count(&d, Version::V3, LsaType::IntraAreaPrefix), 5);
 }
 
-#[test]
 fn an_attached_router_row_with_no_router_makes_its_lsa_not_read() {
     let s = edited(
         "nxos",
@@ -517,6 +604,7 @@ fn an_attached_router_row_with_no_router_makes_its_lsa_not_read() {
 
 #[test]
 fn an_iosxe_process_with_no_fresh_config_has_a_vrf_that_is_not_read() {
+    an_iosxe_process_with_a_superbackbone_vrf_needs_no_config();
     for config in [
         None,
         Some(Collected::Failed("rejected: % Permission denied".into())),
@@ -535,7 +623,6 @@ fn an_iosxe_process_with_no_fresh_config_has_a_vrf_that_is_not_read() {
     }
 }
 
-#[test]
 fn an_iosxe_process_with_a_superbackbone_vrf_needs_no_config() {
     let mut s = edited(
         "iosxe",
@@ -549,6 +636,7 @@ fn an_iosxe_process_with_a_superbackbone_vrf_needs_no_config() {
     assert_eq!(o.outcome, Outcome::Complete, "{:?}", o.detail);
     assert!(o.scope.covers("RED", "ipv4"));
     assert_eq!(d.of(Version::V2, "RED").count(), 1);
+    assert_eq!(d.of(Version::V2, "default").count(), 0);
 }
 
 mod estate_paths {
@@ -646,6 +734,28 @@ mod estate_paths {
             });
             observe_pair(&mut inputs, None, None);
             let e = assemble(inputs);
+            let adjacency = e
+                .control
+                .adjacencies
+                .iter()
+                .filter(|a| a.device == "a" && a.interface == "eth0" && a.neighbor == "192.0.2.2")
+                .collect::<Vec<_>>();
+            assert_eq!(
+                adjacency.len(),
+                usize::from(hello == 5),
+                "{:?} {:?}",
+                e.control.adjacencies,
+                e.notes
+            );
+            let advertised = e.guard["a"]
+                .iter()
+                .find(|r| r.prefix.to_string() == LAN)
+                .and_then(|r| r.computed.as_ref());
+            assert_eq!(
+                advertised.is_some_and(|r| r.next_hops == ["192.0.2.2@eth0"]),
+                hello == 5,
+                "{advertised:?}"
+            );
             let router = e.ospf_guard["a"]
                 .iter()
                 .find(|r| r.lsa_type == LsaType::Router)
@@ -666,7 +776,8 @@ mod estate_paths {
         };
         let h = Header::request(src.parse().unwrap(), dst.parse().unwrap(), PROTO_TCP)
             .with_src_port(40000)
-            .with_dst_port(22);
+            .with_dst_port(22)
+            .with_tcp_flags(2);
         Executor::new(t)
             .run(&Query::path(t, &h).with_ingress("a", "eth9"))
             .unwrap()
@@ -698,6 +809,32 @@ mod estate_paths {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    fn exits(answer: &Answer, prefix: &str, gateways: &[&str]) {
+        assert_eq!(answer.branch_count(), gateways.len(), "{}", trace(answer));
+        let mut remaining = gateways.to_vec();
+        for b in answer.branches() {
+            let route = b
+                .steps
+                .iter()
+                .find(|s| s.function.as_str() == "a/route")
+                .unwrap();
+            let detail = &route.reason.detail;
+            assert!(detail.contains(prefix), "{detail}");
+            let index = remaining
+                .iter()
+                .position(|g| detail.contains(&format!("via {g} on ")))
+                .unwrap_or_else(|| panic!("{detail} {remaining:?}"));
+            let gateway = remaining.remove(index);
+            assert!(
+                matches!(b.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::IncompleteTable&&r.detail.contains(gateway)),
+                "{:?}",
+                b.verdict
+            );
+            assert!(answer.reply_of(b.index).is_none());
+        }
+        assert!(remaining.is_empty());
     }
 
     fn matched(inputs: &[Input], prefix: &str) {
@@ -831,7 +968,10 @@ mod estate_paths {
             let answer = scenario(inputs, "link-down b:eth1", DST);
             let path = trace(&answer);
             assert_eq!(path.contains("192.0.2.2"), always || alternate, "{path}");
-            if !always && !alternate {
+            if always || alternate {
+                exits(&answer, DEFAULT, &["192.0.2.2"]);
+            } else {
+                assert_eq!(answer.branch_count(), 1);
                 let branch = answer.branches().next().unwrap();
                 assert_eq!(branch.verdict.kind(), VerdictKind::Drop, "{path}");
                 assert_eq!(
@@ -867,6 +1007,35 @@ mod estate_paths {
                 .contains("default route"),
             "{row:?}"
         );
+        let mut absent = inputs.clone();
+        edit(&mut absent[1], |c, s| {
+            c["protocols"].as_object_mut().unwrap().remove("static");
+            s.routes.clear();
+        });
+        let without = assemble(absent);
+        assert!(
+            without.guard["a"]
+                .iter()
+                .all(|r| r.prefix.to_string() != DEFAULT)
+        );
+        edit(&mut inputs[1], |c, s| {
+            c["interfaces"]["ethernet"]["eth1"] = json!({"address":"198.51.100.1/30"});
+            s.routes
+                .push(route("198.51.100.0/30", "connected", "", "eth1", 0));
+        });
+        observe_pair(&mut inputs, None, Some(10));
+        let known = assemble(inputs);
+        let route = known.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == DEFAULT)
+            .unwrap()
+            .computed
+            .as_ref()
+            .unwrap();
+        assert_eq!(route.next_hops, ["192.0.2.2@eth0"], "{route:?}");
+        assert!(route.unknown.is_none());
+        let local = query(&e.builder.build().unwrap(), "192.0.2.1");
+        assert_eq!(local.verdict().unwrap().kind(), VerdictKind::Deliver);
     }
 
     #[test]
@@ -890,12 +1059,32 @@ mod estate_paths {
         assert_eq!(row.category, rsim_guard::Category::NotComputed, "{row:?}");
         let before = trace(&query(&snapshot.builder.build().unwrap(), DST));
         assert!(before.contains("192.0.2.2"), "{before}");
-        let after = scenario(inputs, "ospf-cost a:eth0 11", DST);
+        let after = scenario(inputs.clone(), "ospf-cost a:eth0 11", DST);
         assert_eq!(
             after.branches().next().unwrap().verdict.kind(),
             VerdictKind::Unknown
         );
         assert!(!trace(&after).contains("192.0.2.2"), "{}", trace(&after));
+        assert_eq!(after.branch_count(), 1);
+        assert!(trace(&after).contains("static routes"), "{}", trace(&after));
+        edit(&mut inputs[1], |c, s| {
+            c["interfaces"]["ethernet"]["eth1"] = json!({"address":"198.51.100.1/30"});
+            s.routes
+                .push(route("198.51.100.0/30", "connected", "", "eth1", 0));
+            s.routes
+                .push(route(LAN, "static", "198.51.100.2", "eth1", 0));
+        });
+        observe_pair(&mut inputs, None, None);
+        let restored = assemble(inputs);
+        let route = restored.guard["a"]
+            .iter()
+            .find(|r| r.prefix.to_string() == LAN)
+            .unwrap()
+            .computed
+            .as_ref()
+            .unwrap();
+        assert_eq!(route.next_hops, ["192.0.2.2@eth0"], "{route:?}");
+        assert!(route.unknown.is_none());
     }
 
     #[test]
@@ -940,13 +1129,18 @@ mod estate_paths {
                 c["interfaces"]["ethernet"]["eth3"] = json!({"address":"203.0.113.129/24"});
                 s.routes.push(route(LAN, "connected", "", "eth3", 0));
             });
-            let exact = trace(&scenario(connected, "link-down b:eth1", DST));
+            let answer = scenario(connected, "link-down b:eth1", DST);
+            assert_eq!(answer.branch_count(), 1);
+            let exact = trace(&answer);
+            assert!(exact.contains("connected on eth3"), "{exact}");
             assert!(
                 exact.contains("eth3") && !exact.contains("static routes"),
                 "{exact}"
             );
             if covering {
-                let outside = trace(&scenario(inputs, "link-down b:eth1", "203.0.112.9"));
+                let path = scenario(inputs, "link-down b:eth1", "203.0.112.9");
+                exits(&path, DEFAULT, &["192.0.2.2"]);
+                let outside = trace(&path);
                 assert!(outside.contains("192.0.2.2"), "{outside}");
             }
         }
@@ -1039,7 +1233,21 @@ mod estate_paths {
             if !contradiction {
                 matched(&inputs, LAN);
             }
-            let path = trace(&scenario(inputs, "ospf-cost a:eth0 11", DST));
+            let answer = scenario(inputs.clone(), "ospf-cost a:eth0 11", DST);
+            let path = trace(&answer);
+            if contradiction {
+                assert_eq!(answer.branch_count(), 1);
+                assert!(path.contains(LAN)&&path.contains("database gap: router LSA 192.0.2.1, the router LSA of the calculating router"),"{path}");
+                assert!(
+                    matches!(answer.verdict(),Some(rsim_core::Verdict::Unknown(r)) if r.code==rsim_core::ReasonCode::IncompleteTable),
+                    "{:?}",
+                    answer.verdict()
+                );
+                let local = scenario(inputs, "ospf-cost a:eth0 11", "192.0.2.1");
+                assert_eq!(local.verdict().unwrap().kind(), VerdictKind::Deliver);
+            } else {
+                exits(&answer, LAN, &["192.0.2.2"]);
+            }
             assert_eq!(path.contains("192.0.2.2"), !contradiction, "{path}");
         }
     }
@@ -1226,12 +1434,16 @@ mod estate_paths {
             (LAN6, "2001:db8:5::9", "fe80::b", "fe80::c"),
         ] {
             matched(&inputs, prefix);
-            let before = trace(&query(&twin, dst));
+            let base = query(&twin, dst);
+            exits(&base, prefix, &[first, second]);
+            let before = trace(&base);
             assert!(
                 before.contains(first) && before.contains(second),
                 "{before}"
             );
-            let after = trace(&scenario(inputs.clone(), "ospf-cost a:eth0 11", dst));
+            let changed = scenario(inputs.clone(), "ospf-cost a:eth0 11", dst);
+            exits(&changed, prefix, &[second]);
+            let after = trace(&changed);
             assert!(!after.contains(first) && after.contains(second), "{after}");
         }
         let mut conflict = inputs.clone();
@@ -1270,6 +1482,8 @@ mod estate_paths {
             "{}",
             trace(&after)
         );
+        assert_eq!(after.branch_count(), 1);
+        assert!(trace(&after).contains("link-local"), "{}", trace(&after));
         assert!(!trace(&after).contains("fe80::c"));
     }
 }
@@ -1330,6 +1544,7 @@ fn a_missing_external_in_another_process_makes_the_route_unknown() {
 
 #[test]
 fn a_vyos_database_answer_with_the_keys_of_the_frr_detail_output_is_read() {
+    a_malformed_frr_area_body_is_distinct_from_an_empty_router_list();
     let parse = |rows: serde_json::Value| {
         let mut s = sections("vyos");
         let body = serde_json::json!({"default":{"answer":{"routerLinkStates":{"areas":{"0.0.0.0":rows}}}}});
@@ -1357,7 +1572,24 @@ fn a_vyos_database_answer_with_the_keys_of_the_frr_detail_output_is_read() {
         serde_json::json!([{"linkStateId":"198.51.100.1"}]),
         serde_json::json!([valid,{"bad":"row"}]),
     ] {
+        let count = rows.as_array().unwrap().len() - 1;
         let d = parse(rows);
+        let router = d
+            .of(Version::V2, "default")
+            .flat_map(|db| db.lsas.values())
+            .filter(|l| l.lsa_type == LsaType::Router)
+            .collect::<Vec<_>>();
+        assert_eq!(router.len(), count);
+        if count == 1 {
+            let Body::Router { links } = &router[0].body else {
+                unreachable!()
+            };
+            assert_eq!(links.len(), 1);
+            assert_eq!(links[0].metric, 10);
+            assert_eq!(router[0].adv_router.to_string(), "198.51.100.1");
+        }
+        let why = d.outcomes[&Version::V2].detail.as_ref().unwrap();
+        assert!(why.contains("ospf_lsdb_router"), "{why}");
         assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Partial);
     }
     let empty = parse(serde_json::json!([]));
@@ -1396,10 +1628,7 @@ fn the_frr_network_members_and_nssa_forwarding_address_survive_the_detail_read()
     assert_eq!(d.outcomes[&Version::V2].outcome, Outcome::Complete);
     let db = d.of(Version::V2, "default").next().unwrap();
     let body = |kind| &db.lsas.values().find(|l| l.lsa_type == kind).unwrap().body;
-    let Body::Network { attached, .. } = body(LsaType::Network) else {
-        panic!()
-    };
-    assert_eq!(attached.len(), 2);
+    assert_attached(body(LsaType::Network));
     let Body::External {
         forwarding,
         metric_type,
@@ -1451,7 +1680,6 @@ fn the_frr_virtual_link_bit_belongs_only_to_the_live_router_lsa_in_its_area() {
     }
 }
 
-#[test]
 fn a_malformed_frr_area_body_is_distinct_from_an_empty_router_list() {
     for (rows, expected) in [
         (serde_json::json!([]), Outcome::Complete),
@@ -1467,6 +1695,8 @@ fn a_malformed_frr_area_body_is_distinct_from_an_empty_router_list() {
         let d = ospf::read("vyos", &s);
         let result = &d.outcomes[&Version::V2];
         assert_eq!(result.outcome, expected);
+        assert_eq!(count(&d, Version::V2, LsaType::Router), 0);
+        assert_eq!(count(&d, Version::V2, LsaType::Network), 1);
         if expected == Outcome::Partial {
             assert!(result.detail.as_ref().unwrap().contains("ospf_lsdb_router"));
         }

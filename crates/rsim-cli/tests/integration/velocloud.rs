@@ -300,7 +300,6 @@ fn each_tunnel_of_the_branch_to_the_hub_is_a_row_with_its_transport_and_its_stat
     }
 }
 
-#[test]
 fn a_path_count_of_the_hub_that_differs_from_the_links_that_are_up_makes_each_state_not_known() {
     let mut m = base();
     m.get_mut("sdwan_peers").unwrap()["e-br"][0]["pathStatusCount"]["stable"] = json!(1);
@@ -489,7 +488,6 @@ fn a_wan_outage_leaves_collected_link_and_peer_states_intact() {
     }
 }
 
-#[test]
 fn a_link_state_that_is_not_known_makes_each_state_not_known() {
     let mut m = base();
     m.get_mut("edges").unwrap()[0]["links"][1]["state"] = json!("WAITING");
@@ -500,6 +498,15 @@ fn a_link_state_that_is_not_known_makes_each_state_not_known() {
 
 #[test]
 fn an_omitted_hub_peer_has_no_count_but_a_recorded_outage_has_zero_paths() {
+    crate::cases::check!(
+        an_omitted_hub_peer_has_no_count_but_a_recorded_outage_has_zero_paths_case,
+        a_path_count_of_the_hub_that_differs_from_the_links_that_are_up_makes_each_state_not_known,
+        a_link_state_that_is_not_known_makes_each_state_not_known,
+        peers_that_are_not_collected_make_each_state_not_known,
+    );
+}
+
+fn an_omitted_hub_peer_has_no_count_but_a_recorded_outage_has_zero_paths_case() {
     let mut m = base();
     let active = m.get_mut("sdwan_peers").unwrap()["e-br"]
         .as_array_mut()
@@ -521,7 +528,6 @@ fn an_omitted_hub_peer_has_no_count_but_a_recorded_outage_has_zero_paths() {
     assert_eq!(states(&m), [want.clone(), want]);
 }
 
-#[test]
 fn peers_that_are_not_collected_make_each_state_not_known() {
     let mut m = base();
     m.remove("sdwan_peers");

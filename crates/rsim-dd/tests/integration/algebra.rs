@@ -71,6 +71,43 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// Interpret pool references at the size the pool had when the step ran.
+fn truth(steps: &[Step], index: usize, bits: u32) -> bool {
+    if index < 2 {
+        return index == 0;
+    }
+    let value = |i: &usize, assignment| truth(steps, i % index, assignment);
+    let quantified = |levels: &[u32], a: &usize, b: Option<&usize>| {
+        (0..1u32 << levels.len()).any(|assignment| {
+            let mut probe = bits;
+            for (position, &level) in levels.iter().enumerate() {
+                probe = (probe & !(1 << level)) | (((assignment >> position) & 1) << level);
+            }
+            value(a, probe) && b.is_none_or(|i| value(i, probe))
+        })
+    };
+    match &steps[index - 2] {
+        Step::Var(level) => bits & (1 << level) != 0,
+        Step::Not(a) => !value(a, bits),
+        Step::And(a, b) => value(a, bits) && value(b, bits),
+        Step::Or(a, b) => value(a, bits) || value(b, bits),
+        Step::Xor(a, b) => value(a, bits) != value(b, bits),
+        Step::Diff(a, b) => value(a, bits) && !value(b, bits),
+        Step::Ite(a, b, c) => value(if value(a, bits) { b } else { c }, bits),
+        Step::Exists(a, levels) => quantified(levels, a, None),
+        Step::AndExists(a, b, levels) => quantified(levels, a, Some(b)),
+        Step::Rename(a, swaps) => {
+            let mut permuted = bits;
+            for &(i, j) in swaps {
+                if ((bits >> i) ^ (bits >> j)) & 1 != 0 {
+                    permuted ^= (1 << i) | (1 << j);
+                }
+            }
+            value(a, permuted)
+        }
+    }
+}
+
 /// Runs the steps. Each step adds its result to the pool. An index picks a
 /// pool entry modulo the pool size.
 fn run(dd: &mut Dd, pool: &mut Vec<Edge>, steps: &[Step]) -> Result<(), DdError> {
@@ -126,6 +163,14 @@ proptest! {
         run(&mut off, &mut p_off, &steps).unwrap();
         prop_assert_eq!(&p_on, &p_off);
         prop_assert_eq!(on.local_nodes(), off.local_nodes());
+        for bits in [0, u32::MAX, 0x555555, 0xaaaaaa, 0xd79132, 0x1254ed] {
+            for (i, (&a, &b)) in p_on.iter().zip(&p_off).enumerate() {
+                let assignment = |level| (bits >> level) & 1 != 0;
+                let expected = truth(&steps, i, bits);
+                prop_assert_eq!(on.eval(a, assignment).unwrap(), expected, "on step {} bits {}", i, bits);
+                prop_assert_eq!(off.eval(b, assignment).unwrap(), expected, "off step {} bits {}", i, bits);
+            }
+        }
     }
 
     #[test]
@@ -171,6 +216,11 @@ proptest! {
             }
             swept.collect(&p_swept).unwrap();
             swept.validate().unwrap();
+            let nodes = plain.local_nodes();
+            for (&expected, &actual) in p_plain.iter().zip(&p_swept) {
+                prop_assert_eq!(plain.import(&swept, actual).unwrap(), expected, "root after step {}", k);
+            }
+            prop_assert_eq!(plain.local_nodes(), nodes);
         }
         prop_assert!(swept.live_nodes() <= plain.live_nodes());
         prop_assert!(swept.local_nodes() >= plain.local_nodes());
@@ -200,10 +250,10 @@ fn a_sweep_frees_the_nodes_that_no_root_reaches_and_reuses_their_slots() {
     let again = sample(&mut dd);
     assert_eq!(dd.live_nodes(), live);
     assert_eq!(dd.sat_count(again).unwrap(), 1u128 << (N - 8));
+    check_sample(&dd, again);
     dd.validate().unwrap();
 }
 
-#[test]
 fn an_edge_to_a_swept_node_gives_an_error_with_no_reuse() {
     let frozen = Dd::new(N).freeze().unwrap();
     let mut dd = Dd::scratch(frozen, None);
@@ -223,6 +273,15 @@ fn a_root_arena_does_not_sweep() {
     let mut dd = Dd::new(N);
     let v = dd.var(0).unwrap();
     assert!(dd.collect(&[v]).is_err());
+}
+
+fn check_sample(dd: &Dd, edge: Edge) {
+    for parity in [0, 1] {
+        assert!(dd.eval(edge, |l| l % 3 == parity).unwrap());
+        for pair in (0..N).step_by(3) {
+            assert!(!dd.eval(edge, |l| (l % 3 == parity) ^ (l == pair)).unwrap());
+        }
+    }
 }
 
 fn sample(dd: &mut Dd) -> Edge {
@@ -288,7 +347,6 @@ fn a_released_arena_gives_the_same_edges_and_makes_no_duplicate_node() {
     dd.validate().unwrap();
 }
 
-#[test]
 fn a_scratch_arena_stops_at_its_node_budget() {
     let frozen = Dd::new(N).freeze().unwrap();
     let mut dd = Dd::scratch(frozen, Some(5));
@@ -366,6 +424,10 @@ fn threads_share_a_frozen_arena_and_get_the_same_results() {
                     assert_eq!(extra, base);
                     let v = dd.var(N - 1).unwrap();
                     let r = dd.or(base, v).unwrap();
+                    check_sample(&dd, extra);
+                    assert!(dd.eval(r, |l| l == N - 1).unwrap());
+                    assert!(dd.eval(r, |l| l % 3 == 0).unwrap());
+                    assert!(!dd.eval(r, |_| false).unwrap());
                     (r, dd.local_nodes())
                 })
             })
@@ -373,6 +435,7 @@ fn threads_share_a_frozen_arena_and_get_the_same_results() {
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
     assert!(results.windows(2).all(|w| w[0] == w[1]));
+    check_sample(&Dd::read_only(frozen), base);
 }
 
 #[test]
@@ -421,6 +484,20 @@ fn a_chain_on_all_3256_levels_runs_on_a_default_thread() {
         let pairs: Vec<(u32, u32)> = (0..LEVELS).map(|l| (l, LEVELS - 1 - l)).collect();
         let m = dd.map(&pairs).unwrap();
         let r = dd.rename(a, m).unwrap();
+        for modulus in [3, 5] {
+            let witness = |l: u32| !l.is_multiple_of(modulus);
+            assert!(dd.eval(x, witness).unwrap());
+            assert!(dd.eval(e, |l| l % 2 == 1 && witness(l)).unwrap());
+            assert_eq!(dd.eval(ae, witness).unwrap(), modulus == 3);
+            assert!(!dd.eval(e, |l| l != 1 && witness(l)).unwrap());
+        }
+        assert!(!dd.eval(x, |_| false).unwrap());
+        assert!(dd.eval(r, |l| !(LEVELS - 1 - l).is_multiple_of(3)).unwrap());
+        assert!(
+            !dd.eval(r, |l| l == 1
+                || !(LEVELS - 1 - l).is_multiple_of(3) && l != 2)
+                .unwrap()
+        );
         let back = dd.rename(r, m).unwrap();
         assert_eq!(back, a);
         dd.validate().unwrap();
@@ -533,7 +610,14 @@ fn an_arena_with_start_room_gives_the_same_edges_as_an_arena_with_none() {
     let mut plain = Dd::scratch(Arc::clone(&frozen), None);
     let mut roomy = Dd::scratch(frozen, None);
     roomy.reserve_tables(4096, 4096);
-    assert_eq!(sample(&mut plain), sample(&mut roomy));
+    let capacity = roomy.node_capacity();
+    assert!(capacity >= 4096);
+    let a = sample(&mut plain);
+    let b = sample(&mut roomy);
+    assert_eq!(a, b);
+    check_sample(&plain, a);
+    check_sample(&roomy, b);
+    assert_eq!(roomy.node_capacity(), capacity);
     assert_eq!(plain.local_nodes(), roomy.local_nodes());
     assert_eq!(plain.unique_entries(), roomy.unique_entries());
     roomy.reserve_tables(plain.local_nodes() * 8, 0);
@@ -545,6 +629,13 @@ fn an_arena_with_start_room_gives_the_same_edges_as_an_arena_with_none() {
 
 #[test]
 fn the_node_budget_counts_the_nodes_made_also_after_a_sweep() {
+    crate::cases::check!(
+        the_node_budget_counts_the_nodes_made_also_after_a_sweep_case,
+        a_scratch_arena_stops_at_its_node_budget,
+    );
+}
+
+fn the_node_budget_counts_the_nodes_made_also_after_a_sweep_case() {
     let frozen = Dd::new(N).freeze().unwrap();
     let mut dd = Dd::scratch(frozen, Some(4));
     let keep = dd.var(0).unwrap();
@@ -562,6 +653,13 @@ fn the_node_budget_counts_the_nodes_made_also_after_a_sweep() {
 
 #[test]
 fn a_swept_handle_stays_invalid_after_slot_reuse() {
+    crate::cases::check!(
+        a_swept_handle_stays_invalid_after_slot_reuse_case,
+        an_edge_to_a_swept_node_gives_an_error_with_no_reuse,
+    );
+}
+
+fn a_swept_handle_stays_invalid_after_slot_reuse_case() {
     for tail in [true, false] {
         let base = Dd::new(3).freeze().unwrap();
         let mut dd = Dd::scratch(Arc::clone(&base), None);

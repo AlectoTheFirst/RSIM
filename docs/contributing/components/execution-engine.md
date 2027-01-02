@@ -76,7 +76,7 @@ Run `cargo bench --locked -p rsim-cli --features test-fixtures --bench ingress` 
 
 Start with the affected [contract](../../../crates/rsim-engine/tests/integration/contract.rs) or [forwarding](../../../crates/rsim-engine/tests/integration/forwarding.rs) case. Compare set members and their replies with singleton queries under equivalent ingress, initial state and flow semantics. Check the [packet pair oracle](../../../crates/rsim-core/tests/integration/explicit_oracle.rs) for rewrites. Compare runs just below, at and above the node budget with sweeping off and both slot reuse settings.
 
-The [CI sweep checks](../../../.github/workflows/ci.yml) run `python3 .github/ci/sweeps.py sweep-check` and `python3 .github/ci/sweeps.py sweep-each-step`. Workspace CI covers the [independent tests](../../../.github/ci/sweep-independent.txt). Changes to the engine, topology helpers or exclusion list restore both full suites. Check the excluded tests and their helpers in both modes before updating `REVIEWED` in the [selector](../../../.github/ci/sweeps.py).
+The [CI sweep checks](../../../.github/workflows/ci.yml) run `python3 .github/ci/sweeps.py sweep-check` and `python3 .github/ci/sweeps.py sweep-each-step`. Workspace CI covers the [independent tests](../../../.github/ci/sweep-independent.txt). Changes to the workspace manifests, the shared case runner, the engine, core, DD, functions, topology helpers or exclusion list restore both full suites. Check the excluded tests and their helpers in both modes before updating `REVIEWED` in the [selector](../../../.github/ci/sweeps.py).
 
 Run the full suites separately. The first disables slot reuse and the second enables it. Check the release build with the function contract enabled.
 

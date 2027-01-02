@@ -98,7 +98,7 @@ function summaryRows(out: SummarizeOut, def: TableDef | null): unknown[][] {
 }
 
 /** The table list: a search field and the name of each table. */
-function TableList(props: { catalog: TableDef[] | null; current: string; onSelect: (name: string) => void }) {
+export function TableList(props: { catalog: TableDef[] | null; current: string; onSelect: (name: string) => void }) {
   const [text, setText] = useState("");
   const t = text.trim().toLowerCase();
   const tables = (props.catalog ?? []).filter((d) => !t || d.name.toLowerCase().includes(t));

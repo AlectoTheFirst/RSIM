@@ -192,6 +192,11 @@ pub const RELAY_PORTS: &[(&str, (u16, u16))] = &[
     ("service/mdns", (5353, 5353)),
 ];
 
+/// An IPsec interface alone covers ESP, AH and the UDP endpoints
+/// for IKE and NAT traversal. Other options can select additional traffic.
+pub(super) const IPSEC_PROTOCOLS: [u8; 2] = [50, 51];
+pub(super) const IPSEC_UDP_PORTS: [(u16, u16); 2] = [(500, 500), (4500, 4500)];
+
 /// The TPIDs of a VLAN tag that a port of VyOS reads: 0x8100, the TPID of
 /// IEEE 802.1Q. The VyOS documentation, Configuration, Interfaces,
 /// Ethernet, section "Regular VLANs (802.1q)": "IEEE 802.1q, often referred
@@ -419,6 +424,9 @@ pub const IMPACT: &ImpactTable = &[
     ("protocols/ospfv3", &[Igp]),
     ("protocols/static", &[ForwardingOnly, Igp, Bgp]),
     ("system/frr/profile", &[ForwardingOnly, Igp, Bgp]),
+    ("system/ip/disable-forwarding", &[ForwardingOnly]),
+    ("service/broadcast-relay", &[ForwardingOnly]),
+    ("service/mdns", &[ForwardingOnly]),
     ("interfaces/bridge", &[L2Topology, ForwardingOnly, Igp, Bgp]),
     ("interfaces/*/*/address", &[ForwardingOnly, Igp, Bgp]),
     (

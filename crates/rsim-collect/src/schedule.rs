@@ -255,6 +255,7 @@ mod tests {
         // Each minute, a part of the devices is forced, and each device is
         // forced once in the full interval.
         let mut per_minute = Vec::new();
+        let mut ids = std::collections::BTreeSet::new();
         for m in 1..=15 {
             let now = m * 60 * S;
             let forced: Vec<String> = s
@@ -267,8 +268,12 @@ mod tests {
                 s.record(&d.id, now, forced.contains(&d.id), false);
             }
             per_minute.push(forced.len());
+            for id in forced {
+                assert!(ids.insert(id.clone()), "{id} forced twice by minute {m}");
+            }
         }
         assert_eq!(per_minute.iter().sum::<usize>(), 100);
+        assert_eq!(ids, devices.iter().map(|d| d.id.clone()).collect());
         assert!(per_minute.iter().all(|n| *n < 20), "{per_minute:?}");
     }
 

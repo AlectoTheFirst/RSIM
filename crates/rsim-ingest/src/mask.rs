@@ -694,6 +694,95 @@ fn masked_line(line: &str, mask: fn(&str) -> String) -> String {
 pub(crate) mod check {
     use super::*;
 
+    // Independent challenge cases. Removing a production rule must
+    // leave its example in the test input.
+    pub(crate) const KEYS: &[&str] = &[
+        "access_token",
+        "api-key",
+        "api_key",
+        "apikey",
+        "authorization",
+        "cak",
+        "ckn",
+        "client_secret",
+        "cookie",
+        "jwt",
+        "key",
+        "pass",
+        "passphrase",
+        "passwd",
+        "password",
+        "provisioning-key",
+        "provisioning_key",
+        "provisioningkey",
+        "pwd",
+        "refresh_token",
+        "secret",
+        "session",
+        "sessionid",
+        "sid",
+        "token",
+    ];
+    pub(crate) const WORDS: &[&str] = &[
+        "accesskey",
+        "apikey",
+        "authenticationkey",
+        "authkey",
+        "credential",
+        "encryptionkey",
+        "iappkey",
+        "licensekey",
+        "passphrase",
+        "passwd",
+        "password",
+        "privatekey",
+        "privkey",
+        "provisioningkey",
+        "psk",
+        "secret",
+        "sharedkey",
+        "token",
+        "vendorconfig",
+        "vwirekey",
+    ];
+    pub(crate) const CISCO: &[&str] = &[
+        "area-password",
+        "auth",
+        "authentication",
+        "authentication-key",
+        "community",
+        "community-map",
+        "docker-run-cmd",
+        "docker-run-opts",
+        "domain-password",
+        "encrypted",
+        "hello-authentication",
+        "key",
+        "key-octet-string",
+        "key-string",
+        "md5",
+        "message-digest-key",
+        "passphrase",
+        "password",
+        "pin",
+        "pmk",
+        "pre-shared-key",
+        "prepend-pkg-opts",
+        "priv",
+        "private-key",
+        "psk",
+        "run-opts",
+        "secret",
+        "server-key",
+        "set-key",
+        "sha",
+        "sha1",
+        "sha256",
+        "text-authentication",
+        "user-pin",
+        "wpa-psk",
+    ];
+
     /// The masked lines of a section, after the checks that the section has
     /// the lines of its canonical form, that no line holds a text with
     /// `FAKE` or a text of `secrets`, and that each text of `kept` stays.
@@ -771,12 +860,24 @@ mod tests {
             "a@example.com",
         ]);
         for vendor in ["vyos", "unifi", "nxos", "velocloud"] {
-            check::masked(vendor, Format::Json, bytes.as_bytes(), &["ghp_"], &kept);
+            let got = check::masked(vendor, Format::Json, bytes.as_bytes(), &["ghp_"], &kept);
+            let mut expected = v.clone();
+            let archive = &mut expected["system"]["config-management"]["commit-archive"];
+            archive["location"] = json!(URLS.iter().map(|(_, m)| *m).collect::<Vec<_>>());
+            archive["source"] = json!({"scp://<secret>@192.0.2.8/c": {"url": "ftp://<secret>@192.0.2.6/a ftp://<secret>@192.0.2.7/b"}});
+            assert_eq!(got, canonical_lines(&expected), "{vendor}");
         }
     }
 
     #[test]
     fn the_userinfo_and_secret_parameters_of_a_url_are_masked() {
+        crate::cases::check!(
+            the_userinfo_and_secret_parameters_of_a_url_are_masked_case,
+            the_userinfo_of_each_part_of_a_word_is_masked,
+        );
+    }
+
+    fn the_userinfo_and_secret_parameters_of_a_url_are_masked_case() {
         let masked = [
             ("ftp://:FAKE@192.0.2.5", "ftp://<secret>@192.0.2.5"),
             ("x http://u:FA:KE@h", "x http://<secret>@h"),
@@ -853,7 +954,13 @@ mod tests {
             .collect();
         let kept: Vec<&str> = kept.iter().map(String::as_str).collect();
         for vendor in ["nxos", "iosxr", "iosxe"] {
-            check::masked(vendor, Format::Text, t.as_bytes(), &["ghp_"], &kept);
+            let got = check::masked(vendor, Format::Text, t.as_bytes(), &["ghp_"], &kept);
+            let mut want = vec![
+                "archive".to_string(),
+                " url http://192.0.2.9:8080/x".to_string(),
+            ];
+            want.extend(URLS.iter().map(|(_, value)| format!(" path {value}")));
+            assert_eq!(got, want, "{vendor}");
         }
     }
 
@@ -878,6 +985,13 @@ mod tests {
 
     #[test]
     fn a_json_section_with_no_secret_is_its_canonical_form() {
+        crate::cases::check!(
+            a_json_section_with_no_secret_is_its_canonical_form_case,
+            a_short_key_name_is_a_secret_only_by_its_whole_name,
+        );
+    }
+
+    fn a_json_section_with_no_secret_is_its_canonical_form_case() {
         let v = json!({
             "interfaces": {"ethernet": {"eth0": {"address": ["192.0.2.1/24"], "mtu": 1500, "x": {}, "y": []}}},
             "name": "a \"quoted\" name",
@@ -913,22 +1027,24 @@ mod tests {
 
     #[test]
     fn each_secret_key_and_word_is_masked() {
-        let keys = SECRET_KEYS
+        let keys = check::KEYS
             .iter()
             .flat_map(|w| [w.to_string(), w.to_uppercase()])
             .chain(
-                SECRET_WORDS
+                check::WORDS
                     .iter()
                     .flat_map(|w| [w.to_string(), w.to_uppercase(), format!("my-{w}-field")]),
             );
         for key in keys {
             let v = json!({"outer": {key.clone(): "FAKESECRET"}});
-            let text = lines(&v).join("\n");
-            assert!(!text.contains("FAKESECRET"), "{key}: {text}");
+            assert_eq!(
+                lines(&v),
+                canonical_lines(&json!({"outer": {key.clone(): "<secret>"}})),
+                "{key}"
+            );
         }
     }
 
-    #[test]
     fn a_short_key_name_is_a_secret_only_by_its_whole_name() {
         let v = json!({"keepalive": 30, "aside": "a", "key-id": 1});
         assert_eq!(lines(&v), canonical_lines(&v));
@@ -956,8 +1072,10 @@ mod tests {
     #[test]
     fn a_crypt_hash_is_masked_under_any_key() {
         let v = json!({"login": {"hash": "$6$FAKESALT$FAKEHASH"}});
-        let text = lines(&v).join("\n");
-        assert!(!text.contains("FAKEHASH"), "{text}");
+        assert_eq!(
+            lines(&v),
+            canonical_lines(&json!({"login": {"hash": "<secret>"}}))
+        );
     }
 
     #[test]
@@ -1014,7 +1132,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_userinfo_of_each_part_of_a_word_is_masked() {
         for (text, want) in [
             (
@@ -1111,18 +1228,27 @@ mod tests {
 
     #[test]
     fn an_rsa_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
+        crate::cases::check!(
+            an_rsa_private_key_block_is_masked_from_its_begin_line_to_its_end_line_case,
+            a_pkcs8_private_key_block_is_masked_from_its_begin_line_to_its_end_line,
+            an_encrypted_private_key_block_is_masked_from_its_begin_line_to_its_end_line,
+            an_openssh_private_key_block_is_masked_from_its_begin_line_to_its_end_line,
+            a_pgp_private_key_block_is_masked_from_its_begin_line_to_its_end_line,
+            an_ssh2_private_key_block_is_masked_from_its_begin_line_to_its_end_line,
+        );
+    }
+
+    fn an_rsa_private_key_block_is_masked_from_its_begin_line_to_its_end_line_case() {
         assert_form_masked(
             "~~~~~BEGIN RSA PRIVATE KEY~~~~~",
             "~~~~~END RSA PRIVATE KEY~~~~~",
         );
     }
 
-    #[test]
     fn a_pkcs8_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
         assert_form_masked("~~~~~BEGIN PRIVATE KEY~~~~~", "~~~~~END PRIVATE KEY~~~~~");
     }
 
-    #[test]
     fn an_encrypted_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
         assert_form_masked(
             "~~~~~BEGIN ENCRYPTED PRIVATE KEY~~~~~",
@@ -1143,7 +1269,6 @@ mod tests {
         assert_block_masked(&with_block(&block, 1), 1..7, &["Proc-Type", "DEK-Info"]);
     }
 
-    #[test]
     fn an_openssh_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
         assert_form_masked(
             "~~~~~BEGIN OPENSSH PRIVATE KEY~~~~~",
@@ -1151,7 +1276,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_pgp_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
         assert_form_masked(
             "~~~~~BEGIN PGP PRIVATE KEY BLOCK~~~~~",
@@ -1159,7 +1283,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn an_ssh2_private_key_block_is_masked_from_its_begin_line_to_its_end_line() {
         assert_form_masked(
             "~~~~ BEGIN SSH2 ENCRYPTED PRIVATE KEY ~~~~",
@@ -1232,9 +1355,11 @@ MIIBkTCB+wIJAKEPUBLICCERT
             assert_eq!(got.len(), want.len(), "{vendor}");
             // Line 4, `crypto key pubkey-chain rsa`, has the secret word `key`.
             for (i, (g, w)) in got.iter().zip(&want).enumerate() {
-                if i != 4 {
-                    assert_eq!(g, w, "{vendor} {i}");
-                }
+                assert_eq!(
+                    g,
+                    if i == 4 { "crypto key <secret>" } else { *w },
+                    "{vendor} {i}"
+                );
             }
         }
     }
@@ -1258,6 +1383,19 @@ MIIBkTCB+wIJAKEPUBLICCERT
             assert!(!text.contains("FAKE"), "{vendor}: {text}");
             assert!(!text.contains("PRIVATE KEY"), "{vendor}: {text}");
             assert!(!text.contains("Static key"), "{vendor}: {text}");
+            let mut expected = v.clone();
+            expected["pki"]["ca"]["ca1"]["private"]["key"] = json!("<secret>");
+            expected["note"] = json!("<secret>");
+            expected["static"] = json!("<secret>");
+            if *vendor == "infrahub" {
+                // Arbitrary PKI child names are outside Infrahub's schema.
+                expected["pki"] = json!({"<secret>":{"<secret>":{"<secret>":"<secret>"}}});
+            }
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap(),
+                expected,
+                "{vendor}"
+            );
         }
         for vendor in ["vyos", "unifi", "nxos"] {
             let text = section_lines(vendor, "config", Format::Json, bytes.as_bytes())
@@ -1367,6 +1505,10 @@ MIIBkTCB+wIJAKEPUBLICCERT
                 for (i, line) in lines.iter().enumerate() {
                     if !(at..last).contains(&i) {
                         assert_eq!(&got[i], line, "{name} {i}");
+                    } else {
+                        let indent = &line[..line.len()-line.trim_start().len()];
+                        let prefix = if i == at && !head.is_empty() { "set private-key " } else { "" };
+                        assert_eq!(got[i], format!("{indent}{prefix}<secret>"), "{name} {i}");
                     }
                 }
             }
@@ -1375,6 +1517,7 @@ MIIBkTCB+wIJAKEPUBLICCERT
             let json_text = section_lines(JSON_VENDORS[json_vendor], "config", Format::Json, v.to_string().as_bytes())
                 .unwrap()
                 .join("\n");
+            assert_eq!(serde_json::from_str::<Value>(&json_text).unwrap(), json!({"note": "<secret>"}));
             for b in &body {
                 assert!(holds_no_run(&json_text, b), "{json_text}");
             }

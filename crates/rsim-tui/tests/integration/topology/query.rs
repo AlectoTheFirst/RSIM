@@ -109,6 +109,7 @@ fn a_refused_expansion_uses_only_physical_device_names() {
         id,
         result: Err(ApiError::Problem {
             status: 422,
+            node_count: None,
             code: "invalid_filter".into(),
             title: "Too many nodes".into(),
             detail: "the view has 2300 nodes".into(),
@@ -143,7 +144,14 @@ fn inline_drawing_uses_two_executions_and_one_neighbourhood_at_each_size() {
                 })
                 .collect(),
         );
-        out["edges"] = json!([]);
+        out["edges"] = json!(
+            ids.windows(2)
+                .map(|p| json!({
+                    "id":format!("edge-{}",p[0]),"from":p[0],"to":p[1],"layer":"physical",
+                    "facts":{},"provenance":[],"claims":{},"branches":[0]
+                }))
+                .collect::<Vec<_>>()
+        );
         // Vary the size without introducing synthetic endpoint links.
         value(&mut full)["answer"]["branches"] = json!([]);
         let jobs = if count == 50 {
@@ -198,6 +206,26 @@ fn inline_drawing_uses_two_executions_and_one_neighbourhood_at_each_size() {
         assert_eq!(
             view.layout.as_ref().unwrap().cards.len(),
             (count + 1).min(MAX_DRAWN)
+        );
+        let mut drawn: Vec<_> = view
+            .layout
+            .as_ref()
+            .unwrap()
+            .cards
+            .iter()
+            .map(|c| c.id.clone())
+            .collect();
+        drawn.sort();
+        let mut expected = ids.clone();
+        if count < 300 {
+            expected.insert(0, "extra".into());
+        }
+        assert_eq!(drawn, expected);
+        assert_eq!(
+            links_of(&a),
+            ids.windows(2)
+                .map(|p| link(&p[0], &p[1], LinkKind::Path))
+                .collect::<Vec<_>>()
         );
         assert_eq!(a.error, None);
     }
@@ -259,6 +287,7 @@ fn topology_permission_is_optional_for_full_traces() {
         id,
         result: Err(ApiError::Problem {
             status: 403,
+            node_count: None,
             code: "forbidden".into(),
             title: "Forbidden".into(),
             detail: "drawing requires topology".into(),

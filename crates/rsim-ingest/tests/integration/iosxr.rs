@@ -66,6 +66,19 @@ fn the_coverage_shares_of_the_fixture() {
     assert_eq!(cov.lines[&State::Irrelevant], 92);
     assert_eq!(cov.lines[&State::Unhandled], 5);
     assert!(cov.share(State::Unhandled) < 0.05);
+    let t = iosxr::table(&RouteTables::uniform(true, Default::default()));
+    assert_eq!(t.state(&["hostname pe1"]), State::Irrelevant);
+    assert_eq!(
+        t.state(&["interface Bundle-Ether20.100", "vrf RED"]),
+        State::Handled
+    );
+    assert_eq!(
+        t.state(&[
+            "interface Bundle-Ether10",
+            "ipv4 verify unicast source reachable-via rx"
+        ]),
+        State::Unhandled
+    );
 }
 
 #[test]
@@ -212,6 +225,15 @@ fn the_states_of_key_stanzas() {
         ),
         (
             &["router hsrp", "interface BE20.100", "hsrp use-bia"],
+            Handled,
+            Handled,
+        ),
+        (
+            &[
+                "router hsrp",
+                "interface BE20.100",
+                "hsrp use-bia unsupported",
+            ],
             Unhandled,
             Unhandled,
         ),
@@ -283,6 +305,16 @@ fn the_mask_hides_each_fake_secret_of_the_fixture() {
     for line in text.lines() {
         no_secret(&iosxr::mask(line));
     }
+    let lines: Vec<_> = text.lines().map(iosxr::mask).collect();
+    for (n, want) in [
+        (6, "hostname pe1"),
+        (18, "secret <secret>"),
+        (41, "ftp client password <secret>"),
+        (117, "ipv4 address 198.51.100.1 255.255.255.252"),
+        (252, "password <secret>"),
+    ] {
+        assert_eq!(lines[n - 1], want);
+    }
 }
 
 #[test]
@@ -314,6 +346,41 @@ fn no_secret_reaches_the_reports() {
             no_secret(line);
         }
     }
+    let probe=b"interface GigabitEthernet0/0/0/1\n unsupported password FAKEKEYSTRING\n!\nipv4 access-list LEAK\n 10 invalid password FAKEKEYSTRING\n!\n";
+    let doc = iosxr::read_text(probe);
+    let table = iosxr::table(&RouteTables::uniform(false, Default::default()));
+    let cfg = iosxr::read(&doc, &table);
+    let cov = classify(&doc, &table);
+    assert!(
+        cov.unhandled
+            .contains_key("interface */unsupported password <secret>"),
+        "{:?}",
+        cov.unhandled
+    );
+    assert!(
+        cfg.interfaces[0]
+            .unhandled
+            .iter()
+            .any(|s| s == "unsupported password <secret>")
+    );
+    assert_eq!(
+        cfg.acls["LEAK"].unreadable,
+        ["10 invalid password <secret>"]
+    );
+
+    let e = assemble(vec![Input::Iosxr {
+        name: "probe".into(),
+        file: "probe/config".into(),
+        config: probe.to_vec(),
+        collected: Collected::default(),
+        sections: Default::default(),
+    }]);
+    assert!(
+        e.coverage["probe"]
+            .unhandled
+            .contains_key("interface */unsupported password <secret>")
+    );
+    no_secret(&format!("{:?} {:?} {:?}", e.coverage, e.unread, e.notes));
 }
 
 #[test]
@@ -322,6 +389,9 @@ fn each_handled_line_is_read() {
     for rib in [true, false] {
         let table = iosxr::table(&RouteTables::uniform(rib, iosxr::dynamic_vrfs(&doc)));
         let cfg = iosxr::read(&doc, &table);
+        for n in [98, 100, 101, 114, 117, 125, 126, 127, 130, 165, 168] {
+            assert!(cfg.read.contains(&n), "{n} {:?}", cfg.read);
+        }
         assert_eq!(iosxr::unread(&doc, &table, &cfg.read), Vec::<String>::new());
     }
     assert_eq!(estate().unread["pe1"], Vec::<String>::new());
@@ -344,6 +414,16 @@ fn without_a_route_table_section_the_routing_is_unhandled() {
             .iter()
             .any(|n| n == "no route table section, each route lookup unknown")
     );
+    assert!(e.coverage["pe1"].unhandled.contains_key("router static .."));
+    assert!(
+        e.coverage["pe1"]
+            .unhandled
+            .contains_key("router bgp */vrf */address-family ipv4 unicast/redistribute connected")
+    );
+    crate::no_rib(Input::Iosxr{
+        name:"r1".into(),file:"r1/config".into(),config:b"hostname r1\ninterface GigabitEthernet0/0/0/0\n ipv4 address 192.0.2.1 255.255.255.0\n!\nrouter static\n address-family ipv4 unicast\n  0.0.0.0/0 192.0.2.254\n !\n!\n".to_vec(),
+        collected:Collected::default(),sections:std::collections::BTreeMap::from([("interfaces".into(),(include_bytes!("../fixtures/iosxr/interfaces.txt").to_vec(),"r1/interfaces".into()))])
+    },"GigabitEthernet0/0/0/0");
 }
 
 #[test]
@@ -519,18 +599,18 @@ fn an_hsrp_line_that_is_not_read_goes_to_the_group() {
         .replace("    preempt\n", "    preempt\n    address learn\n")
         .replace(
             " interface Bundle-Ether20.100\n  address-family ipv4\n",
-            " interface Bundle-Ether20.100\n  hsrp use-bia\n  address-family ipv4\n",
+            " interface Bundle-Ether20.100\n  hsrp use-bia unsupported\n  address-family ipv4\n",
         );
     let doc = iosxr::read_text(text.as_bytes());
     let table = iosxr::table(&RouteTables::uniform(true, Default::default()));
     let cfg = iosxr::read(&doc, &table);
     assert_eq!(
         cfg.hsrp[0].unhandled,
-        ["address learn", "hsrp use-bia"],
+        ["address learn", "hsrp use-bia unsupported"],
         "{:?}",
         cfg.hsrp
     );
-    assert_eq!(cfg.hsrp[1].unhandled, ["hsrp use-bia"]);
+    assert_eq!(cfg.hsrp[1].unhandled, ["hsrp use-bia unsupported"]);
     assert_eq!(iosxr::unread(&doc, &table, &cfg.read), Vec::<String>::new());
 }
 

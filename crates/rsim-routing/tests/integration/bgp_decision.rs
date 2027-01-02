@@ -57,10 +57,36 @@ fn an_unread_community_on_a_lower_weight_path_cannot_change_the_iosxe_winner() {
     low.communities_known = false;
     assert_eq!(preferred(&high, &low), Some(0));
     for platform in [Platform::Nxos, Platform::FrrTraditional] {
-        assert!(matches!(
-            best_of(&[high.clone(), low.clone()], &BgpOptions::default(), platform),
-            Decision::Unknown(u) if u.reason == Reason::PathAttributesNotCollected
-        ));
+        let winner = |a: &BgpPath, b: &BgpPath, expected: Option<usize>| {
+            for (paths, wanted) in [
+                ([a.clone(), b.clone()], expected),
+                ([b.clone(), a.clone()], expected.map(|i| 1 - i)),
+            ] {
+                match best_of(&paths, &BgpOptions::default(), platform) {
+                    Decision::Best { best, .. } => assert_eq!(Some(best), wanted, "{platform:?}"),
+                    Decision::Unknown(u) if wanted.is_none() => {
+                        assert_eq!(u.reason, Reason::PathAttributesNotCollected)
+                    }
+                    result => panic!("{platform:?} {paths:?}: {result:?}"),
+                }
+            }
+        };
+        let mut candidate = low.clone();
+        candidate.as_path = AsPath::sequence(&[]);
+        for weight in [0, 100] {
+            candidate.weight = weight;
+            let clean_wins = weight == 100;
+            winner(&high, &candidate, (!clean_wins).then_some(0));
+            let mut observed = candidate.clone();
+            observed.communities_known = true;
+            winner(&high, &observed, Some(usize::from(clean_wins)));
+            observed.communities.insert(Community::GRACEFUL_SHUTDOWN);
+            if platform == Platform::FrrTraditional {
+                observed.local_pref = Some(0);
+            }
+            winner(&high, &observed, Some(0));
+        }
+        winner(&high, &low, Some(0));
     }
     low.communities_known = true;
     for value in [
@@ -82,7 +108,6 @@ fn weight_wins_first() {
     assert_eq!(preferred(&a, &b), Some(0));
 }
 
-#[test]
 fn local_preference_beats_as_path_length() {
     let mut a = ibgp("192.0.2.1", &[64500, 64501, 64502]);
     a.local_pref = Some(200);
@@ -92,6 +117,13 @@ fn local_preference_beats_as_path_length() {
 
 #[test]
 fn local_origination_ranks_after_local_preference_and_before_as_path_length() {
+    crate::cases::check!(
+        local_origination_ranks_after_local_preference_and_before_as_path_length_case,
+        local_preference_beats_as_path_length,
+    );
+}
+
+fn local_origination_ranks_after_local_preference_and_before_as_path_length_case() {
     let network = local(LocalOrigin::Network);
     let mut learned = ibgp("192.0.2.1", &[]);
     assert_eq!(preferred(&network, &learned), Some(0));
@@ -195,6 +227,14 @@ fn ebgp_beats_ibgp_and_confederation_ebgp() {
 
 #[test]
 fn the_lower_med_wins_within_the_same_neighbour_as_only() {
+    crate::cases::check!(
+        the_lower_med_wins_within_the_same_neighbour_as_only_case,
+        med_is_compared_before_ebgp_over_ibgp,
+        always_compare_med_compares_across_neighbour_ases,
+    );
+}
+
+fn the_lower_med_wins_within_the_same_neighbour_as_only_case() {
     let mut low = ibgp("192.0.2.2", &[64500, 3]);
     low.med = Some(10);
     let mut high = ibgp("192.0.2.1", &[64500, 4]);
@@ -204,7 +244,12 @@ fn the_lower_med_wins_within_the_same_neighbour_as_only() {
     other.med = Some(10);
     let mut first = ebgp("192.0.2.2", &[64500, 3]);
     first.med = Some(50);
-    assert_eq!(preferred(&first, &other), None, "the MED step is skipped");
+    for paths in [[first.clone(), other.clone()], [other, first]] {
+        assert!(
+            matches!(best_of(&paths,&BgpOptions::default(),Platform::Iosxe),
+            Decision::Tie{step:DecisionStep::OldestPath,tied,..} if tied==[0,1])
+        );
+    }
 }
 
 #[test]
@@ -232,9 +277,9 @@ fn the_med_of_confederation_paths_compares_with_med_confed_on_cisco_and_always_o
     let b = confed("192.0.2.1", 65002, 10);
     let c = confed("192.0.2.1", 65001, 10);
     for x in [&b, &c] {
-        assert_ne!(
-            step(&a, x, &plain, Platform::Iosxe).1,
-            Some(DecisionStep::Med)
+        assert_eq!(
+            step(&a, x, &plain, Platform::Iosxe),
+            (1, Some(DecisionStep::RouterId))
         );
         assert_eq!(
             step(&a, x, &med_confed, Platform::Iosxe),
@@ -247,7 +292,6 @@ fn the_med_of_confederation_paths_compares_with_med_confed_on_cisco_and_always_o
     }
 }
 
-#[test]
 fn med_is_compared_before_ebgp_over_ibgp() {
     let mut e = ebgp("192.0.2.1", &[64500]);
     e.med = Some(100);
@@ -256,7 +300,6 @@ fn med_is_compared_before_ebgp_over_ibgp() {
     assert_eq!(preferred(&e, &i), Some(1));
 }
 
-#[test]
 fn always_compare_med_compares_across_neighbour_ases() {
     let mut a = ebgp("192.0.2.1", &[64500, 3]);
     a.med = Some(50);
@@ -282,6 +325,13 @@ fn always_compare_med_compares_across_neighbour_ases() {
 
 #[test]
 fn a_missing_med_is_0_or_the_worst_med_by_missing_as_worst() {
+    crate::cases::check!(
+        a_missing_med_is_0_or_the_worst_med_by_missing_as_worst_case,
+        the_missing_as_worst_default_of_each_profile_is_off,
+    );
+}
+
+fn a_missing_med_is_0_or_the_worst_med_by_missing_as_worst_case() {
     let missing = ibgp("192.0.2.2", &[64500]);
     let mut explicit = ibgp("192.0.2.1", &[64500]);
     explicit.med = Some(10);
@@ -306,7 +356,6 @@ fn a_missing_med_is_0_or_the_worst_med_by_missing_as_worst() {
     }
 }
 
-#[test]
 fn the_lower_igp_cost_wins() {
     let mut near = ibgp("192.0.2.2", &[64500]);
     near.igp_cost = 5;
@@ -348,6 +397,13 @@ fn two_ebgp_paths_equal_through_the_igp_cost_tie_unless_compare_routerid() {
 
 #[test]
 fn the_originator_id_then_the_cluster_list_then_the_neighbour_address_break_an_ibgp_tie() {
+    crate::cases::check!(
+        the_originator_id_then_the_cluster_list_then_the_neighbour_address_break_an_ibgp_tie_case,
+        the_lower_igp_cost_wins,
+    );
+}
+
+fn the_originator_id_then_the_cluster_list_then_the_neighbour_address_break_an_ibgp_tie_case() {
     let mut low = ibgp("192.0.2.9", &[64500]);
     low.originator_id = Some(v4("192.0.2.1"));
     let mut high = ibgp("192.0.2.1", &[64500]);
@@ -435,10 +491,31 @@ fn frr_confederation_edges_precede_igp_cost_and_share_med_by_member_as() {
                 med: AttributeEvidence::Unread,
                 ..missing.scalars()
             });
-            assert!(matches!(
-                best_of(&[a.clone(), missing], &opts, platform),
-                Decision::Unknown(_)
-            ));
+            for reverse in [false, true] {
+                for (med, expected) in [
+                    (None, None),
+                    (Some(49), Some("192.0.2.2")),
+                    (Some(51), Some("192.0.2.1")),
+                ] {
+                    let mut paths = [
+                        a.clone(),
+                        med.map_or_else(|| missing.clone(), |m| member("192.0.2.2", 65002, 200, m)),
+                    ];
+                    if reverse {
+                        paths.reverse();
+                    }
+                    let decision = best_of(&paths, &opts, platform);
+                    match (decision, expected) {
+                        (Decision::Unknown(u), None) => {
+                            assert_eq!(u.reason, Reason::PathAttributesNotCollected)
+                        }
+                        (Decision::Best { best, .. }, Some(peer)) => {
+                            assert_eq!(paths[best].peer.address, Some(ip(peer)))
+                        }
+                        other => panic!("{other:?}"),
+                    }
+                }
+            }
             let mut local = ibgp("192.0.2.1", &[100]);
             local.igp_cost = 10;
             for cost in [10, 20] {
@@ -491,6 +568,21 @@ fn frr_external_multipath_compares_the_peer_as() {
                 };
                 assert_eq!(candidates[*best].next_hop, Some(ip("192.0.2.1")));
                 assert_eq!(multipath.len(), count, "{platform:?} {kind:?} {result:?}");
+                let selected = multipath
+                    .iter()
+                    .map(|&i| {
+                        (
+                            candidates[i].peer.kind,
+                            candidates[i].peer.address,
+                            candidates[i].peer.asn,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut expected = vec![(kind, Some(ip("192.0.2.1")), Asn(65002))];
+                if count == 2 {
+                    expected.push((kind, Some(ip("192.0.2.2")), Asn(remote)));
+                }
+                assert_eq!(selected, expected);
                 candidates.reverse();
             }
         }
@@ -598,11 +690,19 @@ fn a_comparison_with_a_path_whose_attributes_are_not_collected_is_unknown() {
         panic!("{d:?}")
     };
     assert_eq!(u.reason, Reason::PathAttributesNotCollected);
-    assert_eq!(u.reason.text(), "path attributes not collected");
-    assert_eq!(
-        u.to_string(),
-        "path attributes not collected: path from 192.0.2.1"
-    );
+    assert_eq!(u.details, ["path from 192.0.2.1".to_string()].into());
+    for (pref, winner) in [(99, 1), (101, 0)] {
+        let mut complete = ebgp("192.0.2.1", &[64500]);
+        complete.local_pref = Some(pref);
+        let d = best_of(
+            &[complete, ebgp("192.0.2.2", &[64500])],
+            &BgpOptions::default(),
+            Platform::Iosxe,
+        );
+        assert!(
+            matches!(d,Decision::Best{best,step:Some(DecisionStep::LocalPreference),..} if best==winner)
+        );
+    }
 }
 
 #[test]
@@ -620,9 +720,25 @@ fn a_platform_with_no_profile_gives_no_bgp_profile() {
     };
     assert!(matches!(
         stage.run(&vec![ebgp("192.0.2.1", &[64500])]),
-        Decision::Unknown(_)
+        Decision::Unknown(u) if u.reason==Reason::NoBgpProfile
     ));
-    assert_eq!(stage.reads().len(), 3);
+    use rsim_routing::bgp::ObjectRef;
+    assert_eq!(
+        stage.reads(),
+        [
+            ObjectRef::Profile(None),
+            ObjectRef::Process {
+                device: "r1".into(),
+                vrf: "default".into()
+            },
+            ObjectRef::Candidates {
+                device: "r1".into(),
+                vrf: "default".into(),
+                key: key("192.0.2.0/24")
+            }
+        ]
+        .into()
+    );
 }
 
 // The profile values.
@@ -659,8 +775,12 @@ fn an_ebgp_session_with_no_policy_drops_on_iosxr_and_frr_traditional_and_permits
                 profile.as_ref(),
             );
             assert_eq!(
-                matches!(r, PolicyResult::Permit(_)),
-                permits,
+                r,
+                if permits {
+                    PolicyResult::Permit(path.clone())
+                } else {
+                    PolicyResult::Deny
+                },
                 "{platform:?}"
             );
         }
@@ -674,7 +794,11 @@ fn an_ebgp_session_with_no_policy_drops_on_iosxr_and_frr_traditional_and_permits
             &path,
             profile.as_ref(),
         );
-        assert!(matches!(r, PolicyResult::Permit(_)), "iBGP on {platform:?}");
+        assert_eq!(
+            r,
+            PolicyResult::Permit(path.clone()),
+            "iBGP on {platform:?}"
+        );
     }
 }
 
@@ -697,7 +821,6 @@ fn vyos_ebgp_requires_policy_overrides_the_frr_default_and_cisco_ignores_it() {
 /// only. The NX-OS command references give `bestpath med non-deterministic`
 /// as disabled by default. IOS-XE off and IOS-XR always on are not
 /// confirmed against a device.
-#[test]
 fn the_deterministic_med_default_of_each_profile() {
     for (platform, default, fixed) in [
         (Platform::Iosxe, false, false),
@@ -722,7 +845,6 @@ fn the_deterministic_med_default_of_each_profile() {
 
 /// Cisco document 13753 for IOS-XE and the NX-OS command references give
 /// the default off. IOS-XR and FRR are not confirmed against a device.
-#[test]
 fn the_missing_as_worst_default_of_each_profile_is_off() {
     for platform in PLATFORMS {
         let p = BgpProfile::of(platform);
@@ -737,6 +859,13 @@ fn the_missing_as_worst_default_of_each_profile_is_off() {
 
 #[test]
 fn the_other_profile_values() {
+    crate::cases::check!(
+        the_other_profile_values_case,
+        the_deterministic_med_default_of_each_profile,
+    );
+}
+
+fn the_other_profile_values_case() {
     for platform in PLATFORMS {
         let p = BgpProfile::of(platform);
         assert_eq!(p.distance(SessionKind::Ebgp), 20);
@@ -783,12 +912,17 @@ fn a_neighbour_activates_ipv4_unicast_by_the_default_of_the_platform() {
         let mut n = Neighbor::new(ip("2001:db8::1"), Asn(64500));
         n.activated.insert(Family::Ipv6Unicast);
         let families = p.families(&n).unwrap();
+        assert_eq!(families.len(), 1 + usize::from(default_v4));
+        assert!(families.contains(&Family::Ipv6Unicast));
         assert_eq!(
             families.contains(&Family::Ipv4Unicast),
             default_v4,
             "{platform:?}"
         );
         p.options.default_ipv4_unicast = Some(false);
+        let explicit = p.families(&n).unwrap();
+        assert_eq!(explicit.len(), 1);
+        assert!(explicit.contains(&Family::Ipv6Unicast));
         assert!(!p.families(&n).unwrap().contains(&Family::Ipv4Unicast));
     }
 }
@@ -950,6 +1084,18 @@ fn the_order_winners_of_more_candidates_than_the_limit_are_unknown() {
     assert_eq!(ok.len(), ORDER_WINNERS_LIMIT);
     let err = order_winners(&make(ORDER_WINNERS_LIMIT + 1), &options, Some(&profile)).unwrap_err();
     assert_eq!(err.reason, Reason::SelectionNotKnown);
+    assert_eq!(ORDER_WINNERS_LIMIT, 16);
+    let mut sixteen = make(17);
+    sixteen.pop();
+    let mut winners = order_winners(&sixteen, &options, Some(&profile))
+        .unwrap()
+        .unwrap();
+    winners.sort_unstable();
+    assert_eq!(winners, (0..16).collect::<Vec<_>>());
+    assert_eq!(sixteen[0].peer.address, Some(ip("198.51.100.1")));
+    for (i, path) in sixteen.iter().enumerate().skip(1) {
+        assert_eq!(path.peer.address, Some(ip(&format!("192.0.2.{i}"))));
+    }
 }
 
 #[test]
@@ -963,7 +1109,7 @@ fn multipath_limit_one_does_not_fail_on_unknown_router_id_of_other_paths() {
     };
     let d = best_of(&[a, b], &options, Platform::Iosxe);
     assert!(
-        matches!(&d, Decision::Tie { multipath, multipath_limit: Some(1), .. } if multipath == &[0]),
+        matches!(&d, Decision::Tie { tied, step:DecisionStep::OldestPath, multipath, multipath_limit: Some(1) } if tied==&[0,1] && multipath == &[0]),
         "{d:?}"
     );
 }
@@ -1230,8 +1376,9 @@ fn frr_multipath_cut_at_the_limit_is_unknown_when_the_release_rules_differ() {
         )
     };
     assert!(matches!(decide(2), Decision::Unknown(u) if u.reason == Reason::VendorRuleNotKnown));
-    assert!(matches!(decide(3), Decision::Best { multipath, .. } if multipath.len() == 3));
-    assert!(matches!(decide(1), Decision::Best { best: 0, .. }));
+    assert!(matches!(decide(3), Decision::Best { best:0, multipath, .. }
+        if multipath.iter().copied().collect::<std::collections::BTreeSet<_>>() == [0,1,2].into()));
+    assert!(matches!(decide(1), Decision::Best { best: 0, multipath, .. } if multipath==[0]));
 }
 
 #[test]
@@ -1270,4 +1417,88 @@ fn the_frr_9_1_multipath_limit_prefers_the_lower_alternate_next_hop() {
     };
     assert_eq!(best, 0);
     assert_eq!(multipath, [0, 2]);
+    // The alternate with the higher peer address now has the lower
+    // next hop. The 9.1 comparator sorts received next hops before peers.
+    for crossed in [false, true] {
+        let mut paths = c.clone();
+        if crossed {
+            paths[1].next_hop = c[2].next_hop;
+            paths[2].next_hop = c[1].next_hop;
+        }
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 2, 0],
+            [1, 0, 2],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let candidates = order.map(|i| paths[i].clone());
+            let decision = best_of(&candidates, &options, Platform::FrrTraditional);
+            let Decision::Best {
+                best, multipath, ..
+            } = decision
+            else {
+                panic!("{decision:?}")
+            };
+            assert_eq!(order[best], 0);
+            assert_eq!(
+                multipath.iter().map(|&i| order[i]).collect::<Vec<_>>(),
+                [0, if crossed { 1 } else { 2 }]
+            );
+        }
+    }
+}
+
+#[test]
+fn frr_10_7_1_caps_the_ordered_path_records_before_coalescing_next_hops() {
+    let mut paths = ["192.0.2.30", "192.0.2.20", "192.0.2.10"].map(|a| ibgp(a, &[64500]));
+    for (p, id) in paths
+        .iter_mut()
+        .zip(["192.0.2.1", "192.0.2.2", "192.0.2.3"])
+    {
+        p.peer.router_id = Some(v4(id));
+    }
+    for duplicate in [false, true] {
+        if duplicate {
+            paths[1].next_hop = paths[0].next_hop;
+        }
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 2, 0],
+            [1, 0, 2],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let candidates = order.map(|i| paths[i].clone());
+            for limit in 1..=3 {
+                let options = BgpOptions {
+                    frr_release: Some((10, 7)),
+                    maximum_paths_ibgp: Some(limit),
+                    ..Default::default()
+                };
+                let decision = best_of(&candidates, &options, Platform::FrrTraditional);
+                let Decision::Best {
+                    best, multipath, ..
+                } = decision
+                else {
+                    panic!("{decision:?}")
+                };
+                assert_eq!(order[best], 0);
+                assert_eq!(multipath[0], best);
+                let expected = match (limit, duplicate) {
+                    (1, _) | (2, true) => vec![0],
+                    (2, false) => vec![0, 1],
+                    (3, true) => vec![0, 2],
+                    (3, false) => vec![0, 1, 2],
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    multipath.iter().map(|&i| order[i]).collect::<Vec<_>>(),
+                    expected
+                );
+            }
+        }
+    }
 }

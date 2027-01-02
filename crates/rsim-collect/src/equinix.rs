@@ -701,6 +701,13 @@ mod tests {
 
     #[test]
     fn a_page_is_a_data_list_with_a_total_or_a_list() {
+        crate::cases::check!(
+            a_page_is_a_data_list_with_a_total_or_a_list_case,
+            a_page_with_an_item_that_is_not_an_object_is_an_error,
+        );
+    }
+
+    fn a_page_is_a_data_list_with_a_total_or_a_list_case() {
         let (items, total, n) = page_items(
             json!({"data": [{"uuid": "a"}], "pagination": {"total": 3}}),
             PORTS,
@@ -713,7 +720,6 @@ mod tests {
         assert!(page_items(json!("x"), PORTS).is_err());
     }
 
-    #[test]
     fn a_page_with_an_item_that_is_not_an_object_is_an_error() {
         for page in [
             json!({"data": [{"uuid": "a"}, 7], "pagination": {"total": 3}}),
@@ -782,6 +788,21 @@ mod tests {
 
     #[test]
     fn no_keep_path_names_a_secret() {
+        let fields="uuid name state bandwidth physicalPortsSpeed encapsulation type tagProtocolId
+            location ibx metroCode redundancy priority lag enabled physicalPorts tether crossConnectId
+            operation operationalStatus equinixStatus providerStatus aSide zSide accessPoint port
+            interface id linkProtocol vlanTag vlanSTag vlanCTag profile virtualDevice hostName
+            deviceTypeCode deviceTypeVendor deviceTypeCategory status version redundancyType sshIpAddress
+            interfaces operationStatus _fallbackStatuses assignedType macAddress groupName metroLinks
+            throughput throughputUnit linkDevices deviceUuid interfaceId";
+        let allowed: std::collections::BTreeSet<_> = fields.split_whitespace().collect();
+        let data = json!([{"uuid":"d1","token":"hidden","interfaces":[{"id":7,"password":"hidden",
+            "_fallbackStatuses":[{"operationStatus":"UP","apiKey":"hidden"}]}]}]);
+        assert_eq!(
+            rsim_store::keep_only(&data, EDGE_DEVICES_KEEP),
+            json!([{"uuid":"d1","interfaces":[
+            {"id":7,"_fallbackStatuses":[{"operationStatus":"UP"}]}]}])
+        );
         for p in PORTS_KEEP
             .iter()
             .chain(CONNECTIONS_KEEP)
@@ -789,6 +810,7 @@ mod tests {
             .chain(EDGE_LINKS_KEEP)
         {
             for key in p.split('/').filter(|k| *k != "*") {
+                assert!(allowed.contains(key), "{p}");
                 let mut m = serde_json::Map::new();
                 m.insert(key.to_string(), json!("x"));
                 let mut v = Value::Object(m);

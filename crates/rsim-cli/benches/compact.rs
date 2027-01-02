@@ -16,6 +16,52 @@ mod capped;
 #[path = "../../rsim-test-support/benches/support/run.rs"]
 mod run;
 
+fn check_binary_fan(result: &rsim_contract::json::CompactTraceOut) {
+    use std::collections::BTreeSet;
+    let expected = (0..32)
+        .map(|mask| {
+            let mut path = vec!["s0".to_string()];
+            for i in 0..5 {
+                path.push(format!("p{i}-{}", (mask >> i) & 1));
+                path.push(format!("s{}", i + 1));
+            }
+            path
+        })
+        .collect::<BTreeSet<_>>();
+    let forward = result.result.answer();
+    assert_eq!(forward.replies.len(), 32);
+    let mut ids = result.trace.branches.iter();
+    for (leg, answer) in std::iter::once(forward)
+        .chain(forward.replies.iter().enumerate().map(|(i, r)| {
+            assert_eq!(r.forward_branch, i);
+            assert!(r.ran);
+            r.answer.as_ref().unwrap()
+        }))
+        .enumerate()
+    {
+        assert_eq!(answer.branches.len(), 32);
+        let mut paths = BTreeSet::new();
+        for (i, b) in answer.branches.iter().enumerate() {
+            assert_eq!(b.index, i);
+            let steps = ids.next().unwrap();
+            let end = &result.trace.steps[*steps.last().unwrap()];
+            for dest in [&b.verdict.destination, &end.outcome.destination] {
+                assert_eq!(dest.as_ref().unwrap().endpoint.as_deref(), Some("host"));
+            }
+            assert!(
+                paths.insert(
+                    steps
+                        .iter()
+                        .map(|&id| result.trace.steps[id].function.clone())
+                        .collect::<Vec<_>>()
+                )
+            );
+        }
+        assert_eq!(paths, expected, "leg {leg}");
+    }
+    assert!(ids.next().is_none());
+}
+
 fn main() {
     let counted = std::env::var("RSIM_COMPACT_COUNT").as_deref() == Ok("1");
     capped::COUNT.store(counted, Ordering::Relaxed);
@@ -47,7 +93,11 @@ fn main() {
         let expected = serde_json::to_vec(&render(false)).unwrap();
         assert!(expected == serde_json::to_vec(&render(true)).unwrap());
         let bytes = expected.len();
-        drop(expected);
+        if stages == 5 {
+            for direct in [true, false] {
+                check_binary_fan(&render(direct));
+            }
+        }
         for sample in 0..if counted { 2 } else { 6 } {
             for direct in [sample % 2 == 0, sample % 2 != 0] {
                 let before = capped::reset_peak();
@@ -57,7 +107,10 @@ fn main() {
                 let wire = black_box(serde_json::to_vec(&result).unwrap());
                 let total = start.elapsed();
                 let peak = capped::PEAK.load(Ordering::Relaxed) - before;
-                assert_eq!(wire.len(), bytes);
+                assert!(
+                    wire == expected,
+                    "wire mismatch at {stages} stages, direct={direct}, sample={sample}"
+                );
                 let steps = result.trace.steps.len();
                 let measurement = if counted {
                     format!("peak_bytes={peak}")

@@ -40,6 +40,18 @@ fn main() {
         let run = |room| route.apply_bounded(&input, &ctx, &state, room);
         let reference = run(width).unwrap();
         assert_eq!(reference.len(), width);
+        let mut expected = ports.clone();
+        expected.sort();
+        for (i, branch) in reference.iter().enumerate() {
+            assert_eq!(branch.packets, input);
+            assert_eq!(branch.outcome, rsim_core::Outcome::Forward(dev.id("next")));
+            assert_eq!(
+                branch.ctx.egress_interface,
+                Attr::Known(expected[i].as_str().into())
+            );
+            let alt = branch.alternative.as_ref().unwrap();
+            assert_eq!((alt.index, alt.count), (i as u32, width as u32));
+        }
         let key = &reference[0].alternative.as_ref().unwrap().key;
         let length = key.len();
         assert!(
@@ -64,7 +76,7 @@ fn main() {
                 assert_eq!(arena.fault(), None);
                 if count {
                     println!(
-                        "width={width} room={room} peak={peak} key_bytes={length} copied_key_bytes={}",
+                        "width={width} room={room} peak={peak} key_bytes={length} hypothetical_copied_key_bytes={}",
                         length * width
                     );
                 } else {

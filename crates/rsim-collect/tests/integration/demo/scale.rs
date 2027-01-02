@@ -278,21 +278,26 @@ async fn scaled_global_replays_all_cycles() {
                     &t,
                     (&user.ip.to_string(), "10.16.10.11", PROTO_TCP, 443),
                     VerdictKind::Deliver,
-                    "ams-leaf1/vlan110/",
+                    "ams-leaf1/vlan110/02:5e:0a:10:0a:0b",
                 );
             }
             // Two guests on the same port must have distinct delivery verdicts.
-            for address in ["10.16.11.20", "10.16.11.21", "10.16.139.20"] {
+            for (address, owner) in [
+                ("10.16.11.20", "ams-leaf1/vlan111/02:5e:0a:10:0b:14"),
+                ("10.16.11.21", "ams-leaf1/vlan111/02:5e:0a:10:0b:15"),
+                ("10.16.139.20", "iad-leaf1/vlan111/02:5e:0a:10:8b:14"),
+            ] {
                 let h = model
                     .hosts
                     .iter()
                     .find(|h| IpAddr::V4(h.ip) == ip(address))
                     .unwrap();
+                assert_eq!(endpoint(&model, h), owner, "{address}");
                 expect(
                     &t,
                     ("10.10.32.10", address, PROTO_TCP, 443),
                     VerdictKind::Deliver,
-                    &endpoint(&model, h),
+                    owner,
                 );
             }
             expect(

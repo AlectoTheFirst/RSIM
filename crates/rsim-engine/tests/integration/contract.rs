@@ -110,6 +110,35 @@ fn two_owners_behind_one_link_are_two_owners() {
     assert_eq!(out[0].outcome, Outcome::Unknown);
     assert_eq!(out[0].reason.code, ReasonCode::AmbiguousOwner);
     assert!(out[0].reason.detail.contains("router-a, router-b"));
+    let input = single(&SetArena::standalone(), udp("10.0.0.1", 1, "10.5.0.1", 53));
+    let endpoint = |owner: &str| Neighbour {
+        target: rsim_core::NeighbourTarget::Endpoint(EndpointId::new(owner)),
+        ..n(owner)
+    };
+    let mut f = f;
+    let egress = dev.egress("eth1", EgressMode::Routed, None, 2);
+    for owners in [vec!["host-a", "host-b"], vec!["host-a"], vec!["host-b"]] {
+        f.neighbours.insert(
+            ip("10.0.0.9"),
+            owners.iter().map(|name| endpoint(name)).collect(),
+        );
+        let results = f.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(results.len(), 1);
+        let b = &results[0];
+        if owners.len() == 2 {
+            assert_eq!(b.outcome, Outcome::Unknown);
+            assert_eq!(b.reason.code, ReasonCode::AmbiguousOwner);
+            assert!(b.reason.detail.contains("host-a, host-b"));
+        } else {
+            assert_eq!(b.outcome, Outcome::Forward(fid("r1/out/eth1")));
+            let end = egress.apply(&b.packets, &b.ctx, &b.state);
+            assert_eq!(end.len(), 1);
+            assert_eq!(
+                end[0].outcome,
+                Outcome::Deliver(rsim_core::Destination::Endpoint(EndpointId::new(owners[0])))
+            );
+        }
+    }
 }
 
 #[test]
@@ -239,7 +268,30 @@ fn the_reply_to_a_syn_passes_a_rule_for_packets_with_ack() {
     assert_eq!(syn[0].outcome, Outcome::Forward(fid("dev/next")));
     // The reply to a packet with ACK has all TCP flags: the flags with ACK
     // are permitted, and the others are denied.
-    let ack = apply(request.with_tcp_flags(0x10));
+    let ack = apply(request.clone().with_tcp_flags(0x10));
+    let reply = single(&arena, request.with_tcp_flags(0x10)).reply();
+    check_partition(&reply, &ack).unwrap();
+    let mut admitted = reply.empty();
+    let mut denied = reply.empty();
+    for flags in 0..=u8::MAX {
+        let mask = PacketSet::from_spec(
+            &arena,
+            &rsim_core::SetSpec {
+                tcp_flags: Some(vec![(flags, flags)]),
+                ..Default::default()
+            },
+        )
+        .project(&[rsim_core::HeaderField::TcpFlags]);
+        let cell = reply.intersect(&mask);
+        assert!(!cell.is_empty());
+        if flags & 0x10 == 0 {
+            denied = denied.union(&cell);
+        } else {
+            admitted = admitted.union(&cell);
+        }
+    }
+    assert_eq!(ack[0].packets, admitted);
+    assert_eq!(ack[1].packets, denied);
     assert_eq!(ack.len(), 2);
     assert_eq!(ack[0].outcome, Outcome::Forward(fid("dev/next")));
     assert_eq!(ack[1].outcome, Outcome::Drop);
@@ -259,11 +311,28 @@ fn the_reply_to_an_echo_request_passes_a_rule_for_echo_replies() {
     let mut echo = Header::request(ip("10.0.0.1"), ip("10.0.0.2"), PROTO_ICMP);
     echo.icmp_type = FieldValue::Known(8);
     echo.icmp_code = FieldValue::Known(0);
-    let out = acl.apply(
-        &single(&SetArena::standalone(), echo).reply(),
+    let arena = SetArena::standalone();
+    let reply = single(&arena, echo.clone()).reply();
+    let out = acl.apply(&reply, &Context::default(), &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].packets, reply);
+    use rsim_core::HeaderField::{DstIp, IcmpCode, IcmpType, Protocol, SrcIp};
+    let fields = [SrcIp, DstIp, Protocol, IcmpType, IcmpCode];
+    let mut expected = Header::request(ip("10.0.0.2"), ip("10.0.0.1"), PROTO_ICMP);
+    expected.icmp_type = FieldValue::Known(0);
+    expected.icmp_code = FieldValue::Known(0);
+    assert_eq!(
+        reply.project(&fields),
+        single(&arena, expected.clone()).project(&fields)
+    );
+    expected.icmp_type = FieldValue::Known(14);
+    let no = acl.apply(
+        &single(&arena, expected),
         &Context::default(),
         &FlowState::new(),
     );
+    assert_eq!(no.len(), 1);
+    assert_eq!(no[0].outcome, Outcome::Drop);
     assert_eq!(out[0].outcome, Outcome::Forward(fid("dev/next")));
 }
 
@@ -331,6 +400,23 @@ fn port_ingress_unknown_vlan_is_unknown() {
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Unknown);
     assert!(check_contract(&port_in, &input, &Context::default(), &branches).is_ok());
+    assert_eq!(branches[0].reason.code, ReasonCode::UnknownAttribute);
+    assert_eq!(branches[0].reason.detail, "frame tag not known");
+    assert_eq!(branches[0].packets, input);
+    for v in [10, 11] {
+        let frame = input.set_vlan(Some(rsim_core::VlanTag::dot1q(v)));
+        let b = port_in.apply(&frame, &Context::default(), &FlowState::new());
+        assert_eq!(b.len(), 1);
+        assert_eq!(b[0].packets, frame);
+        assert_eq!(
+            b[0].outcome,
+            if v == 10 {
+                Outcome::Forward(fid("sw1/mac"))
+            } else {
+                Outcome::Drop
+            }
+        );
+    }
 }
 
 #[test]
@@ -387,6 +473,50 @@ fn overlay_select_separates_mandatory_and_non_mandatory_rules() {
     let branches = sel.apply(&input, &Context::default(), &FlowState::new());
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Unknown);
+    assert_eq!(branches[0].reason.code, ReasonCode::MatchUnknown);
+    assert_eq!(
+        branches[0].reason.detail,
+        "steering rule r_mand, match not known"
+    );
+    assert_eq!(branches[0].spans, [SourceSpan::line("edge1.cfg", 10)]);
+    let mut sel = sel;
+    for live in [false, true] {
+        if live {
+            sel.steering[1] = Rule::new(
+                "r_pref",
+                RulePredicate::exact(Match::any()),
+                BTreeSet::from(["WAN2".to_string()]),
+            )
+            .with_span(SourceSpan::line("edge1.cfg", 20));
+        }
+        for dscp in [46, 0] {
+            let marked = input.rewrite(&Rewrite {
+                dscp: Some(FieldValue::Known(dscp)),
+                ..Default::default()
+            });
+            let b = sel.apply(&marked, &Context::default(), &FlowState::new());
+            assert_eq!(b.len(), 1);
+            assert_eq!(b[0].packets, marked);
+            assert_eq!(
+                b[0].spans,
+                [SourceSpan::line(
+                    "edge1.cfg",
+                    if dscp == 46 { 10 } else { 20 }
+                )]
+            );
+            if dscp == 46 {
+                assert_eq!(b[0].outcome, Outcome::Drop);
+                assert_eq!(b[0].reason.code, ReasonCode::NoNeighbour);
+                assert!(b[0].reason.detail.contains("steering rule r_mand"));
+            } else if live {
+                assert_eq!(b[0].outcome, Outcome::Forward(fid("edge1/t2")));
+            } else {
+                assert_eq!(b[0].outcome, Outcome::Unknown);
+                assert_eq!(b[0].reason.code, ReasonCode::NotCollected);
+                assert!(b[0].reason.detail.contains("steering mode not collected"));
+            }
+        }
+    }
 }
 
 fn vxlan_packet(arena: &Arc<SetArena>, dst: &str) -> PacketSet {
@@ -423,6 +553,14 @@ fn tenant_decap(profile: &rsim_functions::VendorProfile) -> VxlanDecap {
 
 #[test]
 fn a_vxlan_packet_in_a_tenant_vrf_goes_to_the_local_delivery() {
+    crate::cases::check!(
+        a_vxlan_packet_in_a_tenant_vrf_goes_to_the_local_delivery_case,
+        a_vxlan_packet_to_another_address_of_the_device_is_not_decapsulated,
+        a_vxlan_packet_with_an_unknown_outer_destination_is_unknown_at_the_decapsulation,
+    );
+}
+
+fn a_vxlan_packet_in_a_tenant_vrf_goes_to_the_local_delivery_case() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let decap = tenant_decap(&profile);
@@ -461,7 +599,29 @@ fn vxlan_packet_to_mac(arena: &Arc<SetArena>, dst_mac: FieldValue<rsim_core::Mac
     single(arena, inner).encapsulate(&outer).done
 }
 
-#[test]
+fn check_router_macs(
+    branches: &[Branch],
+    arena: &Arc<SetArena>,
+    admitted: &[rsim_core::Mac],
+    other: rsim_core::Mac,
+) {
+    let packets = |mac| vxlan_packet_to_mac(arena, mac).project_original();
+    let yes = admitted
+        .iter()
+        .map(|m| packets(FieldValue::Known(*m)))
+        .reduce(|a, b| a.union(&b))
+        .unwrap();
+    let expected = [
+        (Outcome::Forward(fid("r1/in/vlan10")), yes),
+        (Outcome::Drop, packets(FieldValue::Known(other))),
+        (Outcome::Unknown, packets(FieldValue::Unknown)),
+    ];
+    for (outcome, set) in expected {
+        let b = branches.iter().find(|b| b.outcome == outcome).unwrap();
+        assert_eq!(b.packets.project_original(), set);
+    }
+}
+
 fn the_router_mac_check_of_the_decapsulation_partitions_its_input() {
     let arena = SetArena::standalone();
     let profile = generic_router();
@@ -483,24 +643,19 @@ fn the_router_mac_check_of_the_decapsulation_partitions_its_input() {
     };
     let branches = decap.apply(&input, &ctx, &FlowState::new());
     rsim_engine::check_partition(&input, &branches).unwrap();
-    let kinds: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
-    assert_eq!(kinds.len(), 3, "{kinds:?}");
-    assert!(
-        kinds.contains(&&Outcome::Forward(fid("r1/in/vlan10"))),
-        "{kinds:?}"
-    );
-    assert!(
-        kinds.iter().any(|o| matches!(o, Outcome::Drop)),
-        "{kinds:?}"
-    );
-    assert!(
-        kinds.iter().any(|o| matches!(o, Outcome::Unknown)),
-        "{kinds:?}"
-    );
+    assert_eq!(branches.len(), 3);
+    check_router_macs(&branches, &arena, &[local], other);
 }
 
 #[test]
 fn the_decapsulation_with_2_router_macs_takes_both_and_partitions_its_input() {
+    crate::cases::check!(
+        the_decapsulation_with_2_router_macs_takes_both_and_partitions_its_input_case,
+        the_router_mac_check_of_the_decapsulation_partitions_its_input,
+    );
+}
+
+fn the_decapsulation_with_2_router_macs_takes_both_and_partitions_its_input_case() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let local: rsim_core::Mac = "00:00:5e:00:53:72".parse().unwrap();
@@ -529,20 +684,8 @@ fn the_decapsulation_with_2_router_macs_takes_both_and_partitions_its_input() {
         .union(&vxlan_packet_to_mac(&arena, FieldValue::Unknown));
     let branches = decap.apply(&input, &ctx, &FlowState::new());
     rsim_engine::check_partition(&input, &branches).unwrap();
-    let kinds: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
-    assert_eq!(kinds.len(), 3, "{kinds:?}");
-    assert!(
-        kinds.contains(&&Outcome::Forward(fid("r1/in/vlan10"))),
-        "{kinds:?}"
-    );
-    assert!(
-        kinds.iter().any(|o| matches!(o, Outcome::Drop)),
-        "{kinds:?}"
-    );
-    assert!(
-        kinds.iter().any(|o| matches!(o, Outcome::Unknown)),
-        "{kinds:?}"
-    );
+    assert_eq!(branches.len(), 3);
+    check_router_macs(&branches, &arena, &[local, peer], other);
 }
 
 #[test]
@@ -594,6 +737,32 @@ fn the_router_macs_of_the_encapsulation_partition_its_input() {
         let branches = encap(peer).apply(&input, &ctx, &FlowState::new());
         rsim_engine::check_partition(&input, &branches).unwrap();
         assert_eq!(branches.len(), 1, "{peer}");
+        let b = &branches[0];
+        if unknown {
+            assert_eq!(b.reason.code, ReasonCode::NotCollected);
+            assert_eq!(b.packets, input);
+            assert_eq!(
+                b.reason.detail,
+                if peer.ends_with(".3") {
+                    "router MAC of peer 198.51.100.3 not collected"
+                } else {
+                    "peer 198.51.100.5: not known"
+                }
+            );
+        } else {
+            assert_eq!(b.outcome, Outcome::Forward(fid("r1/vxlan/route")));
+            let inner = b.packets.witness().unwrap().current.inner.unwrap();
+            assert_eq!(
+                inner.src_mac,
+                FieldValue::Known("00:00:5e:00:53:71".parse().unwrap())
+            );
+            let mac = if peer.ends_with(".1") {
+                "00:00:5e:00:53:72"
+            } else {
+                "00:00:5e:00:53:74"
+            };
+            assert_eq!(inner.dst_mac, FieldValue::Known(mac.parse().unwrap()));
+        }
         assert_eq!(
             matches!(branches[0].outcome, Outcome::Unknown),
             unknown,
@@ -603,7 +772,6 @@ fn the_router_macs_of_the_encapsulation_partition_its_input() {
     }
 }
 
-#[test]
 fn a_vxlan_packet_to_another_address_of_the_device_is_not_decapsulated() {
     let arena = SetArena::standalone();
     let profile = generic_router();
@@ -654,6 +822,16 @@ fn the_encapsulation_clears_the_ingress_of_the_tenant() {
     let branches = encap.apply(&input, &ctx, &FlowState::new());
     assert_eq!(branches.len(), 1);
     let c = &branches[0].ctx;
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/vxlan/route")));
+    assert_eq!(c.vrf, Attr::Known("default".into()));
+    assert_eq!(
+        branches[0].packets.witness().unwrap().current.encap,
+        [Encap::Vxlan {
+            src: ip("198.51.100.2"),
+            dst: ip("198.51.100.1"),
+            vni: 10010
+        }]
+    );
     assert_eq!(c.ingress_interface, Attr::Unset);
     assert_eq!(c.bridge_domain, Attr::Unset);
     assert_eq!(c.ingress_port, Attr::Unset);
@@ -692,6 +870,27 @@ fn vxlan_decap_passes_wireguard_packets_to_plain() {
     let branches = decap.apply(&input, &Context::default(), &FlowState::new());
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/wg-or-local")));
+    assert_eq!(branches[0].packets, input);
+    let decap = VxlanDecap {
+        plain: Some(fid("r1/wg-or-local")),
+        ..tenant_decap(&profile)
+    };
+    let ctx = Context {
+        vrf: Attr::Known("default".into()),
+        ..Default::default()
+    };
+    let passthrough = decap.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(passthrough.len(), 1);
+    assert_eq!(
+        passthrough[0].outcome,
+        Outcome::Forward(fid("r1/wg-or-local"))
+    );
+    assert_eq!(passthrough[0].packets, input);
+    let vxlan = vxlan_packet(&arena, "198.51.100.2");
+    let accepted = decap.apply(&vxlan, &ctx, &FlowState::new());
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].outcome, Outcome::Forward(fid("r1/in/vlan10")));
+    assert_eq!(accepted[0].packets, vxlan.decapsulate().done);
 }
 
 #[test]
@@ -721,6 +920,16 @@ fn exit_mark_default_route_ipv6_gateway_does_not_exit_ipv4_packets() {
     let branches = egress.apply(&v4, &ctx, &FlowState::new());
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Unknown);
+    assert_eq!(branches[0].reason.code, ReasonCode::NoLink);
+    assert_eq!(branches[0].packets, v4);
+    let v6 = single(
+        &arena,
+        udp("2001:db8:1::1", 40000, "2001:db8:2::1", 53).untagged(),
+    );
+    let accepted = egress.apply(&v6, &ctx, &FlowState::new());
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].packets, v6);
+    assert!(matches!(&accepted[0].outcome,Outcome::Exit(e) if e.interface.as_str()=="eth0"));
 }
 
 #[test]
@@ -910,6 +1119,43 @@ fn zone_lookup_unknown_interface_with_unzoned_unknown_returns_unknown() {
     let out = zl.apply(&p, &ctx, &FlowState::new());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].outcome, Outcome::Unknown);
+    assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+    let strict = ZoneLookup {
+        unzoned: UnzonedInterface::Drop,
+        ..zl
+    };
+    for ingress in [
+        Attr::Unknown,
+        Attr::Known("eth0".into()),
+        Attr::Known("eth1".into()),
+    ] {
+        let c = Context {
+            ingress_interface: ingress.clone(),
+            ..Default::default()
+        };
+        let out = strict.apply(&p, &c, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        let b = &out[0];
+        assert_eq!(b.packets, p);
+        match ingress {
+            Attr::Known(i) if i.as_str() == "eth0" => {
+                assert_eq!(b.outcome, Outcome::Forward(fid("r1/fw")));
+                assert_eq!(b.ctx.src_zone, Attr::Known("trust".into()));
+            }
+            Attr::Known(_) => {
+                assert_eq!(b.outcome, Outcome::Drop);
+                assert_eq!(b.reason.code, ReasonCode::NotInZone);
+            }
+            _ => {
+                assert_eq!(b.outcome, Outcome::Unknown);
+                assert_eq!(b.reason.code, ReasonCode::UnknownAttribute);
+                assert_eq!(
+                    b.reason.detail,
+                    "interface not known, unzoned interfaces drop"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -935,7 +1181,23 @@ fn session_lookup_and_commit_isolate_vrfs() {
     };
     let committed = commit.apply(&p, &ctx_a, &FlowState::new());
     let state = &committed[0].state;
-
+    assert_eq!(committed.len(), 1);
+    assert_eq!(committed[0].reason.code, ReasonCode::SessionCreated);
+    assert_eq!(state.session_count(), 1);
+    assert_eq!(
+        state.session(&"r1".into(), 0).unwrap().vrf,
+        Some("vrfA".into())
+    );
+    let same = lookup.apply(
+        &p,
+        &Context {
+            session: Attr::Unset,
+            ..ctx_a.clone()
+        },
+        state,
+    );
+    assert_eq!(same.len(), 1);
+    assert_eq!(same[0].reason.code, ReasonCode::SessionMatched);
     let ctx_unset = Context {
         device: Attr::Known(rsim_core::DeviceId::new("r1")),
         ..Context::default()
@@ -949,7 +1211,11 @@ fn session_lookup_and_commit_isolate_vrfs() {
     let mut ctx_unk = ctx_a.clone();
     ctx_unk.vrf = Attr::Unknown;
     let unk = commit.apply(&p, &ctx_unk, &FlowState::new());
+    assert_eq!(unk.len(), 1);
     assert_eq!(unk[0].outcome, Outcome::Unknown);
+    assert_eq!(unk[0].reason.code, ReasonCode::UnknownAttribute);
+    assert_eq!(unk[0].reason.detail, "VRF not known for session commit");
+    assert_eq!(unk[0].state.session_count(), 0);
 }
 
 #[test]
@@ -1073,6 +1339,30 @@ fn overlay_select_disambiguates_same_named_steering_rules() {
     let input = PacketSet::from_spec(&arena, &spec);
     let branches = sel.apply(&input, &Context::default(), &FlowState::new());
     rsim_engine::check_partition(&input, &branches).unwrap();
+    assert_eq!(branches.len(), 5);
+    let mut keys = BTreeSet::new();
+    for (port, n) in [(80, 2), (443, 3)] {
+        let cell = PacketSet::from_spec(
+            &arena,
+            &rsim_core::SetSpec {
+                dst_port: Some(vec![(port, port)]),
+                ..spec.clone()
+            },
+        );
+        let group: Vec<_> = branches.iter().filter(|b| b.packets == cell).collect();
+        assert_eq!(group.len(), n);
+        let key = &group[0].alternative.as_ref().unwrap().key;
+        assert!(keys.insert(key.clone()));
+        for (i, b) in group.iter().enumerate() {
+            let a = b.alternative.as_ref().unwrap();
+            assert_eq!(&a.key, key);
+            assert_eq!((a.index, a.count), (i as u32, n as u32));
+            assert_eq!(
+                b.outcome,
+                Outcome::Forward(fid(&format!("edge1/WAN{}", i + 1)))
+            );
+        }
+    }
 }
 
 #[test]
@@ -1113,9 +1403,23 @@ fn vxlan_encap_falls_back_to_vrf_when_bridge_domain_has_no_vni() {
         ..Context::default()
     };
     let p = single(&arena, udp("10.0.0.1", 40000, "10.0.0.2", 53).untagged());
-    let branches = encap.apply(&p, &ctx, &FlowState::new());
-    assert_eq!(branches.len(), 1);
-    assert!(matches!(branches[0].outcome, Outcome::Forward(_)));
+    for (bd, vni) in [("bd99", 50001), ("bd10", 10010)] {
+        let c = Context {
+            bridge_domain: Attr::Known(bd.into()),
+            ..ctx.clone()
+        };
+        let branches = encap.apply(&p, &c, &FlowState::new());
+        assert_eq!(branches.len(), 1);
+        assert_eq!(branches[0].outcome, Outcome::Forward(fid("leaf1/underlay")));
+        assert_eq!(
+            branches[0].packets.witness().unwrap().current.encap,
+            [Encap::Vxlan {
+                src: ip("198.51.100.1"),
+                dst: ip("198.51.100.2"),
+                vni
+            }]
+        );
+    }
 }
 
 #[test]
@@ -1131,13 +1435,66 @@ fn qos_not_evaluated_clears_all_qos_fields() {
     let mut h = udp("10.0.0.1", 40000, "10.0.0.2", 53);
     h.vlan = FieldValue::Known(10);
     h.l2_priority = FieldValue::Known(5);
+    h.vlan_tpid = FieldValue::Known(0x88a8);
+    h.inner_vlan = FieldValue::Known(20);
+    h.inner_vlan_tpid = FieldValue::Known(0x8100);
+    h.inner_l2_priority = FieldValue::Known(6);
+    h.dscp = FieldValue::Known(46);
+    h.ecn = FieldValue::Known(3);
     let p = single(&arena, h);
     let ctx = Context {
+        traffic_class: Attr::Known(3),
+        queue: Attr::Known(2),
         drop_precedence: Attr::Known(1),
         ..Context::default()
     };
     let branches = f.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].ctx.drop_precedence, Attr::Unknown);
+    assert_eq!(branches[0].ctx.traffic_class, Attr::Unknown);
+    assert_eq!(branches[0].ctx.queue, Attr::Unknown);
+    let marked = branches[0].packets.witness().unwrap().current;
+    assert_eq!(
+        (
+            marked.vlan,
+            marked.vlan_tpid,
+            marked.inner_vlan,
+            marked.inner_vlan_tpid
+        ),
+        (
+            FieldValue::Known(10),
+            FieldValue::Known(0x88a8),
+            FieldValue::Known(20),
+            FieldValue::Known(0x8100)
+        )
+    );
+    for field in [
+        marked.dscp,
+        marked.ecn,
+        marked.l2_priority,
+        marked.inner_l2_priority,
+    ] {
+        assert_eq!(field, FieldValue::Unknown);
+    }
+    let mut outer = udp("192.0.2.1", 40000, "192.0.2.2", 53).untagged();
+    outer.apply_defaults();
+    outer.src_mac = FieldValue::Unknown;
+    outer.dst_mac = FieldValue::Unknown;
+    outer.mpls_tc = FieldValue::Known(5);
+    outer.encap = vec![Encap::Mpls {
+        label: 300,
+        traffic_class: FieldValue::Known(5),
+    }];
+    let mpls = p.encapsulate(&outer).done;
+    let out = f.apply(&mpls, &ctx, &FlowState::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        out[0].packets.witness().unwrap().current.encap,
+        [Encap::Mpls {
+            label: 300,
+            traffic_class: FieldValue::Unknown
+        }]
+    );
     assert_eq!(
         branches[0].packets.witness().unwrap().current.l2_priority,
         FieldValue::Unknown
@@ -1336,6 +1693,35 @@ fn route_lookup_local_none_marks_encapsulated_packets_unknown() {
     let branches = lookup.apply(&p, &ctx, &FlowState::new());
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Unknown);
+    assert_eq!(branches[0].reason.code, ReasonCode::UnhandledStanza);
+    assert_eq!(
+        branches[0].reason.detail,
+        "encapsulated packet at r1, decapsulation not modelled"
+    );
+    assert_eq!(branches[0].packets, p);
+    outer.encap.clear();
+    let plain = single(&arena, outer);
+    let b = lookup.apply(&plain, &ctx, &FlowState::new());
+    assert_eq!(b.len(), 1);
+    assert_eq!(
+        b[0].outcome,
+        Outcome::Deliver(rsim_core::Destination::Device("r1".into()))
+    );
+    let route = rsim_functions::RouteLookup {
+        local: Some(fid("r1/vxlan-decap")),
+        ..lookup
+    };
+    let b = route.apply(&p, &ctx, &FlowState::new());
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].outcome, Outcome::Forward(fid("r1/vxlan-decap")));
+    assert_eq!(b[0].packets, p);
+    let mut decap = tenant_decap(&profile);
+    let target = decap.vnis.remove(&10010).unwrap();
+    decap.vnis.insert(100, target);
+    let admitted = decap.apply(&b[0].packets, &b[0].ctx, &b[0].state);
+    assert_eq!(admitted.len(), 1);
+    assert_eq!(admitted[0].outcome, Outcome::Forward(fid("r1/in/vlan10")));
+    assert_eq!(admitted[0].packets, p.decapsulate().done);
 }
 
 #[test]
@@ -1420,6 +1806,28 @@ fn reply_answer_input_and_summary_share_one_arena() {
     q.reply = true;
     let ans = Executor::new(&twin).run(&q).unwrap();
     let reply = ans.reply_of(0).expect("reply ran");
+    assert_eq!(reply.summary.len(), 1);
+    assert_eq!(reply.branch_count(), 1);
+    assert!(matches!(reply.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::NoRoute));
+    assert_eq!(
+        reply
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .function
+            .as_str(),
+        "r4/route"
+    );
+    use rsim_core::HeaderField::{DstIp, DstPort, Protocol, SrcIp, SrcPort};
+    let fields = [SrcIp, DstIp, Protocol, SrcPort, DstPort];
+    let expected = single(
+        reply.input.arena(),
+        tcp("10.4.0.10", 80, "10.1.0.10", 40000),
+    );
+    assert_eq!(reply.input.project(&fields), expected.project(&fields));
     assert_eq!(reply.summary[0].packets, reply.input.project_original());
     assert!(
         reply.summary[0]
@@ -1680,7 +2088,32 @@ fn an_untracked_flow_is_unknown_at_a_nat_rule_that_can_match_it() {
     let out = snat.apply(&lan, &ctx(&lan), &FlowState::new());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].outcome, Outcome::Unknown);
+    assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+    assert_eq!(
+        out[0].reason.detail,
+        "flow new or established, source NAT r1:snat"
+    );
+    assert_eq!(out[0].packets, lan);
+    assert_eq!(out[0].state, FlowState::new());
+    let tracked = Context {
+        session: Attr::Known(SessionMatch::New { entry: lan.clone() }),
+        ..ctx(&lan)
+    };
+    let translated = snat.apply(&lan, &tracked, &FlowState::new());
+    assert_eq!(translated.len(), 1);
+    assert_eq!(translated[0].outcome, Outcome::Forward(fid("r1/next")));
+    assert_eq!(
+        translated[0].packets,
+        lan.rewrite(&Rewrite {
+            src_ip: Some(FieldValue::Known(ip("198.51.100.1"))),
+            src_port: Some(FieldValue::Unknown),
+            ..Default::default()
+        })
+    );
     let out = snat.apply(&other, &ctx(&other), &FlowState::new());
+    assert_eq!(out[0].packets, other);
+    assert_eq!(out[0].state, FlowState::new());
+    assert_eq!(out[0].reason.code, ReasonCode::NotTranslated);
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].outcome, Outcome::Forward(fid("r1/next")));
 }
@@ -1705,10 +2138,10 @@ fn the_session_commit_keeps_an_untracked_flow() {
     };
     let out = commit.apply(&p, &ctx, &FlowState::new());
     assert_eq!(out.len(), 1);
-    assert!(matches!(
-        out[0].ctx.session,
-        Attr::Known(rsim_core::SessionMatch::Untracked { .. })
-    ));
+    assert_eq!(out[0].ctx.session, ctx.session);
+    assert_eq!(out[0].state.session_count(), 0);
+    assert_eq!(out[0].packets, p);
+    assert_eq!(out[0].outcome, Outcome::Forward(fid("r1/next")));
 }
 
 #[test]
@@ -2128,7 +2561,25 @@ fn a_rewrite_to_the_header_of_another_request_of_the_set_is_not_a_loop() {
         .union(&single(&arena, tcp("192.0.2.10", 2000, "198.51.100.1", 80)));
     let q = Query::set(packets).with_ingress("r1", "eth0");
     let a = Executor::new(&twin).run(&q).unwrap();
+    assert_eq!(a.branch_count(), 2);
+    let mut seen = BTreeSet::new();
     for br in a.branches() {
+        let n = br
+            .steps
+            .iter()
+            .filter(|s| s.function == fid("r1/rw"))
+            .count();
+        assert!(seen.insert(n));
+        assert!(n <= 1);
+        let port = if n == 1 { 1000 } else { 2000 };
+        let original = single(&arena, tcp("192.0.2.10", port, "198.51.100.1", 80));
+        assert_eq!(
+            br.packets.copy_to(&arena),
+            original.rewrite(&Rewrite {
+                src_port: Some(FieldValue::Known(2000)),
+                ..Default::default()
+            })
+        );
         assert!(
             matches!(br.verdict, Verdict::Deliver(_)),
             "{:?}",
@@ -2192,12 +2643,39 @@ fn host_resolution_with_2_gateways_partitions_each_candidate() {
             (from("00:00:5e:00:53:11"), 1, says("00:00:5e:00:53:a2")),
         ]
     );
+    let sent = |src, dst, suffix, peer| {
+        let p = single(&arena, udp(src, 40000, dst, 53).untagged());
+        p.rewrite(&Rewrite {
+            src_mac: Some(FieldValue::Known(host(suffix).mac)),
+            dst_mac: Some(FieldValue::Known(host(peer).mac)),
+            ..Default::default()
+        })
+    };
+    for b in &out {
+        assert_eq!(b.outcome, Outcome::Forward(fid("sw1/port/1/in")));
+        let Some(a) = &b.alternative else {
+            assert_eq!(b.packets, sent("192.0.2.10", "192.0.2.11", 0x10, 0x11));
+            continue;
+        };
+        let gw = 0xa1 + a.index as u8;
+        let expected = if a.key.ends_with(":10") {
+            sent("192.0.2.10", "198.51.100.1", 0x10, gw).union(&sent(
+                "192.0.2.10",
+                "203.0.113.1",
+                0x10,
+                gw,
+            ))
+        } else {
+            sent("192.0.2.11", "198.51.100.1", 0x11, gw)
+        };
+        assert_eq!(b.packets, expected);
+    }
     // The packet to the local host is one plain branch.
     assert_eq!(out.iter().filter(|b| b.alternative.is_none()).count(), 1);
 }
 
 #[test]
-fn host_resolution_gives_unknown_for_an_unknown_destination_of_a_family_with_no_local_network() {
+fn host_resolution_uses_the_gateway_when_the_destination_family_has_no_local_network() {
     let arena = SetArena::standalone();
     let profile = generic_router();
     let host = |m: u8| rsim_functions::HostMac {
@@ -2218,7 +2696,8 @@ fn host_resolution_gives_unknown_for_an_unknown_destination_of_a_family_with_no_
     ] {
         let mut hosts = TriePrefixTable::new();
         hosts.insert("2001:db8::10/128".parse().unwrap(), host(0x10));
-        let f = rsim_functions::HostResolution {
+        hosts.insert("2001:db8::20/128".parse().unwrap(), host(0x20));
+        let mut f = rsim_functions::HostResolution {
             meta: Meta::new("sw1/host/port/1", "sw1", &profile),
             interface: InterfaceId::new("port/1"),
             hosts,
@@ -2226,24 +2705,38 @@ fn host_resolution_gives_unknown_for_an_unknown_destination_of_a_family_with_no_
             gateway: vec![host(0xa1)],
             next: fid("sw1/port/1/in"),
         };
-        let out = f.apply(&input, &Context::default(), &FlowState::new());
-        assert!(
-            check_partition(&input, &out).is_ok(),
-            "{:?}",
-            check_partition(&input, &out)
-        );
-        let got: Vec<(Outcome, String)> = out
-            .iter()
-            .map(|b| (b.outcome.clone(), b.reason.detail.clone()))
-            .collect();
-        assert_eq!(
-            got,
-            [(
-                Outcome::Unknown,
-                "destination address not known".to_string()
-            )],
-            "{local:?}"
-        );
+        let check = |f: &rsim_functions::HostResolution, packets: &PacketSet, dst: Option<u8>| {
+            let out = f.apply(packets, &Context::default(), &FlowState::new());
+            check_partition(packets, &out).unwrap();
+            assert_eq!(out.len(), 1);
+            let branch = &out[0];
+            if let Some(dst) = dst {
+                assert_eq!(branch.outcome, Outcome::Forward(fid("sw1/port/1/in")));
+                assert_eq!(
+                    branch.packets,
+                    packets.rewrite(&Rewrite {
+                        src_mac: Some(FieldValue::Known(host(0x10).mac)),
+                        dst_mac: Some(FieldValue::Known(host(dst).mac)),
+                        ..Rewrite::default()
+                    })
+                );
+            } else {
+                assert_eq!(branch.outcome, Outcome::Unknown);
+                assert_eq!(branch.reason.code, ReasonCode::UnknownAttribute);
+                assert_eq!(branch.reason.detail, "destination address not known");
+                assert_eq!(&branch.packets, packets);
+            }
+        };
+        let request = |ip| single(&arena, udp("2001:db8::10", 40000, ip, 53).untagged());
+        check(&f, &input, Some(0xa1));
+        for ip in ["2001:db8:1::1", "2001:db8:2::1"] {
+            check(&f, &request(ip), Some(0xa1));
+        }
+        f.local.push("2001:db8::/64".parse().unwrap());
+        check(&f, &request("2001:db8::20"), Some(0x20));
+        check(&f, &request("2001:db8:1::1"), Some(0xa1));
+        check(&f, &input, None);
+        assert!(arena.fault().is_none());
     }
 }
 
@@ -2376,10 +2869,47 @@ fn a_flood_copy_that_rewrites_to_the_header_of_another_request_delivers_as_in_a_
     );
     let arena = twin.arena(None);
     let o2_set = single(&arena, o2);
-    let set = single(&arena, o1).union(&o2_set);
+    let o1_set = single(&arena, o1);
+    let set = o1_set.union(&o2_set);
     let a = Executor::new(&twin)
-        .run(&Query::set(set).with_ingress("r1", "eth0").without_reply())
+        .run(
+            &Query::set(set.clone())
+                .with_ingress("r1", "eth0")
+                .without_reply(),
+        )
         .unwrap();
+    assert_eq!(a.summary.len(), 1);
+    assert_eq!(a.summary[0].packets.copy_to(&arena), set);
+    let mut direct = o1_set.empty();
+    let mut dropped = o1_set.empty();
+    let mut resumed = o1_set.empty();
+    for b in a.branches() {
+        let copies: Vec<_> = b
+            .steps
+            .iter()
+            .filter_map(|s| s.flood_copy.as_ref().map(|c| c.index))
+            .collect();
+        let original = b.packets.copy_to(&arena).project_original();
+        match copies.as_slice() {
+            [1] if b.verdict == &delivered_to_r1() => direct = direct.union(&original),
+            [1] => {
+                assert!(matches!(b.verdict, Verdict::Drop(_)));
+                dropped = dropped.union(&original);
+            }
+            [0, 1] => {
+                assert_eq!(b.verdict, &delivered_to_r1());
+                assert_eq!(
+                    b.packets.single_address(rsim_core::AddrField::Src),
+                    Some(ip("192.0.2.1"))
+                );
+                resumed = resumed.union(&original);
+            }
+            _ => assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Loop)),
+        }
+    }
+    assert_eq!(direct, o1_set);
+    assert_eq!(dropped, o2_set);
+    assert_eq!(resumed, o2_set);
     assert_eq!(
         summaries_of(&a, &o2_set),
         [Summary::Same(delivered_to_r1())],
@@ -2458,10 +2988,39 @@ fn a_session_of_another_request_with_the_same_current_header_is_not_a_loop() {
     );
     let arena = twin.arena(None);
     let o2_set = single(&arena, o2);
-    let set = single(&arena, o1).union(&o2_set);
+    let o1_set = single(&arena, o1);
+    let set = o1_set.union(&o2_set);
     let a = Executor::new(&twin)
         .run(&Query::set(set).with_ingress("r1", "eth0").without_reply())
         .unwrap();
+    assert_eq!(a.summary.len(), 2);
+    assert_eq!(a.branch_count(), 2);
+    for (original, looped) in [(&o1_set, true), (&o2_set, false)] {
+        let b = a
+            .branches()
+            .find(|b| b.packets.copy_to(&arena).project_original() == *original)
+            .unwrap();
+        let part = a
+            .summary
+            .iter()
+            .find(|p| p.packets.copy_to(&arena) == *original)
+            .unwrap();
+        assert_eq!(part.summary.verdict(), Some(b.verdict));
+        if looped {
+            assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Loop));
+            assert_eq!(
+                b.steps.last().unwrap().outcome,
+                Outcome::Forward(fid("r1/vrf1"))
+            );
+        } else {
+            assert_eq!(b.verdict, &delivered_to_r1());
+        }
+        assert_eq!(b.state.session_count(), 1);
+        let session = b.state.session(&"r1".into(), 0).unwrap();
+        let (entry, commit) = original.session_binding(original);
+        assert_eq!(session.entry_flow.copy_to(&arena), entry);
+        assert_eq!(session.commit_flow.copy_to(&arena), commit);
+    }
     assert_eq!(
         summaries_of(&a, &o2_set),
         [Summary::Same(delivered_to_r1())],
@@ -2532,15 +3091,22 @@ fn port_ingress_declares_the_priority_that_it_removes_with_the_tag() {
         h.vlan_tpid = FieldValue::Known(0x8100);
         single(&arena, h)
     };
-    for input in [frame(0, 5), frame(1, 3)] {
+    for (v, input) in [(0, frame(0, 5)), (1, frame(1, 3)), (20, frame(20, 4))] {
         let branches = port_in.apply(&input, &Context::default(), &FlowState::new());
         assert_eq!(branches.len(), 1);
         assert_eq!(branches[0].outcome, Outcome::Forward(fid("sw1/mac")));
         check_contract(&port_in, &input, &Context::default(), &branches).unwrap();
+        assert_eq!(
+            branches[0].ctx.bridge_domain,
+            Attr::Known(if v == 20 { "bd20" } else { "bd1" }.into())
+        );
+        assert_eq!(
+            branches[0].packets,
+            if v == 20 { input } else { input.set_vlan(None) }
+        );
     }
 }
 
-#[test]
 fn a_vxlan_packet_with_an_unknown_outer_destination_is_unknown_at_the_decapsulation() {
     let arena = SetArena::standalone();
     let profile = generic_router();
@@ -2592,6 +3158,14 @@ fn a_vni_with_the_next_function_of_the_plain_packets_is_unknown() {
     let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
     assert_eq!(outcomes, [&Outcome::Unknown]);
     check_contract(&decap, &input, &ctx, &branches).unwrap();
+    assert_eq!(branches[0].reason.code, ReasonCode::UnhandledStanza);
+    assert!(branches[0].reason.detail.contains("next function r1/local"));
+    assert_eq!(branches[0].packets, input);
+    let good = tenant_decap(&profile).apply(&input, &ctx, &FlowState::new());
+    assert_eq!(good.len(), 1);
+    assert_eq!(good[0].outcome, Outcome::Forward(fid("r1/in/vlan10")));
+    assert_eq!(good[0].ctx.vrf, Attr::Known("tenant".into()));
+    assert_eq!(good[0].packets, input.decapsulate().done);
 }
 
 #[test]
@@ -2627,6 +3201,21 @@ fn a_vcmp_segment_with_the_next_function_of_the_plain_packets_is_unknown() {
     let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
     assert_eq!(outcomes, [&Outcome::Unknown]);
     check_contract(&decap, &input, &ctx, &branches).unwrap();
+    assert_eq!(branches[0].reason.code, ReasonCode::UnhandledStanza);
+    assert!(
+        branches[0]
+            .reason
+            .detail
+            .contains("VCMP segment 1 with the next function r1/plain")
+    );
+    assert_eq!(branches[0].packets, input);
+    let mut decap = decap;
+    decap.segments.insert(1, ("blue".into(), fid("r1/blue")));
+    let good = decap.apply(&input, &ctx, &FlowState::new());
+    assert_eq!(good.len(), 1);
+    assert_eq!(good[0].outcome, Outcome::Forward(fid("r1/blue")));
+    assert_eq!(good[0].ctx.vrf, Attr::Known("blue".into()));
+    assert_eq!(good[0].packets, input.decapsulate().done);
 }
 
 #[test]
@@ -2669,6 +3258,31 @@ fn a_circuit_from_an_outer_tag_end_to_a_one_tag_end_does_not_strip_the_inner_tag
     let input = two.union(&one);
     let branches = circuit.apply(&input, &Context::default(), &FlowState::new());
     check_contract(&circuit, &input, &Context::default(), &branches).unwrap();
+    assert_eq!(branches.len(), 2);
+    let unresolved = branches
+        .iter()
+        .find(|b| b.outcome == Outcome::Unknown)
+        .unwrap();
+    assert_eq!(unresolved.reason.code, ReasonCode::UnknownAttribute);
+    assert!(
+        unresolved
+            .reason
+            .detail
+            .contains("the far end keeps no inner tag")
+    );
+    assert_eq!(unresolved.packets, two);
+    let sent = branches
+        .iter()
+        .find(|b| b.outcome == Outcome::Forward(fid("sw2/in")))
+        .unwrap();
+    assert_eq!(
+        sent.packets,
+        one.set_vlan(Some(rsim_core::VlanTag::dot1q(300)))
+            .rewrite(&Rewrite {
+                l2_priority: Some(FieldValue::Unknown),
+                ..Default::default()
+            })
+    );
 }
 
 #[test]
@@ -2691,6 +3305,19 @@ fn a_session_commit_with_no_session_lookup_before_it_is_unknown() {
     let out = commit.apply(&p, &ctx, &FlowState::new());
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].outcome, Outcome::Unknown);
+    assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+    assert_eq!(out[0].reason.detail, "session state not known");
+    assert_eq!(out[0].state.session_count(), 0);
+    assert_eq!(out[0].packets, p);
+    let fresh = Context {
+        session: Attr::Known(SessionMatch::New { entry: p.clone() }),
+        ..ctx
+    };
+    let entered = commit.apply(&p, &fresh, &FlowState::new());
+    assert_eq!(entered.len(), 1);
+    assert_eq!(entered[0].outcome, Outcome::Forward(fid("r1/next")));
+    assert_eq!(entered[0].reason.code, ReasonCode::SessionCreated);
+    assert_eq!(entered[0].state.session_count(), 1);
 }
 
 #[test]
@@ -2712,6 +3339,43 @@ fn a_firewall_policy_with_no_session_lookup_before_it_reads_the_flow_as_untracke
     let branches = policy.apply(&input, &Context::default(), &FlowState::new());
     let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
     assert_eq!(outcomes, [&Outcome::Unknown]);
+    assert_eq!(branches[0].reason.code, ReasonCode::MatchUnknown);
+    assert!(
+        branches[0]
+            .reason
+            .detail
+            .contains("new and established give different results")
+    );
+    for (session, want) in [
+        (
+            SessionMatch::Untracked {
+                entry: input.clone(),
+            },
+            Outcome::Unknown,
+        ),
+        (
+            SessionMatch::New {
+                entry: input.clone(),
+            },
+            Outcome::Forward(fid("fw1/next")),
+        ),
+        (
+            SessionMatch::Reply {
+                device: "fw1".into(),
+                index: 0,
+            },
+            Outcome::Drop,
+        ),
+    ] {
+        let c = Context {
+            session: Attr::Known(session),
+            ..Default::default()
+        };
+        let out = policy.apply(&input, &c, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, want);
+        assert_eq!(out[0].packets, input);
+    }
 }
 
 #[test]
@@ -2745,10 +3409,16 @@ fn a_wireguard_encapsulation_with_no_source_zone_clears_the_source_zone() {
         &arena,
         udp("192.0.2.10", 40000, "198.51.100.5", 53).untagged(),
     );
-    let branches = wg.apply(&input, &Context::default(), &FlowState::new());
+    let c = Context {
+        src_zone: Attr::Known("tenant".into()),
+        ..Default::default()
+    };
+    let branches = wg.apply(&input, &c, &FlowState::new());
     assert_eq!(branches.len(), 1);
     assert_eq!(branches[0].outcome, Outcome::Forward(fid("r1/route")));
-    check_structure(&wg, &Context::default(), &branches).unwrap();
+    assert_eq!(branches[0].ctx.src_zone, Attr::Unset);
+    assert_eq!(branches[0].ctx.vrf, Attr::Known("default".into()));
+    check_structure(&wg, &c, &branches).unwrap();
 }
 
 #[test]
@@ -2787,6 +3457,21 @@ fn a_mac_lookup_with_no_ingress_port_is_unknown() {
     let branches = lookup.apply(&input, &ctx, &FlowState::new());
     let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
     assert_eq!(outcomes, [&Outcome::Unknown]);
+    assert_eq!(branches[0].reason.code, ReasonCode::UnknownAttribute);
+    assert_eq!(branches[0].reason.detail, "ingress port not known");
+    for (port, want) in [
+        ("p1", Outcome::Drop),
+        ("p2", Outcome::Forward(fid("sw1/p1/out"))),
+    ] {
+        let c = Context {
+            ingress_port: Attr::Known(port.into()),
+            ..ctx.clone()
+        };
+        let out = lookup.apply(&input, &c, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, want);
+        assert_eq!(out[0].packets, input);
+    }
 }
 
 #[test]
@@ -2814,6 +3499,22 @@ fn a_flood_with_no_ingress_port_is_unknown() {
     let branches = flood.apply(&input, &ctx, &FlowState::new());
     let outcomes: Vec<&Outcome> = branches.iter().map(|b| &b.outcome).collect();
     assert_eq!(outcomes, [&Outcome::Unknown]);
+    assert_eq!(branches[0].reason.code, ReasonCode::UnknownAttribute);
+    assert_eq!(branches[0].reason.detail, "ingress port not known");
+    for (port, other) in [("p1", "p2"), ("p2", "p1")] {
+        let c = Context {
+            ingress_port: Attr::Known(port.into()),
+            ..ctx.clone()
+        };
+        let out = flood.apply(&input, &c, &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(fid(&format!("sw1/{other}/out")))
+        );
+        assert_eq!(out[0].flood_copy.as_ref().unwrap().port.as_str(), other);
+        assert_eq!(out[0].packets, input);
+    }
 }
 
 #[test]
@@ -2837,6 +3538,18 @@ fn an_egress_marking_rewrite_is_a_declared_qos_write() {
     let ctx = Context::default();
     let branches = out.apply(&input, &ctx, &FlowState::new());
     check_contract(&out, &input, &ctx, &branches).unwrap();
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].outcome, Outcome::Forward(fid("r2/in/eth1")));
+    let pair = branches[0].packets.witness().unwrap();
+    assert_eq!(pair.original.dscp, FieldValue::Known(46));
+    assert_eq!(pair.current.dscp, FieldValue::Known(0));
+    assert_eq!(
+        branches[0].packets,
+        input.rewrite(&Rewrite {
+            dscp: Some(FieldValue::Known(0)),
+            ..Default::default()
+        })
+    );
 }
 
 #[test]
@@ -2951,11 +3664,47 @@ fn the_route_selection_separates_groups_with_the_same_hops() {
                 std::slice::from_ref(one.single_summary().unwrap())
             );
             if i < 2 {
-                assert!(matches!(got.as_slice(), [Summary::DependsOnPath(_)]));
+                assert_eq!(
+                    got,
+                    [Summary::DependsOnPath(
+                        [
+                            rsim_core::VerdictKind::Deliver,
+                            rsim_core::VerdictKind::Drop
+                        ]
+                        .into()
+                    )]
+                );
             } else {
                 assert!(
-                    matches!(got.as_slice(), [Summary::Same(Verdict::Unknown(r))] if r.code == ReasonCode::SelectionNotCollected)
+                    matches!(got.as_slice(), [Summary::Same(Verdict::Unknown(r))] if r.code == ReasonCode::SelectionNotCollected && r.detail.contains("r1/lookup"))
                 );
+            }
+            for answer in [&mixed, &one] {
+                let mut decisions = BTreeSet::new();
+                for b in answer.branches() {
+                    let part = b.packets.copy_to(&arena).filter_original(s);
+                    if part.is_empty() {
+                        continue;
+                    }
+                    assert_eq!(part, *s);
+                    let alt = b.steps.iter().find_map(|s| s.alternative.as_ref()).unwrap();
+                    assert_eq!(
+                        alt.kind,
+                        if i < 2 {
+                            AlternativeKind::Choice
+                        } else {
+                            AlternativeKind::Candidate
+                        }
+                    );
+                    assert_eq!(alt.count, 2);
+                    assert!(decisions.insert(alt.index));
+                    if alt.index == 0 {
+                        assert_eq!(b.verdict, &delivered_to_r1());
+                    } else {
+                        assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied));
+                    }
+                }
+                assert_eq!(decisions, BTreeSet::from([0, 1]));
             }
         }
     }
@@ -3080,20 +3829,36 @@ fn a_wide_flood_checks_room_before_cloning_each_copy() {
         ingress_port: Attr::Known("p0".into()),
         ..Context::default()
     };
-    assert!(
-        flood
-            .apply_bounded(&p, &ctx, &FlowState::new(), 1)
-            .is_none()
-    );
-    assert!(
-        flood
-            .apply_bounded(&p, &ctx, &FlowState::new(), 4094)
-            .is_none()
-    );
-    let copies = flood
-        .apply_bounded(&p, &ctx, &FlowState::new(), 4095)
-        .unwrap();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let polls = Arc::new(AtomicUsize::new(0));
+    let stop = rsim_core::work::Stop::when({
+        let polls = polls.clone();
+        move || {
+            polls.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    });
+    let measured = |room| {
+        polls.store(0, Ordering::Relaxed);
+        let result = stop.scope(|| flood.apply_bounded(&p, &ctx, &FlowState::new(), room));
+        (result, polls.load(Ordering::Relaxed))
+    };
+    for room in [1, 4094] {
+        let (none, checks) = measured(room);
+        assert!(none.is_none());
+        assert_eq!(checks, 2, "entry and exit only");
+    }
+    let (copies, checks) = measured(4095);
+    assert!(checks >= 2 + 4095 / 128);
+    let copies = copies.unwrap();
     assert_eq!(copies.len(), 4095);
+    for (i, b) in copies.iter().enumerate() {
+        let c = b.flood_copy.as_ref().unwrap();
+        assert_eq!(c.port.as_str(), format!("p{}", i + 1));
+        assert_eq!(c.index, i as u32);
+        assert_eq!(b.packets, p);
+        assert_eq!(b.outcome, Outcome::Forward(fid("sw/out")));
+    }
     rsim_engine::check_shape(&copies).unwrap();
 }
 
@@ -3262,11 +4027,13 @@ fn multicast_mac_admission_is_per_group_in_a_set() {
                     )
                     .unwrap();
                 let mut covered = input.empty();
+                let mut delivered = input.empty();
                 for branch in a.branches() {
                     let hits = branch.packets.copy_to(&arena).project_original();
                     assert_eq!(hits.difference(&covered), hits);
                     covered = covered.union(&hits);
                     if mac == group_mac && hits.difference(&packets[0]).is_empty() {
+                        delivered = delivered.union(&hits);
                         assert!(matches!(branch.verdict, Verdict::Deliver(_)));
                     } else {
                         assert!(
@@ -3277,6 +4044,14 @@ fn multicast_mac_admission_is_per_group_in_a_set() {
                     }
                 }
                 assert_eq!(covered, input);
+                assert_eq!(
+                    delivered,
+                    if mac == group_mac {
+                        input.intersect(&packets[0])
+                    } else {
+                        input.empty()
+                    }
+                );
             }
         }
     }
@@ -3343,15 +4118,40 @@ fn a_loop_partition_reports_the_qos_of_its_own_output() {
     });
     for input in [a.clone(), b.clone(), a.union(&b), b.union(&a)] {
         let answer = Executor::new(&t)
-            .run(&Query::set(input).with_ingress("r1", "eth1").without_reply())
+            .run(
+                &Query::set(input.clone())
+                    .with_ingress("r1", "eth1")
+                    .without_reply(),
+            )
             .unwrap();
+        let mut covered = input.empty();
         for branch in answer.branches() {
+            let packets = branch.packets.copy_to(&arena);
+            let original = packets.project_original();
+            assert!(covered.intersect(&original).is_empty());
+            covered = covered.union(&original);
+            for (p, dscp, ecn) in [(&a, 0, 0), (&b, 46, 2)] {
+                let cell = packets.filter_original(p);
+                if cell.is_empty() {
+                    continue;
+                }
+                assert_eq!(cell.project_original(), *p);
+                assert_eq!(
+                    cell.dscp(),
+                    rsim_core::Uniform::Value(FieldValue::Known(dscp))
+                );
+                assert_eq!(
+                    cell.ecn(),
+                    rsim_core::Uniform::Value(FieldValue::Known(ecn))
+                );
+            }
             assert!(matches!(branch.verdict,Verdict::Drop(r) if r.code==ReasonCode::Loop));
             for step in branch.steps {
                 assert_eq!(step.qos.dscp, step.output.dscp(), "{}", step.function);
                 assert_eq!(step.qos.ecn, step.output.ecn(), "{}", step.function);
             }
         }
+        assert_eq!(covered, input);
     }
 }
 
@@ -3363,6 +4163,7 @@ fn an_exhaustive_acl_permits_an_allocated_port() {
     for (port, ranges, uncertain) in [
         (To(32767), vec![(0, 32767), (32768, 65535)], false),
         (To(32768), vec![(0, 32767), (32768, 65535)], false),
+        (To(32768), vec![(0, 32767), (32769, 65535)], false),
         (Allocate, vec![(0, 65535)], false),
         (Allocate, vec![(0, 32767), (32769, 65535)], true),
         (Allocate, vec![(0, 32767), (32768, 65535)], false),
@@ -3426,20 +4227,29 @@ fn an_exhaustive_acl_permits_an_allocated_port() {
             .run(&Query::set(single(&t.arena(None), h)).with_ingress("r", "in"))
             .unwrap();
         assert!(a.replies.is_empty());
-        let b = a.branches().next().unwrap();
-        let pair = b.packets.witness().unwrap();
-        assert_eq!(pair.original.src_port, FieldValue::Known(40000));
-        if port == Allocate {
-            assert_eq!(pair.current.src_port, FieldValue::Unknown);
-        }
-        if uncertain {
-            assert!(matches!(b.verdict, Verdict::Unknown(_)));
-        } else {
-            assert!(
-                matches!(b.verdict, Verdict::Exit(_)),
-                "{port:?} {ranges:?} {:?}",
-                b.verdict
-            );
+        assert_eq!(a.branch_count(), 1);
+        for b in a.branches() {
+            let pair = b.packets.witness().unwrap();
+            assert_eq!(pair.original.src_port, FieldValue::Known(40000));
+            assert_eq!(pair.current.src_ip, FieldValue::Known(ip("198.51.100.2")));
+            if let To(fixed) = port {
+                assert_eq!(pair.current.src_port, FieldValue::Known(fixed));
+            } else {
+                assert_eq!(pair.current.src_port, FieldValue::Unknown);
+            }
+            if uncertain {
+                assert!(
+                    matches!(b.verdict,Verdict::Unknown(r) if r.code==ReasonCode::MatchUnknown && r.detail.contains("source port unknown"))
+                );
+            } else if port == To(32768) && ranges[1].0 == 32769 {
+                assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied));
+            } else {
+                assert!(
+                    matches!(b.verdict,Verdict::Exit(e) if e.interface.as_str()=="wg0"),
+                    "{port:?} {ranges:?} {:?}",
+                    b.verdict
+                );
+            }
         }
     }
 }
@@ -3469,18 +4279,16 @@ fn an_unknown_input_port_has_no_allocation_writer() {
     let mut h = udp("192.0.2.1", 22, "198.51.100.1", 53).with_ecn(1);
     h.dst_port = FieldValue::Unknown;
     let input = single(&SetArena::standalone(), h);
-    let decide = |state: &FlowState| {
-        let out = acl.apply(&input, &Context::default(), state);
-        check_partition(&input, &out).unwrap();
+    let decide = |acl: &AclMatch, packets: &PacketSet, state: &FlowState| {
+        let out = acl.apply(packets, &Context::default(), state);
+        check_partition(packets, &out).unwrap();
         assert_eq!(out.len(), 1);
-        out[0].outcome.clone()
+        assert_eq!(&out[0].packets, packets);
+        out.into_iter().next().unwrap()
     };
     let raw = FlowState::new();
-    assert_eq!(decide(&raw), Outcome::Unknown);
     let src = raw.with_unknown_rebound(&input, HeaderField::SrcPort);
-    assert_eq!(decide(&src), Outcome::Unknown);
     let dst = raw.with_unknown_rebound(&input, HeaderField::DstPort);
-    assert_eq!(decide(&dst), Outcome::Forward(d.id("next")));
     let session = rsim_core::Session {
         entry_flow: input.clone(),
         commit_flow: input.clone(),
@@ -3490,7 +4298,33 @@ fn an_unknown_input_port_has_no_allocation_writer() {
         created_by: d.id("nat"),
     };
     let (mut committed, _) = dst.with_session(&DeviceId::new("dev"), session);
-    assert_eq!(decide(&committed), Outcome::Forward(d.id("next")));
+    let mut deny = acl.clone();
+    deny.default = RuleAction::Deny;
+    for (state, source, destination) in [
+        (&raw, false, false),
+        (&src, true, false),
+        (&dst, false, true),
+        (&committed, false, true),
+    ] {
+        assert_eq!(state.has_port_writer(true), source);
+        assert_eq!(state.has_port_writer(false), destination);
+        let allowed = decide(&acl, &input, state);
+        assert_eq!(allowed.outcome, Outcome::Forward(d.id("next")));
+        assert!(allowed.reason.detail.contains("bounded"));
+        assert!(allowed.reason.detail.contains("default action"));
+        assert!(!allowed.reason.detail.contains("rule deny"));
+        let unknown = decide(&deny, &input, state);
+        assert_eq!(unknown.outcome, Outcome::Unknown);
+        assert_eq!(unknown.reason.code, ReasonCode::MatchUnknown);
+        for (port, expected) in [(53, Outcome::Forward(d.id("next"))), (54, Outcome::Drop)] {
+            let known = input.rewrite(&Rewrite {
+                dst_port: Some(FieldValue::Known(port)),
+                ..Default::default()
+            });
+            assert_eq!(decide(&deny, &known, state).outcome, expected);
+        }
+    }
+    assert!(input.arena().fault().is_none());
     committed.start_reply();
     assert!(committed.has_port_writer(true));
     assert!(!committed.has_port_writer(false));
@@ -3516,7 +4350,16 @@ fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
         assert_eq!(out.len(), 1);
         out.into_iter().next().unwrap()
     };
-    assert_eq!(decide(&sel).outcome, Outcome::Unknown);
+    let empty = decide(&sel);
+    assert_eq!(empty.outcome, Outcome::Drop);
+    assert_eq!(empty.reason.code, ReasonCode::NoNeighbour);
+    // Missing inventories from the edge and gateway collectors are
+    // incomplete even when they return no link pairs.
+    sel.inventory_complete = false;
+    let missing = decide(&sel);
+    assert_eq!(missing.outcome, Outcome::Unknown);
+    assert_eq!(missing.reason.code, ReasonCode::IncompleteTable);
+    sel.inventory_complete = true;
     for i in 1..=2 {
         sel.tunnels.push(OverlayTunnel {
             link: format!("WAN{i}"),
@@ -3532,7 +4375,11 @@ fn an_unpinned_overlay_needs_evidence_for_every_tunnel_before_dropping() {
     sel.tunnels[1].state = TunnelState::Up;
     assert_eq!(decide(&sel).outcome, Outcome::Forward(fid("edge1/t2")));
     sel.tunnels[1].state = TunnelState::NotCollected;
-    assert_eq!(decide(&sel).outcome, Outcome::Unknown);
+    let gap = decide(&sel);
+    assert_eq!(gap.outcome, Outcome::Unknown);
+    assert_eq!(gap.reason.code, ReasonCode::NotCollected);
+    assert_eq!(gap.spans, [SourceSpan::line("links", 2)]);
+    assert_eq!(gap.reason.detail, "tunnel state to hub1 not collected");
     sel.tunnels[1].state = TunnelState::Down;
     let dropped = decide(&sel);
     assert_eq!(dropped.outcome, Outcome::Drop);
@@ -3601,6 +4448,32 @@ fn route_choices_and_multicast_copies_are_admitted_as_complete_groups() {
         let expected = f.apply(&group, &ctx, &state);
         assert_eq!(expected.len(), 3);
         check_contract(f, &group, &ctx, &expected).unwrap();
+        let routing = f.id() == route.id();
+        let mut targets = BTreeSet::new();
+        for b in &expected {
+            assert_eq!(b.packets.project_original(), group.project_original());
+            if let Outcome::Forward(next) = &b.outcome {
+                assert!(targets.insert(next.clone()));
+                let port = b.ctx.egress_interface.known().unwrap();
+                assert_eq!(*next, d.id(&format!("out/{port}")));
+                if !routing {
+                    assert_eq!(b.flood_copy.as_ref().unwrap().port.as_str(), port.as_str());
+                }
+            } else {
+                assert!(!routing);
+                assert_eq!(b.outcome, Outcome::Unknown);
+                assert_eq!(b.reason.code, ReasonCode::IncompleteTable);
+                assert!(b.reason.detail.contains("outgoing interface not known"));
+            }
+        }
+        assert_eq!(
+            targets,
+            if routing {
+                [d.id("out/a"), d.id("out/b"), d.id("out/c")].into()
+            } else {
+                [d.id("out/a"), d.id("out/b")].into()
+            }
+        );
         let key = |b: &Branch| match (&b.alternative, &b.flood_copy) {
             (Some(a), None) => (a.index, a.count, a.key.clone()),
             (None, Some(c)) => (c.index, c.count, c.key.clone()),
@@ -3620,6 +4493,14 @@ fn route_choices_and_multicast_copies_are_admitted_as_complete_groups() {
         let other = packets("203.0.113.1");
         let control = f.apply(&other, &ctx, &state);
         assert_eq!(control.len(), 1);
+        assert_eq!(control[0].packets, other);
+        if routing {
+            assert_eq!(control[0].outcome, Outcome::Drop);
+            assert_eq!(control[0].reason.code, ReasonCode::NullRoute);
+        } else {
+            assert_eq!(control[0].outcome, Outcome::Unknown);
+            assert_eq!(control[0].reason.code, ReasonCode::IncompleteTable);
+        }
         let all = group.union(&other);
         let parts = f.apply_bounded(&all, &ctx, &state, 2).unwrap();
         check_contract(f, &all, &ctx, &parts).unwrap();
@@ -3685,6 +4566,41 @@ fn ip_ingress_splits_families_and_keeps_conflicting_reports_as_candidates() {
         let branches = f.apply(&both, &ctx, &state);
         assert_eq!(branches.len(), expected);
         check_contract(&f, &both, &ctx, &branches).unwrap();
+        for (family, set, status) in [("IPv4", &v4, &f.ipv4), ("IPv6", &v6, &f.ipv6)] {
+            let items: Vec<_> = branches.iter().filter(|b| &b.packets == set).collect();
+            let conflict = matches!(status, IpProcessing::Conflict(_));
+            assert_eq!(items.len(), if conflict { 2 } else { 1 });
+            for (index, b) in items.iter().enumerate() {
+                let spans = match status {
+                    IpProcessing::Enabled => vec![],
+                    IpProcessing::Disabled(s)
+                    | IpProcessing::Observed(s)
+                    | IpProcessing::Conflict(s)
+                    | IpProcessing::Unsupported(s) => s.clone(),
+                };
+                assert_eq!(b.spans, spans);
+                if conflict {
+                    let alt = b.alternative.as_ref().unwrap();
+                    assert_eq!(alt.kind, AlternativeKind::Candidate);
+                    assert_eq!(
+                        (alt.index, alt.count, alt.key.as_ref()),
+                        (index as u32, 2, family)
+                    );
+                    assert_eq!(b.assumption.as_ref(), Some(&alt.label));
+                } else {
+                    assert!(b.alternative.is_none());
+                }
+                if matches!(status, IpProcessing::Disabled(_)) || (conflict && index == 0) {
+                    assert_eq!(b.outcome, Outcome::Drop);
+                    assert_eq!(b.reason.code, ReasonCode::Denied);
+                } else if matches!(status, IpProcessing::Unsupported(_)) {
+                    assert_eq!(b.outcome, Outcome::Unknown);
+                    assert_eq!(b.reason.code, ReasonCode::UnhandledStanza);
+                } else {
+                    assert_eq!(b.outcome, Outcome::Forward(fid("edge1/vrf")));
+                }
+            }
+        }
     }
 }
 
@@ -4174,8 +5090,10 @@ fn converged_adjacency_preserves_longest_matches_and_an_inactive_only_route() {
             Some(VerdictKind::Deliver)
         );
         assert_eq!(a.branches().count(), 2);
+        let mut states = BTreeSet::new();
         for b in a.branches() {
             let up = b.state.link_state(&"a".into(), &"Po1".into()).unwrap();
+            assert!(states.insert(up));
             assert_eq!(b.state.link_state(&"b".into(), &"Po7".into()), Some(up));
             assert_eq!(b.state.link_state(&"third".into(), &"Po1".into()), None);
             let out = if up { yes } else { no };
@@ -4224,4 +5142,58 @@ fn converged_adjacency_preserves_longest_matches_and_an_inactive_only_route() {
         Some(VerdictKind::Deliver)
     );
     assert_eq!(answer.runs.len(), 2);
+    let arena = set.packets.arena();
+    for (dst, up_target, down_target) in [
+        ("10.0.0.7", "child", "middle"),
+        ("10.0.1.7", "coarse", "middle"),
+        ("10.1.1.7", "coarse", "miss"),
+        ("192.0.2.7", "miss", "backup"),
+    ] {
+        let cell = single(
+            arena,
+            Header::request(ip("198.51.100.2"), ip(dst), PROTO_TCP),
+        );
+        let mut seen = BTreeSet::new();
+        for b in answer.branches() {
+            let matched = b.packets.copy_to(arena).filter_original(&cell);
+            if matched.is_empty() {
+                continue;
+            }
+            assert_eq!(matched, cell);
+            let up = b.state.link_state(&"a".into(), &"Po1".into()).unwrap();
+            assert_eq!(b.state.link_state(&"b".into(), &"Po7".into()), Some(up));
+            assert!(seen.insert(up));
+            for span in assignment(up).spans {
+                assert!(b.steps[0].provenance.contains(&span));
+            }
+            assert!(
+                answer.runs[b.run]
+                    .assumption
+                    .as_ref()
+                    .unwrap()
+                    .contains("one unclassified survivor")
+            );
+            let out = if up { up_target } else { down_target };
+            assert_eq!(b.steps.last().unwrap().function, fid(out));
+            let hit = b
+                .steps
+                .iter()
+                .find(|s| s.function == fid("third/route"))
+                .unwrap();
+            assert_eq!(
+                hit.rib_guard,
+                if out == "miss" {
+                    RibGuardFlag::NotChecked
+                } else if up {
+                    RibGuardFlag::MatchesCollected
+                } else {
+                    RibGuardFlag::DiffersFromCollected
+                }
+            );
+            if out != "miss" {
+                assert!(hit.provenance.contains(&SourceSpan::line(out, 1)));
+            }
+        }
+        assert_eq!(seen, BTreeSet::from([true, false]));
+    }
 }

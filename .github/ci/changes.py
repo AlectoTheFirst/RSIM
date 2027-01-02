@@ -23,6 +23,9 @@ def classify(paths):
             _, crate, tail = path.split("/", 2)
             sweep |= crate in {"rsim-engine", "rsim-core", "rsim-dd", "rsim-functions", "rsim-topologies"}
             image |= not tail.startswith("tests/")
+        elif path == "tests/cases.rs":
+            # The engine integration binary includes the shared case runner.
+            sweep = True
         elif path.startswith("ui/"):
             image |= not path.startswith(("ui/test/", "ui/dist/", "ui/node_modules/"))
         elif path in {"Containerfile", ".dockerignore", "docker-bake.hcl"} or path.startswith(

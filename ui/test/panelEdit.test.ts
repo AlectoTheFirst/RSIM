@@ -71,6 +71,10 @@ describe("the write of a layer with its note", () => {
     vi.mocked(createDraft).mockResolvedValue(DRAFT);
     const apply = vi.fn();
     await addLayerNoted(null, false, null, LAYER, apply);
+    expect(vi.mocked(createDraft).mock.calls).toEqual([[{
+      base: null, layer: { title: null, enabled: true, edits: [{ kind: "state", text: "link-down r1:eth0" }] },
+    }]]);
+    expect(vi.mocked(createDraft).mock.invocationCallOrder[0]).toBeLessThan(apply.mock.invocationCallOrder[0]!);
     expect(apply).toHaveBeenCalledWith({ kind: "draft", scenario: DRAFT });
     expect(notes.at(-1)).toMatchObject({ text: "draft draft-1 created", problem: false });
     dismiss(notes.at(-1)!.id);
@@ -96,13 +100,16 @@ describe("the layer editor of the device panel", () => {
   it("stays open with its config text after a refused write, and gives the reason of the refusal", async () => {
     const write = vi.fn().mockRejectedValue(REFUSAL);
     await act(() => render(h(Probe, { write, id: "device:r1" }), container));
-    await act(() => state.open(CONFIG_EDIT));
+    const text = CONFIG_EDIT.text.replace("192.0.2.9", "192.0.2.99");
+    const edit = { kind: "merge-snippet" as const, device: "r1", section: "config", text };
+    await act(() => state.open({ ...CONFIG_EDIT, text }));
     let reason: string | null = null;
     await act(async () => {
-      reason = await state.run(null, EDITS);
+      reason = await state.run(null, [edit]);
     });
     expect(reason).toBe("layer 1 is refused");
-    expect(state.edit).toMatchObject(CONFIG_EDIT);
+    expect(write.mock.calls).toEqual([[null, [edit]]]);
+    expect(state.edit).toMatchObject({ ...CONFIG_EDIT, text });
     expect(state.busy).toBe(false);
   });
 
@@ -117,6 +124,26 @@ describe("the layer editor of the device panel", () => {
     expect(write).toHaveBeenCalledWith("Loopback 9", EDITS);
     expect(reason).toBeNull();
     expect(state.edit).toBeNull();
+  });
+
+  it.each(["success", "refusal"])("keeps the new editor through a late %s", async (result) => {
+    let finish!: () => void;
+    const write = () => new Promise<void>((resolve, reject) => {
+      finish = () => result === "success" ? resolve() : reject(REFUSAL);
+    });
+    await act(() => render(h(Probe, { write, id: "device:r1" }), container));
+    await act(() => state.open(CONFIG_EDIT));
+    let pending!: Promise<string | null>;
+    await act(() => { pending = state.run(null, EDITS); });
+    expect(state.busy).toBe(true);
+    await act(() => render(h(Probe, { write, id: "device:r2" }), container));
+    await act(() => state.open({ ...CONFIG_EDIT, text: "interface Loopback2" }));
+    const current = state.edit;
+    expect(current?.text).toBe("interface Loopback2");
+    expect(state.busy).toBe(false);
+    await act(async () => { finish(); expect(await pending).toBeNull(); });
+    expect(state.edit).toBe(current);
+    expect(state.busy).toBe(false);
   });
 
   it("closes when the panel shows another card", async () => {

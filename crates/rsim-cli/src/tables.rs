@@ -1733,6 +1733,13 @@ mod tests {
 
     #[test]
     fn bgp_session_row_needs_consensus_and_complete_counts() {
+        crate::cases::check!(
+            bgp_session_row_needs_consensus_and_complete_counts_case,
+            bgp_session_row_checked_totals_are_independent,
+        );
+    }
+
+    fn bgp_session_row_needs_consensus_and_complete_counts_case() {
         let v4 = json!({"peers":{"192.0.2.2":{"state":"Established","pfxRcd":5,"pfxSnt":6}}});
         let missing = bgp_columns(json!({"ipv4Unicast":v4}));
         assert_eq!(missing["state"], json!(["Established"]));
@@ -1750,7 +1757,6 @@ mod tests {
         assert!(partial["prefixes_sent"].is_null());
     }
 
-    #[test]
     fn bgp_session_row_checked_totals_are_independent() {
         let data = bgp_columns(json!({
             "ipv4Unicast":{"peers":{"192.0.2.2":{"state":"Established","pfxRcd":1,"pfxSnt":2}}},

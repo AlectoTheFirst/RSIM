@@ -405,6 +405,8 @@ pub struct DeviceScenario {
     pub ospf_differs: Arc<OspfDiffers>,
     /// A lower cost changed the winner only under observed link metrics.
     pub ospf_cost_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
+    /// For a fully replayed VRF, the prefixes still disputed after the cut.
+    pub ospf_cut_conflicts: Arc<BTreeMap<String, BTreeSet<Prefix>>>,
     /// Evidence that an observed route survives an isolated edit.
     pub exits: Option<Arc<ExitEvidence>>,
 }
@@ -1090,6 +1092,9 @@ pub(crate) fn finish<'a>(
                     }
                     let mut doubt = ospf.in_areas(&s.ospf_differs, vrf);
                     doubt.extend(b.ospf.in_areas(&s.ospf_differs, vrf));
+                    if let Some(conflicts) = s.ospf_cut_conflicts.get(vrf) {
+                        doubt.retain(|prefix| conflicts.contains(prefix));
+                    }
                     forward_with_attributes(
                         t,
                         b,

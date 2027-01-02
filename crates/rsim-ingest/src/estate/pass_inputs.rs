@@ -83,6 +83,7 @@ mod tests {
             })
             .collect();
         let mut pass: Vec<_> = PassInputs::Shared(&original).entries().collect();
+        assert_eq!(pass.len(), 16);
         assert!(
             pass.iter()
                 .zip(&original)
@@ -93,7 +94,9 @@ mod tests {
         };
         config[0] = 100;
         let preview = PassInputs::Preview(&pass);
-        for (i, input) in preview.entries().enumerate() {
+        let preview: Vec<_> = preview.entries().collect();
+        assert_eq!(preview.len(), 16);
+        for (i, input) in preview.into_iter().enumerate() {
             assert!(matches!(input, Cow::Borrowed(_)));
             assert_eq!(std::ptr::eq(input.as_ref(), &original[i]), i != 2);
             let Input::Vyos { config, .. } = input.as_ref() else {
@@ -105,10 +108,22 @@ mod tests {
             unreachable!()
         };
         assert_eq!(config[0], 2);
-        let copied = PassInputs::Edited(pass)
-            .entries()
-            .filter(|item| matches!(item, Cow::Owned(_)))
-            .count();
-        assert_eq!(copied, 1);
+        let edited: Vec<_> = PassInputs::Edited(pass).entries().collect();
+        assert_eq!(edited.len(), 16);
+        for (i, entry) in edited.iter().enumerate() {
+            assert_eq!(matches!(entry, Cow::Owned(_)), i == 2);
+            assert_eq!(std::ptr::eq(entry.as_ref(), &original[i]), i != 2);
+            let Input::Vyos {
+                name, file, config, ..
+            } = entry.as_ref()
+            else {
+                unreachable!()
+            };
+            assert_eq!(name, &format!("router{i}"));
+            assert_eq!(file, &format!("router{i}/config"));
+            assert_eq!(config.len(), 64 * 1024);
+            assert_eq!(config[0], if i == 2 { 100 } else { i as u8 });
+            assert!(config[1..].iter().all(|&b| b == i as u8));
+        }
     }
 }

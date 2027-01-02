@@ -64,6 +64,7 @@ it("retains physical hops and the dashed external boundary in overlay and fits t
   const g = buildGraph({ topology, ...pathGraphInput(paths) });
   const marks = visiblePathMarks(g, paths, "overlay", new Map());
   const id = exitId(exit);
+  expect(marks.cards).toEqual(new Set(["d:leaf1", "d:spine1", id]));
   const link = pairKey("physical", "d:spine1", id);
   expect(marks.pairs.has(link)).toBe(true);
   expect(g.pair.get(link)?.dashed).toBe(true);
@@ -88,7 +89,9 @@ it("keeps tunnel segments alongside the physical route only on overlay", () => {
   const tunnel = pairKey("overlay", "d:leaf1", "d:leaf2");
   const overlay = new Map([[0, [tunnel]]]);
   const physical = visiblePathMarks(g, paths, "physical", overlay);
-  expect(physical.pairs.size).toBe(2);
+  expect(physical.pairs).toEqual(new Set([
+    pairKey("physical", "d:leaf1", "d:spine1"), pairKey("physical", "d:spine1", "d:leaf2"),
+  ]));
   expect(visiblePathMarks(g, paths, "overlay", overlay).pairs).toEqual(new Set([...physical.pairs, tunnel]));
   expect(visiblePathMarks(g, paths, "underlay", overlay).pairs.size).toBe(0);
 });

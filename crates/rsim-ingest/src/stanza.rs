@@ -237,37 +237,63 @@ mod tests {
     use super::*;
     use rsim_store::{Format, canonical};
 
-    fn check(text: &str) {
+    fn check(text: &str, paths: &[&str]) {
         let canon = String::from_utf8(canonical(Format::Json, text.as_bytes()).unwrap()).unwrap();
         let doc = read_json(text.as_bytes()).unwrap();
         let lines: Vec<&str> = canon.lines().collect();
         assert_eq!(doc.lines as usize, lines.len(), "{canon}");
-        fn walk(s: &Stanza, lines: &[&str]) {
-            let first = lines[s.first_line as usize - 1].trim_start();
-            if !s.key.is_empty() && !s.key.chars().all(|c| c.is_ascii_digit()) {
-                assert!(first.starts_with(&format!("\"{}\"", s.key)), "{first}");
-            }
+        fn walk(s: &Stanza, lines: &[&str], path: &str, seen: &mut Vec<String>) {
             let last = lines[s.last_line as usize - 1].trim_end_matches(',');
             match &s.body {
                 Body::Object(c) if !c.is_empty() => assert!(last.trim() == "}", "{last}"),
                 Body::Array(c) if !c.is_empty() => assert!(last.trim() == "]", "{last}"),
                 _ => assert_eq!(s.first_line, s.last_line),
             }
-            for c in s.children() {
-                walk(c, lines);
+            for (index, c) in s.children().iter().enumerate() {
+                if matches!(s.body, Body::Array(_)) {
+                    assert_eq!(c.key, index.to_string());
+                } else {
+                    let first = lines[c.first_line as usize - 1].trim_start();
+                    assert!(first.starts_with(&format!("\"{}\":", c.key)), "{first}");
+                }
+                let next = format!("{path}/{}", c.key);
+                seen.push(next.clone());
+                walk(c, lines, &next, seen);
             }
         }
-        walk(&doc.root, &lines);
+        let mut seen = Vec::new();
+        walk(&doc.root, &lines, "", &mut seen);
+        assert_eq!(seen, paths);
     }
 
     #[test]
     fn the_line_ranges_match_the_canonical_form() {
-        check(r#"{"b": {"y": 1, "x": [1, {"k": "v"}, []]}, "a": {}, "c": "s", "d": null}"#);
+        check(
+            r#"{"b": {"y": 1, "x": [1, {"k": "v"}, []]}, "a": {}, "c": "s", "d": null}"#,
+            &[
+                "/a", "/b", "/b/x", "/b/x/0", "/b/x/1", "/b/x/1/k", "/b/x/2", "/b/y", "/c", "/d",
+            ],
+        );
         check(
             r#"{"interfaces": {"ethernet": {"eth0": {"address": ["192.0.2.1/24", "dhcp"], "vif": {"10": {"address": "198.51.100.1/24"}}}}}}"#,
+            &[
+                "/interfaces",
+                "/interfaces/ethernet",
+                "/interfaces/ethernet/eth0",
+                "/interfaces/ethernet/eth0/address",
+                "/interfaces/ethernet/eth0/address/0",
+                "/interfaces/ethernet/eth0/address/1",
+                "/interfaces/ethernet/eth0/vif",
+                "/interfaces/ethernet/eth0/vif/10",
+                "/interfaces/ethernet/eth0/vif/10/address",
+            ],
         );
-        check("[]");
-        check("{}");
+        check(
+            r#"{"rule":{"10":{"action":"accept"}}}"#,
+            &["/rule", "/rule/10", "/rule/10/action"],
+        );
+        check("[]", &[]);
+        check("{}", &[]);
     }
 
     #[test]

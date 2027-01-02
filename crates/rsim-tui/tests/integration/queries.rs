@@ -39,6 +39,13 @@ fn catalog() -> Catalog {
 
 #[test]
 fn a_path_command_gives_the_body_of_the_query_with_numbers_and_texts() {
+    crate::cases::check!(
+        a_path_command_gives_the_body_of_the_query_with_numbers_and_texts_case,
+        a_set_command_gives_each_value_as_a_text_and_the_mode_set,
+    );
+}
+
+fn a_path_command_gives_the_body_of_the_query_with_numbers_and_texts_case() {
     let c = parse(
         "path --source.ip 10.1.0.10 --destination.ip 10.2.0.10 --network.transport tcp --destination.port 22 --tcp_flags syn,ack --no-reply",
         &catalog(),
@@ -63,7 +70,6 @@ fn a_path_command_gives_the_body_of_the_query_with_numbers_and_texts() {
     assert!(flags.starts_with("--source.ip 10.1.0.10 "));
 }
 
-#[test]
 fn a_set_command_gives_each_value_as_a_text_and_the_mode_set() {
     let c = parse(
         "set --source.ip 172.31.10.0/24 --destination.port 53,80 --unstated all",
@@ -211,7 +217,54 @@ fn the_client_runs_a_query_and_reads_its_forms_and_a_step_over_http() {
             &[("source_lines".to_string(), "true".to_string())],
         )
         .unwrap();
-    assert!(step.source_lines.is_some());
+    assert_eq!(qid, rsim_contract::qid::of(&body.to_string()));
+    assert_eq!(r["href"], q);
+    assert_eq!(full.twin.id, TWIN);
+    assert_eq!(steps.twin.id, TWIN);
+    assert_eq!(
+        steps.answer.branches[0].steps[3].function,
+        "leaf1/vxlan-encap"
+    );
+    assert_eq!(steps.answer.branches[0].verdict.kind, "deliver");
+    assert_eq!(full.answer.branches[0].verdict.kind, "deliver");
+    let route: StepOut = api
+        .json(
+            &format!("{q}/branches/0/steps/4"),
+            &[("source_lines".into(), "true".into())],
+        )
+        .unwrap();
+    assert_eq!((route.reply_of, route.branch, route.step), (None, 0, 4));
+    assert_eq!(route.trace_step.function, "leaf1/route");
+    assert_eq!(
+        route.trace_step.reason.detail,
+        "192.0.2.2/32 in VRF default via 172.16.1.2 on eth1"
+    );
+    assert_eq!(
+        serde_json::to_value(&route.trace_step).unwrap(),
+        serde_json::to_value(&full.answer.branches[0].steps[4]).unwrap()
+    );
+    for (out, ranges) in [(&step, vec![(60, 62)]), (&route, vec![(10, 18), (14, 14)])] {
+        assert_eq!(
+            serde_json::to_value(&out.query).unwrap(),
+            serde_json::to_value(&full.query).unwrap()
+        );
+        let spans = out.source_lines.as_ref().unwrap();
+        assert_eq!(spans.len(), ranges.len());
+        for (span, range) in spans.iter().zip(ranges) {
+            let rsim_contract::source::StepSourceJson::Refused {
+                file,
+                first_line,
+                last_line,
+                error,
+            } = span
+            else {
+                panic!("{span:?}")
+            };
+            assert_eq!(file, "leaf1.conf");
+            assert_eq!((*first_line, *last_line), range);
+            assert_eq!(error.code.as_str(), "no_source_text");
+        }
+    }
     let bad = api.post::<Value>(&format!("{base}/queries"), &json!({"source.ip": "x"}));
     assert!(
         matches!(&bad, Err(ApiError::Problem { status: 422, .. })),
@@ -230,5 +283,17 @@ fn the_client_runs_a_query_and_reads_its_forms_and_a_step_over_http() {
     let answer = a.query.as_ref().unwrap().answer.as_ref().unwrap();
     assert!(answer.full);
     assert_eq!(answer.paths.len(), full.answer.branches.len());
+    assert_eq!(a.query.as_ref().unwrap().qid.as_deref(), Some(qid.as_str()));
+    assert_eq!((step.reply_of, step.branch, step.step), (None, 0, 3));
+    assert_eq!(step.twin.id, TWIN);
+    assert_eq!(step.trace_step.function, "leaf1/vxlan-encap");
+    assert_eq!(
+        serde_json::to_value(&step.trace_step).unwrap(),
+        serde_json::to_value(&full.answer.branches[0].steps[3]).unwrap()
+    );
+    assert_eq!(
+        serde_json::to_value(&step.query).unwrap(),
+        serde_json::to_value(&full.query).unwrap()
+    );
     rt.shutdown_background();
 }

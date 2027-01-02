@@ -26,6 +26,10 @@ fn twin() -> Twin {
     b.build().unwrap()
 }
 
+fn rsim_server() -> Verdict {
+    Verdict::Deliver(rsim_core::Destination::Endpoint("server".into()))
+}
+
 fn web(src: &str) -> Header {
     tcp(src, 40000, "10.4.0.10", 80)
 }
@@ -84,6 +88,19 @@ fn an_attachment_record_gives_the_ingress() {
             "{kind}"
         );
         assert!(i.host_confirmed());
+        let Ingress::Found {
+            basis: IngressBasis::Attachment(spans),
+            ..
+        } = i
+        else {
+            unreachable!()
+        };
+        let expected = if kind == "client" {
+            "r1.clients"
+        } else {
+            "r1.arp"
+        };
+        assert_eq!(spans, &[SourceSpan::line(expected, 1)]);
     }
 }
 
@@ -122,6 +139,72 @@ fn no_candidate_or_two_candidates_give_unknown_with_the_candidates() {
     };
     assert_eq!(r.code, ReasonCode::AmbiguousOwner);
     assert!(r.detail.contains("r1/eth0, r4/eth0"), "{r:?}");
+    let one_or_both = |both: bool| {
+        let mut b = ecmp();
+        let r1 = Dev::new("r1", nxos());
+        b.replace(|f| {
+            (f.id() == &fid("r1/in/eth0")).then(|| {
+                std::sync::Arc::new(r1.ingress("eth0", "source", 1))
+                    as std::sync::Arc<dyn rsim_core::NetFunction>
+            })
+        });
+        let mut filter = r1.acl(
+            "source",
+            "source",
+            vec![rule(
+                "deny-.55",
+                m_src_dst(&["10.1.0.55/32"], &[]),
+                rsim_functions::RuleAction::Deny,
+                r1.span(8, 8),
+            )],
+            "vrf",
+            7,
+        );
+        filter.default = rsim_functions::RuleAction::Permit;
+        b.add(filter);
+        for dev in ["r1", "r4"] {
+            if dev == "r4" && !both {
+                continue;
+            }
+            b.attachment(AttachmentRecord {
+                address: ip("10.1.0.55"),
+                device: dev.into(),
+                interface: "eth0".into(),
+                kind: AttachmentKind::Client,
+                host: "client-55".into(),
+                provenance: vec![SourceSpan::line(format!("{dev}.arp"), 1)],
+            });
+        }
+        b.build().unwrap()
+    };
+    let t = one_or_both(true);
+    let request = Query::path(&t, &web("10.1.0.55"));
+    assert!(
+        matches!(run(&t,&request).verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::AmbiguousOwner)
+    );
+    let on_r1 = run(&t, &request.clone().with_ingress("r1", "eth0"));
+    assert!(matches!(on_r1.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::Denied));
+    assert_eq!(
+        on_r1
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .last()
+            .unwrap()
+            .function,
+        fid("r1/source")
+    );
+    let on_r4 = run(&t, &request.with_ingress("r4", "eth0"));
+    assert_eq!(on_r4.verdict(), Some(&rsim_server()));
+    let unique = one_or_both(false);
+    let a = run(&unique, &Query::path(&unique, &web("10.1.0.55")));
+    assert_eq!(interface(only_ingress(&a)), "r1/eth0");
+    assert_eq!(a.verdict(), on_r1.verdict());
+    assert_eq!(
+        run(&unique, &Query::path(&unique, &web("10.1.0.10"))).verdict(),
+        Some(&rsim_server())
+    );
 }
 
 #[test]
@@ -138,6 +221,30 @@ fn in_set_mode_each_part_has_its_own_ingress() {
         .count();
     assert_eq!((a.runs.len(), found), (2, 1));
     assert_eq!(a.summary.len(), 2, "{:?}", a.summary);
+    for (i, r) in a.runs.iter().enumerate() {
+        let found = matches!(&r.ingress, Ingress::Found { .. });
+        let member = PacketSet::single(&arena, &web(if found { "10.1.0.10" } else { "8.8.8.8" }));
+        assert_eq!(r.input.copy_to(&arena), member);
+        let part = a
+            .summary
+            .iter()
+            .find(|p| p.packets.copy_to(&arena) == member)
+            .unwrap();
+        let paths = a.branches().filter(|b| b.run == i).collect::<Vec<_>>();
+        assert_eq!(paths.len(), if found { 2 } else { 1 });
+        if found {
+            assert_eq!(interface(&r.ingress), "r1/eth0");
+            assert!(r.ingress.host_confirmed());
+            assert_eq!(part.summary, rsim_engine::Summary::Same(rsim_server()));
+            assert!(paths.iter().all(|b| b.verdict == &rsim_server()));
+        } else {
+            assert!(
+                matches!(&part.summary,rsim_engine::Summary::Same(Verdict::Unknown(r)) if r.code==ReasonCode::UnknownAttribute)
+            );
+            assert!(paths[0].steps.is_empty());
+            assert!(a.reply_for(&paths[0]).is_none());
+        }
+    }
 }
 
 #[test]
@@ -186,15 +293,46 @@ fn the_reply_starts_at_the_interface_that_delivered_the_packets() {
 }
 
 #[test]
-fn the_ingress_table_has_no_spare_capacity() {
+fn the_ingress_table_retains_only_live_candidates_and_evidence() {
+    fn check_storage<T: Clone>(values: &Vec<T>) {
+        let bytes = |v: &Vec<T>| v.capacity() * std::mem::size_of::<T>();
+        let mut compact = Vec::with_capacity(values.len() + 256);
+        compact.extend_from_slice(values);
+        let staging = bytes(&compact);
+        compact.shrink_to_fit();
+        assert_eq!(compact.len(), values.len());
+        let used = std::mem::size_of_val(values.as_slice());
+        assert!(
+            used <= bytes(values) && bytes(values) <= bytes(&compact),
+            "used {used}, retained {}, compact {}, staging {staging}",
+            bytes(values),
+            bytes(&compact)
+        );
+    }
+
     let t = twin();
     let table = t.ingress_table();
-    assert!(!table.is_empty());
-    assert_eq!(table.spare_capacity(), 0);
-    for (p, cs) in table.entries() {
-        assert_eq!(cs.capacity(), cs.len(), "{p}");
+    for (addr, devices) in [("10.1.0.77", &["r1"][..]), ("10.1.0.55", &["r1", "r4"][..])] {
+        let rows = table.get(&rsim_core::Prefix::host(ip(addr))).unwrap();
+        assert_eq!(rows.len(), devices.len());
+        for (candidate, device) in rows.iter().zip(devices) {
+            assert!(candidate.record);
+            assert_eq!(candidate.device.as_str(), *device);
+            assert_eq!(candidate.interface.as_str(), "eth0");
+            assert_eq!(candidate.function.as_str(), format!("{device}/in/eth0"));
+            assert_eq!(
+                candidate.spans,
+                [SourceSpan::line(format!("{device}.arp"), 1)]
+            );
+        }
+    }
+    let mut compact = table.clone();
+    compact.shrink_to_fit();
+    assert!(table.heap_bytes() <= compact.heap_bytes());
+    for (_, cs) in table.entries() {
+        check_storage(cs);
         for c in cs {
-            assert_eq!(c.spans.capacity(), c.spans.len(), "{p}");
+            check_storage(&c.spans);
         }
     }
 }
@@ -207,7 +345,8 @@ fn groups_keep_prefix_order_and_every_attachment_past_the_run_limit() {
     use rsim_core::{AddrField, Prefix};
     use rsim_engine::{ExecOptions, RunBody};
 
-    for (width, v6) in [(255, false), (256, true), (257, false), (258, true)] {
+    assert_eq!(ExecOptions::default().max_runs, 256);
+    for (width, v6) in (255..=258).flat_map(|w| [(w, false), (w, true)]) {
         let t = attachments::builder(512, width, v6).build().unwrap();
         let q = attachments::query(&t, 512, v6).without_reply();
         let a = run(&t, &q);
@@ -229,16 +368,19 @@ fn groups_keep_prefix_order_and_every_attachment_past_the_run_limit() {
             };
             assert_eq!(interface.to_string(), format!("port-{i}"));
             let mut expected = Vec::new();
+            let mut members = q.packets.empty();
             for index in (i as u32..512).step_by(width as usize) {
                 let p = Prefix::host(attachments::address(index, v6));
                 assert!(packets.intersects_prefix(AddrField::Src, &p));
+                members = members.union(&q.packets.in_prefix(AddrField::Src, &p));
                 expected.push(SourceSpan::line("clients", index + 1));
                 if expected.len() == 1 {
                     expected.push(SourceSpan::line("switch", 1));
                 }
             }
             assert_eq!(spans, &expected);
-            if i < ExecOptions::default().max_runs {
+            assert_eq!(members, packets);
+            if i < 256 {
                 assert!(matches!(run.body, RunBody::Walked(_)));
                 assert!(matches!(outcomes[i], Verdict::Deliver(_)));
             } else {
@@ -291,6 +433,58 @@ fn grouped_ingress_matches_the_exact_prefix_walk_for_overlaps_and_unknown_addres
             .partition_by_prefix(AddrField::Src, t.ingress_table());
         let a = run(&t, &q);
         assert_eq!(a.runs.len(), 7);
+        let member = |i| {
+            q.packets
+                .in_prefix(AddrField::Src, &Prefix::host(attachments::address(i, v6)))
+        };
+        let group = |from, to| (from..=to).map(member).reduce(|a, b| a.union(&b)).unwrap();
+        let find = |set: PacketSet| {
+            &a.runs
+                .iter()
+                .find(|r| r.input.copy_to(q.packets.arena()) == set)
+                .unwrap()
+                .ingress
+        };
+        assert!(
+            matches!(find(member(0)),Ingress::NotFound(r) if r.code==ReasonCode::AmbiguousOwner)
+        );
+        for (set, port, lines) in [
+            (member(1).union(&member(3)), 1, vec![2, 4]),
+            (member(2), 0, vec![3]),
+        ] {
+            let got = find(set);
+            assert_eq!(interface(got), format!("edge/port-{port}"));
+            let mut spans = vec![
+                SourceSpan::line("clients", lines[0]),
+                SourceSpan::line("switch", 1),
+            ];
+            spans.extend(lines[1..].iter().map(|n| SourceSpan::line("clients", *n)));
+            assert!(
+                matches!(got,Ingress::Found{basis:IngressBasis::Attachment(s),..} if s==&spans)
+            );
+        }
+        let Ingress::NotFound(conflict) = find(group(4, 7)) else {
+            panic!("both networks cover 4..7")
+        };
+        assert_eq!(conflict.code, ReasonCode::AmbiguousOwner);
+        assert!(conflict.detail.contains("(edge/port-0 network:4)"));
+        assert!(conflict.detail.contains("(edge/port-1 network:3)"));
+        let got = find(group(8, 15));
+        assert_eq!(interface(got), "edge/port-0");
+        let Ingress::Found {
+            basis: IngressBasis::ConnectedNetwork { network, spans },
+            ..
+        } = got
+        else {
+            panic!()
+        };
+        assert_eq!(*network, Prefix::new(origin, host_len - 4));
+        assert_eq!(spans, &[SourceSpan::line("network", 4)]);
+        for set in [group(16, 31), unknown.clone()] {
+            assert!(
+                matches!(find(set),Ingress::NotFound(r) if r.code==ReasonCode::UnknownAttribute)
+            );
+        }
         let mut seen = Vec::new();
         for (p, candidates, packets) in old.matched {
             let i = ingress_of(&p, candidates);

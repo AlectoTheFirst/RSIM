@@ -788,16 +788,23 @@ impl L<'_> {
                     let mapping = self.mapping_problem(i, mode, native, &tagged, &tunnel_vlans);
                     match (
                         native.filter(|v| !vlans.contains(v)),
-                        used.iter().find(|v| unknown_vlans.contains(v)),
+                        used.first()
+                            .filter(|_| used.iter().all(|v| unknown_vlans.contains(v))),
                         native_tagged,
                     ) {
                         (Some(v), _, _) => {
                             Plan::Unknown(format!("VLAN {v} not in the config"), self.span(i.lines))
                         }
-                        (None, Some(v), _) => Plan::Unknown(
-                            format!("VLAN {v} with a line not lowered"),
-                            self.span(i.lines),
-                        ),
+                        (None, Some(v), _) => match st.vlan_issues.get(v) {
+                            Some((why, row)) => Plan::Unknown(
+                                why.clone(),
+                                row.clone().unwrap_or_else(|| self.span(i.lines)),
+                            ),
+                            None => Plan::Unknown(
+                                format!("VLAN {v} with a line not lowered"),
+                                self.span(i.lines),
+                            ),
+                        },
                         (None, None, _) if let Some(g) = vlan_gate => {
                             Plan::Unknown(g.reason(), self.span(g.lines))
                         }
@@ -1264,6 +1271,30 @@ impl L<'_> {
                     let mut stale_topo = Vec::new();
                     for &v in native.iter().chain(tagged.iter()) {
                         let key = (name.clone(), v);
+                        // A partially lowered VLAN on a trunk cannot affect
+                        // frames in other bridge domains. Gate both directions
+                        // and flood copies after classifying the wire tag.
+                        if unknown_vlans.contains(&v) {
+                            let mut spans = vec![span.clone()];
+                            let reason = match st.vlan_issues.get(&v) {
+                                Some((why, row)) => {
+                                    spans.extend(row.iter().cloned());
+                                    format!("{name}: {why}")
+                                }
+                                None => format!("{name}: VLAN {v} with a line not lowered"),
+                            };
+                            self.note(reason.clone());
+                            decisions.insert(
+                                self.bd(v),
+                                BridgePortDecision {
+                                    forwarding: None,
+                                    reason,
+                                    spans,
+                                },
+                            );
+                            copies.push((v, true));
+                            continue;
+                        }
                         // A disabled tree leaves this VLAN without a
                         // validated forwarding graph. Keep other VLANs
                         // on the same trunk independent.
@@ -1307,7 +1338,9 @@ impl L<'_> {
                             if let Some(Ok(tree)) = tree
                                 && let Some(decision) = tree.decision(self.dev, name, v)
                             {
-                                if decision.forwarding == Some(true) {
+                                // The same decision gates ingress and each
+                                // flood copy whose path may still be open.
+                                if decision.forwarding != Some(false) {
                                     copies.push((v, true));
                                 }
                                 decisions.insert(self.bd(v), decision);

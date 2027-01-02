@@ -86,10 +86,29 @@ mod tests {
         let flag = Arc::new(AtomicBool::new(false));
         let copy = flag.clone();
         let token = Stop::when(move || copy.load(Ordering::Acquire));
+        assert_eq!(
+            token
+                .run(|| {
+                    for _ in 0..256 {
+                        tick()
+                    }
+                    7
+                })
+                .unwrap(),
+            7
+        );
+        let nested = Stop::when(|| true);
         let mut count = 0;
         let result = token.run(|| {
             tick();
+            assert!(
+                nested
+                    .run(|| panic!("the inner token was cancelled"))
+                    .is_err()
+            );
+            assert!(!Stop::current().stopped());
             flag.store(true, Ordering::Release);
+            assert!(Stop::current().stopped());
             for _ in 0..128 {
                 tick();
                 count += 1;

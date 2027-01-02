@@ -11,6 +11,8 @@ use rsim_routing::Candidate;
 
 #[path = "../../rsim-test-support/benches/support/capped.rs"]
 mod capped;
+#[path = "support/mask_routes.rs"]
+mod mask_routes;
 
 fn measured<T>(build: impl FnOnce() -> T) -> (T, isize, isize) {
     let before = capped::reset_peak();
@@ -81,8 +83,13 @@ fn main() {
                     base + exceptions,
                     base_peak.max(base + local_peak)
                 );
-                for (expected, actual) in tables.into_iter().zip(compact) {
-                    assert_eq!(actual.into_table(), expected);
+                assert_eq!(tables.len(), count);
+                assert_eq!(compact.len(), count);
+                for (owner, (expected, actual)) in tables.into_iter().zip(compact).enumerate() {
+                    let actual = actual.into_table();
+                    mask_routes::check(&expected, width, owner);
+                    mask_routes::check(&actual, width, owner);
+                    assert_eq!(actual, expected);
                 }
             }
         }

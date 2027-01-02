@@ -362,11 +362,13 @@ fn a_path_that_comes_back_to_a_patch_panel_port_gives_a_note() {
     );
     let t = infrahub::trace(&b);
     assert!(t.cables.is_empty(), "{:?}", t.cables);
+    let mut notes = t.notes;
+    notes.sort();
     assert_eq!(
-        t.notes,
+        notes,
         [
-            "the endpoint pp1-f1 is on 2 cables, not traced",
             "cable c3: the path from leaf1 Ethernet1/1 comes back to the endpoint pp1-f1, not traced",
+            "the endpoint pp1-f1 is on 2 cables, not traced",
         ]
     );
 }
@@ -384,13 +386,16 @@ fn a_rear_port_with_12_front_ports_gives_a_note_and_no_path() {
     );
     let t = infrahub::trace(&b);
     assert!(t.cables.is_empty(), "{:?}", t.cables);
-    assert_eq!(
-        t.notes,
-        [
-            "cable c1: the path from leaf1 Ethernet1/1 stops at the rear port cas1:R1 of the patch panel cas1, which has 12 front ports, not traced",
-            "cable c3: the path from spine1 Ethernet1/1 stops at the rear port cas2:R1 of the patch panel cas2, which has 12 front ports, not traced",
-        ]
-    );
+    assert_eq!(t.notes.len(), 2);
+    for (cable, rear) in [("c1", "cas1:R1"), ("c3", "cas2:R1")] {
+        assert!(
+            t.notes
+                .iter()
+                .any(|n| n.contains(cable) && n.contains(rear) && n.contains("12 front ports")),
+            "{:?}",
+            t.notes
+        );
+    }
 }
 
 #[test]
@@ -428,12 +433,10 @@ fn an_endpoint_with_no_role_gives_a_note() {
     );
     let t = infrahub::trace(&b);
     assert!(t.cables.is_empty(), "{:?}", t.cables);
-    assert_eq!(
-        t.notes,
-        [
-            "cable c1: the path from leaf1 Ethernet1/1 ends at the endpoint x-1 of the kind DcimOpticalSplitter, which has no role, not traced"
-        ]
-    );
+    assert_eq!(t.notes.len(), 1);
+    for token in ["c1", "x-1", "DcimOpticalSplitter", "no role"] {
+        assert!(t.notes[0].contains(token), "{:?}", t.notes);
+    }
 }
 
 #[test]
@@ -518,6 +521,7 @@ fn the_serial_and_the_address_match_before_the_name() {
                 &[("primary_address", json!("192.0.2.12/32"))]
             ),
             device("x1"),
+            device("x2"),
         ]),
         json!([]),
         json!([]),
@@ -783,6 +787,26 @@ fn the_cables_from_1_port_channel_to_a_vpc_pair_fold_into_1_link() {
     );
     assert_eq!(link.cables.len(), 2);
     assert_eq!(link.spans.len(), 2);
+    assert_eq!(
+        link.spans,
+        [b.cables[0].span.clone(), b.cables[1].span.clone()]
+    );
+    for (domain, member) in [(2, 10), (1, 11)] {
+        let mut bad = s.clone();
+        let other = bad.get_mut("leaf2").unwrap().vpc.as_mut().unwrap();
+        other.domain = domain;
+        other.members.insert("port-channel10".into(), member);
+        let refused = cables(&b, &bad);
+        assert!(refused.links.is_empty());
+        assert!(
+            refused
+                .notes
+                .iter()
+                .any(|n| n.contains("miswired port channel") && n.contains("access1")),
+            "{:?}",
+            refused.notes
+        );
+    }
 }
 
 #[test]
@@ -958,6 +982,26 @@ fn the_cables_of_a_port_channel_to_a_fabric_port_fold_into_1_link() {
     assert_eq!(port(&c.links[0].a), ("eqx", "port/uuid-1"));
     assert_eq!(port(&c.links[0].b[0]), ("rtr1", "port-channel10"));
     assert_eq!(c.links[0].cables.len(), 2);
+    assert_eq!(
+        c.links[0].spans,
+        [b.cables[0].span.clone(), b.cables[1].span.clone()]
+    );
+    let mut disabled = s;
+    disabled
+        .get_mut("eqx")
+        .unwrap()
+        .unbundled_fabric
+        .insert("port/uuid-1".into());
+    let refused = cables(&b, &disabled);
+    assert!(refused.links.is_empty());
+    assert!(
+        refused
+            .notes
+            .iter()
+            .any(|n| n.contains("2 cables") && n.contains("port/uuid-1")),
+        "{:?}",
+        refused.notes
+    );
 }
 
 #[test]

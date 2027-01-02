@@ -613,6 +613,40 @@ mod tests {
         let sent: Vec<_> = x.advertised.iter().map(|p| p.prefix).collect();
         let got: Vec<_> = y.accepted.iter().map(|p| p.prefix).collect();
         assert_eq!(sent, got);
+        let networks = |text: &str| {
+            text.split_whitespace()
+                .map(|cidr| {
+                    let (ip, width) = cidr.split_once('/').unwrap();
+                    (
+                        ip.parse::<Ipv4Addr>().unwrap(),
+                        width.parse::<u8>().unwrap(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let frankfurt = networks(
+            "0.0.0.0/0 10.11.10.0/24 10.11.10.11/32 10.11.10.12/32 10.11.10.13/32 10.11.10.14/32
+            10.11.20.0/24 10.11.20.11/32 10.11.20.12/32 10.11.30.0/24 10.11.30.11/32 10.11.30.12/32
+            10.11.40.0/24 10.11.40.10/32 10.11.40.53/32 10.11.40.123/32 10.11.50.0/24 10.11.50.11/32
+            10.11.50.12/32 10.11.50.21/32 10.11.90.0/24 10.12.99.0/24 10.12.110.0/24 10.12.120.0/24
+            10.12.250.0/29 10.16.0.0/31 10.16.0.2/31 10.16.255.1/32 10.17.0.1/32 10.17.0.2/32
+            10.17.1.0/31 10.18.0.0/31 10.18.0.2/31 10.18.255.1/32 10.18.255.2/32 10.19.0.0/31
+            10.19.0.2/31 10.21.10.0/24 10.21.10.11/32 10.21.10.12/32 10.21.30.0/24 10.21.30.11/32
+            10.21.40.0/24 10.21.40.10/32 10.21.40.53/32 10.21.60.0/24 10.21.60.11/32 10.21.60.12/32
+            10.21.90.0/24 10.99.0.0/31 10.99.0.2/31 10.250.0.0/31 10.250.0.2/31 203.0.113.0/31",
+        );
+        let paris = networks(
+            "0.0.0.0/0 10.21.10.0/24 10.21.10.11/32 10.21.10.12/32 10.21.30.0/24 10.21.30.11/32
+            10.21.40.0/24 10.21.40.10/32 10.21.40.53/32 10.21.60.0/24 10.21.60.11/32 10.21.60.12/32
+            10.21.90.0/24 10.22.99.0/24 10.22.110.0/24 10.22.120.0/24 10.22.250.0/29 10.26.0.0/31
+            10.26.0.2/31 10.26.255.1/32 10.27.0.1/32 10.27.0.2/32 10.27.1.0/31 10.28.0.0/31
+            10.28.0.2/31 10.28.255.1/32 10.28.255.2/32 10.29.0.0/31 10.29.0.2/31 10.99.0.0/31
+            10.99.0.2/31 10.250.0.0/31 10.250.0.2/31 198.51.100.0/31",
+        );
+        assert_eq!(sent, frankfurt);
+        assert_eq!(prefixes(&y.received), frankfurt);
+        assert_eq!(prefixes(&x.accepted), paris);
+        assert_eq!(prefixes(&y.advertised), paris);
     }
 
     #[test]
@@ -731,6 +765,45 @@ mod history_tests {
             };
             let edge = raw("ams-edge1");
             let fw = raw("ams-fw1");
+            let networks = |device: &str, peer: &str| {
+                let d = e.devs.iter().position(|dev| dev.name == device).unwrap();
+                let neighbor = e.devs[d]
+                    .bgp
+                    .as_ref()
+                    .unwrap()
+                    .neighbors
+                    .iter()
+                    .find(|n| n.addr == peer.parse::<Ipv4Addr>().unwrap())
+                    .unwrap();
+                tables(&e, &t, d, neighbor)
+            };
+            let edge_paths = networks("ams-edge1", "10.1.102.0");
+            let fw_paths = networks("ams-fw1", "10.1.102.1");
+            let prefixes = |paths: &[Path]| paths.iter().map(|p| p.prefix).collect::<Vec<_>>();
+            let default = if up {
+                vec![(Ipv4Addr::UNSPECIFIED, 0)]
+            } else {
+                vec![]
+            };
+            for paths in [
+                &edge_paths.advertised,
+                &fw_paths.received,
+                &fw_paths.accepted,
+            ] {
+                assert_eq!(prefixes(paths), default, "cycle {cycle}");
+            }
+            for paths in [
+                &fw_paths.advertised,
+                &edge_paths.received,
+                &edge_paths.accepted,
+            ] {
+                assert_eq!(
+                    prefixes(paths),
+                    [(Ipv4Addr::new(10, 0, 0, 0), 8)],
+                    "cycle {cycle}"
+                );
+            }
+
             let (rx, tx, version, count) = session(&fw["bgp_sessions"], "10.1.102.1 ");
             let (received, sent, _, _) = session(&edge["bgp_sessions"], "10.1.102.0 ");
             assert_eq!(sent, rx);

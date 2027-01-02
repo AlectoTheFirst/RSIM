@@ -555,6 +555,13 @@ fn fib_rows() -> Vec<Vec<Value>> {
 
 #[test]
 fn the_rows_are_in_key_order_with_the_prefixes_in_numeric_order() {
+    crate::cases::check!(
+        the_rows_are_in_key_order_with_the_prefixes_in_numeric_order_case,
+        lpm_gives_the_longest_prefix_that_contains_the_address,
+    );
+}
+
+fn the_rows_are_in_key_order_with_the_prefixes_in_numeric_order_case() {
     let def = table::table("fib").unwrap();
     let f = frame_of(def, &fib_rows());
     let prefixes: Vec<Value> = (0..f.len()).map(|r| f.value(r, 2)).collect();
@@ -690,8 +697,19 @@ fn a_page_has_at_most_max_rows_rows_and_a_cursor_for_the_rest() {
             cursor: p.next,
             ..sel
         };
-        let p = show(def, &f, &rest).unwrap();
-        assert_eq!((p.rows.len(), p.next), (3, None));
+        let tail = show(def, &f, &rest).unwrap();
+        assert_eq!(
+            (tail.rows.len(), tail.total, tail.next),
+            (3, MAX_ROWS + 3, None)
+        );
+        for (index, row) in p.rows.iter().chain(&tail.rows).enumerate() {
+            let input = if rest.sort.is_some() {
+                MAX_ROWS + 2 - index
+            } else {
+                index
+            };
+            assert_eq!(row[0], format!("r{input:05}"), "index {index}");
+        }
     }
 }
 
@@ -708,7 +726,6 @@ fn unique_and_summarize_count_values() {
     assert_eq!(s[0].top[0], (json!("r1"), 3));
 }
 
-#[test]
 fn lpm_gives_the_longest_prefix_that_contains_the_address() {
     let def = table::table("fib").unwrap();
     let f = frame_of(def, &fib_rows());
@@ -827,7 +844,7 @@ fn an_index_gives_the_rows_of_a_device_a_mac_address_and_a_prefix() {
                 json!(format!("02:00:00:00:00:{:02x}", i % 40)),
                 json!(format!("eth{}", i % 5)),
                 json!("dynamic"),
-                json!([]),
+                json!([format!("input:{i}")]),
             ]
         })
         .collect();
@@ -845,9 +862,32 @@ fn an_index_gives_the_rows_of_a_device_a_mac_address_and_a_prefix() {
     assert!(p.candidates.is_some());
     let got = show(def, &f, &sel).unwrap();
     // i % 7 == 3 and i % 40 == 10: i = 10 + 40k with (10 + 40k) % 7 == 3.
-    let want = (0..400).filter(|i| i % 7 == 3 && i % 40 == 10).count();
-    assert_eq!(got.total, want);
-    assert!(got.rows.iter().all(|r| r[0] == json!("sw3")));
+    let mut want = vec![rows[10].clone(), rows[290].clone()];
+    oracle::key_order(def, &mut want);
+    assert_eq!(got.total, want.len());
+    assert_eq!(got.rows, want);
+    for (field, value) in [("device", "sw3"), ("mac", "02:00:00:00:00:0a")] {
+        let single = Selection {
+            filters: [(field.into(), vec![value.into()])].into(),
+            ..Selection::default()
+        };
+        let mut want: Vec<_> = rows
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                if field == "device" {
+                    i % 7 == 3
+                } else {
+                    i % 40 == 10
+                }
+            })
+            .map(|(_, r)| r.clone())
+            .collect();
+        oracle::key_order(def, &mut want);
+        let got = show(def, &f, &single).unwrap();
+        assert_eq!(got.total, want.len(), "{field}");
+        assert_eq!(got.rows, want, "{field}");
+    }
 
     let def = table::table("arp").unwrap();
     let rows: Vec<Vec<Value>> = (0..300)
@@ -858,7 +898,7 @@ fn an_index_gives_the_rows_of_a_device_a_mac_address_and_a_prefix() {
                 json!(format!("198.51.{}.{}", i / 100, i % 100)),
                 json!("02:00:00:00:00:01"),
                 json!("reachable"),
-                json!([]),
+                json!([format!("input:{i}")]),
             ]
         })
         .collect();
@@ -868,7 +908,11 @@ fn an_index_gives_the_rows_of_a_device_a_mac_address_and_a_prefix() {
         typed: [("ip.in_prefix".to_string(), "198.51.1.0/24".to_string())].into(),
         ..Selection::default()
     };
-    assert_eq!(show(def, &f, &sel).unwrap().total, 100);
+    let mut expected = rows[100..200].to_vec();
+    oracle::key_order(def, &mut expected);
+    let got = show(def, &f, &sel).unwrap();
+    assert_eq!(got.total, 100);
+    assert_eq!(got.rows, expected);
 }
 
 #[test]
@@ -886,7 +930,7 @@ fn an_equality_filter_on_a_text_column_with_many_values_finds_each_value() {
                 } else {
                     json!("dynamic")
                 },
-                json!([]),
+                json!([format!("input:{i}")]),
             ]
         })
         .collect();
@@ -900,15 +944,19 @@ fn an_equality_filter_on_a_text_column_with_many_values_finds_each_value() {
     ] {
         for column in ["port", "mac"] {
             let i = def.columns.iter().position(|c| c.name == column).unwrap();
-            let n = rows
+            let mut matching: Vec<_> = rows
                 .iter()
                 .filter(|r| r[i].as_str().is_some_and(|v| want.iter().any(|w| w == v)))
-                .count();
+                .cloned()
+                .collect();
+            oracle::key_order(def, &mut matching);
             let sel = Selection {
                 filters: [(column.to_string(), want.clone())].into(),
                 ..Selection::default()
             };
-            assert_eq!(show(def, &f, &sel).unwrap().total, n, "{column} {want:?}");
+            let got = show(def, &f, &sel).unwrap();
+            assert_eq!(got.total, matching.len(), "{column} {want:?}");
+            assert_eq!(got.rows, matching, "{column} {want:?}");
         }
     }
 }

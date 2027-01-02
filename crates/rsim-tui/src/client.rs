@@ -50,6 +50,7 @@ pub enum ApiError {
     Problem {
         status: u16,
         code: String,
+        node_count: Option<usize>,
         title: String,
         detail: String,
     },
@@ -91,6 +92,7 @@ struct ProblemJson {
     detail: String,
     #[serde(default)]
     code: String,
+    node_count: Option<usize>,
 }
 
 fn problem(status: u16, body: &mut dyn Read) -> ApiError {
@@ -108,6 +110,7 @@ fn problem(status: u16, body: &mut dyn Read) -> ApiError {
     ApiError::Problem {
         status,
         code: p.code,
+        node_count: p.node_count,
         title,
         detail: p.detail,
     }

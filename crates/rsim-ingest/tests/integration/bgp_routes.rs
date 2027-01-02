@@ -106,6 +106,13 @@ fn the_ios_xr_tables_with_the_table_of_the_advertised_routes() {
 
 #[test]
 fn the_nxos_tables_with_2_paths_an_empty_table_and_failed_commands() {
+    crate::cases::check!(
+        the_nxos_tables_with_2_paths_an_empty_table_and_failed_commands_case,
+        an_nxos_best_value_of_bestpath_marks_the_path,
+    );
+}
+
+fn the_nxos_tables_with_2_paths_an_empty_table_and_failed_commands_case() {
     use Direction::*;
     use Outcome::*;
     let t = tables("nxos", "routes-nxos.json");
@@ -132,6 +139,13 @@ fn the_nxos_tables_with_2_paths_an_empty_table_and_failed_commands() {
 
 #[test]
 fn the_vyos_tables_check_the_table_key_and_the_prefix_counter() {
+    crate::cases::check!(
+        the_vyos_tables_check_the_table_key_and_the_prefix_counter_case,
+        a_vyos_accepted_table_checks_each_present_prefix_counter,
+    );
+}
+
+fn the_vyos_tables_check_the_table_key_and_the_prefix_counter_case() {
     use Direction::*;
     use Outcome::*;
     let t = tables("vyos", "routes-vyos.json");
@@ -157,7 +171,6 @@ fn the_vyos_tables_check_the_table_key_and_the_prefix_counter() {
     );
 }
 
-#[test]
 fn an_nxos_best_value_of_bestpath_marks_the_path() {
     let json = String::from_utf8(fixture("routes-nxos.json"))
         .unwrap()
@@ -176,7 +189,6 @@ fn an_nxos_best_value_of_bestpath_marks_the_path() {
     assert!(!paths[1].best);
 }
 
-#[test]
 fn a_vyos_accepted_table_checks_each_present_prefix_counter() {
     for (count, expect) in [(1, Outcome::Complete), (2, Outcome::Failed)] {
         let data = serde_json::json!({"default":{"192.0.2.1":{

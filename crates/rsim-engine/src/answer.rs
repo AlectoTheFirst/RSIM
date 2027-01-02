@@ -1187,6 +1187,13 @@ mod tests {
                 &mut room,
             );
             assert_eq!(allowed - room, allowed.min(4));
+            let both =
+                Summary::DependsOnPath(BTreeSet::from([VerdictKind::Drop, VerdictKind::Deliver]));
+            let grid = [
+                [both.clone(), Summary::SameKind(VerdictKind::Drop)],
+                [Summary::SameKind(VerdictKind::Deliver), both],
+            ];
+            let mut residual = packet(1, 1).empty();
             for a in 1..=2 {
                 for b in 1..=2 {
                     let p = packet(a, b);
@@ -1195,19 +1202,24 @@ mod tests {
                         .filter(|part| p.is_subset(&part.packets))
                         .collect();
                     assert_eq!(parts.len(), 1);
-                    let expected = combine_paths(&[
-                        rows[usize::from(a - 1)].summary.clone(),
-                        cols[usize::from(b - 1)].summary.clone(),
-                    ]);
+                    let expected = &grid[usize::from(a - 1)][usize::from(b - 1)];
                     if usize::from((a - 1) * 2 + b) <= allowed {
-                        assert_eq!(parts[0].summary, expected);
+                        assert_eq!(&parts[0].summary, expected);
                     } else {
+                        residual = residual.union(&p);
                         assert!(
                             matches!(parts[0].summary.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::SetBudget)
                         );
                     }
                 }
             }
+            let budgeted=result.iter().filter(|part| matches!(part.summary.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::SetBudget)).fold(residual.empty(),|set,p|set.union(&p.packets));
+            assert_eq!(budgeted, residual);
+            let coverage = result.iter().fold(residual.empty(), |set, p| {
+                assert!(set.intersect(&p.packets).is_empty());
+                set.union(&p.packets)
+            });
+            assert_eq!(coverage, rows[0].packets.union(&rows[1].packets));
         }
         assert_eq!(arena.fault(), None);
     }

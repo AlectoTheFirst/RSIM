@@ -264,30 +264,31 @@ impl JsonSchema for IngressRef {
 
 #[test]
 fn ingress_round_trip() {
-    for (device, interface) in [
-        ("pve-lab/node/pve1", "tap101i0"),
-        ("lab/edge/edge1", "GE1"),
-        ("r1", "Ethernet1/3"),
-        ("sw1", "port/4"),
+    for (device, interface, wire) in [
+        (
+            "pve-lab/node/pve1",
+            "tap101i0",
+            "pve-lab/node/pve1/tap101i0",
+        ),
+        ("lab/edge/edge1", "GE1", "lab/edge/edge1/GE1"),
+        ("r1", "Ethernet1/3", "r1/Ethernet1/3"),
+        ("sw1", "port/4", "sw1/port/4"),
+        ("Core/SW1", "port/4", "Core%2FSW1/port/4"),
+        (
+            "ent/transport/public",
+            "port/4",
+            "ent/transport/public/port/4",
+        ),
+        ("A%2FB/C", "port/4", "A%252FB%2FC/port/4"),
     ] {
         let input = IngressRef {
-            device: device.to_string(),
-            interface: interface.to_string(),
+            device: device.into(),
+            interface: interface.into(),
         };
         let encoded = serde_json::to_string(&input).unwrap();
+        assert_eq!(encoded, serde_json::to_string(wire).unwrap(), "{device}");
         assert_eq!(serde_json::from_str::<IngressRef>(&encoded).unwrap(), input);
+        assert_eq!(wire.parse::<IngressRef>().unwrap(), input);
     }
     assert!("lab/node/pve1".parse::<IngressRef>().is_err());
-}
-
-#[test]
-fn an_ingress_of_a_device_id_with_a_slash_round_trips() {
-    for device in ["Core/SW1", "ent/transport/public", "A%2FB/C"] {
-        let input = IngressRef {
-            device: device.into(),
-            interface: "port/4".into(),
-        };
-        let encoded = serde_json::to_string(&input).unwrap();
-        assert_eq!(serde_json::from_str::<IngressRef>(&encoded).unwrap(), input);
-    }
 }

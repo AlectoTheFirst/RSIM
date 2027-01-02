@@ -96,6 +96,20 @@ pub fn path(keys: &[String]) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    const VENDOR_WORDS: &[&str] = &[
+        "authenticationkey",
+        "ciscoauthentication",
+        "encryptedpassword",
+        "md5key",
+        "password",
+        "plaintextpassword",
+        "presharedkey",
+        "presharedsecret",
+        "privatekey",
+        "psk",
+        "secret",
+        "sharedsecretkey",
+    ];
     use super::*;
     use crate::mask::{MASKED, check, json_lines};
 
@@ -171,6 +185,19 @@ mod tests {
         assert!(text.contains(MASKED));
         assert!(text.contains("192.0.2.65/26"), "{text}");
         assert!(text.contains("PUBLICKEY"), "{text}");
+        let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            got["interfaces"]["wireguard"]["wg0"]["peer"]["site2"],
+            json!({"public-key":"PUBLICKEY","preshared-key":"<secret>"})
+        );
+        assert_eq!(
+            got["interfaces"]["pppoe"]["pppoe0"]["authentication"],
+            json!({"username":"user","password":"<secret>"})
+        );
+        assert_eq!(
+            got["protocols"]["bgp"]["neighbor"]["192.0.2.2"],
+            json!({"remote-as":"65001","password":"<secret>"})
+        );
         assert!(text.contains("\"remote-as\": \"65001\""), "{text}");
         assert!(text.contains("\"username\": \"user\""), "{text}");
         assert!(text.contains("\"holding-time\": \"600\""), "{text}");
@@ -214,7 +241,7 @@ mod tests {
     #[test]
     fn a_secret_that_the_user_names_is_masked() {
         let bytes = user_named().to_string();
-        check::masked(
+        let got = check::masked(
             "vyos",
             Format::Json,
             bytes.as_bytes(),
@@ -227,6 +254,27 @@ mod tests {
                 "sftp://<secret>@192.0.2.5/cfg",
                 "\"mode\": \"client\"",
             ],
+        );
+        let got: serde_json::Value = serde_json::from_str(&got.join("\n")).unwrap();
+        let db = &got["container"]["name"]["db"];
+        assert_eq!(
+            db["environment"],
+            json!({"DB_PASS":{"value":"<secret>"}, "AUTH":{"value":"<secret>"}})
+        );
+        for key in ["arguments", "command", "entrypoint"] {
+            assert_eq!(db[key], "<secret>");
+        }
+        assert_eq!(
+            got["service"]["event-handler"]["event"]["e1"]["script"]["environment"]["API_AUTH"]["value"],
+            "<secret>"
+        );
+        assert_eq!(
+            got["system"]["config-management"]["commit-archive"]["source"]["s1"]["url"],
+            "scp://<secret>@192.0.2.5/archive"
+        );
+        assert_eq!(
+            got["interfaces"]["openvpn"]["vtun0"]["openvpn-option"],
+            json!(["<secret>", "<secret>"])
         );
     }
 
@@ -242,14 +290,10 @@ mod tests {
             merge(&mut v[k.as_str()], x);
         }
         let mut listed = serde_json::Map::new();
-        for (i, w) in crate::mask::SECRET_KEYS.iter().enumerate() {
+        for (i, w) in check::KEYS.iter().enumerate() {
             listed.insert(w.to_string(), json!(format!("FAKEK{i}")));
         }
-        for (i, w) in crate::mask::SECRET_WORDS
-            .iter()
-            .chain(SECRET_WORDS)
-            .enumerate()
-        {
+        for (i, w) in check::WORDS.iter().chain(VENDOR_WORDS).enumerate() {
             listed.insert(
                 format!("x-{w}-y"),
                 json!({"FAKENAME": [format!("FAKEW{i}")]}),
@@ -304,12 +348,16 @@ mod tests {
 
     #[test]
     fn each_word_of_the_vyos_list_is_masked() {
-        for w in SECRET_WORDS {
+        for w in VENDOR_WORDS {
             let v = json!({"a": {format!("x-{w}"): "FAKESECRET", *w: "FAKESECRET"}});
             let text = json_lines(v.to_string().as_bytes(), &MASK)
                 .unwrap()
                 .join("\n");
-            assert!(!text.contains("FAKESECRET"), "{w}: {text}");
+            let got: serde_json::Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(
+                got,
+                json!({"a": {format!("x-{w}"): "<secret>", *w: "<secret>"}})
+            );
         }
     }
 
@@ -341,6 +389,18 @@ mod tests {
             &["FAKEVYOSPASSWORD", "FAKEPEERGROUPPASSWORD", "BBBB"],
             &[],
         );
-        assert!(lines.iter().filter(|l| l.contains(MASKED)).count() >= 3);
+        let got: serde_json::Value = serde_json::from_str(&lines.join("\n")).unwrap();
+        for path in [
+            "/interfaces/pppoe/pppoe0/authentication/password",
+            "/interfaces/wireguard/wg0/private-key",
+            "/protocols/bgp/neighbor/192.0.2.2/password",
+            "/protocols/bgp/peer-group/UPSTREAM/password",
+        ] {
+            assert_eq!(got.pointer(path), Some(&json!("<secret>")), "{path}");
+        }
+        let source: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+        let peers = &got["interfaces"]["wireguard"]["wg0"]["peer"];
+        assert!(peers["vpn"]["public-key"].is_string());
+        assert_eq!(peers, &source["interfaces"]["wireguard"]["wg0"]["peer"]);
     }
 }

@@ -349,6 +349,13 @@ mod tests {
             t.id,
             TwinJson::named(TIME, "dc-move", &["2".into()], layers).id
         );
+        let edited = TwinJson::named(
+            TIME,
+            "dc-move",
+            &["1".into()],
+            vec!["link-down r1:eth1".into()],
+        );
+        assert_ne!(t.id, edited.id);
         let r = ScenarioRef::parse(&t.id).unwrap();
         assert_eq!(r.base, "snapshot-2026-11-22-140512");
         assert_eq!(r.second, TIME / 1000);

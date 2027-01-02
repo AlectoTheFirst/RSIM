@@ -1,5 +1,6 @@
 // The button "Replace the pin" of the device panel: when it shows, the
 // request of a press, the toast after it and the problem of a refusal.
+import { checkCases } from "./cases";
 import { h, render } from "preact";
 import { act } from "preact/test-utils";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -64,16 +65,24 @@ describe("a press of Replace the pin", () => {
     globalThis.fetch = real;
   });
 
-  it("posts the request of the device and shows a toast", async () => {
-    answer(200, { device: "r 1" });
-    await act(() => render(h(Probe, { device: "r 1" }), container));
-    expect(state.busy).toBe(false);
-    await act(() => state.press());
-    expect(sent).toEqual(["POST /v1/inventory/devices/r%201/replace-pin"]);
-    expect(shown?.text).toBe("pin replacement requested for r 1");
-    expect(refused).toEqual([]);
-    expect(state.busy).toBe(false);
-  });
+  it("posts the request of the device and shows a toast", checkCases([
+    ["posts the request of the device and shows a toast", async () => {
+      answer(200, { device: "r 1" });
+      await act(() => render(h(Probe, { device: "r 1" }), container));
+      expect(state.busy).toBe(false);
+      await act(() => state.press());
+      expect(sent).toEqual(["POST /v1/inventory/devices/r%201/replace-pin"]);
+      expect(shown?.text).toBe("pin replacement requested for r 1");
+      expect(refused).toEqual([]);
+      expect(state.busy).toBe(false);
+    }],
+    ["calls the route of the device", async () => {
+      sent = [];
+      answer(200, { device: "canonical-name" });
+      await expect(replacePin("r2")).resolves.toBe("canonical-name");
+      expect(sent).toEqual(["POST /v1/inventory/devices/r2/replace-pin"]);
+    }],
+  ]));
 
   it("gives the problem of a refusal and shows no toast", async () => {
     answer(403, { code: "forbidden", title: "Forbidden", status: 403, detail: "this route needs the scope rsim.inventory.pins" });
@@ -83,11 +92,5 @@ describe("a press of Replace the pin", () => {
     expect(refused.map((p) => p.detail)).toEqual(["this route needs the scope rsim.inventory.pins"]);
     expect(shown).toBeNull();
     expect(state.busy).toBe(false);
-  });
-
-  it("calls the route of the device", async () => {
-    answer(200, { device: "r2" });
-    await expect(replacePin("r2")).resolves.toBe("r2");
-    expect(sent).toEqual(["POST /v1/inventory/devices/r2/replace-pin"]);
   });
 });

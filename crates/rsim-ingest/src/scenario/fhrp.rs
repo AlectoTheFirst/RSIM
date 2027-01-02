@@ -1283,19 +1283,31 @@ mod tests {
     #[test]
     fn duplicate_primary_addresses_do_not_break_priority_ties() {
         let a = member("a", 150, true, "192.0.2.2", FhrpState::Other);
-        let b = member("b", 150, true, "192.0.2.2", FhrpState::Other);
-        assert!(matches!(
-            elect_partition(&[a.clone(), b.clone()]),
-            Election::Unknown(_)
-        ));
-        let vrrp = |m: Member| Member { hsrp: false, ..m };
-        let old = vrrp(member("old", 100, false, "192.0.2.3", FhrpState::Active));
-        for pair in [[a.clone(), b.clone()], [b, a]] {
+        let b = member("b", 150, true, "192.0.2.2", FhrpState::Standby);
+        let duplicate = Election::Unknown("active router not known after a layer changes the group: multiple candidates share the highest priority and primary address".into());
+        let vrrp = |m: Member| Member {
+            hsrp: false,
+            collected: Some(FhrpState::Other),
+            ..m
+        };
+        let old = Member {
+            hsrp: false,
+            ..member("old", 100, false, "192.0.2.3", FhrpState::Active)
+        };
+        let all_other = Member {
+            collected: Some(FhrpState::Other),
+            ..b.clone()
+        };
+        assert_eq!(elect_partition(&[a.clone(), all_other]), Election::Unknown("active router not known after a layer changes the group: no collected standby router in the group".into()));
+        for mut pair in [[a.clone(), b.clone()], [b, a]] {
+            assert_eq!(elect_partition(&pair), duplicate);
+            let [one, two] = pair.clone().map(vrrp);
+            assert_eq!(elect(&[old.clone(), one, two]), duplicate);
+            pair.iter_mut().find(|m| m.device == "b").unwrap().ip =
+                Some("192.0.2.4".parse().unwrap());
+            assert_eq!(elect_partition(&pair), active("b"));
             let [one, two] = pair.map(vrrp);
-            assert!(matches!(
-                elect(&[old.clone(), one, two]),
-                Election::Unknown(_)
-            ));
+            assert_eq!(elect(&[old.clone(), one, two]), active("b"));
         }
     }
 
@@ -1315,7 +1327,9 @@ mod tests {
         assert_eq!(elect(&[a.clone(), b.clone()]), active("r2"));
         // An equal priority with a higher address and preempt is not known.
         let b = Member { priority: 100, ..b };
-        assert!(matches!(elect(&[a, b]), Election::Unknown(_)));
+        let pair = [a, b];
+        assert_eq!(elect(&pair), Election::Unknown("active router not known after a layer changes the group: r2 Vlan10 preempts at the priority 100 of the active router".into()));
+        assert_eq!(elect_with(&pair, &BTreeSet::from(["r2"])), active("r1"));
     }
 
     #[test]
@@ -1336,7 +1350,8 @@ mod tests {
     fn a_lower_priority_of_the_active_router_is_not_known() {
         let a = member("r1", 90, false, "192.0.2.2", FhrpState::Active);
         let b = member("r2", 80, true, "192.0.2.3", FhrpState::Other);
-        assert!(matches!(elect(&[a, b]), Election::Unknown(_)));
+        assert_eq!(elect(&[a.clone(), b.clone()]), Election::Unknown("active router not known after a layer changes the group: r1 Vlan10 has a lower priority, and a router outside the twin can take the group".into()));
+        assert_eq!(elect(&[Member { priority: 100, ..a }, b]), active("r1"));
     }
 
     #[test]
@@ -1358,11 +1373,33 @@ mod tests {
             ..member("r3", 150, true, "192.0.2.9", FhrpState::Other)
         };
         assert_eq!(elect(&[a.clone(), b]), active("r1"));
-        let tracked = Member {
-            unknown: Some("track 1".into()),
+        // A non-owner can cross the incumbent's priority as the track changes.
+        let contender = Member {
+            priority: 160,
             ..owner
         };
-        assert!(matches!(elect(&[a, tracked]), Election::Unknown(_)));
+        assert_eq!(elect(&[a.clone(), contender.clone()]), active("r2"));
+        assert_eq!(
+            elect(&[
+                a.clone(),
+                Member {
+                    priority: 140,
+                    ..contender.clone()
+                }
+            ]),
+            active("r1")
+        );
+        let tracked = Member {
+            unknown: Some("track 1".into()),
+            ..contender
+        };
+        assert_eq!(
+            elect(&[a, tracked]),
+            Election::Unknown(
+                "active router not known after a layer changes the group: r2 Vlan10: track 1"
+                    .into()
+            )
+        );
     }
 
     #[test]

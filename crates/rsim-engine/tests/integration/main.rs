@@ -14,3 +14,6 @@ mod set_mode;
 mod share;
 mod transport;
 mod tunnel;
+
+#[path = "../../../../tests/cases.rs"]
+mod cases;

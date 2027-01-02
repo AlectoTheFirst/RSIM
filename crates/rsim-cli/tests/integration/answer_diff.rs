@@ -13,7 +13,6 @@ fn stored() -> AnswerJson {
     serde_json::from_str::<PathAnswerOut>(text).unwrap().answer
 }
 
-#[test]
 fn an_answer_has_no_difference_from_itself_or_from_other_spans() {
     let a = stored();
     let d = diff::answer(&a, &a);
@@ -27,6 +26,14 @@ fn an_answer_has_no_difference_from_itself_or_from_other_spans() {
 
 #[test]
 fn a_changed_step_gives_the_first_different_step_of_its_branch() {
+    crate::cases::check!(
+        a_changed_step_gives_the_first_different_step_of_its_branch_case,
+        an_answer_has_no_difference_from_itself_or_from_other_spans,
+        a_branch_of_a_next_hop_that_is_gone_is_removed,
+    );
+}
+
+fn a_changed_step_gives_the_first_different_step_of_its_branch_case() {
     let before = stored();
     let mut after = before.clone();
     after.branches[1].steps[4].reason.detail = "other".into();
@@ -58,7 +65,6 @@ fn a_changed_step_gives_the_first_different_step_of_its_branch() {
     assert!(c.reply.is_none());
 }
 
-#[test]
 fn a_branch_of_a_next_hop_that_is_gone_is_removed() {
     let before = stored();
     let mut after = before.clone();

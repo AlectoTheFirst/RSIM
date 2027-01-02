@@ -17,7 +17,15 @@ fn brute(prefixes: &[Prefix], a: IpAddr) -> Option<usize> {
     prefixes
         .iter()
         .enumerate()
-        .filter(|(_, p)| p.contains(a))
+        .filter(|(_, p)| match (a, p.addr()) {
+            (IpAddr::V4(x), IpAddr::V4(y)) => {
+                (u32::from(x) ^ u32::from(y)).leading_zeros() >= u32::from(p.len())
+            }
+            (IpAddr::V6(x), IpAddr::V6(y)) => {
+                (u128::from(x) ^ u128::from(y)).leading_zeros() >= u32::from(p.len())
+            }
+            _ => false,
+        })
         .max_by_key(|(_, p)| p.len())
         .map(|(i, _)| i)
 }
@@ -81,6 +89,10 @@ proptest! {
         prefixes in prop::collection::vec(prefix(), 0..40),
         addrs in prop::collection::vec(address(), 2..12),
     ) {
+        let mut prefixes=prefixes;
+        let mut addrs=addrs;
+        prefixes.extend(["10.0.0.0/24","10.0.0.128/25"].map(|p|p.parse::<Prefix>().unwrap()));
+        addrs.extend(["10.0.0.127","10.0.0.128","10.0.0.255","10.0.1.0"].map(|a|a.parse::<IpAddr>().unwrap()));
         let prefixes = unique(prefixes);
         let t: TriePrefixTable<usize> =
             prefixes.iter().enumerate().map(|(i, p)| (*p, i)).collect();
@@ -95,6 +107,14 @@ proptest! {
         }
         let part = all.partition_by_prefix(AddrField::Dst, &t);
         prop_assert!(part.uncertain.is_empty());
+        let mut covered = part.unmatched.clone();
+        for (prefix,index,set) in &part.matched {
+            prop_assert_eq!(prefix,&prefixes[**index]);
+            prop_assert!(!set.is_empty() && covered.intersect(set).is_empty());
+            covered=covered.union(set);
+        }
+        prop_assert_eq!(covered,all);
+        prop_assert_eq!(arena.fault(),None);
         for a in &addrs {
             let s = one(*a);
             let want = brute(&prefixes, *a);
@@ -105,7 +125,11 @@ proptest! {
                 .map(|(_, v, _)| **v)
                 .collect();
             match want {
-                Some(i) => prop_assert_eq!(got, vec![i], "{}", a),
+                Some(i) => {
+                    prop_assert_eq!(got,vec![i],"{}",a);
+                    prop_assert!(s.is_subset(&part.matched.iter().find(|(_,v,_)|**v==i).unwrap().2));
+                    prop_assert!(s.intersect(&part.unmatched).is_empty());
+                }
                 None => {
                     prop_assert!(got.is_empty(), "{}", a);
                     prop_assert!(s.is_subset(&part.unmatched), "{}", a);
@@ -178,9 +202,19 @@ proptest! {
         let uni = |n: u32| if shortcut { uniform.get(&n).copied() } else { None };
         let part = all.partition_by_group(AddrField::Dst, &t, &key, &uni);
         prop_assert!(part.uncertain.is_empty());
-        let mut keys: Vec<usize> = part.groups.iter().map(|g| g.key).collect();
-        keys.dedup();
-        prop_assert_eq!(keys.len(), part.groups.len());
+        let mut expected = BTreeMap::new();
+        let mut rest = all.empty();
+        for a in &addrs {
+            let slot = if let Some(i)=brute(&prefixes,*a) {
+                expected.entry(i%groups).or_insert_with(||all.empty())
+            } else {&mut rest};
+            *slot=slot.union(&one(*a));
+        }
+        let actual: BTreeMap<_,_> = part.groups.iter().map(|g|(g.key,g.packets.clone())).collect();
+        prop_assert_eq!(actual.len(),part.groups.len());
+        prop_assert_eq!(actual,expected);
+        prop_assert_eq!(&rest,&part.unmatched);
+        prop_assert_eq!(arena.fault(),None);
         for a in &addrs {
             let s = one(*a);
             let got: Vec<usize> = part
@@ -380,6 +414,28 @@ proptest! {
         let uni = |n: u32| if shortcut { uniform.get(&n).copied() } else { None };
         let part = all.partition_by_group(AddrField::Dst, &t, &key, &uni);
         let (want, unmatched) = reference_groups(&all, &t, &key, &uni);
+        // Longest match by descending masks, independent of the trie walk.
+        let mut rest = spec_set(&arena,&dsts,false);
+        prop_assert_eq!(&part.uncertain,&all.difference(&rest));
+        let mut ordered:Vec<_> = prefixes.iter().enumerate().collect();
+        ordered.sort_by_key(|(_,p)|std::cmp::Reverse(p.len()));
+        let mut expected = BTreeMap::new();
+        for (i,p) in ordered {
+            let mask = PacketSet::from_spec(&arena,&rsim_core::SetSpec {
+                dst_ip:Some(vec![*p]),..Default::default()
+            });
+            let slice = rest.intersect(&mask);
+            if !slice.is_empty() {
+                let set = expected.entry(i%groups).or_insert_with(||all.empty());
+                *set=set.union(&slice);
+                rest=rest.difference(&slice);
+            }
+        }
+        prop_assert_eq!(&part.unmatched,&rest);
+        prop_assert_eq!(part.groups.len(),expected.len());
+        for g in &part.groups {
+            prop_assert_eq!(expected.remove(&g.key),Some(g.packets.clone()));
+        }
         prop_assert!(arena.fault().is_none());
         let got: Vec<(usize, Vec<usize>, Vec<u32>, PacketSet)> = part
             .groups
@@ -476,6 +532,7 @@ proptest! {
         unknown in any::<bool>(),
     ) {
         let mut addrs = addrs;
+        addrs.push(dsts[0].0.addr());
         addrs.sort();
         addrs.dedup();
         let arena = SetArena::standalone();
@@ -485,7 +542,20 @@ proptest! {
         prop_assert!(arena.fault().is_none());
         prop_assert!(part.uncertain.difference(&all).is_empty());
         prop_assert!(unknown || part.uncertain.is_empty());
-        let known = all.difference(&part.uncertain);
+        let known = spec_set(&arena,&dsts,false);
+        let rewritten = if unknown {
+            spec_set(&arena,&dsts[..1],false).rewrite(&rsim_core::Rewrite {dst_ip:Some(FieldValue::Unknown),..Default::default()})
+        } else {known.empty()};
+        prop_assert_eq!(&part.uncertain,&rewritten);
+        if unknown {
+            let address = dsts[0].0.addr();
+            let fixed = rewritten.rewrite(&rsim_core::Rewrite{dst_ip:Some(FieldValue::Known(address)),..Default::default()});
+            let fixed_part = fixed.partition_by_address(AddrField::Dst,&addrs,&key);
+            prop_assert!(fixed_part.uncertain.is_empty() && fixed_part.unmatched.is_empty());
+            prop_assert_eq!(fixed_part.groups.len(),1);
+            prop_assert_eq!(&fixed_part.groups[0].packets,&fixed);
+            prop_assert_eq!(fixed_part.groups[0].key,key(addrs.binary_search(&address).unwrap()));
+        }
         let host = |i: usize| known.in_prefix(AddrField::Dst, &Prefix::host(addrs[i]));
         let (want, rest) = reference_values(&known, addrs.len(), &host, &key);
         prop_assert_eq!(groups_of(&part), want);
@@ -498,7 +568,11 @@ proptest! {
         vnis in prop::collection::vec(vni(), 0..12),
         groups in 1u32..4,
     ) {
+        let mut sent = sent;
         let mut vnis = vnis;
+        sent.extend([0,31,16_777_215]);
+        vnis.retain(|v|*v!=31);
+        vnis.extend([0,16_777_215]);
         vnis.sort();
         vnis.dedup();
         let arena = SetArena::standalone();
@@ -513,7 +587,10 @@ proptest! {
         let part = all.partition_by_vxlan_vni(&vnis, &key);
         prop_assert!(arena.fault().is_none());
         prop_assert!(part.uncertain.is_empty());
-        let one = |i: usize| all.vxlan_vni(vnis[i]);
+        let one = |i: usize| if sent.contains(&vnis[i]) {vxlan(&arena,vnis[i])} else {all.empty()};
+        for (i,v) in vnis.iter().enumerate() {
+            prop_assert_eq!(all.vxlan_vni(*v),one(i));
+        }
         let (want, rest) = reference_values(&all, vnis.len(), &one, &key);
         prop_assert_eq!(groups_of(&part), want);
         prop_assert_eq!(&part.unmatched, &rest);
@@ -593,7 +670,15 @@ fn a_partition_puts_an_unknown_address_by_the_entries_of_its_family() {
         ("2001:db8::1", &["2001:db8::/32", "0.0.0.0/0"], 1),
         ("2001:db8::1", &["198.51.100.0/24", "0.0.0.0/0"], 2),
     ];
-    for (addr, prefixes, at) in cases {
+    let winners = [
+        Some("0.0.0.0/0"),
+        Some("192.0.2.0/24"),
+        None,
+        Some("::/0"),
+        Some("2001:db8::/32"),
+        None,
+    ];
+    for ((addr, prefixes, at), winner) in cases.into_iter().zip(winners) {
         let a: IpAddr = addr.parse().unwrap();
         let h = Header::request(a, a, PROTO_TCP);
         let known = PacketSet::single(&arena, &h);
@@ -609,9 +694,14 @@ fn a_partition_puts_an_unknown_address_by_the_entries_of_its_family() {
         let mut groups: BTreeMap<Prefix, PacketSet> = BTreeMap::new();
         let mut uncertain = known.empty();
         let mut unmatched = known.empty();
-        match t.longest_match(a) {
-            Some((p, _)) => {
-                groups.insert(p, known.clone());
+        let completed = unknown.rewrite(&rsim_core::Rewrite {
+            dst_ip: Some(FieldValue::Known(a)),
+            ..Default::default()
+        });
+        assert_eq!(completed, known);
+        match winner {
+            Some(p) => {
+                groups.insert(p.parse().unwrap(), known.clone());
             }
             None => unmatched = unmatched.union(&known),
         }
@@ -683,7 +773,11 @@ proptest! {
                 .map(|(p, v, _)| (*p, **v))
                 .collect();
             match brute(&prefixes, *a) {
-                Some(i) => prop_assert_eq!(got, vec![(prefixes[i], model[&prefixes[i]])], "{}", a),
+                Some(i) => {
+                    prop_assert_eq!(got,vec![(prefixes[i],model[&prefixes[i]])],"{}",a);
+                    let (_,_,set) = part.matched.iter().find(|(p,_,_)|*p==prefixes[i]).unwrap();
+                    prop_assert!(s.is_subset(set) && s.intersect(&part.unmatched).is_empty());
+                }
                 None => {
                     prop_assert!(got.is_empty(), "{}", a);
                     prop_assert!(s.is_subset(&part.unmatched), "{}", a);
@@ -725,6 +819,15 @@ proptest! {
             .chain([again.unmatched.clone()])
             .collect();
         prop_assert_eq!(again_sets, kept);
+        prop_assert!(again.uncertain.is_empty());
+        let keys = |part:&rsim_core::PrefixPartition<'_,usize>| part.matched.iter().map(|(p,v,_)|(*p,**v)).collect::<Vec<_>>();
+        prop_assert_eq!(keys(&part),keys(&again));
+        let mut covered = again.unmatched;
+        for (_,_,set) in again.matched {
+            prop_assert!(!set.is_empty() && set.intersect(&covered).is_empty());
+            covered = covered.union(&set);
+        }
+        prop_assert_eq!(covered,all);
         prop_assert!(arena.fault().is_none(), "{:?}", arena.fault());
     }
 }

@@ -2,7 +2,9 @@
 //! MAC lookup, flood, port egress, wireless attachment and the hand-off to
 //! the router.
 
-use rsim_core::{Destination, EndpointId, FieldValue, Header, PROTO_TCP, ReasonCode, Verdict};
+use rsim_core::{
+    Destination, EndpointId, FieldValue, Header, PROTO_TCP, PrefixTable, ReasonCode, Verdict,
+};
 use rsim_engine::{Answer, Executor, Query, Twin};
 use rsim_topologies::*;
 
@@ -126,7 +128,21 @@ fn an_unknown_mac_floods_to_the_other_forwarding_ports_only() {
         .filter_map(|b| b.steps.iter().find_map(|s| s.flood_copy.as_ref()))
         .map(|c| c.port.to_string())
         .collect();
-    assert!(copies.contains(&"port/6".to_string()), "{copies:?}");
+    assert_eq!(copies, ["port/1", "port/3", "port/6"]);
+    for (i, b) in a.branches().enumerate() {
+        let c = b.steps.iter().find_map(|s| s.flood_copy.as_ref()).unwrap();
+        assert_eq!(c.flood.as_str(), "sw1/flood");
+        assert_eq!((c.index, c.count), (i as u32, 3));
+        assert_eq!(
+            b.steps.last().unwrap().function.as_str(),
+            ["r1/handoff", "ap1/flood", "sw1/port/6/out"][i]
+        );
+        if i == 2 {
+            assert_eq!(b.verdict, &deliver("h3"));
+        } else {
+            assert!(matches!(b.verdict,Verdict::Drop(r) if r.code==ReasonCode::Denied));
+        }
+    }
     assert!(!copies.contains(&"port/2".to_string()), "{copies:?}");
     assert!(!copies.contains(&"port/5".to_string()), "{copies:?}");
     // The copy to port 6 reaches h3, so the flood delivers.
@@ -145,11 +161,45 @@ fn an_unknown_mac_floods_to_the_other_forwarding_ports_only() {
 fn a_host_on_a_local_network_with_no_mac_is_unknown() {
     let t = twin();
     let a = run(&t, tcp_to("192.0.2.10", "192.0.2.40"));
-    assert!(
-        matches!(a.verdict(), Some(Verdict::Unknown(_))),
-        "{:?}",
-        a.verdict()
-    );
+    let missing = |a: &Answer| {
+        assert_eq!(a.branch_count(), 1);
+        assert!(
+            matches!(a.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::UnknownAttribute && r.detail=="no MAC of the local destination")
+        );
+        assert_eq!(functions(a, 0), ["sw1/host/port/2"]);
+    };
+    missing(&a);
+    for known in ["192.0.2.41", "192.0.2.40"] {
+        let mut builder = layer2_site();
+        builder.replace(|f| {
+            if f.id().as_str() != "sw1/host/port/2" {
+                return None;
+            }
+            let mut host = (f as &dyn std::any::Any)
+                .downcast_ref::<rsim_functions::HostResolution>()
+                .unwrap()
+                .clone();
+            host.hosts.insert(
+                rsim_core::Prefix::host(ip(known)),
+                rsim_functions::HostMac {
+                    mac: H3_MAC,
+                    spans: vec![],
+                },
+            );
+            Some(std::sync::Arc::new(host))
+        });
+        let t = builder.build().unwrap();
+        let a = run(&t, tcp_to("192.0.2.10", "192.0.2.40"));
+        if known.ends_with(".40") {
+            assert_eq!(a.verdict(), Some(&deliver("h3")));
+        } else {
+            missing(&a);
+        }
+        assert_eq!(
+            run(&t, tcp_to("192.0.2.10", "192.0.2.13")).verdict(),
+            Some(&deliver("h3"))
+        );
+    }
 }
 
 /// The assumptions of the first steps of the reply branches.

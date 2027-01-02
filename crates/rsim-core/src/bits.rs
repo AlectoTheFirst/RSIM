@@ -782,6 +782,21 @@ mod tests {
         h.dst_mac = FieldValue::Known(Mac([0xa, 0xb, 0xc, 0xd, 0xe, 0xf]));
         let bits = encode(&h).expect("1 address family");
         assert!(bits.iter().all(Option::is_some));
+        let read = |start: usize, stride: usize, width: usize| {
+            (0..width).fold(0u64, |acc, i| {
+                (acc << 1) | u64::from(bits[start + i * stride].unwrap())
+            })
+        };
+        assert_eq!(read(0, 1, 5), 0b11000);
+        assert_eq!(read(16, 1, 1), 0);
+        assert_eq!(read(20, 1, 8), 6);
+        assert_eq!(read(28, 2, 32), 0x02020202);
+        assert_eq!(read(29, 2, 32), 0x0a000001);
+        assert_eq!(read(284, 2, 16), 22);
+        assert_eq!(read(285, 2, 16), 40000);
+        assert_eq!(read(316, 1, 8), 2);
+        assert_eq!(read(412, 2, 48), 0x0a0b0c0d0e0f);
+        assert_eq!(read(413, 2, 48), 0x010203040506);
         let back = decode(&|b| bits[b as usize] == Some(true));
         assert_eq!(back, h);
     }

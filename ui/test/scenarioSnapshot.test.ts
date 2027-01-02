@@ -48,7 +48,7 @@ describe("a draft outliving its base snapshot", () => {
 
   it("does not retry a scenario against a different snapshot after a 410", async () => {
     const notify = vi.fn();
-    const fetch = vi.fn(async () => new Response(JSON.stringify({
+    const fetch = vi.fn(async (_url: string) => new Response(JSON.stringify({
       code: "snapshot_replaced", detail: base + " is replaced by " + held,
     }), { status: 410, headers: { "content-type": "application/problem+json" } }));
     vi.stubGlobal("fetch", fetch);
@@ -57,7 +57,10 @@ describe("a draft outliving its base snapshot", () => {
       await expect(getTopology(id, {})).rejects.toMatchObject({ status: 410 });
       await expect(getImpact(id, { against: base })).rejects.toMatchObject({ status: 410 });
       expect(fetch).toHaveBeenCalledTimes(2);
-      expect(notify).toHaveBeenCalledWith(id);
+      expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+        "/v1/twins/" + id + "/topology", "/v1/twins/" + id + "/impact?against=" + base,
+      ]);
+      expect(notify.mock.calls).toEqual([[id], [id]]);
     } finally {
       onReplaced(null);
       vi.unstubAllGlobals();

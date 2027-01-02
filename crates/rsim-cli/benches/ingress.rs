@@ -50,7 +50,21 @@ fn main() {
                         assert_eq!(a.replies.len(), expected);
                         let work = checks::preflight(&a, true);
                         assert_eq!(work.unique_replies, expected);
+                        assert_eq!(rendered.ingress.len(), expected);
+                        assert_eq!(rendered.replies.len(), expected);
                         for (i, run) in a.runs.iter().enumerate() {
+                            let ingress = &rendered.ingress[i];
+                            assert_eq!(ingress.device.as_deref(), Some("edge"));
+                            assert_eq!(ingress.interface.as_ref().unwrap(), &format!("port-{i}"));
+                            let reply = &rendered.replies[i];
+                            assert!(reply.ran);
+                            assert_eq!(reply.forward_branch, i);
+                            let back = reply.answer.as_ref().unwrap();
+                            assert_eq!(back.branches.len(), 1);
+                            assert_eq!(
+                                back.branches[0].verdict.reason.as_ref().unwrap().code,
+                                "no_route"
+                            );
                             let Ingress::Found { basis, .. } = &run.ingress else {
                                 panic!("missing ingress")
                             };
@@ -62,6 +76,24 @@ fn main() {
                                 };
                                 assert_eq!(spans.len(), (n / width) as usize + 1);
                                 assert_eq!(spans[0].first_line, i as u32 + 1);
+                                let mut want = (i as u32..n)
+                                    .step_by(width as usize)
+                                    .map(|j| ("clients", j + 1, j + 1))
+                                    .collect::<Vec<_>>();
+                                want.push(("switch", 1, 1));
+                                let mut actual = spans
+                                    .iter()
+                                    .map(|s| (s.file.as_ref(), s.first_line, s.last_line))
+                                    .collect::<Vec<_>>();
+                                let mut encoded = ingress
+                                    .provenance
+                                    .iter()
+                                    .map(|s| (s.file.as_str(), s.first_line, s.last_line))
+                                    .collect::<Vec<_>>();
+                                actual.sort_unstable();
+                                encoded.sort_unstable();
+                                assert_eq!(actual, want);
+                                assert_eq!(encoded, want);
                             }
                             assert!(
                                 matches!(a.reply_of(i).unwrap().verdict(), Some(Verdict::Drop(r)) if r.code == ReasonCode::NoRoute)

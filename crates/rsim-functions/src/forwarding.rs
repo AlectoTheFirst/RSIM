@@ -530,6 +530,23 @@ pub struct Egress {
     pub mtu: Option<u64>,
 }
 
+/// Missing or unread evidence for one default gateway. These rows
+/// apply only to packets that selected this next hop.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GatewayGap {
+    pub detail: String,
+    pub spans: Vec<SourceSpan>,
+}
+
+impl From<String> for GatewayGap {
+    fn from(detail: String) -> Self {
+        Self {
+            detail,
+            spans: Vec::new(),
+        }
+    }
+}
+
 /// Why an interface with no link is an edge of the twin.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExitMark {
@@ -544,7 +561,7 @@ pub enum ExitMark {
     GatewayEvidence {
         vrf: VrfId,
         external: BTreeSet<IpAddr>,
-        unavailable: BTreeMap<IpAddr, String>,
+        unavailable: BTreeMap<IpAddr, GatewayGap>,
     },
     /// The owner marks the interface as an edge.
     Owner,
@@ -693,15 +710,19 @@ impl Egress {
         }
         if let Some(ExitMark::GatewayEvidence { unavailable, .. }) = &self.exit
             && let Attr::Known(NextHop::Gateway(ip)) = &ctx.next_hop
-            && let Some(detail) = unavailable.get(ip)
+            && let Some(gap) = unavailable.get(ip)
         {
-            return vec![self.meta.unknown(
-                input.clone(),
-                ReasonCode::NotCollected,
-                format!("gateway {ip} on {}: {detail}", self.interface),
-                ctx,
-                state,
-            )];
+            return vec![
+                self.meta
+                    .unknown(
+                        input.clone(),
+                        ReasonCode::NotCollected,
+                        format!("gateway {ip} on {}: {}", self.interface, gap.detail),
+                        ctx,
+                        state,
+                    )
+                    .with_spans(gap.spans.clone()),
+            ];
         }
         match self
             .exit
@@ -1331,6 +1352,31 @@ mod tests {
         assert_eq!(w.vlan, FieldValue::Known(100));
         assert_eq!(w.vlan_tpid, FieldValue::Known(0x9100));
         assert_eq!(out[0].packets, input.set_vlan(Some(tag)));
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("sw1/port/1/in"))
+        );
+        assert_eq!(out[0].ctx, Context::default());
+        for prior in [None, Some(3), Some(7)] {
+            let mut h = Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP)
+                .with_dst_port(53)
+                .untagged();
+            if let Some(priority) = prior {
+                h.vlan = FieldValue::Known(10);
+                h.vlan_tpid = FieldValue::Known(0x8100);
+                h.l2_priority = FieldValue::Known(priority);
+            }
+            let original = PacketSet::single(&arena, &h);
+            h.vlan = FieldValue::Known(100);
+            h.vlan_tpid = FieldValue::Known(0x9100);
+            h.l2_priority = prior.map_or(FieldValue::Unknown, FieldValue::Known);
+            let image = out[0].packets.filter_original(&original);
+            assert_eq!(image.project_original(), original);
+            assert_eq!(
+                image.forget_original(),
+                PacketSet::single(&arena, &h).forget_original()
+            );
+        }
     }
 
     #[test]
@@ -1374,6 +1420,26 @@ mod tests {
         assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
         assert_eq!(w.inner_vlan, FieldValue::Known(20));
         assert_eq!(w.inner_vlan_tpid, FieldValue::Known(0x8100));
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("sw1/port/1/in"))
+        );
+        let mut frame =
+            Header::request(ip("192.0.2.10"), ip("198.51.100.1"), PROTO_UDP).with_dst_port(53);
+        frame.vlan = FieldValue::Known(100);
+        frame.vlan_tpid = FieldValue::Known(0x88a8);
+        frame.l2_priority = FieldValue::Unknown;
+        frame.inner_vlan = FieldValue::Known(20);
+        frame.inner_vlan_tpid = FieldValue::Known(0x8100);
+        frame.inner_l2_priority = FieldValue::Unknown;
+        assert_eq!(out[0].packets.project_original(), input);
+        assert_eq!(
+            out[0].packets.forget_original(),
+            PacketSet::single(&arena, &frame).forget_original()
+        );
+        let prior = input.push_vlan(15, 0x9100).done;
+        let replaced = f.apply(&prior, &Context::default(), &FlowState::new());
+        assert_eq!(replaced, out);
     }
 
     fn egress(mode: EgressMode, peer: Option<&str>, mtu: Option<u64>) -> Egress {
@@ -1415,14 +1481,24 @@ mod tests {
         let out = link.apply(&input, &Context::default(), &FlowState::default());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].mtu, Some(MtuCondition::Link(Some(1500))));
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("sw1/port/1/in"))
+        );
+        assert_eq!(out[0].packets, input);
         let exit = egress(EgressMode::Transparent, None, None);
         let out = exit.apply(&input, &Context::default(), &FlowState::default());
         assert!(matches!(out[0].outcome, Outcome::Exit(_)));
         assert_eq!(out[0].mtu, Some(MtuCondition::Link(None)));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].packets, input);
         let routed = egress(EgressMode::Routed, Some("sw1/port/1/in"), Some(9000));
         let out = routed.apply(&input, &Context::default(), &FlowState::default());
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(out[0].mtu, None);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
     }
 
     #[test]

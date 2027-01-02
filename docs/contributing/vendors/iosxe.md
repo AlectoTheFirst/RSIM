@@ -43,6 +43,7 @@ For [NAT rules](../../../crates/rsim-ingest/src/nxos/lower.rs), check both match
 
 - Scope `ip nat inside source` to the inside and outside interfaces of its VRF, which defaults to `default`. Keep rules for undefined VRFs and `ip nat outside source` unhandled. Bound uncertainty from `extendable` to packets the static rule can translate.
 - Process unhandled forms first, then static rules, then lists and route maps in configuration order. A supported NAT route map has only permit sequences, each with at least one `match ip address` line and no other clauses. Preserve sequence order, ACL order and spans for the NAT line, sequence and ACL entry.
+- A successful pool translation preserves the transport port unless the rule specifies `overload`. Check the reverse mapping against the original client.
 - A trailing deny lets the next list decide. A deny before a permit can leave matching traffic unresolved if another ACL or list rule follows in the VRF. A later fragment alone cannot establish a static port binding.
 
 ## Switching and gateways

@@ -353,6 +353,13 @@ mod tests {
 
     #[test]
     fn a_host_and_its_guests_are_below_its_switch() {
+        crate::cases::check!(
+            a_host_and_its_guests_are_below_its_switch_case,
+            a_host_as_the_root_is_below_its_switch,
+        );
+    }
+
+    fn a_host_and_its_guests_are_below_its_switch_case() {
         let nodes = [
             node("core", true),
             node("acc1", true),
@@ -410,7 +417,6 @@ mod tests {
         assert_eq!(x("guest:g1").expect("guest").0, acc1);
     }
 
-    #[test]
     fn a_host_as_the_root_is_below_its_switch() {
         let nodes = [node("hv", true), node("sw", true), node("guest:g1", false)];
         let links = [link("sw", "hv"), link("hv", "guest:g1")];

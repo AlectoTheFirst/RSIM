@@ -170,7 +170,7 @@ fn assignments(input: &PacketSet, fields: &[HeaderField]) -> Vec<(PacketSet, Rew
                 HeaderField::L2Priority => assign!(l2_priority),
                 HeaderField::InnerL2Priority => assign!(inner_l2_priority),
                 HeaderField::MplsTrafficClass => assign!(mpls_tc),
-                _ => unreachable!("only allocated ports and markings are refined"),
+                _ => unreachable!("only ports and markings are refined"),
             }
             next.push((unknown, expand, restore));
         }
@@ -180,7 +180,6 @@ fn assignments(input: &PacketSet, fields: &[HeaderField]) -> Vec<(PacketSet, Rew
 }
 
 fn refine<A: Clone + Eq>(
-    state: Option<&rsim_core::FlowState>,
     rules: &[Rule<A>],
     input: &PacketSet,
     decide: impl Fn(&PacketSet) -> Vec<(PacketSet, Decision<A>)>,
@@ -197,12 +196,15 @@ fn refine<A: Clone + Eq>(
     if !parts.iter().any(|(_, d)| uncertain(d)) {
         return parts;
     }
-    let mut fields = crate::policy::qos_reads_of(rules);
-    for (source, field) in [(true, HeaderField::SrcPort), (false, HeaderField::DstPort)] {
-        if state.is_some_and(|s| s.has_port_writer(source)) {
-            fields.push(field);
-        }
-    }
+    let mut fields: Vec<_> = predicates_of(rules)
+        .into_iter()
+        .flat_map(RulePredicate::reads)
+        .filter(|f| {
+            HeaderField::QOS.contains(f) || matches!(f, HeaderField::SrcPort | HeaderField::DstPort)
+        })
+        .collect();
+    fields.sort_unstable();
+    fields.dedup();
     if fields.is_empty() {
         return parts;
     }
@@ -267,15 +269,13 @@ fn refine<A: Clone + Eq>(
 }
 
 pub(crate) fn evaluate_flow<A: Clone + Ord>(
-    state: &rsim_core::FlowState,
+    _state: &rsim_core::FlowState,
     rules: &[Rule<A>],
     default: &A,
     input: &PacketSet,
     scope: &dyn Fn(usize) -> Tri,
 ) -> Vec<(PacketSet, Decision<A>)> {
-    refine(Some(state), rules, input, |set| {
-        ordered(rules, default, set, scope)
-    })
+    refine(rules, input, |set| ordered(rules, default, set, scope))
 }
 
 /// Evaluates ordered rules on a packet set. `scope` gives the result of the
@@ -291,7 +291,7 @@ pub fn evaluate<A: Clone + Eq>(
 ) -> Vec<(PacketSet, Decision<A>)> {
     // External rule types need only equality. Intern each action once per
     // rule, independently of how many packet groups reach the suffix.
-    refine(None, rules, input, |set| {
+    refine(rules, input, |set| {
         let mut actions = Vec::new();
         evaluate_by(rules, default, set, scope, |action| {
             if let Some(i) = actions.iter().position(|a| *a == action) {
@@ -702,6 +702,16 @@ mod tests {
         }
     }
 
+    fn partition<A>(input: &PacketSet, parts: &[(PacketSet, Decision<A>)]) {
+        let mut seen = input.empty();
+        for (packets, _) in parts {
+            assert!(!packets.is_empty() && seen.intersect(packets).is_empty());
+            seen = seen.union(packets);
+        }
+        assert_eq!(&seen, input);
+        assert_eq!(input.arena().fault(), None);
+    }
+
     #[test]
     fn backward_pass_keeps_exact_decided_by_for_disjoint_suffix_rules() {
         let arena = SetArena::standalone();
@@ -760,7 +770,10 @@ mod tests {
             ),
         ];
         let parts = evaluate(&rules, &false, &input, &|_| Tri::True);
+        partition(&input, &parts);
+        assert_eq!(parts.len(), 2);
         for (set, decision) in parts {
+            assert!(set == p1 || set == p2);
             if !set.intersect(&p1).is_empty() {
                 assert_eq!(
                     decision,
@@ -829,6 +842,8 @@ mod tests {
         assert_eq!(calls, rules.len());
         let parts = ordered(&rules, &default, &input, &scope);
         assert_eq!(parts, measured);
+        partition(&input, &parts);
+        assert_eq!(parts.len(), usize::from(n));
         for port in 1..=n {
             let member = input.split(&predicate(port)).matched;
             let (_, decision) = parts.iter().find(|(set, _)| member.is_subset(set)).unwrap();
@@ -836,6 +851,13 @@ mod tests {
                 panic!()
             };
             assert_eq!(*action, (true, port));
+            assert_eq!(
+                decided_by,
+                &[
+                    RuleRef::Rule(usize::from(port - 1)),
+                    RuleRef::Rule(usize::from(n + port - 1))
+                ]
+            );
             assert_eq!(
                 spans_of(&rules, decided_by),
                 [
@@ -871,6 +893,7 @@ mod tests {
             rules.extend((1..=n).map(|p| Rule::new(p.to_string(), one(p), true)));
             let scope = |i| if i == 0 { Tri::Unknown } else { Tri::True };
             let parts = evaluate(&rules, &false, &input, &scope);
+            partition(&input, &parts);
             for port in 1..=n {
                 let member = input.split(&one(port)).matched;
                 let (_, d) = parts.iter().find(|(s, _)| member.is_subset(s)).unwrap();
@@ -893,6 +916,23 @@ mod tests {
             }
             rules[1] = Rule::new("deny", one(1), false);
             let changed = evaluate(&rules, &false, &input, &scope);
+            partition(&input, &changed);
+            for port in 1..=n {
+                let one = input.split(&one(port)).matched;
+                let (_, decision) = changed.iter().find(|(s, _)| one.is_subset(s)).unwrap();
+                if port == 1 {
+                    assert_eq!(
+                        *decision,
+                        Decision::Unknown {
+                            cause: UnknownCause::Uncertain { rule: 0 }
+                        }
+                    );
+                } else {
+                    assert!(
+                        matches!(decision,Decision::Action{action:true,decided_by} if decided_by.contains(&RuleRef::Rule(0)) && decided_by.contains(&RuleRef::Rule(usize::from(port))))
+                    );
+                }
+            }
             let unknown = changed
                 .iter()
                 .filter(|(_, d)| matches!(d, Decision::Unknown { .. }))
@@ -1035,9 +1075,16 @@ mod tests {
                 }),
                 SourceSpan::line("acl", 1),
             ),
-            Rule::new("r1", RulePredicate::exact(Match::any()), true),
+            Rule::new("r1", RulePredicate::exact(Match::any()), true)
+                .with_span(SourceSpan::line("acl", 2)),
         ];
         let parts = evaluate(&rules, &false, &udp.union(&tcp), &|_| Tri::True);
+        partition(&udp.union(&tcp), &parts);
+        assert_eq!(rules[0].spans, [SourceSpan::line("acl", 1)]);
+        assert_eq!(
+            spans_of(&rules, &[RuleRef::Rule(1)]),
+            [SourceSpan::line("acl", 2)]
+        );
         assert_eq!(parts.len(), 2);
         for (set, decision) in parts {
             if set == udp {
@@ -1101,12 +1148,35 @@ mod tests {
         let parts = evaluate_flow(&state, &rules, &false, &original.rewrite(&rewrite), &|_| {
             Tri::True
         });
+        partition(&original.rewrite(&rewrite), &parts);
+        assert_eq!(parts.len(), 2);
+        for (port, action, rule) in [
+            (32768, true, RuleRef::Rule(2)),
+            (32769, false, RuleRef::Default),
+        ] {
+            let probe = udp(54).rewrite(&rsim_core::Rewrite {
+                src_port: Some(FieldValue::Known(port)),
+                ..Default::default()
+            });
+            let actual = evaluate_flow(&state, &rules, &false, &probe, &|_| Tri::True);
+            assert_eq!(
+                actual,
+                [(
+                    probe,
+                    Decision::Action {
+                        action,
+                        decided_by: vec![rule]
+                    }
+                )]
+            );
+        }
         assert!(parts.iter().any(|(s,d)| *s==udp(53).rewrite(&rewrite) && matches!(d, Decision::Action{action:true,decided_by} if decided_by.as_slice()==[RuleRef::Rule(0),RuleRef::Rule(1)])));
-        assert!(
-            parts
-                .iter()
-                .any(|(s, d)| *s == udp(54).rewrite(&rewrite)
-                    && matches!(d, Decision::Unknown { .. }))
-        );
+        assert!(parts.iter().any(|(s, d)| *s == udp(54).rewrite(&rewrite)
+            && matches!(
+                d,
+                Decision::Unknown {
+                    cause: UnknownCause::Uncertain { rule: 0 }
+                }
+            )));
     }
 }

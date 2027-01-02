@@ -1,6 +1,7 @@
 /// <reference types="node" />
 // The map graph of the stored topology answers, the paths of a stored
 // answer, and the scope of the map with its requests.
+import { checkCases } from "./cases";
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { SetAnswer } from "../src/api/types";
@@ -66,21 +67,27 @@ describe("the names and the ports", () => {
 describe("the graph of leaf-spine", () => {
   const g = buildGraph({ topology });
 
-  it("has one card for each device and one pair for each device pair and layer", () => {
-    expect(g.nodes.map((n) => n.id)).toEqual(["d:leaf1", "d:leaf2", "d:leaf3", "d:leaf4", "d:spine1", "d:spine2"]);
-    expect(g.pairs.filter((p) => p.layer === "physical")).toHaveLength(8);
-    expect(g.pairs.filter((p) => p.layer === "overlay")).toHaveLength(6);
-  });
-
-  it("joins the tunnels of both directions of a leaf pair into one line", () => {
-    const p = g.pair.get(pairKey("overlay", "d:leaf1", "d:leaf2"))!;
-    expect(p.tunnels.map((t) => t.encap)).toEqual(["leaf1/vxlan-encap", "leaf2/vxlan-encap"]);
-    expect(linkCount(p)).toBe(2);
-  });
-
-  it("keeps the claim of an edge", () => {
-    expect(g.pair.get(pairKey("physical", "d:leaf1", "d:spine1"))!.claim).toBe("unknown");
-  });
+  it("has one card for each device and one pair for each device pair and layer", checkCases([
+    ["has one card for each device and one pair for each device pair and layer", () => {
+      expect(g.nodes.map((n) => n.id)).toEqual(["d:leaf1", "d:leaf2", "d:leaf3", "d:leaf4", "d:spine1", "d:spine2"]);
+      expect(g.pairs.filter((p) => p.layer === "physical")).toHaveLength(8);
+      expect(g.pairs.filter((p) => p.layer === "overlay")).toHaveLength(6);
+      const leaves = ["d:leaf1", "d:leaf2", "d:leaf3", "d:leaf4"];
+      const expected = [
+        ...leaves.flatMap((leaf) => ["d:spine1", "d:spine2"].map((spine) => pairKey("physical", leaf, spine))),
+        ...leaves.flatMap((leaf, i) => leaves.slice(i + 1).map((peer) => pairKey("overlay", leaf, peer))),
+      ];
+      expect(g.pairs.map((p) => p.key).sort()).toEqual(expected.sort());
+    }],
+    ["joins the tunnels of both directions of a leaf pair into one line", () => {
+      const p = g.pair.get(pairKey("overlay", "d:leaf1", "d:leaf2"))!;
+      expect(p.tunnels.map((t) => t.encap)).toEqual(["leaf1/vxlan-encap", "leaf2/vxlan-encap"]);
+      expect(linkCount(p)).toBe(2);
+    }],
+    ["keeps the claim of an edge", () => {
+      expect(g.pair.get(pairKey("physical", "d:leaf1", "d:spine1"))!.claim).toBe("unknown");
+    }],
+  ]));
 });
 
 describe("the graph of a site", () => {
@@ -120,17 +127,18 @@ describe("the graph of a site", () => {
     expect(g.node.has(outsideId("isp-b"))).toBe(false);
   });
 
-  it("gives the other endpoints of a device one card with their number", () => {
-    expect(g.node.get(groupId("acc-01"))).toMatchObject({ kind: "endpoints", count: 49, device: "acc-01" });
-    expect(g.node.has(groupId("acc-03"))).toBe(false);
-  });
-
-  it("gives each endpoint of a path a card with the port of its device", () => {
-    const id = endpointId("acc-01", "198.51.100.20");
-    expect(g.node.get(id)).toMatchObject({ kind: "endpoint", label: "198.51.100.20" });
-    const p = g.pair.get(pairKey("physical", "d:acc-01", id))!;
-    expect(p.links[0]!.a.port).toBe("Gi1/0/7");
-  });
+  it("gives the other endpoints of a device one card with their number", checkCases([
+    ["gives the other endpoints of a device one card with their number", () => {
+      expect(g.node.get(groupId("acc-01"))).toMatchObject({ kind: "endpoints", count: 49, device: "acc-01" });
+      expect(g.node.has(groupId("acc-03"))).toBe(false);
+    }],
+    ["gives each endpoint of a path a card with the port of its device", () => {
+      const id = endpointId("acc-01", "198.51.100.20");
+      expect(g.node.get(id)).toMatchObject({ kind: "endpoint", label: "198.51.100.20" });
+      const p = g.pair.get(pairKey("physical", "d:acc-01", id))!;
+      expect(p.links[0]!.a.port).toBe("Gi1/0/7");
+    }],
+  ]));
 
   it("marks a hop of a path with no link of the API", () => {
     expect(g.pair.get(pairKey("physical", "d:acc-01", "d:acc-03"))!.hop).toBe(true);
@@ -148,7 +156,10 @@ describe("the graph of a site", () => {
 
   it("gives the lines of the selected card and of the card under the pointer in one layer", () => {
     expect([...activeLines(g, ["d:acc-01", null], "overlay")]).toEqual([pairKey("overlay", "d:acc-01", "d:acc-03")]);
-    expect(activeLines(g, ["d:edge-01", "o:isp-a"], "physical").size).toBe(3);
+    expect(activeLines(g, ["d:edge-01", "o:isp-a"], "physical")).toEqual(new Set([
+      pairKey("physical", "d:edge-01", "d:core-01"), pairKey("physical", "d:edge-01", "o:isp-a"),
+      pairKey("physical", "d:edge-02", "o:isp-a"),
+    ]));
   });
 });
 
@@ -159,11 +170,10 @@ describe("path listing on the map", () => {
     return { ...steps, answer: { ...steps.answer, branches, branches_cut: total > listed ? { listed, total } : null } };
   };
 
-  it.each([1023, 1024])("shows a complete drawing of %i paths", (total) => {
-    expect(pathListing(trace(total), drawing, null)).toEqual({ label: "All paths", notice: null, omitted: null });
-  });
-
   it("counts paths before selection and identifies an omitted branch", () => {
+    for (const count of [1023, 1024]) {
+      expect.soft(pathListing(trace(count), drawing, null), String(count)).toEqual({ label: "All paths", notice: null, omitted: null });
+    }
     const out = trace(1025);
     const partial = { kind: "path_drawing_partial" };
     expect(pathListing(out, partial, null)).toEqual({ label: "Listed paths", notice: "1024 of 1025 paths listed", omitted: null });
@@ -175,6 +185,9 @@ describe("path listing on the map", () => {
   it("reports partial drawings and overflow without claiming an exact total", () => {
     const unknown = "1024 paths listed. Total not known";
     expect(pathListing(trace(1024), { kind: "path_drawing_partial" }, null).notice).toBe(unknown);
+    for (const count of [1023, 1024]) {
+      expect.soft(pathListing(trace(count), drawing, null), String(count)).toEqual({ label: "All paths", notice: null, omitted: null });
+    }
     const out = trace(1025);
     expect(pathListing({ ...out, answer: { ...out.answer, branches_overflow: true } }, drawing, null).notice).toBe(unknown);
     expect(pathListing(trace(Number.MAX_SAFE_INTEGER + 1), drawing, null).notice).toBe(unknown);
@@ -196,21 +209,32 @@ describe("the paths of leaf-spine", () => {
 
   const g = buildGraph({ topology, ...pathGraphInput(paths) });
 
-  it("marks the devices and links of each path, and of the selected path", () => {
-    const all = pathMarks(g, paths, null);
-    expect([...all.cards].sort()).toEqual(["d:leaf1", "d:leaf2", "d:spine1", "d:spine2", "e:leaf1:10.1.0.10", "e:leaf2:host2"]);
-    expect(all.pairs.size).toBe(6);
-    const one = pathMarks(g, paths, 1);
-    expect(one.cards.has("d:spine1")).toBe(false);
-    expect(one.pairs.has(pairKey("physical", "d:leaf1", "d:spine2"))).toBe(true);
-    expect(one.ends.get("e:leaf2:host2")).toBe("deliver");
-  });
-
-  it("marks the tunnel of the paths in the layer overlay from the path drawing", () => {
-    const over = overlayOf(drawing);
-    expect(over.get(0)).toEqual([pairKey("overlay", "d:leaf1", "d:leaf2")]);
-    expect([...pathMarks(g, paths, 0, "overlay", over).pairs]).toEqual([pairKey("overlay", "d:leaf1", "d:leaf2")]);
-  });
+  it("marks the devices and links of each path, and of the selected path", checkCases([
+    ["marks the devices and links of each path, and of the selected path", () => {
+      const all = pathMarks(g, paths, null);
+      expect([...all.cards].sort()).toEqual(["d:leaf1", "d:leaf2", "d:spine1", "d:spine2", "e:leaf1:10.1.0.10", "e:leaf2:host2"]);
+      const route = (spine: string) => [
+        pairKey("physical", "e:leaf1:10.1.0.10", "d:leaf1"), pairKey("physical", "d:leaf1", spine),
+        pairKey("physical", spine, "d:leaf2"), pairKey("physical", "d:leaf2", "e:leaf2:host2"),
+      ];
+      expect(all.pairs).toEqual(new Set([...route("d:spine1"), ...route("d:spine2")]));
+      for (const [i, spine] of ["d:spine1", "d:spine2"].entries()) {
+        const selected = pathMarks(g, paths, i);
+        expect(selected.pairs).toEqual(new Set(route(spine)));
+        expect(selected.cards).toEqual(new Set(["d:leaf1", spine, "d:leaf2", "e:leaf1:10.1.0.10", "e:leaf2:host2"]));
+        expect(selected.ends.get("e:leaf2:host2")).toBe("deliver");
+      }
+      const one = pathMarks(g, paths, 1);
+      expect(one.cards.has("d:spine1")).toBe(false);
+      expect(one.pairs.has(pairKey("physical", "d:leaf1", "d:spine2"))).toBe(true);
+      expect(one.ends.get("e:leaf2:host2")).toBe("deliver");
+    }],
+    ["marks the tunnel of the paths in the layer overlay from the path drawing", () => {
+      const over = overlayOf(drawing);
+      expect(over.get(0)).toEqual([pairKey("overlay", "d:leaf1", "d:leaf2")]);
+      expect([...pathMarks(g, paths, 0, "overlay", over).pairs]).toEqual([pairKey("overlay", "d:leaf1", "d:leaf2")]);
+    }],
+  ]));
 });
 
 describe("the facts of a device", () => {
@@ -307,21 +331,22 @@ describe("a path into a WireGuard tunnel to a peer outside the twin", () => {
     expect(withPeers(pathsOf(out, 0), drawing)[0]!.exit?.peer).toBe("peer:203.0.113.5");
   });
 
-  it("draws the peer as a hatched card with the tunnel and the exit link from its port", () => {
-    expect(g.node.get("p:peer:203.0.113.5")).toMatchObject({ kind: "peer", label: "remote", hatch: true });
-    const t = g.pair.get(pairKey("overlay", "d:r1", "p:peer:203.0.113.5"))!;
-    expect([t.dashed, t.tunnels[0]!.name, t.tunnels[0]!.port]).toEqual([true, "remote", 51820]);
-    const x = g.pair.get(pairKey("physical", "d:r1", "p:peer:203.0.113.5"))!;
-    expect([x.dashed, x.links.map((l) => (x.a === "d:r1" ? l.a.port : l.b.port))]).toEqual([true, ["pppoe0"]]);
-  });
-
-  it("marks the exit link in the layer physical and the tunnel in the layer overlay, with the peer as the end", () => {
-    const phys = pathMarks(g, paths, null);
-    expect([...phys.pairs].sort()).toEqual([pairKey("physical", "d:r1", "p:peer:203.0.113.5"), pairKey("physical", "d:r1", "e:r1:192.0.2.10")].sort());
-    expect(phys.ends.get("p:peer:203.0.113.5")).toBe("exit");
-    const over = pathMarks(g, paths, null, "overlay", overlayOf(drawing));
-    expect(over.pairs.has(pairKey("overlay", "d:r1", "p:peer:203.0.113.5"))).toBe(true);
-  });
+  it("draws the peer as a hatched card with the tunnel and the exit link from its port", checkCases([
+    ["draws the peer as a hatched card with the tunnel and the exit link from its port", () => {
+      expect(g.node.get("p:peer:203.0.113.5")).toMatchObject({ kind: "peer", label: "remote", hatch: true });
+      const t = g.pair.get(pairKey("overlay", "d:r1", "p:peer:203.0.113.5"))!;
+      expect([t.dashed, t.tunnels[0]!.name, t.tunnels[0]!.port]).toEqual([true, "remote", 51820]);
+      const x = g.pair.get(pairKey("physical", "d:r1", "p:peer:203.0.113.5"))!;
+      expect([x.dashed, x.links.map((l) => (x.a === "d:r1" ? l.a.port : l.b.port))]).toEqual([true, ["pppoe0"]]);
+    }],
+    ["marks the exit link in the layer physical and the tunnel in the layer overlay, with the peer as the end", () => {
+      const phys = pathMarks(g, paths, null);
+      expect([...phys.pairs].sort()).toEqual([pairKey("physical", "d:r1", "p:peer:203.0.113.5"), pairKey("physical", "d:r1", "e:r1:192.0.2.10")].sort());
+      expect(phys.ends.get("p:peer:203.0.113.5")).toBe("exit");
+      const over = pathMarks(g, paths, null, "overlay", overlayOf(drawing));
+      expect(over.pairs.has(pairKey("overlay", "d:r1", "p:peer:203.0.113.5"))).toBe(true);
+    }],
+  ]));
 });
 
 describe("the scope of the map", () => {
@@ -401,6 +426,10 @@ describe("the reads of a scope", () => {
     const api = fakeApi(site());
     const draw = await resolveScope({ kind: "twin" }, api, null, null, false);
     expect(draw.state).toBe("draw");
+    if (draw.state === "draw") {
+      const edges = draw.topology.edges.filter((e) => e.layer === "physical").map((e) => e.id);
+      expect(edges).toEqual(site().edges.filter((e) => e.layer === "physical").map((e) => e.id));
+    }
     expect(api.calls).not.toContain("total");
     const denied = await enrichment("Neighbours", false, api.deviceTotal, 0);
     expect(denied).toEqual({ value: 0, gap: "Neighbours access denied" });
@@ -416,6 +445,14 @@ describe("the reads of a scope", () => {
     const big = fakeApi(site(), { total: MAX_DRAWN + 1 });
     expect(await resolveScope({ kind: "twin" }, big, null, null)).toEqual({ state: "too-many", count: 301 });
     expect(big.calls).toEqual(["total"]);
+    const atLimit = (count: number) => fakeApi({
+      ...site(), edges: [], nodes: Array.from({ length: count }, (_, i) => ({
+        id: "n" + i, label: "n" + i, device: "n" + i, kind: "device", functions: 1,
+      })),
+    }, { total: 300 });
+    const exact = await resolveScope({ kind: "twin" }, atLimit(300), null, null);
+    expect(exact.state === "draw" && exact.devices).toHaveLength(300);
+    expect(await resolveScope({ kind: "twin" }, atLimit(301), null, null)).toEqual({ state: "too-many", count: 301 });
   });
 
   it("draws the devices of a site of the inventory", async () => {
@@ -441,6 +478,17 @@ describe("the reads of a scope", () => {
     const wide = await resolveScope({ kind: "device", device: "acc-01", expand: [] }, fakeApi(site()), null, null);
     const more = await resolveScope({ kind: "device", device: "acc-01", expand: ["core-01"] }, fakeApi(site()), null, null);
     expect(wide.state === "draw" && more.state === "draw" && more.devices.length > wide.devices.length).toBe(true);
+    const expected = ["acc-01", "acc-02", "core-01", "core-02", "edge-01"];
+    expect(more.state === "draw" && [...more.devices].sort()).toEqual(expected);
+    const api = fakeApi(site());
+    const centres: string[][] = [];
+    api.neighbourhood = async (names) => {
+      centres.push([...names]);
+      return api.topology({ around: "acc-01", layer: "physical", hops: "1" });
+    };
+    const fallback = await resolveScope({ kind: "device", device: "acc-01", expand: ["core-02", "core-02"] }, api, null, null);
+    expect(centres).toEqual([["acc-01", "core-02"]]);
+    expect(fallback.state === "draw" && [...fallback.devices].sort()).toEqual(["acc-01", "acc-02", "acc-03", "core-01", "core-02", "edge-02"]);
   });
 
   it("draws the paths with the neighbours of their devices, and the paths alone when the neighbours make more than 300", async () => {
@@ -456,6 +504,8 @@ describe("the reads of a scope", () => {
 describe("the ids of the cards", () => {
   it("keeps a device, an endpoint, an endpoints card and an outside card apart", () => {
     expect(new Set([deviceId("x"), groupId("x"), endpointId("x", "x"), outsideId("x")]).size).toBe(4);
+    expect(endpointId("a:b", "c")).not.toBe(endpointId("a", "b:c"));
+    expect(endpointId("a:b", "c")).not.toBe(endpointId("a%3Ab", "c"));
   });
 });
 
@@ -463,6 +513,9 @@ describe("the answers of the API on the map", () => {
   it("reads the number of nodes of a refused view", () => {
     const detail = "the view has 412 nodes, more than 400; use the level device, the filter devices or around";
     expect(tooManyNodes(new ApiProblem(422, "invalid_filter", detail))).toBe(412);
+    expect(tooManyNodes(new ApiProblem(422, "invalid_filter", "Vue trop grande", "", null, 2456))).toBe(2456);
+    expect(tooManyNodes(new ApiProblem(422, "invalid_filter", "bad device"))).toBeUndefined();
+    expect(tooManyNodes(new ApiProblem(403, "invalid_filter", detail))).toBeUndefined();
     expect(tooManyNodes(new ApiProblem(422, "invalid_filter", "more than 400 nodes"))).toBeNull();
     expect(tooManyNodes(new ApiProblem(422, "unknown_device", detail))).toBeUndefined();
     expect(tooManyNodes(new Error(detail))).toBeUndefined();

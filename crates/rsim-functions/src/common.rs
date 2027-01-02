@@ -166,6 +166,11 @@ pub fn push_nonempty(out: &mut Vec<Branch>, b: Branch) {
 pub struct Derived<T>(std::sync::OnceLock<T>);
 
 impl<T> Derived<T> {
+    #[cfg(test)]
+    pub(crate) fn get(&self) -> Option<&T> {
+        self.0.get()
+    }
+
     pub fn get_or_init(&self, f: impl FnOnce() -> T) -> &T {
         self.0.get_or_init(f)
     }

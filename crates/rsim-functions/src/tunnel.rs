@@ -2355,6 +2355,9 @@ mod tests {
         assert_eq!(index.len(), 1024);
         for (next, attrs) in index {
             assert_eq!(attrs, d.provides_to(next));
+            if !matches!(next.as_str(), "leaf2/1" | "leaf2/2" | "leaf2/3") {
+                assert_eq!(attrs, [ContextAttr::Vrf]);
+            }
             assert_eq!(
                 attrs.is_empty(),
                 matches!(next.as_str(), "leaf2/1" | "leaf2/2" | "leaf2/3")
@@ -2384,13 +2387,44 @@ mod tests {
         }
     }
 
+    fn routed_image(input: &PacketSet) -> PacketSet {
+        input.rewrite(&rsim_core::Rewrite {
+            src_mac: Some(FieldValue::Known(mac(LOCAL))),
+            dst_mac: Some(FieldValue::Known(mac(PEER))),
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn a_routed_packet_gets_the_router_macs_and_the_peer_takes_it() {
         let s = FlowState::default();
-        let out = encap(&[("192.0.2.2", PEER)]).apply(&routed(), &tenant(), &s);
+        let input = routed();
+        let out = encap(&[("192.0.2.2", PEER)]).apply(&input, &tenant(), &s);
         assert_eq!(out.len(), 1);
         assert!(matches!(out[0].outcome, Outcome::Forward(_)));
-        let out = decap(Ok(PEER)).apply(&out[0].packets, &underlay(), &s);
+        let sent = out;
+        assert_eq!(
+            sent[0].outcome,
+            Outcome::Forward(FunctionId::new("leaf1/vxlan/route"))
+        );
+        assert_eq!(sent[0].ctx.vrf, Attr::Known("default".into()));
+        let wire = &sent[0].packets;
+        assert_eq!(wire.vxlan_vni(50001), *wire);
+        let outer = wire.witness().unwrap().current;
+        assert_eq!(outer.src_ip, FieldValue::Known(ip("192.0.2.1")));
+        assert_eq!(outer.dst_ip, FieldValue::Known(ip("192.0.2.2")));
+        assert_eq!(outer.protocol, FieldValue::Known(PROTO_UDP));
+        assert_eq!(outer.src_port, FieldValue::Unknown);
+        assert_eq!(outer.dst_port, FieldValue::Known(4789));
+        let out = decap(Ok("00:00:5e:00:53:99")).apply(&sent[0].packets, &underlay(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Drop);
+        let why = "router MAC of the layer 3 VNI not known";
+        let out = decap(Err(why)).apply(&sent[0].packets, &underlay(), &s);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].reason.detail, why);
+        let out = decap(Ok(PEER)).apply(&sent[0].packets, &underlay(), &s);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(
             out[0].outcome,
@@ -2399,6 +2433,8 @@ mod tests {
         let w = out[0].packets.witness().unwrap();
         assert_eq!(w.current.dst_mac, FieldValue::Known(mac(PEER)));
         assert_eq!(w.current.src_mac, FieldValue::Known(mac(LOCAL)));
+        assert_eq!(out[0].ctx.vrf, Attr::Known("RED".into()));
+        assert_eq!(out[0].packets, routed_image(&input));
     }
 
     #[test]
@@ -2416,24 +2452,56 @@ mod tests {
         assert_eq!(out.len(), 1, "{out:?}");
         assert!(matches!(out[0].outcome, Outcome::Forward(_)), "{out:?}");
         assert_eq!(out[0].packets.single_dst_mac(), Some(mac(PEER)));
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("leaf2/in/Vlan3001"))
+        );
+        assert_eq!(out[0].ctx.vrf, Attr::Known("RED".into()));
+        assert_eq!(out[0].packets, routed_image(&input));
     }
 
     #[test]
     fn a_vni_above_24_bits_is_unknown() {
         let mut e = encap(&[("192.0.2.2", PEER)]);
         e.vnis = BTreeMap::from([(Segment::Vrf(VrfId::new(TENANT)), 1 << 24)]);
-        let out = e.apply(&routed(), &tenant(), &FlowState::default());
+        let input = routed();
+        let out = e.apply(&input, &tenant(), &FlowState::default());
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(
             out[0].reason.detail,
             "VNI 16777216 of VRF RED above 16777215"
         );
+        assert_eq!(out[0].reason.code, ReasonCode::IncompleteTable);
+        assert_eq!(out[0].packets, input);
+        e.vnis.insert(Segment::Vrf("RED".into()), 16_777_215);
+        let out = e.apply(&input, &tenant(), &FlowState::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(
+            out[0].outcome,
+            Outcome::Forward(FunctionId::new("leaf1/vxlan/route"))
+        );
+        assert_eq!(out[0].packets.vxlan_vni(16_777_215), out[0].packets);
+        assert_eq!(out[0].packets.decapsulate().done, routed_image(&input));
+        assert_eq!(input.arena().fault(), None);
     }
 
     #[test]
     fn a_peer_with_no_router_mac_is_unknown() {
-        let out = encap(&[]).apply(&routed(), &tenant(), &FlowState::default());
+        let input = routed();
+        let out = encap(&[]).apply(&input, &tenant(), &FlowState::default());
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].reason.code, ReasonCode::NotCollected);
+        let receiver = decap(Ok(PEER));
+        for (peer, want) in [
+            (PEER, Outcome::Forward(FunctionId::new("leaf2/in/Vlan3001"))),
+            ("00:00:5e:00:53:99", Outcome::Drop),
+        ] {
+            let sent = encap(&[("192.0.2.2", peer)]).apply(&input, &tenant(), &FlowState::new());
+            let received = receiver.apply(&sent[0].packets, &underlay(), &FlowState::new());
+            assert_eq!(received.len(), 1);
+            assert_eq!(received[0].outcome, want);
+        }
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(
@@ -2444,6 +2512,13 @@ mod tests {
 
     #[test]
     fn a_router_mac_of_the_twin_goes_before_the_collected_one_with_an_assumption() {
+        crate::cases::check!(
+            a_router_mac_of_the_twin_goes_before_the_collected_one_with_an_assumption_case,
+            a_router_mac_of_the_twin_that_is_not_known_is_unknown,
+        );
+    }
+
+    fn a_router_mac_of_the_twin_goes_before_the_collected_one_with_an_assumption_case() {
         let twin = "00:00:5e:00:53:a2";
         let out = encap_twin(Ok(twin)).apply(&routed(), &tenant(), &FlowState::default());
         assert_eq!(out.len(), 1, "{out:?}");
@@ -2458,7 +2533,6 @@ mod tests {
         assert_eq!(out[0].packets.single_dst_mac(), Some(mac(twin)));
     }
 
-    #[test]
     fn a_router_mac_of_the_twin_that_is_not_known_is_unknown() {
         let why = "router MAC of a vPC tunnel end with no peer-gateway not known";
         let out = encap_twin(Err(why)).apply(&routed(), &tenant(), &FlowState::default());
@@ -2476,7 +2550,10 @@ mod tests {
         h.dst_mac = FieldValue::Known(mac("00:00:5e:00:53:00"));
         let input = PacketSet::single(&SetArena::standalone(), &h);
         let mut sent: Option<PacketSet> = None;
+        let mut origins = Vec::new();
         for vni in [50001, 50002, 50003] {
+            let input = PacketSet::single(input.arena(), &h.clone().with_src_port(vni as u16));
+            origins.push(routed_image(&input));
             let mut e = encap(&[("192.0.2.2", PEER)]);
             e.vnis = BTreeMap::from([(Segment::Vrf(VrfId::new(TENANT)), vni)]);
             let out = e.apply(&input, &tenant(), &s);
@@ -2491,6 +2568,10 @@ mod tests {
             (50003, next("leaf2/in/Vlan3003")),
         ]);
         let out = d.apply(&sent.unwrap(), &underlay(), &s);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].packets, origins[0].union(&origins[1]));
+        assert_eq!(out[1].packets, origins[2]);
+        assert!(out[0].packets.intersect(&out[1].packets).is_empty());
         let forward: Vec<(Outcome, String)> = out
             .iter()
             .filter(|b| matches!(b.outcome, Outcome::Forward(_)))
@@ -2510,20 +2591,6 @@ mod tests {
             ],
             "{out:?}"
         );
-    }
-
-    #[test]
-    fn the_decapsulation_drops_another_mac_and_needs_the_local_router_mac() {
-        let s = FlowState::default();
-        let sent = encap(&[("192.0.2.2", PEER)]).apply(&routed(), &tenant(), &s);
-        let out = decap(Ok("00:00:5e:00:53:99")).apply(&sent[0].packets, &underlay(), &s);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(out[0].outcome, Outcome::Drop);
-        let why = "router MAC of the layer 3 VNI not known";
-        let out = decap(Err(why)).apply(&sent[0].packets, &underlay(), &s);
-        assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(out[0].outcome, Outcome::Unknown);
-        assert_eq!(out[0].reason.detail, why);
     }
 
     #[test]
@@ -2627,6 +2694,26 @@ mod tests {
             let parts = decap.apply(&input, &Context::default(), &state);
             assert_eq!(parts.len(), 1);
             assert_eq!(parts[0].outcome, expected, "{src}");
+            assert_eq!(parts[0].packets, inner);
+            if expected == Outcome::Unknown {
+                assert_eq!(parts[0].reason.code, ReasonCode::AmbiguousOwner);
+                for (prefix, decision) in [
+                    ("0.0.0.0/0", Outcome::Forward("leaf1/in/wg0".into())),
+                    ("198.51.100.0/26", Outcome::Drop),
+                ] {
+                    let mut fixed = decap.clone();
+                    let mut allowed = WireguardAdmission::new(
+                        "default".into(),
+                        vec![peer("vpn", sender, vec![prefix.parse().unwrap()])],
+                    );
+                    allowed.authenticate(state.wireguard_sender().unwrap().clone(), "vpn");
+                    fixed.interfaces[0].allowed = allowed;
+                    let result = fixed.apply(&input, &Context::default(), &state);
+                    assert_eq!(result.len(), 1);
+                    assert_eq!(result[0].outcome, decision);
+                    assert_eq!(result[0].packets, inner);
+                }
+            }
         }
     }
 
@@ -2689,6 +2776,9 @@ mod tests {
                 let parts = decap.apply(&input, &Context::default(), state);
                 assert_eq!(parts.len(), 1);
                 assert_eq!(parts[0].outcome, Outcome::Unknown);
+                assert_eq!(parts[0].reason.code, ReasonCode::IncompleteTable);
+                assert!(parts[0].reason.detail.contains("identity"));
+                assert_eq!(&parts[0].state, state);
                 assert_eq!(parts[0].packets, inner);
             }
             for (bound, expected) in [
@@ -2700,6 +2790,22 @@ mod tests {
                 assert_eq!(parts.len(), 1);
                 assert_eq!(parts[0].outcome, expected);
                 assert_eq!(parts[0].packets, inner);
+                if bound == "specific" {
+                    assert_eq!(parts[0].reason.code, ReasonCode::Decapsulated);
+                    assert!(!parts[0].state.is_transport());
+                    assert_eq!(
+                        parts[0].state,
+                        transport.inner_at(TransportId {
+                            device: "leaf1".into(),
+                            vrf: "default".into(),
+                            interface: "wg0".into(),
+                            peer: "specific".into()
+                        })
+                    );
+                } else {
+                    assert_eq!(parts[0].reason.code, ReasonCode::Denied);
+                    assert_eq!(parts[0].state, transport);
+                }
             }
         }
     }
@@ -2806,6 +2912,14 @@ mod tests {
         let mixed = matched.union(&send(&second, sender, None));
         let parts = single.apply(&mixed, &Context::default(), &state);
         assert_eq!(parts.len(), 2);
+        assert!(parts.iter().any(|b| b.packets == inner
+            && b.outcome == Outcome::Forward("leaf1/in/wg0".into())
+            && !b.state.is_transport()));
+        assert!(
+            parts
+                .iter()
+                .any(|b| b.packets == second && b.outcome == Outcome::Unknown && b.state == state)
+        );
         for b in parts {
             match b.reason.code {
                 ReasonCode::Decapsulated => assert_eq!(b.packets, inner),
@@ -2923,7 +3037,67 @@ mod tests {
             lookup.apply(&input, &ctx, &state)[0].reason.code,
             ReasonCode::SessionMatched
         );
-        let bound = WireguardLookup::new(&lookup, &[tunnel]).unwrap();
+        let saved = state.clone();
+        let bound = WireguardLookup::new(&lookup, std::slice::from_ref(&tunnel)).unwrap();
+        let result = |packets: &PacketSet, ctx: &Context, row| {
+            let observation = tunnel
+                .clone()
+                .with_observations(BTreeMap::from([("leaf2".into(), vec![row])]));
+            WireguardLookup::new(&lookup, &[observation]).map_or_else(
+                || lookup.apply(packets, ctx, &state),
+                |bound| bound.apply(packets, ctx, &state),
+            )
+        };
+        let observed = tunnel.observations["leaf2"][0];
+        for elapsed in [0u64, 29999, 30000, 30001] {
+            let row = ObservedTransport {
+                remaining_ms: Some(30000u64.saturating_sub(elapsed)),
+                ..observed
+            };
+            let out = result(&input, &ctx, row);
+            assert_eq!(out.len(), 1);
+            assert_eq!(
+                out[0].reason.code == ReasonCode::SessionMatched,
+                elapsed < 30000
+            );
+            assert_eq!(out[0].packets, input);
+        }
+        let other = input.rewrite(&rsim_core::Rewrite {
+            src_port: Some(FieldValue::Known(51821)),
+            ..Default::default()
+        });
+        let blue = Context {
+            vrf: Attr::Known("blue".into()),
+            ..ctx.clone()
+        };
+        for (set, scope) in [(&other, &ctx), (&input, &blue)] {
+            assert_eq!(
+                result(set, scope, observed),
+                lookup.apply(set, scope, &state)
+            );
+        }
+        let uncertain = result(
+            &input,
+            &ctx,
+            ObservedTransport {
+                seen_reply: None,
+                ..observed
+            },
+        );
+        assert_eq!(uncertain.len(), 1);
+        assert_eq!(uncertain[0].reason.code, ReasonCode::MatchUnknown);
+        assert_eq!(uncertain[0].outcome, Outcome::Unknown);
+        let one_way = result(
+            &input,
+            &ctx,
+            ObservedTransport {
+                seen_reply: Some(false),
+                ..observed
+            },
+        );
+        assert_eq!(one_way.len(), 1);
+        assert_eq!(one_way[0].reason.code, ReasonCode::SessionMatched);
+        assert_eq!(state, saved);
         let out = bound.apply(&input, &ctx, &state);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].reason.code, ReasonCode::SessionMatched);
@@ -2961,6 +3135,29 @@ mod tests {
         let out = decap.apply(&input, &Context::default(), &FlowState::new());
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].mtu, Some(MtuCondition::Decapsulation));
+        let plain = PacketSet::single(&arena, &inner);
+        assert_eq!(out[0].outcome, Outcome::Forward("leaf1/in/wg0".into()));
+        assert_eq!(out[0].packets, plain);
+        let bad = PacketSet::single(
+            &arena,
+            &Header::request(ip("198.51.100.11"), ip("203.0.113.1"), PROTO_UDP),
+        );
+        let denied = decap.apply(
+            &bad.encapsulate(&outer).done,
+            &Context::default(),
+            &FlowState::new(),
+        );
+        assert_eq!(denied.len(), 1);
+        assert_eq!(denied[0].outcome, Outcome::Drop);
+        assert_eq!(denied[0].reason.code, ReasonCode::Denied);
+        assert_eq!(denied[0].packets, bad);
+        let native = decap.apply(&plain, &Context::default(), &FlowState::new());
+        assert_eq!(native.len(), 1);
+        assert_eq!(
+            native[0].outcome,
+            Outcome::Deliver(Destination::Device("leaf1".into()))
+        );
+        assert_eq!(native[0].mtu, None);
     }
 
     #[test]
@@ -3039,5 +3236,13 @@ mod tests {
         let out = decap.apply(&wg_other, &ctx, &state);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].outcome, Outcome::Unknown);
+        assert_eq!(out[0].reason.code, ReasonCode::UnhandledStanza);
+        assert_eq!(out[0].packets, wg_other);
+        let mut mapped = decap;
+        mapped.interfaces[0].listen_port = 51821;
+        let recovered = mapped.apply(&wg_other, &ctx, &state);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].outcome, Outcome::Forward("r1/in/wg0".into()));
+        assert_eq!(recovered[0].packets, plain);
     }
 }

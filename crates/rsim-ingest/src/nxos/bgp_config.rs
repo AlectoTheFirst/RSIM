@@ -636,6 +636,17 @@ enum Line {
 /// peer` or a `template peer-policy` into `af`.
 fn af_line(w: &[&str], af: &mut AfSettings) -> Line {
     match w {
+        // NX-OS 10.3: warning-only logs crossings but never tears down the
+        // session. Ordinary limits and restart still require counter state.
+        ["maximum-prefix", limit, "warning-only"] if limit.parse::<u32>().is_ok_and(|n| n > 0) => {
+            return Line::NoEffect;
+        }
+        ["maximum-prefix", limit, percent, "warning-only"]
+            if limit.parse::<u32>().is_ok_and(|n| n > 0)
+                && percent.parse::<u8>().is_ok_and(|n| (1..=100).contains(&n)) =>
+        {
+            return Line::NoEffect;
+        }
         ["route-map", m, "in"] => af.import = Some((*m).to_string()),
         ["route-map", m, "out"] => af.export = Some((*m).to_string()),
         ["route-reflector-client"] => af.rr_client = Some(true),
@@ -1568,6 +1579,17 @@ impl Scope<'_, '_> {
                     std::slice::from_ref(&f)
                 };
                 for (text, l) in gaps.drain(..) {
+                    // A configured shutdown precludes any inbound UPDATE.
+                    // A prefix counter cannot change this peer's reachability.
+                    if n.resolved
+                        .settings
+                        .shutdown
+                        .as_ref()
+                        .is_some_and(|s| s.value)
+                        && text.starts_with("maximum-prefix ")
+                    {
+                        continue;
+                    }
                     out.gap(vrf, families, text, vec![span(file, l)]);
                 }
             }
@@ -1834,6 +1856,13 @@ route-map RM permit 20
 
     #[test]
     fn the_processes_take_the_options_the_originations_and_the_inherited_family_settings() {
+        crate::cases::check!(
+            the_processes_take_the_options_the_originations_and_the_inherited_family_settings_case,
+            the_lines_that_are_not_lowered_are_gaps,
+        );
+    }
+
+    fn the_processes_take_the_options_the_originations_and_the_inherited_family_settings_case() {
         let (d, _) = lowered();
         let p = d.processes.iter().find(|p| p.vrf == "default").unwrap();
         assert_eq!(p.vrf, "default");
@@ -1860,7 +1889,6 @@ route-map RM permit 20
         assert_eq!(red.options.graceful_shutdown_aware, Some(false));
     }
 
-    #[test]
     fn the_lines_that_are_not_lowered_are_gaps() {
         let (d, _) = lowered();
         let texts: Vec<(&str, &str)> = d
@@ -2169,6 +2197,24 @@ router bgp 64500
         );
         let (_, read) = lowered();
         assert!(!read.is_empty());
+        crate::consumed(
+            &doc,
+            &table,
+            &cfg.read,
+            &[
+                &[
+                    "router bgp 64500",
+                    "neighbor 198.51.100.2",
+                    "remote-as 64501",
+                ],
+                &[
+                    "router bgp 64500",
+                    "address-family ipv4 unicast",
+                    "network 203.0.113.64/26",
+                ],
+                &["route-map IN permit 10", "set local-preference 200"],
+            ],
+        );
     }
 
     #[test]

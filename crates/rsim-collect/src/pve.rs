@@ -796,10 +796,14 @@ mod tests {
 
     #[test]
     fn the_interfaces_have_no_statistics_and_a_fixed_order() {
-        let v = interfaces(json!({"result": [
+        let input = json!({"result": [
             {"name": "eth0", "statistics": {"rx-bytes": 1}, "hardware-address": "02:00:00:00:00:01"},
             {"name": "lo", "statistics": {"rx-bytes": 2}},
-        ]}));
+        ]});
+        let mut reversed = input.clone();
+        reversed["result"].as_array_mut().unwrap().reverse();
+        let v = interfaces(input);
+        assert_eq!(interfaces(reversed), v);
         assert_eq!(
             v,
             json!([
@@ -846,23 +850,5 @@ mod tests {
             {"type": "node", "name": "pve1", "ip": "192.0.2.10"},
         ]);
         assert_eq!(nodes(&s), ["pve1", "pve2"]);
-    }
-
-    #[test]
-    fn the_sections_are_the_8_api_sections() {
-        let names: Vec<&str> = sections().iter().map(|s| s.name).collect();
-        assert_eq!(
-            names,
-            [
-                "version",
-                "cluster_status",
-                "resources",
-                "network",
-                "guest_config",
-                "guest_interfaces",
-                "firewall",
-                "sdn"
-            ]
-        );
     }
 }

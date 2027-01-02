@@ -57,6 +57,22 @@ jobs:
       github.event_name == 'schedule' || github.event.label.name == 'full-checks' ||
       inputs.scope == 'all' || inputs.scope == 'deep-oracles' || inputs.scope == 'slow-e2e'
     runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: docker.io/library/postgres:17.12-trixie@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        env:
+          POSTGRES_USER: rsim
+          POSTGRES_PASSWORD: rsim-test
+          POSTGRES_DB: rsim_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rsim -d rsim_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      RSIM_TEST_DATABASE_URL: postgres://rsim:rsim-test@localhost:5432/rsim_test
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

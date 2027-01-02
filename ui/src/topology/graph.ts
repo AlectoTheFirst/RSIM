@@ -141,7 +141,7 @@ export interface MapGraph {
 
 export const deviceId = (d: string) => `d:${d}`;
 export const groupId = (d: string) => `g:${d}`;
-export const endpointId = (d: string, label: string) => `e:${d}:${label}`;
+export const endpointId = (d: string, label: string) => `e:${encodeURIComponent(d)}:${encodeURIComponent(label)}`;
 export const outsideId = (n: string) => `o:${n}`;
 export const peerId = (n: string) => `p:${n}`;
 

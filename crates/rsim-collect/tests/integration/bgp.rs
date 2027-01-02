@@ -613,6 +613,18 @@ async fn iosxr_reads_the_summary_of_each_vrf_of_the_bgp_block() {
     assert_eq!(vrfs, format!("VRF: BLUE failed\nVRF: RED\n{red}"));
     let log = e.t.log.lock().unwrap().clone();
     let at = |c: &str| log.iter().position(|x| x == c).unwrap();
+    assert_eq!(
+        log.iter()
+            .map(String::as_str)
+            .filter(|x| x.starts_with("show bgp vrf "))
+            .collect::<Vec<_>>(),
+        [
+            "show bgp vrf BLUE ipv4 unicast summary",
+            "show bgp vrf RED ipv4 unicast summary",
+            "show bgp vrf BLUE ipv6 unicast summary",
+            "show bgp vrf RED ipv6 unicast summary",
+        ]
+    );
     assert!(at("show running-config") < at("show bgp vrf BLUE ipv4 unicast summary"));
     assert!(
         at("show bgp vrf BLUE ipv4 unicast summary") < at("show bgp vrf RED ipv4 unicast summary")

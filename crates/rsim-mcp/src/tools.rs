@@ -954,6 +954,21 @@ mod tests {
                 .map(|g| g["table"].as_str().unwrap())
                 .collect();
             assert_eq!(names, allowed);
+            if !allowed.is_empty() {
+                let group = &result["groups"][0];
+                assert_eq!(group["total"], 8);
+                assert_eq!(group["columns"][0], "function");
+                let hits: Vec<_> = group["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| r[0].as_str().unwrap())
+                    .collect();
+                let expected: Vec<_> = (1..=4)
+                    .flat_map(|n| [format!("leaf{n}/in/eth9"), format!("leaf{n}/out/eth9")])
+                    .collect();
+                assert_eq!(hits, expected);
+            }
         }
     }
 
@@ -1012,10 +1027,174 @@ mod tests {
         let serde_json::Value::Array(tools) = super::definitions(&[], true, true) else {
             panic!("the definitions are not a list");
         };
-        assert!(!tools.is_empty());
-        for t in &tools {
-            let name = t["name"].as_str().unwrap();
-            assert!(!name.contains("config"), "{name}");
+        // The allowlist binds aliases to operations and the allowed response types.
+        // A new alias or a configuration response on an old alias needs review.
+        let approved = [
+            (
+                "list_devices",
+                "listDevices",
+                vec![rsim_contract::schema::<rsim_contract::json::DevicesOut>()],
+            ),
+            (
+                "path_query",
+                "runPathQuery",
+                vec![
+                    rsim_contract::schema::<rsim_contract::json::PathBriefOut>(),
+                    rsim_contract::schema::<rsim_contract::json::PathAnswerOut>(),
+                    rsim_contract::schema::<rsim_contract::json::CompactTraceOut>(),
+                ],
+            ),
+            (
+                "set_query",
+                "runSetQuery",
+                vec![
+                    rsim_contract::schema::<rsim_contract::json::SetBriefOut>(),
+                    rsim_contract::schema::<rsim_contract::json::SetAnswerOut>(),
+                    rsim_contract::schema::<rsim_contract::json::CompactTraceOut>(),
+                ],
+            ),
+            (
+                "explain_step",
+                "getStep",
+                vec![rsim_contract::schema::<rsim_contract::json::StepOut>()],
+            ),
+            (
+                "list_tables",
+                "listTables",
+                vec![rsim_contract::schema::<rsim_contract::table::TablesOut>()],
+            ),
+            (
+                "table_query",
+                "queryTable",
+                vec![
+                    rsim_contract::schema::<rsim_contract::table::TableOut>(),
+                    rsim_contract::schema::<rsim_contract::table::UniqueOut>(),
+                    rsim_contract::schema::<rsim_contract::table::SummarizeOut>(),
+                ],
+            ),
+            (
+                "search",
+                "searchTwin",
+                vec![rsim_contract::schema::<rsim_contract::table::SearchOut>()],
+            ),
+            (
+                "list_claims",
+                "listClaims",
+                vec![rsim_contract::schema::<rsim_contract::claim::ClaimsOut>()],
+            ),
+            (
+                "run_claim",
+                "runClaim",
+                vec![rsim_contract::schema::<rsim_contract::claim::ClaimOut>()],
+            ),
+            (
+                "get_topology",
+                "getTopology",
+                vec![rsim_contract::schema::<rsim_contract::topology::TopologyOut>()],
+            ),
+            (
+                "list_suites",
+                "listSuites",
+                vec![rsim_contract::schema::<rsim_contract::suite::SuitesOut>()],
+            ),
+            (
+                "run_suite",
+                "runSuite",
+                vec![rsim_contract::schema::<rsim_contract::suite::SuiteOut>()],
+            ),
+            (
+                "impact_report",
+                "getImpact",
+                vec![rsim_contract::schema::<rsim_contract::impact::ImpactOut>()],
+            ),
+            (
+                "blast_radius",
+                "blastRadius",
+                vec![rsim_contract::schema::<rsim_contract::blast::BlastRadiusOut>()],
+            ),
+            (
+                "sweep",
+                "sweepLinks",
+                vec![rsim_contract::schema::<rsim_contract::blast::SweepOut>()],
+            ),
+            (
+                "list_scenarios",
+                "listScenarios",
+                vec![rsim_contract::schema::<rsim_contract::scenario::ScenariosOut>()],
+            ),
+            (
+                "create_scenario",
+                "createScenario",
+                vec![rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>()],
+            ),
+            (
+                "get_scenario",
+                "getScenario",
+                vec![rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>()],
+            ),
+            (
+                "rebase_scenario",
+                "rebaseScenario",
+                vec![rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>()],
+            ),
+            (
+                "revert_scenario",
+                "revertScenario",
+                vec![rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>()],
+            ),
+            (
+                "clone_scenario",
+                "cloneScenario",
+                vec![rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>()],
+            ),
+            (
+                "add_layer",
+                "addLayer",
+                vec![
+                    rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>(),
+                    rsim_contract::schema::<rsim_contract::scenario::LayerReceipt>(),
+                ],
+            ),
+            (
+                "change_layer",
+                "changeLayer",
+                vec![
+                    rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>(),
+                    rsim_contract::schema::<rsim_contract::scenario::LayerReceipt>(),
+                ],
+            ),
+            (
+                "delete_layer",
+                "deleteLayer",
+                vec![
+                    rsim_contract::schema::<rsim_contract::scenario::ScenarioOut>(),
+                    rsim_contract::schema::<rsim_contract::scenario::LayerReceipt>(),
+                ],
+            ),
+        ];
+        assert_eq!(tools.len(), approved.len());
+        for (alias, id, expected) in approved {
+            let op = rsim_contract::registry::by_tool(alias).unwrap();
+            assert_eq!(op.id, id);
+            let actual: Vec<_> = op.outputs.iter().map(|render| render()).collect();
+            assert_eq!(actual, expected, "{alias}");
+            let matches: Vec<_> = tools.iter().filter(|t| t["name"] == alias).collect();
+            assert_eq!(matches.len(), 1, "{alias}");
+            let schema = &matches[0]["outputSchema"];
+            let any = schema["anyOf"].as_array().unwrap();
+            assert_eq!(any.len(), expected.len() + 1, "{alias}");
+            for (wire, allowed) in any.iter().zip(&expected) {
+                assert_eq!(wire["properties"], allowed["properties"], "{alias}");
+                assert_eq!(wire["required"], allowed["required"], "{alias}");
+            }
+            assert_eq!(
+                schema["properties"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .collect::<Vec<_>>(),
+                ["freshness"]
+            );
         }
         for id in ["listConfigSections", "getConfigText"] {
             let op = rsim_contract::registry::OPERATIONS

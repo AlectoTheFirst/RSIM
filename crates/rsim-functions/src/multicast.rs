@@ -466,6 +466,29 @@ mod tests {
         assert_eq!(*first[0], multicast());
         assert_eq!(*first[1], route("233.252.0.0/24").predicate());
         assert_eq!(*first[2], route("233.252.1.0/24").predicate());
+        assert_eq!(f.predicates().len(), first.len());
+        for (dst, hits) in [
+            ("233.252.0.255", [true, true, false]),
+            ("233.252.1.0", [true, false, true]),
+            ("233.252.2.0", [true, false, false]),
+            ("192.0.2.1", [false; 3]),
+        ] {
+            let h = rsim_core::Header::request(
+                "192.0.2.2".parse().unwrap(),
+                dst.parse().unwrap(),
+                rsim_core::PROTO_UDP,
+            );
+            for (p, hit) in first.iter().zip(hits) {
+                assert_eq!(
+                    p.classify(&h),
+                    if hit {
+                        rsim_core::MatchClass::Match
+                    } else {
+                        rsim_core::MatchClass::NoMatch
+                    }
+                );
+            }
+        }
         assert!(
             first
                 .iter()
@@ -490,7 +513,7 @@ mod tests {
                 vec![McastRoute {
                     source: None,
                     group: "233.252.0.0/24".parse().unwrap(),
-                    iif: None,
+                    iif: Some("eth0".into()),
                     oifs: vec![Some(oif("eth1")), Some(oif("eth2"))],
                     spans: Vec::new(),
                 }],
@@ -513,6 +536,32 @@ mod tests {
         let out = f.apply(&input, &ctx, &FlowState::default());
         let outcomes: Vec<&rsim_core::Outcome> = out.iter().map(|b| &b.outcome).collect();
         assert_eq!(outcomes, [&rsim_core::Outcome::Unknown]);
+        assert_eq!(out[0].packets, input);
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+        let mut ctx = ctx;
+        ctx.ingress_interface = Attr::Known("eth0".into());
+        let matched = f.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(matched.len(), 2);
+        for (i, b) in matched.iter().enumerate() {
+            assert_eq!(
+                b.outcome,
+                rsim_core::Outcome::Forward(FunctionId::new(format!("r1/out/eth{}", i + 1)))
+            );
+            assert_eq!(b.packets.project_original(), input);
+        }
+        ctx.ingress_interface = Attr::Known("eth9".into());
+        let mismatch = f.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(mismatch.len(), 1);
+        assert_eq!(mismatch[0].outcome, rsim_core::Outcome::Unknown);
+        assert_eq!(mismatch[0].reason.code, ReasonCode::IncompleteTable);
+        let mut f = f;
+        f.routes.get_mut(&VrfId::new("default")).unwrap()[0].iif = None;
+        ctx.ingress_interface = Attr::Known("eth0".into());
+        let missing = f.apply(&input, &ctx, &FlowState::new());
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].outcome, rsim_core::Outcome::Unknown);
+        assert_eq!(missing[0].reason.code, ReasonCode::IncompleteTable);
+        assert_ne!(missing[0].reason, mismatch[0].reason);
     }
 
     #[test]
@@ -572,14 +621,31 @@ mod tests {
         );
         let branches = f.apply(&p, &ctx, &FlowState::new());
         assert_eq!(branches.len(), 1026);
+        let wire = p.rewrite(&rsim_core::Rewrite {
+            dst_mac: Some(rsim_core::FieldValue::Known(Mac([1, 0, 0x5e, 0x7c, 0, 1]))),
+            ..Default::default()
+        });
         for (i, b) in branches.iter().enumerate() {
             let copy = b.flood_copy.as_ref().unwrap();
             assert_eq!(copy.count, 1026);
             assert_eq!(copy.index as usize, i);
             assert_eq!(b.packets.project_original(), p);
+            assert_eq!(b.spans, [SourceSpan::line("table", 1)]);
+            assert_eq!(b.packets, wire);
             if i < 1024 {
                 assert_eq!(copy.port.as_str(), format!("eth{}", 1024 - i));
+                assert_eq!(
+                    b.outcome,
+                    rsim_core::Outcome::Forward(FunctionId::new(format!("r/{}", 1024 - i)))
+                );
+                assert_eq!(
+                    b.ctx.egress_interface,
+                    Attr::Known(InterfaceId::new(copy.port.as_str()))
+                );
             } else {
+                assert_eq!(b.outcome, rsim_core::Outcome::Unknown);
+                assert_eq!(copy.port.as_str(), format!("unread output {}", i + 1));
+                assert_eq!(b.ctx.egress_interface, Attr::Unset);
                 assert_eq!(b.reason.code, ReasonCode::IncompleteTable);
             }
         }

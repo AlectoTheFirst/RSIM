@@ -509,10 +509,33 @@ pub fn lower_with(
             down_reason: None,
             spans: items.iter().map(|x| x.span.clone()).collect(),
         };
-        let ends = [
-            at(&c.a, &by_uuid, &states, &account.edge_devices),
-            at(&c.z, &by_uuid, &states, &account.edge_devices),
-        ];
+        // A QinQ-to-QinQ EVPL owns the entire S-tag at each end.
+        // Validate C-tag evidence before reserving the S-tags, including
+        // for conflicting copies of a connection. Mixed ports still use
+        // an explicit inner tag for their format conversion.
+        let service = |c: &Connection| {
+            let mut ends = [
+                at(&c.a, &by_uuid, &states, &account.edge_devices),
+                at(&c.z, &by_uuid, &states, &account.edge_devices),
+            ];
+            let mut conflict = None;
+            if let [At::Port(p, Spec::Tags(a)), At::Port(q, Spec::Tags(z))] = &mut ends
+                && p.encapsulation.as_deref() == Some("QINQ")
+                && q.encapsulation.as_deref() == Some("QINQ")
+            {
+                if a.inner != z.inner {
+                    conflict = Some(format!(
+                        "QINQ circuit {uuid} cannot translate customer tags from {} to {}",
+                        a.text(),
+                        z.text()
+                    ));
+                }
+                *a = Tags::outer_only(a.outer);
+                *z = Tags::outer_only(z.outer);
+            }
+            (ends, conflict)
+        };
+        let (ends, customer_conflict) = service(c);
         let mut plan = Plan {
             row,
             ends,
@@ -533,8 +556,8 @@ pub fn lower_with(
         let reason = if !items.iter().all(|x| agree(x, c)) {
             let r = format!("the {} items of the circuit {uuid} differ", items.len());
             out.notes.push(r.clone());
-            for e in items[1..].iter().flat_map(|x| [&x.a, &x.z]) {
-                let (p, s) = match at(e, &by_uuid, &states, &account.edge_devices) {
+            for e in items[1..].iter().flat_map(|x| service(x).0) {
+                let (p, s) = match e {
                     At::Port(p, s) => (p, s),
                     At::Edge(d, f, _) => {
                         let port = edge::port_name(d, f);
@@ -589,6 +612,8 @@ pub fn lower_with(
             _ => None,
         }) {
             Some(r.clone())
+        } else if customer_conflict.is_some() {
+            customer_conflict
         } else if c.operational.as_deref() == Some(super::profile::OPERATIONAL_DOWN) {
             plan.down_reason = Some("operational status DOWN of the circuit".to_string());
             None
@@ -754,8 +779,8 @@ pub fn lower_with(
                 None => "each frame".to_string(),
             };
             let r = format!("2 circuits use {what} on the Fabric port {name}");
+            out.notes.push(format!("{}: {r}", plans[*i].row.uuid));
             if plans[*i].reason.is_none() {
-                out.notes.push(format!("{}: {r}", plans[*i].row.uuid));
                 plans[*i].reason = Some(r);
             }
         }

@@ -19,3 +19,7 @@ mod unique;
 
 pub use checked::{Dd, Edge, Frozen, MapId};
 pub use error::DdError;
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

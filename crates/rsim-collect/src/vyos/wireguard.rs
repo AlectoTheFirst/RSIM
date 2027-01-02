@@ -708,14 +708,17 @@ mod forwarding {
             );
             let a = send(&t, "192.0.2.10");
             let b = a.branches().next().unwrap();
+            assert_eq!(a.branch_count(), 1);
+            assert!(a.replies.is_empty());
             if marker.is_empty() {
-                assert!(matches!(b.verdict, Verdict::Exit(_)));
+                assert!(matches!(b.verdict,Verdict::Exit(e) if e.interface.as_str()=="pppoe0"));
                 assert_eq!(
                     b.packets.witness().unwrap().current.src_port,
                     FieldValue::Known(42000)
                 );
             } else {
                 assert!(matches!(b.verdict, Verdict::Drop(_)));
+                assert_eq!(b.steps.last().unwrap().function.as_str(), "r1/filter-out");
             }
         }
     }
@@ -736,6 +739,18 @@ mod forwarding {
                 )
                 .unwrap();
             }
+            let endpoint = |n| {
+                Some(
+                    format!("198.51.100.{n}:51820")
+                        .parse::<SocketAddr>()
+                        .unwrap(),
+                )
+            };
+            let mut rows = vec![(1, endpoint(ends[0]))];
+            if ends[0] != ends[1] {
+                rows.push((2, endpoint(ends[1])));
+            }
+            assert_eq!(snapshot.interfaces["wg0"].peers[KEY].endpoint_rows, rows);
             assert_eq!(
                 snapshot.interfaces["wg0"].peers[KEY].endpoint_rows.len(),
                 if ends[0] == ends[1] { 1 } else { 2 }
@@ -794,10 +809,36 @@ mod forwarding {
         let peer = &snap.interfaces["wg0"].peers[KEY];
         assert!(peer.sessions.is_empty());
         assert_eq!(peer.coverage, Coverage::Partial);
+        let blocked = send(&t, "192.0.2.10");
+        assert_eq!(blocked.branch_count(), 1);
+        assert!(
+            matches!(blocked.verdict(),Some(Verdict::Unknown(r)) if r.code==ReasonCode::MatchUnknown&&r.detail.contains("UDP session lookup incomplete")),
+            "{:?}",
+            blocked.verdict()
+        );
         assert!(matches!(
-            send(&t, "192.0.2.10").verdict(),
-            Some(Verdict::Unknown(_))
+            send(&t, "192.0.2.42").verdict(),
+            Some(Verdict::Exit(_))
         ));
+        let fixed = corrupt.replace("sport=51822", "sport=51821");
+        let (t, snap) = observed(&[WIDE], &fixed, false).await;
+        let peer = &snap.interfaces["wg0"].peers[KEY];
+        assert_eq!(peer.coverage, Coverage::Complete);
+        assert_eq!(peer.sessions.len(), 1);
+        let a = send(&t, "192.0.2.10");
+        assert_eq!(a.branch_count(), 1);
+        assert!(matches!(a.verdict(),Some(Verdict::Exit(e)) if e.interface.as_str()=="pppoe0"));
+        assert_eq!(
+            a.branches()
+                .next()
+                .unwrap()
+                .packets
+                .witness()
+                .unwrap()
+                .current
+                .src_port,
+            FieldValue::Known(42000)
+        );
     }
 
     #[tokio::test]

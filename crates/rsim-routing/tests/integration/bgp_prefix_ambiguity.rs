@@ -88,6 +88,28 @@ fn an_ambiguous_match_never_shares_a_permit_or_deny_representative() {
         let routes = install_candidates(&fresh, &now.input.processes);
         let rows = &routes[&("edge".into(), "default".into())];
         assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows.iter()
+                .map(|r| r.prefix)
+                .collect::<std::collections::BTreeSet<_>>(),
+            [pfx(DISPUTED), pfx(ALLOW)].into()
+        );
+        let Some(RouteState::Unknown(u)) = state(&fresh, "edge", DISPUTED) else {
+            unreachable!()
+        };
+        assert!(
+            u.details
+                .iter()
+                .any(|d| d.contains("IN 10: PrefixList([\"P\"])")),
+            "{u}"
+        );
+        let disputed = now
+            .input
+            .seeds
+            .iter()
+            .find(|s| s.key == key(DISPUTED))
+            .unwrap();
+        assert_eq!(disputed.path.spans, [SourceSpan::line("edge/received", 3)]);
         for row in rows {
             if row.prefix == pfx(DISPUTED) {
                 assert!(row.route.unknown_reason().is_some());

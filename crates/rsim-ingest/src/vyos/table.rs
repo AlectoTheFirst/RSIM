@@ -329,6 +329,7 @@ const ENTRIES: &[Entry] = &[
     e("service/mdns", Unhandled, Subtree),
     e("system", Irrelevant, Node),
     e("system/ip", Handled, Node),
+    e("system/ip/disable-forwarding", Handled, Subtree),
     e("system/ip/arp", Irrelevant, Subtree),
     e("system/ipv6", Handled, Node),
     e("system/ipv6/neighbor", Irrelevant, Subtree),

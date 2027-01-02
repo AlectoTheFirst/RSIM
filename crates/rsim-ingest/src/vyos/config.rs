@@ -373,6 +373,14 @@ pub struct Config {
     /// The UDP ports of `service broadcast-relay id * port`, `None` when an
     /// id has no port that the reader can read.
     pub broadcast_relay_ports: Option<Vec<u16>>,
+    /// The kernel forwarding switch affects transit after local delivery
+    /// has been distinguished. Keep its own lines for the deny rule.
+    pub ip_forwarding_disabled: Option<Lines>,
+    pub(crate) relay_interfaces: BTreeMap<u16, BTreeSet<String>>,
+    pub(crate) service_interfaces: BTreeMap<String, BTreeSet<String>>,
+    pub(crate) server_ports: Option<Vec<u16>>,
+    pub(crate) bond_networks: Option<Vec<rsim_core::Prefix>>,
+    pub(crate) strict_validation: bool,
     /// The BGP processes, neighbours and listen ranges.
     pub bgp: crate::bgp_peers::BgpConfig,
     /// The BGP processes and the gaps for the BGP calculation, with no file
@@ -528,6 +536,101 @@ fn members(s: &Stanza) -> &[Stanza] {
     }
 }
 
+// A partially readable list cannot exclude any other attachment.
+fn selector_values(s: &Stanza) -> Option<Vec<&str>> {
+    let values = match &s.body {
+        Body::Scalar(value) => vec![value.as_str()],
+        Body::Array(items) => items.iter().map(Stanza::text).collect::<Option<Vec<_>>>()?,
+        Body::Object(_) => return None,
+    };
+    (!values.is_empty()
+        && values
+            .iter()
+            .all(|v| !v.trim().is_empty() && !matches!(*v, "null" | "true" | "false")))
+    .then_some(values)
+}
+
+/// Retain the selectors even when a service cannot be simulated. A
+/// missing selector cannot be treated as an empty list of permitted inputs.
+fn read_gate_selectors(root: &Stanza, c: &mut Config) {
+    for (path, suffix) in [
+        ("service/mdns", &["repeater", "interface"][..]),
+        ("protocols/mpls", &["interface"][..]),
+        ("service/upnp", &["wan-interface"][..]),
+        ("vpn/ipsec", &["interface"][..]),
+    ] {
+        let keys = path.split('/').collect::<Vec<_>>();
+        if let Some(stanza) = root.at(&keys)
+            && let Some(names) = stanza.at(suffix).and_then(selector_values)
+            && (path != "vpn/ipsec" || members(stanza).len() == 1)
+        {
+            c.service_interfaces
+                .insert(path.into(), names.into_iter().map(str::to_owned).collect());
+        }
+    }
+    if let Some(ids) = root.at(&["service", "broadcast-relay", "id"]) {
+        let mut unknown = BTreeSet::new();
+        for relay in members(ids) {
+            let Some(port) = relay
+                .get("port")
+                .and_then(Stanza::text)
+                .and_then(|p| p.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            let names = relay
+                .get("interface")
+                .and_then(selector_values)
+                .unwrap_or_default();
+            if names.is_empty() {
+                unknown.insert(port);
+            } else {
+                c.relay_interfaces
+                    .entry(port)
+                    .or_default()
+                    .extend(names.into_iter().map(str::to_owned));
+            }
+        }
+        c.relay_interfaces.retain(|p, _| !unknown.contains(p));
+    }
+    if let Some(servers) = root.at(&["high-availability", "virtual-server"]) {
+        c.server_ports = members(servers)
+            .iter()
+            .map(|s| s.get("port")?.text()?.parse().ok())
+            .collect::<Option<Vec<_>>>()
+            .filter(|v| !v.is_empty());
+    }
+    if let Some(bonds) = root.at(&["interfaces", "bonding"]) {
+        let addresses = members(bonds)
+            .iter()
+            .map(|b| {
+                if members(b).len() != 1 {
+                    return None;
+                }
+                selector_values(b.get("address")?)
+            })
+            .collect::<Option<Vec<_>>>();
+        c.bond_networks = addresses
+            .and_then(|rows| {
+                rows.into_iter()
+                    .flatten()
+                    .map(|s| {
+                        let (ip, len) = s.split_once('/')?;
+                        let ip: std::net::IpAddr = ip.parse().ok()?;
+                        let len = len.parse::<u8>().ok()?;
+                        (len <= if ip.is_ipv4() { 32 } else { 128 })
+                            .then(|| rsim_core::Prefix::new(ip, len))
+                    })
+                    .collect::<Option<Vec<_>>>()
+            })
+            .filter(|v| !v.is_empty());
+    }
+    c.strict_validation = root
+        .at(&["firewall", "global-options", "source-validation"])
+        .and_then(Stanza::text)
+        == Some("strict");
+}
+
 /// Reads the handled parts of a VyOS configuration.
 pub fn read(doc: &Document) -> Config {
     let mut r = Reader {
@@ -549,6 +652,10 @@ pub fn read(doc: &Document) -> Config {
             }),
         ..Config::default()
     };
+    if let Some(off) = r.at(root, &["system", "ip", "disable-forwarding"]) {
+        c.ip_forwarding_disabled = Some(Lines::of(off));
+    }
+    read_gate_selectors(root, &mut c);
     if let Some(ifs) = r.at(root, &["interfaces"]) {
         read_interfaces(&mut r, ifs, &mut c);
     }

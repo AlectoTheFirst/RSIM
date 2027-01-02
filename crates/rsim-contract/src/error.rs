@@ -107,6 +107,9 @@ pub struct QueryError {
     pub detail: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capacity: Option<Box<ModelCapacity>>,
+    /// Number of nodes in a topology view rejected for exceeding the limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_count: Option<usize>,
 }
 
 impl QueryError {
@@ -115,6 +118,7 @@ impl QueryError {
             code,
             detail: detail.into(),
             capacity: None,
+            node_count: None,
         }
     }
 }

@@ -1039,6 +1039,13 @@ mod tests {
 
     #[test]
     fn observed_session_state_established_without_a_counter_is_up() {
+        crate::cases::check!(
+            observed_session_state_established_without_a_counter_is_up_case,
+            a_count_in_the_column_of_the_state_is_established,
+        );
+    }
+
+    fn observed_session_state_established_without_a_counter_is_up_case() {
         let line = "192.0.2.1 4 64500 1 1 0 0 0 00:01:00 Established";
         let (rows, unread) = column_rows(
             "default",
@@ -1146,7 +1153,6 @@ mod tests {
         assert!(j[1].1.starts_with("2001:db8:aaaa:bbbb::1 4 64501"));
     }
 
-    #[test]
     fn a_count_in_the_column_of_the_state_is_established() {
         assert_eq!(state_or_count("12"), ("Established".into(), true, Some(12)));
         assert_eq!(

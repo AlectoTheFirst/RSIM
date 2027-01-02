@@ -81,7 +81,8 @@ jobs:
           chart=deploy/helm/rsim
           for instance in rsim rsim-dev rsim-demo; do
             helm lint --strict "$chart" -f "$chart/ci/$instance-values.yaml"
-            helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" > /dev/null
+            helm template "$instance" "$chart" -f "$chart/ci/$instance-values.yaml" |
+              yq -N -o=json | jq -se --arg instance "$instance" -f .github/ci/chart.jq
           done
 
   images:
@@ -113,7 +114,8 @@ jobs:
             --repository "$GITHUB_REPOSITORY" --assets "$RUNNER_TEMP/dist"
           for instance in rsim rsim-dev rsim-demo; do
             helm template "$instance" "$RUNNER_TEMP/dist/rsim-${GITHUB_REF_NAME#v}.tgz" \
-              -f "deploy/helm/rsim/ci/$instance-values.yaml" -f "$RUNNER_TEMP/dist/release.json" > /dev/null
+              -f "deploy/helm/rsim/ci/$instance-values.yaml" -f "$RUNNER_TEMP/dist/release.json" |
+                yq -N -o=json | jq -se --arg instance "$instance" -f .github/ci/chart.jq
           done
       - name: Create the GitHub Release
         env:

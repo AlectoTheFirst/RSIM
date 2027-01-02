@@ -830,6 +830,13 @@ end
 
     #[test]
     fn a_line_and_its_kept_negation_take_the_place_of_each_other() {
+        crate::cases::check!(
+            a_line_and_its_kept_negation_take_the_place_of_each_other_case,
+            a_line_and_its_negated_line_take_the_place_of_each_other,
+        );
+    }
+
+    fn a_line_and_its_kept_negation_take_the_place_of_each_other_case() {
         let up = merge("interface Ethernet1/2\n  no shutdown\n").unwrap();
         assert_eq!(
             up,
@@ -893,7 +900,6 @@ end
         assert!(out.ends_with("ip route 203.0.113.0/24 192.0.2.2\nend\n"));
     }
 
-    #[test]
     fn a_line_and_its_negated_line_take_the_place_of_each_other() {
         let out = merge("interface Ethernet1/1\n  shutdown\n").unwrap();
         assert_eq!(out, BASE.replace("  no shutdown\n", "  shutdown\n"));
@@ -932,14 +938,28 @@ end
 
     #[test]
     fn a_numbered_line_goes_at_the_place_of_its_number() {
-        let out = merge("ip access-list EDGE\n  20 permit ospf any any\n").unwrap();
-        assert!(
-            out.contains("  10 permit tcp any any eq 179\n  20 permit ospf any any\n  30 deny")
-        );
-        let out = merge("ip access-list EDGE\n  10 deny tcp any any eq 179\n").unwrap();
-        assert!(out.contains("EDGE\n  10 deny tcp any any eq 179\n  30 deny"));
-        let out = merge("ip access-list EDGE\n  40 permit ip any any\n").unwrap();
-        assert!(out.contains("  30 deny ip any any\n  40 permit ip any any\nip route"));
+        let acl = "ip access-list EDGE\n  10 permit tcp any any eq 179\n  30 deny ip any any\n";
+        for (command, rules) in [
+            (
+                "20 permit ospf any any",
+                "  10 permit tcp any any eq 179\n  20 permit ospf any any\n  30 deny ip any any\n",
+            ),
+            (
+                "10 deny tcp any any eq 179",
+                "  10 deny tcp any any eq 179\n  30 deny ip any any\n",
+            ),
+            (
+                "40 permit ip any any",
+                "  10 permit tcp any any eq 179\n  30 deny ip any any\n  40 permit ip any any\n",
+            ),
+        ] {
+            let out = merge(&format!("ip access-list EDGE\n  {command}\n")).unwrap();
+            assert_eq!(
+                out,
+                BASE.replace(acl, &format!("ip access-list EDGE\n{rules}")),
+                "{command}"
+            );
+        }
     }
 
     #[test]

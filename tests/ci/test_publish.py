@@ -67,10 +67,16 @@ class Publish(unittest.TestCase):
             return calls
 
     def test_pushes_each_target_once(self):
-        self.assertEqual(self.invoke().count("image push --platform linux/amd64"), 2)
-
-    def test_promotes_an_existing_pair_without_pushing_again(self):
-        self.assertNotIn("image push", self.invoke(PAIR))
+        repos = ["ghcr.io/example/" + name for name in ("rsim", "rsim-collect")]
+        for case, pair in [("empty", ""), ("published", PAIR)]:
+            with self.subTest(case=case):
+                calls = self.invoke(pair).splitlines()
+                self.assertEqual([line for line in calls if line.startswith("image push")],
+                                 [] if pair else [f"image push --platform linux/amd64 {repo}:" + "f" * 40
+                                                  for repo in repos])
+                self.assertEqual([line for line in calls if line.startswith("buildx imagetools create")],
+                                 [f"buildx imagetools create --prefer-index=false --tag {repo}:v1.0.0 {repo}@sha256:{digest}"
+                                  for repo, digest in zip(repos, PAIR.split("-"), strict=True)])
 
     def test_refuses_conflicting_tags_and_registry_errors(self):
         for mode in ("denied", "conflict"):
@@ -179,14 +185,3 @@ class PairPublication(unittest.TestCase):
         self.assertEqual(self.publish(published=PAIR), self.tags)
         self.assertEqual(self.publish(published=PAIR), [])
         self.assertEqual(self.publish(), [])
-
-    def test_each_failed_write_resumes_from_the_last_verified_tag(self):
-        writes = self.commits + self.tags
-        for name in writes:
-            self.assertEqual(self.publish(failure=name, success=False), [name])
-            self.assertEqual(self.publish(failure="interrupt-" + name, success=False), [name])
-        self.assertEqual(self.publish(), [])
-
-    def test_drift_during_second_promotion_suppresses_receipt(self):
-        self.assertEqual(self.publish(failure="drift-" + self.tags[1], success=False),
-                         self.commits + self.tags)

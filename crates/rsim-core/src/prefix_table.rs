@@ -561,6 +561,13 @@ mod tests {
             let a = IpAddr::from(std::net::Ipv4Addr::from(i.wrapping_mul(2_654_435_761)));
             t.insert(Prefix::new(a, 24), i);
         }
+        assert_eq!(t.len(), 1000);
+        for i in 0..1000u32 {
+            let address = IpAddr::from(std::net::Ipv4Addr::from(i.wrapping_mul(2_654_435_761)));
+            let prefix = Prefix::new(address, 24);
+            assert_eq!(t.get(&prefix), Some(&i));
+            assert_eq!(t.longest_match(address), Some((prefix, &i)));
+        }
         assert!(
             t.node_count() <= 2 * t.len() + 2,
             "{} nodes",

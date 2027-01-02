@@ -229,6 +229,21 @@ fn steps(a: &Answer) -> Vec<String> {
 #[test]
 fn a_path_crosses_the_circuit_with_the_tag_of_each_site_in_both_directions() {
     let t = estate().builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("equinix-lab/port/p1/circuit", "equinix-lab/ports@b1", 2, 12),
+            (
+                "equinix-lab/port/p2/circuit",
+                "equinix-lab/ports@b1",
+                13,
+                23,
+            ),
+            ("sw-a/port/Ethernet1/49/in", "sw-a/config", 6, 10),
+            ("sw-b/port/Ethernet1/49/in", "sw-b/config", 6, 10),
+        ],
+    );
     for (src, dst, from, to) in [
         ("192.0.2.10", "192.0.2.20", "p1 VLAN 100", "p2 VLAN 200"),
         ("192.0.2.20", "192.0.2.10", "p2 VLAN 200", "p1 VLAN 100"),
@@ -263,6 +278,20 @@ fn the_bound_ports_are_not_edge_ports_and_the_twin_is_the_same_from_2_runs() {
         one.notes.get(ACCT)
     );
     let t = one.builder.build().expect("the twin builds");
+    let again = two.builder.build().unwrap();
+    let endpoints = |t: &Twin| {
+        let mut rows = t
+            .attachments()
+            .iter()
+            .map(|a| (a.address, a.device.to_string(), a.interface.to_string()))
+            .collect::<Vec<_>>();
+        rows.sort();
+        rows
+    };
+    assert_eq!(endpoints(&t), endpoints(&again));
+    for (address, device) in [("192.0.2.10", "sw-a"), ("192.0.2.20", "sw-b")] {
+        assert!(endpoints(&t).contains(&(ip(address), device.into(), "Ethernet1/5".into())));
+    }
     let hosts: Vec<(String, String)> = t
         .attachments()
         .iter()
@@ -687,6 +716,18 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
     ]);
     let notes = e.notes.get(ACCT).cloned().unwrap_or_default();
     assert!(!notes.iter().any(|n| n.contains("MAC")), "{notes:#?}");
+    let router = ("r1".to_string(), "eth1".to_string());
+    let edge = (ACCT.to_string(), format!("ne-{NE}/1"));
+    assert_eq!(
+        e.links.get(&router).map(|p| p.iter().collect::<Vec<_>>()),
+        Some(vec![&edge]),
+        "{:?}",
+        e.links
+    );
+    assert_eq!(
+        e.links.get(&edge).map(|p| p.iter().collect::<Vec<_>>()),
+        Some(vec![&router])
+    );
     let t = e.builder.build().expect("the twin builds");
     assert!(
         !t.devices()
@@ -697,6 +738,12 @@ fn a_path_through_a_bound_network_edge_device_reaches_the_port_with_its_mac() {
     );
     let a = run(&t, "192.0.2.10", "198.51.100.5");
     let s = steps(&a);
+    assert_eq!(
+        a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>(),
+        [VerdictKind::Unknown],
+        "{s:?}"
+    );
+    assert!(s.last().unwrap().contains("has no link protocol"));
     // The circuit end on the Network Edge device has no link protocol.
     assert!(
         s.iter()
@@ -888,56 +935,60 @@ fn conflicting_port_states_are_unresolved_from_either_end() {
 fn a_link_down_and_device_down_on_equinix_fabric_drop_circuit_traffic() {
     let build = |text: &str| {
         let layers = [Layer::parse(text).expect("a valid layer")];
-        assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
-            .expect("the scenario builds")
-            .builder
-            .build()
-            .expect("the twin builds")
+        with_frame_ingress(
+            assemble_scenario(inputs(), &BTreeMap::new(), &BTreeMap::new(), &layers)
+                .expect("the scenario builds"),
+        )
     };
-
-    let eq_link = format!("link-down {ACCT}:port/p1");
-    for text in ["link-down sw-a:Ethernet1/49", eq_link.as_str()] {
-        let t = build(text);
-        let a = run(&t, "192.0.2.10", "192.0.2.20");
-        assert!(
-            !matches!(a.verdict(), Some(Verdict::Deliver(_))),
-            "{text}: {:?}",
-            a.verdict()
-        );
-        let b = run(&t, "192.0.2.20", "192.0.2.10");
-        assert!(
-            matches!(b.verdict(), Some(Verdict::Drop(_))),
-            "{text}: {:?}",
-            b.verdict()
-        );
-        let branches: Vec<_> = b.branches().collect();
-        let last = branches[0].steps.last().expect("a step");
-        assert_eq!(last.function.as_str(), format!("{ACCT}/port/p1/down"));
-        let want = format!("layer 1: {text}");
-        assert!(
-            last.provenance.iter().any(|p| &*p.file == want.as_str()),
-            "{:?}",
-            last.provenance
-        );
-    }
-
-    let t = build(&format!("device-down {ACCT}"));
-    for (src, dst) in [("192.0.2.10", "192.0.2.20"), ("192.0.2.20", "192.0.2.10")] {
-        let a = run(&t, src, dst);
-        assert!(
-            !matches!(a.verdict(), Some(Verdict::Deliver(_))),
-            "{src} -> {dst}: {:?}",
-            a.verdict()
-        );
+    for text in [
+        "link-down sw-a:Ethernet1/49".to_string(),
+        format!("link-down {ACCT}:port/p1"),
+        format!("device-down {ACCT}"),
+    ] {
+        let t = build(&text);
+        for (peer, src, dst, from, to) in [
+            ("sw-a", "192.0.2.10", "192.0.2.20", H1, H2),
+            ("sw-b", "192.0.2.20", "192.0.2.10", H2, H1),
+        ] {
+            let a = from_peer(&t, peer, ip(src), ip(dst), from, to);
+            let trace = steps(&a);
+            assert_eq!(
+                a.branches().map(|b| b.verdict.kind()).collect::<Vec<_>>(),
+                [VerdictKind::Drop],
+                "{text} {peer} {trace:?}"
+            );
+            let branch = a.branches().next().unwrap();
+            let last = branch.steps.last().unwrap();
+            let terminal = if peer == "sw-a" {
+                "sw-a/handoff/Vlan100".into()
+            } else if text.starts_with("device-down") {
+                "sw-b/handoff/Vlan200".into()
+            } else {
+                format!("{ACCT}/port/p1/down")
+            };
+            assert_eq!(last.function.as_str(), terminal, "{text} {peer} {trace:?}");
+            if peer == "sw-a" || text.starts_with("device-down") {
+                assert!(
+                    last.reason
+                        .detail
+                        .contains("destination MAC not a MAC of the router")
+                );
+                let port = if peer == "sw-a" { "p1" } else { "p2" };
+                crate::assert_down_gate(&t, &format!("{ACCT}/port/{port}/in"), &text);
+            } else {
+                assert!(
+                    last.provenance
+                        .iter()
+                        .any(|p| p.file.as_ref() == format!("layer 1: {text}")),
+                    "{text} {trace:?} {:?}",
+                    last.provenance
+                );
+            }
+        }
     }
 }
 
 use rsim_test_support::spans;
-
-#[test]
-fn each_function_of_the_equinix_account_and_switches_has_a_source_span() {
-    spans::assert_spans(&estate().builder.build().expect("the twin builds"));
-}
 
 #[test]
 fn contradictory_inline_interface_states_do_not_prove_a_circuit_outage() {
@@ -998,6 +1049,7 @@ fn contradictory_inline_interface_states_do_not_prove_a_circuit_outage() {
         } else {
             VerdictKind::Unknown
         };
+        assert_eq!(a.branches().count(), 1, "{states:?} {:?}", steps(&a));
         let b = a.branches().next().unwrap();
         assert_eq!(b.verdict.kind(), expected, "{states:?} {:?}", steps(&a));
         if states.first() != states.last() {
@@ -1007,8 +1059,10 @@ fn contradictory_inline_interface_states_do_not_prove_a_circuit_outage() {
                 step.provenance
                     .iter()
                     .filter(|s| s.file.contains("edge_devices"))
-                    .count()
-                    >= 2,
+                    .map(|s| (s.first_line, s.last_line))
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == 2,
                 "{:?}",
                 step.provenance
             );

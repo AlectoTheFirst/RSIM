@@ -5,6 +5,7 @@ import io
 import os
 from pathlib import Path
 import sys
+import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -44,6 +45,11 @@ class Evidence(unittest.TestCase):
         diff.return_value.returncode = 1
         self.assertEqual(evidence.merge(SHA, TREE), evidence.NONE)
         diff.return_value.returncode = 0
+        diff.return_value = subprocess.CompletedProcess(["git", "diff"], 128)
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            evidence.merge(SHA, TREE)
+        self.assertEqual(failed.exception.returncode, 128)
+        diff.return_value = subprocess.CompletedProcess(["git", "diff"], 0)
         runs.return_value = [dict(RUN, head_repository=dict(full_name="another/fork"))]
         self.assertEqual(evidence.merge(SHA, TREE), evidence.NONE)
         runs.return_value = [dict(RUN, id=43)]
@@ -84,6 +90,22 @@ class Evidence(unittest.TestCase):
             records.return_value = [dict(id=123, expired=False, digest="sha256:" + digest)]
             with self.assertRaises(ValueError):
                 evidence.download(SOURCE, path)
+            for names in ([], ["images.tar", "other.tar"], ["other.tar"]):
+                with self.subTest(names=names):
+                    invalid = io.BytesIO()
+                    with zipfile.ZipFile(invalid, "w") as archive:
+                        for name in names:
+                            archive.writestr(name, b"sample")
+                    checksum = hashlib.sha256(invalid.getvalue()).hexdigest()
+                    records.return_value = [dict(id=123, expired=False, digest="sha256:" + checksum)]
+                    def deliver(args, stdout, check):
+                        self.assertTrue(check)
+                        stdout.write(invalid.getvalue())
+                    with patch.object(evidence.subprocess, "run", deliver), \
+                            self.assertRaisesRegex(ValueError, "exactly one image archive"):
+                        evidence.download("42-123-" + checksum, path)
+                    self.assertFalse((path / "images.tar").exists())
+            records.return_value = [dict(id=123, expired=False, digest="sha256:" + digest)]
             for content in (b"tampered", data.getvalue()):
                 def fetch(args, stdout, check):
                     stdout.write(content)

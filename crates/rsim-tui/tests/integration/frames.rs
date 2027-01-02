@@ -9,9 +9,46 @@ use rsim_tui::app::{Focus, Grid, Screen, TableView};
 use rsim_tui::command::{Form, Sel};
 use serde_json::{Value, json};
 
+fn check_catalog(a: &rsim_tui::app::App) {
+    let mut names = a
+        .catalog
+        .as_ref()
+        .unwrap()
+        .tables
+        .iter()
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        [
+            "arp",
+            "attachments",
+            "bgp-sessions",
+            "coverage",
+            "devices",
+            "edge-interfaces",
+            "endpoints",
+            "fabric-connections",
+            "fib",
+            "functions",
+            "guests",
+            "interfaces",
+            "links",
+            "mac",
+            "neighbours",
+            "ospf-guard",
+            "rib-guard",
+            "routes",
+            "sdwan-paths"
+        ]
+    );
+}
+
 #[test]
 fn the_table_list_shows_each_table_of_the_catalog() {
     let (mut a, _) = started(false);
+    check_catalog(&a);
     let buf = draw(&mut a, 100, 30);
     let text = rows(&buf).join("\n");
     for t in &a.catalog.as_ref().unwrap().tables {
@@ -34,11 +71,14 @@ fn the_filter_of_the_table_list_keeps_the_tables_with_the_text() {
     check("table-list-filter", &draw(&mut a, 100, 16));
 }
 
-#[test]
 fn the_table_view_shows_the_first_page_of_fib() {
     let (mut a, _) = after(false, "fib show");
     let g = a.view.as_ref().unwrap().grid.as_ref().unwrap();
-    assert!(!g.rows.is_empty());
+    assert_eq!(g.rows.len(), 39);
+    assert_eq!(g.rows[0][0], "leaf1");
+    assert_eq!(g.rows[0][2], "192.0.2.1/32");
+    assert_eq!(g.next, None);
+    assert!(a.view.as_ref().unwrap().cursors.is_empty());
     check("table-fib", &draw(&mut a, 140, 30));
 }
 
@@ -55,6 +95,12 @@ fn a_filter_and_a_sort_are_the_parameters_of_the_route() {
 
 #[test]
 fn the_next_page_uses_the_cursor_and_the_previous_page_goes_back() {
+    crate::cases::check!(
+        the_table_view_shows_the_first_page_of_fib,
+        page_two_and_back,
+    );
+}
+fn page_two_and_back() {
     let (mut a, api) = after(false, "fib show --limit 2");
     let first = a.view.as_ref().unwrap().grid.clone().unwrap();
     assert!(first.next.is_some());
@@ -235,6 +281,10 @@ fn the_key_list_has_each_key_with_its_view_and_action() {
     press_run(&mut a, &api, KeyCode::Char('?'));
     assert!(a.keys_open);
     check("keys", &draw(&mut a, 100, 40));
+    let (mut end, other) = started(false);
+    press_run(&mut end, &other, KeyCode::Char('?'));
+    press_run(&mut end, &other, KeyCode::End);
+    check("keys-end", &draw(&mut end, 100, 40));
     press_run(&mut a, &api, KeyCode::Esc);
     assert!(!a.keys_open);
 }
@@ -278,6 +328,13 @@ fn slide() -> Vec<String> {
 
 #[test]
 fn the_panel_slides_in_from_the_right_in_150_ms() {
+    crate::cases::check!(
+        the_panel_slides_in_from_the_right_in_150_ms_case,
+        with_motion_off_the_panel_shows_its_end_state,
+    );
+}
+
+fn the_panel_slides_in_from_the_right_in_150_ms_case() {
     let frames = slide();
     assert_eq!(frames, slide());
     let (mut a, api) = after(true, "devices show");
@@ -293,7 +350,6 @@ fn the_panel_slides_in_from_the_right_in_150_ms() {
     assert_ne!(frames[0], frames[3]);
 }
 
-#[test]
 fn with_motion_off_the_panel_shows_its_end_state() {
     let (mut a, api) = after(false, "devices show");
     press_run(&mut a, &api, KeyCode::Char(' '));
@@ -303,6 +359,13 @@ fn with_motion_off_the_panel_shows_its_end_state() {
 
 #[test]
 fn the_load_mark_moves_while_a_request_runs() {
+    crate::cases::check!(
+        the_load_mark_moves_while_a_request_runs_case,
+        with_motion_off_the_load_mark_stays_at_the_start,
+    );
+}
+
+fn the_load_mark_moves_while_a_request_runs_case() {
     let (mut a, api) = started(true);
     let jobs = a.command("fib show");
     assert!(a.loading());
@@ -315,7 +378,6 @@ fn the_load_mark_moves_while_a_request_runs() {
     assert!(!a.animating());
 }
 
-#[test]
 fn with_motion_off_the_load_mark_stays_at_the_start() {
     let (mut a, _) = started(false);
     let _jobs = a.command("fib show");
@@ -329,6 +391,7 @@ fn with_motion_off_the_load_mark_stays_at_the_start() {
 #[test]
 fn each_table_of_the_catalog_opens_in_the_table_view() {
     let (mut a, api) = started(false);
+    check_catalog(&a);
     let tables = a.catalog.clone().unwrap().tables;
     assert!(!tables.is_empty());
     for t in &tables {

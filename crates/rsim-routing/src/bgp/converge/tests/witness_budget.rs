@@ -96,6 +96,17 @@ fn residual_witness_bytes_are_shared_across_retries_and_include_path_payloads() 
         let expected = run(&mut full);
         assert_eq!(expected.distinct.len(), 2);
         let bytes = DOMAIN_BYTES - full.bytes;
+        // Each choice retains the picked and installed path (one AS),
+        // plus one two-AS advertisement per leaf, including rejected updates.
+        let payload = size_of::<BgpAttr>() + size_of::<crate::bgp::AsSegment>() + size_of::<Asn>();
+        let fixed = size_of::<OutcomeRow>()
+            + size_of::<OutcomeKey>()
+            + size_of::<Vec<BestPath>>()
+            + size_of::<BestPath>()
+            + size_of::<BgpPath>()
+            + 2 * payload;
+        let wire = size_of::<BestPath>() + payload + size_of::<Asn>();
+        assert_eq!(bytes, 2 * (fixed + usize::from(count) * wire));
         assert!(bytes > previous);
         assert!(bytes > 2 * count as usize * (size_of::<BestPath>() + size_of::<BgpAttr>()));
         previous = bytes;

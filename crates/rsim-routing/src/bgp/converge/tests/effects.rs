@@ -32,6 +32,13 @@ fn export_tie() -> BgpInput {
 
 #[test]
 fn rejected_updates_still_distinguish_tied_exports() {
+    crate::cases::check!(
+        rejected_updates_still_distinguish_tied_exports_case,
+        export_denial_leaves_one_effect_even_with_distinct_provenance,
+    );
+}
+
+fn rejected_updates_still_distinguish_tied_exports_case() {
     let input = export_tie();
     let net = Net::new(&input, &FlatIgp).unwrap();
     let key = input.seeds[0].key;
@@ -57,7 +64,6 @@ fn rejected_updates_still_distinguish_tied_exports() {
     assert_eq!(result.groups[0].outcome_count(), Some(2));
 }
 
-#[test]
 fn export_denial_leaves_one_effect_even_with_distinct_provenance() {
     let mut input = export_tie();
     for (i, seed) in input.seeds.iter_mut().enumerate() {
@@ -290,6 +296,13 @@ fn ranked_exports_and_leaks_agree_across_orders_and_workers() {
 
 #[test]
 fn fixed_unicast_seed_cannot_bypass_replay_or_resource_limits() {
+    crate::cases::check!(
+        fixed_unicast_seed_cannot_bypass_replay_or_resource_limits_case,
+        fixed_mac_seed_cannot_bypass_replay_or_resource_limits,
+    );
+}
+
+fn fixed_unicast_seed_cannot_bypass_replay_or_resource_limits_case() {
     let mut input = export_tie();
     input.seeds.retain(|s| s.neighbor == ip4(192, 0, 2, 5));
     input.seeds[0].path.communities_known = false;
@@ -320,10 +333,17 @@ fn fixed_unicast_seed_cannot_bypass_replay_or_resource_limits() {
     };
     let (_, expected) = run(DomainBudget::default(), SEARCH_STEP_LIMIT, false);
     assert!(matches!(expected[&sender], RouteState::Selected(_)));
-    assert!(matches!(expected[&receiver], RouteState::Unknown(_)));
+    assert!(
+        matches!(&expected[&receiver], RouteState::Unknown(u) if u.reason==Reason::ConvergenceNotDetermined && u.details.contains("path attributes not collected: communities of the path at r1 to 192.0.2.1")),
+        "{expected:?}"
+    );
+    let (_, replayed) = run(DomainBudget::default(), SEARCH_STEP_LIMIT, true);
+    assert_eq!(replayed, expected);
     let (limited, rows) = run(DomainBudget::default(), 0, true);
     assert!(limited.parts.iter().any(|p| p.method == Method::StepLimit));
-    assert!(matches!(rows[&sender], RouteState::Unknown(_)));
+    assert!(
+        matches!(&rows[&sender], RouteState::Unknown(u) if u.reason==Reason::ConvergenceNotDetermined)
+    );
     let (exhausted, rows) = run(
         DomainBudget {
             visits: 0,
@@ -338,10 +358,9 @@ fn fixed_unicast_seed_cannot_bypass_replay_or_resource_limits() {
             .iter()
             .any(|p| p.method == Method::ResourceLimit)
     );
-    assert!(matches!(rows[&sender], RouteState::Unknown(_)));
+    assert!(matches!(&rows[&sender], RouteState::Unknown(u) if u.reason==Reason::ResourceLimit));
 }
 
-#[test]
 fn fixed_mac_seed_cannot_bypass_replay_or_resource_limits() {
     let a = ip4(192, 0, 2, 1);
     let mut input = tie(&[("198.51.100.11/32", a)]);
@@ -707,7 +726,7 @@ fn an_unread_target_only_affects_tenants_that_could_import_it() {
                 ),
                 (false, false) => assert!(result.is_none(), "{result:?}"),
                 _ => assert!(
-                    matches!(result.as_deref(), Some(RouteState::Unknown(_))),
+                    matches!(result.as_deref(), Some(RouteState::Unknown(u)) if u.details.iter().any(|d| d.contains("extended communities") && d.contains("blue"))),
                     "{result:?}"
                 ),
             }
@@ -783,7 +802,25 @@ fn an_ipv4_seed_cannot_change_an_ipv6_route_target_exclusion() {
             same_family.routes.route("r1", "B", &key).as_deref(),
             Some(RouteState::Unknown(_))
         ));
+        let state = same_family.routes.route("r1", "B", &key).unwrap();
+        let RouteState::Unknown(u) = state.as_ref() else {
+            unreachable!()
+        };
+        assert!(
+            u.details
+                .iter()
+                .any(|d| d.contains("vrf A at r1") || d.contains("extended communities")),
+            "{u:?}"
+        );
         assert_eq!(compute_on(&next, &FlatIgp, &held).unwrap(), same_family);
+        next.seeds[0].path.attributes_collected = true;
+        next.processes[0].targets.evpn_next_hop = Some(ip4(10, 255, 1, 1));
+        next.processes[1].targets.evpn_next_hop = Some(ip4(10, 255, 1, 2));
+        let known = compute(&next, &FlatIgp).unwrap();
+        assert!(
+            matches!(known.routes.route("r1","B",&key).as_deref(),Some(RouteState::Selected(s)) if s.best.next_hop==Some(ip4(10,255,1,1))),
+            "{known:?}"
+        );
     }
 }
 
@@ -829,16 +866,29 @@ fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity
             ..type2
         },
     ] {
+        let expected = if key.family == Family::EvpnMacIp {
+            InputError::InvalidMacIp
+        } else {
+            InputError::InvalidRouteKey(key)
+        };
         let mut malformed = input.clone();
         malformed.seeds[0].key = key;
-        assert!(compute(&malformed, &FlatIgp).is_err(), "seed {key:?}");
+        assert_eq!(
+            compute(&malformed, &FlatIgp).unwrap_err(),
+            expected,
+            "seed {key:?}"
+        );
         malformed.seeds.clear();
         malformed.processes[0].networks.push(crate::bgp::Network {
             key,
             policy: None,
             spans: vec![],
         });
-        assert!(compute(&malformed, &FlatIgp).is_err(), "network {key:?}");
+        assert_eq!(
+            compute(&malformed, &FlatIgp).unwrap_err(),
+            expected,
+            "network {key:?}"
+        );
         malformed.processes[0].networks.clear();
         malformed.processes[0]
             .aggregates
@@ -848,12 +898,30 @@ fn active_route_keys_reject_cross_family_fields_and_incomplete_type_two_identity
                 as_set: false,
                 spans: vec![],
             });
-        assert!(compute(&malformed, &FlatIgp).is_err(), "aggregate {key:?}");
+        assert_eq!(
+            compute(&malformed, &FlatIgp).unwrap_err(),
+            expected,
+            "aggregate {key:?}"
+        );
     }
     for key in [host, type2, type5] {
         input.seeds[0].key = key;
         assert!(compute(&input, &FlatIgp).is_ok(), "{key:?}");
     }
+    input.seeds.clear();
+    input.processes[0].networks.push(crate::bgp::Network {
+        key: host,
+        policy: None,
+        spans: vec![],
+    });
+    input.processes[0].aggregates.push(crate::bgp::Aggregate {
+        key: RouteKey::unicast(PREFIX.parse().unwrap()),
+        summary_only: false,
+        as_set: false,
+        spans: vec![],
+    });
+    let valid = compute(&input, &FlatIgp).unwrap();
+    assert_eq!(valid.routes.keys().len(), 2);
 }
 
 #[test]
@@ -1219,6 +1287,10 @@ fn unknown_from_a_seed_respects_split_horizon_and_the_source_peer() {
                     n.route_reflector_client = client;
                     sender.neighbors.insert(alternative, n);
                     seed.neighbor = alternative;
+                    seed.path.peer.address = Some(alternative);
+                    seed.path.peer.asn = sender.asn;
+                    seed.path.peer.kind = SessionKind::Ibgp;
+                    seed.path.next_hop = Some(alternative);
                 } else if client || leaked {
                     continue;
                 }
@@ -1229,11 +1301,17 @@ fn unknown_from_a_seed_respects_split_horizon_and_the_source_peer() {
                     }));
                 }
                 let key = seed.key;
+                let concrete = BestPath::Path(seed.path.clone());
                 input.seeds.push(seed);
                 let net = Net::new(&input, &FlatIgp).unwrap();
                 let g = Group::new(&net, &BTreeSet::from([key]));
                 let w = g.index[&(1, key)];
                 let l = g.outlinks[w][0];
+                if internal && !leaked {
+                    let actual = g.sent(l, w, &concrete);
+                    assert_eq!(matches!(actual, Offer::Path(_)), client, "{actual:?}");
+                    assert_eq!(matches!(actual, Offer::None), !client, "{actual:?}");
+                }
                 let unknown = Unknown::new(Reason::PathAttributesNotCollected, "unread");
                 let sent = g.sent(l, w, &BestPath::Unknown(unknown.clone()));
                 assert_eq!(
@@ -1620,6 +1698,12 @@ fn unconditional_neighbor_denials_are_independent_of_an_unknown_sender() {
                 let accepted = g.transfer(link, sender, &pick);
                 assert_eq!(matches!(sent, Offer::None), deny && !incoming, "{sent:?}");
                 assert_eq!(matches!(accepted, Offer::None), deny, "{accepted:?}");
+                if incoming || !deny {
+                    assert!(
+                        matches!(&sent,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected && u.details.contains("communities")),
+                        "{sent:?}"
+                    );
+                }
                 if !deny {
                     assert!(
                         matches!(accepted,Offer::Unknown(ref u) if u.reason==Reason::PathAttributesNotCollected)
@@ -1888,7 +1972,13 @@ fn aggregate_grouping_never_rejoins_a_descendant_under_nested_or_repeated_summar
         .enumerate()
         .filter_map(|(j, k)| {
             keys.iter()
-                .position(|a| aggregates.contains(a) && inside(k, a))
+                .position(|a| {
+                    aggregates.contains(a)
+                        && k.rd == a.rd
+                        && k.family == a.family
+                        && k.prefix.len() > a.prefix.len()
+                        && a.prefix.contains(k.prefix.addr())
+                })
                 .map(|i| (i, j))
         })
         .collect();
@@ -1896,6 +1986,33 @@ fn aggregate_grouping_never_rejoins_a_descendant_under_nested_or_repeated_summar
     join_aggregates(&keys, aggregates.iter().copied(), |i, j| links.push((i, j)));
     links.sort_unstable_by_key(|&(_, j)| j);
     assert_eq!(links, expected);
+    let mut by_parent = BTreeSet::new();
+    for (a, b) in links {
+        assert_eq!(keys[a].rd, keys[b].rd);
+        assert!(by_parent.insert((
+            keys[a].rd,
+            keys[a].prefix.to_string(),
+            keys[b].prefix.to_string()
+        )));
+    }
+    let names = by_parent
+        .into_iter()
+        .filter_map(|(rd, p, c)| rd.is_none().then_some((p, c)))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        names,
+        [
+            ("192.0.2.0/24", "192.0.2.0/25"),
+            ("192.0.2.0/24", "192.0.2.128/25"),
+            ("192.0.2.0/24", "192.0.2.1/32"),
+            ("192.0.2.0/24", "192.0.2.255/32"),
+            ("2001:db8::/32", "2001:db8::/64"),
+            ("2001:db8::/32", "2001:db8::1/128"),
+            ("2001:db8::/32", "2001:db8:1::/48")
+        ]
+        .map(|(p, c)| (p.into(), c.into()))
+        .into()
+    );
 }
 
 #[test]
@@ -2075,6 +2192,31 @@ fn no_observation_confirms_an_unknown_selection() {
                 assert_eq!(group.parts[0].method, Method::ObservedTie);
                 assert!(matches!(state.as_deref(), Some(RouteState::Selected(s))
                     if s.best.peer.address == Some(a) && s.multipath().count() == 1));
+            } else if missing == 2 {
+                // Both age orders remain viable on an isolated speaker.
+                // Neither the missing mark nor an unrelated mark can
+                // certify one of them as the installed route.
+                let Convergence::MultipleStableOutcomes { outcomes } = &group.convergence else {
+                    panic!("mark {mark:?}: {group:?}");
+                };
+                let at = result.routes.at("r1", DEFAULT_VRF, &key).unwrap();
+                let peers = outcomes
+                    .iter()
+                    .map(|outcome| {
+                        let RouteState::Selected(s) = &outcome.routes[&at] else {
+                            panic!("{outcome:?}")
+                        };
+                        assert_eq!(s.multipath().count(), 1);
+                        s.best.peer.address.unwrap()
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(outcomes.len(), 2);
+                assert_eq!(peers, BTreeSet::from([a, ip4(192, 0, 2, 5)]));
+                assert!(!group.used_observed);
+                assert_eq!(group.parts[0].method, Method::CompleteSearch);
+                assert!(
+                    matches!(state.as_deref(),Some(RouteState::Unknown(u)) if u.reason==Reason::MultipleStableOutcomes)
+                );
             } else {
                 assert!(
                     matches!(&group.convergence, Convergence::Unknown { reason } if
@@ -2095,6 +2237,28 @@ fn no_observation_confirms_an_unknown_selection() {
             };
             assert_eq!(compute_on(&complete, &FlatIgp, &changed).unwrap(), base);
         }
+    }
+    // Export can depend on the missing community. Keep the missing
+    // attributes refusal in that context, for both absent and stale marks.
+    for mark in [None, Some(ip4(192, 0, 2, 9))] {
+        let mut input = export_tie();
+        input.seeds[1].path.communities_known = false;
+        if let Some(peer) = mark {
+            input.observed.push(Observed {
+                peers: [peer].into(),
+                ..complete.observed[0].clone()
+            });
+        }
+        let result = compute(&input, &FlatIgp).unwrap();
+        let group = &result.groups[0];
+        assert!(
+            matches!(&group.convergence,Convergence::Unknown {reason} if reason.to_string().contains("path attributes not collected")),
+            "{mark:?}: {group:?}"
+        );
+        assert!(matches!(
+            result.routes.route("r1", DEFAULT_VRF, &key).as_deref(),
+            Some(RouteState::Unknown(_))
+        ));
     }
 }
 
@@ -2619,7 +2783,13 @@ fn domain_limits_include_initial_storage_and_pending_queue_entries() {
     for (_, c) in possible(&g, 0, &[BTreeSet::from([BestPath::None])], &[None]) {
         budget.candidate(&c).unwrap();
     }
-    let bytes = DOMAIN_BYTES - budget.bytes
+    let offer = size_of::<BestPath>()
+        + size_of::<(Option<usize>, Cand)>()
+        + size_of::<BgpAttr>()
+        + size_of::<crate::bgp::AsSegment>()
+        + size_of::<Asn>();
+    assert_eq!(DOMAIN_BYTES - budget.bytes, 2 * offer);
+    let bytes = 2 * offer
         + size_of::<BestPath>()
         + size_of::<Option<BestPath>>()
         + size_of::<BTreeSet<BestPath>>()
@@ -2824,7 +2994,12 @@ fn forward_accounts_for_sources_before_publishing_a_round() {
     let (exact, rounds, used) = run(2, DOMAIN_BYTES);
     assert!(exact.is_ok());
     assert!(!rounds.is_empty());
-    assert!(used > 0);
+    // Current and next state, position and dirty entry, two input offers
+    // and a selected path. Each AS sequence has exactly one member.
+    let payload = size_of::<BgpAttr>() + size_of::<crate::bgp::AsSegment>() + size_of::<Asn>();
+    let expected =
+        3 * size_of::<BestPath>() + 2 * size_of::<usize>() + 2 * size_of::<Cand>() + 3 * payload;
+    assert_eq!(used, expected);
     assert_eq!(run(3, DOMAIN_BYTES).0.unwrap(), exact.unwrap());
     let (short, events, _) = run(2, used - 1);
     assert!(matches!(short, Err("forward and replay bytes")));
@@ -3092,7 +3267,6 @@ fn forward_failure_keeps_completed_rounds_only_for_independent_speakers() {
     assert!(matches!(&events[1], Event::Round {round: 2, changed, ..} if changed.is_empty()));
 }
 
-#[test]
 fn translation_rejects_a_missing_source_or_destination_table() {
     let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
     let mut target = compute(
@@ -3111,6 +3285,13 @@ fn translation_rejects_a_missing_source_or_destination_table() {
 
 #[test]
 fn checked_positions_bind_snapshot_identity_and_report_invalid_indices() {
+    crate::cases::check!(
+        checked_positions_bind_snapshot_identity_and_report_invalid_indices_case,
+        translation_rejects_a_missing_source_or_destination_table,
+    );
+}
+
+fn checked_positions_bind_snapshot_identity_and_report_invalid_indices_case() {
     let source = compute(&chain(&[(PREFIX, vec![])]), &FlatIgp).unwrap();
     let target = compute(
         &chain(&[("192.0.2.0/24", vec![]), (PREFIX, vec![])]),
@@ -3224,6 +3405,18 @@ fn uncertain_pair_probes_consume_domain_visits() {
     // One queued variable and two seeds exhaust the first three visits.
     assert_eq!(run(3).unwrap_err(), "candidate domain visits");
     assert_eq!(run(5).unwrap()[0].len(), 3);
+    assert_eq!(run(4).unwrap_err(), "candidate domain visits");
+    let d = run(5).unwrap();
+    assert!(d[0].contains(&BestPath::None));
+    let peers = d[0]
+        .iter()
+        .filter_map(|b| match b {
+            BestPath::Path(p) => p.peer.address,
+            BestPath::None => None,
+            BestPath::Unknown(u) => panic!("{u}"),
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(peers, [ip4(192, 0, 2, 1), ip4(192, 0, 2, 5)].into());
 }
 
 #[test]
@@ -3262,7 +3455,12 @@ fn one_installed_hop_does_not_identify_a_peer_when_a_seed_uses_it_too() {
         let link = g.outlinks[sender][0];
         let got = g.transfer(link, sender, &BestPath::Path(path.clone()));
         if explicit {
-            assert!(matches!(got, Offer::Path(_)), "{got:?}");
+            let Offer::Path(selected) = got else {
+                panic!("{got:?}")
+            };
+            assert_eq!(selected.peer.address, Some(from));
+            assert_eq!(selected.next_hop, Some(from));
+            assert!(g.observed_used.get());
         } else {
             assert!(
                 matches!(&got,Offer::Unknown(u) if u.reason==Reason::PathAttributesNotCollected),
@@ -3566,6 +3764,40 @@ fn summary_and_import_follow_the_same_export_with_and_without_fixed_choices() {
                         }
                     }
                 });
+                let mut expected = BTreeSet::new();
+                for (d, vrf) in [
+                    ("r1", DEFAULT_VRF),
+                    ("r2", DEFAULT_VRF),
+                    ("r3", DEFAULT_VRF),
+                    ("r2", "blue"),
+                ] {
+                    if vrf == "blue" && !import {
+                        continue;
+                    }
+                    expected.insert((d, vrf, other));
+                    if present {
+                        expected.insert((d, vrf, summary));
+                        if d == "r1" || !suppress {
+                            expected.insert((d, vrf, specific));
+                        }
+                    }
+                }
+                let actual = result
+                    .routes
+                    .iter()
+                    .map(|(at, row)| {
+                        assert!(matches!(row.as_ref(), RouteState::Selected(_)), "{row:?}");
+                        (
+                            result.routes.device(at).unwrap(),
+                            result.routes.vrf(at).unwrap(),
+                            result.routes.key(at).unwrap(),
+                        )
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(
+                    actual, expected,
+                    "present={present} suppress={suppress} import={import}"
+                );
                 if !present {
                     for p in &input.processes {
                         assert!(result.routes.route(&p.device, &p.vrf, &specific).is_none());

@@ -22,7 +22,20 @@ pub fn assemble_scenario(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<Estate, String> {
-    held_scenario(inputs, sessions, hashes, layers).map(|(e, _)| e)
+    builds(inputs, sessions, hashes, layers, None).map(|(full, _)| full)
+}
+
+/// As with assemble_scenario, check both builds. A no-op or inverse edit
+/// can leave a source unchanged even though a layer targeted it.
+pub fn assemble_scenario_with_changes(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    changed: &[&str],
+) -> Result<Estate, String> {
+    let expected = changed.iter().map(|name| (*name).to_owned()).collect();
+    builds(inputs, sessions, hashes, layers, Some(&expected)).map(|(full, _)| full)
 }
 
 /// Build an independent snapshot from expected final configuration bytes,
@@ -74,7 +87,25 @@ pub fn held_scenario(
     hashes: &SectionHashes,
     layers: &[Layer],
 ) -> Result<(Estate, Option<Reused>), String> {
-    builds(inputs, sessions, hashes, layers, None).map(|(full, held)| (full, Some(held.reused)))
+    builds(inputs, sessions, hashes, layers, None).map(|(_, held)| {
+        let reused = held.reused.clone();
+        (held, Some(reused))
+    })
+}
+
+/// For fixtures whose ordered edits restore some or all original sources.
+pub fn held_scenario_with_changes(
+    inputs: Vec<Input>,
+    sessions: &BTreeMap<String, SessionSections>,
+    hashes: &SectionHashes,
+    layers: &[Layer],
+    changed: &[&str],
+) -> Result<(Estate, Option<Reused>), String> {
+    let expected = changed.iter().map(|name| (*name).to_owned()).collect();
+    builds(inputs, sessions, hashes, layers, Some(&expected)).map(|(_, held)| {
+        let reused = held.reused.clone();
+        (held, Some(reused))
+    })
 }
 
 fn builds(
@@ -95,16 +126,21 @@ fn builds(
             Err(a)
         }
         (Ok(a), Ok(b)) => {
-            let expected = changed.unwrap_or(&a.source_changes);
-            assert_eq!(&a.source_changes, expected, "full source edits");
-            assert_eq!(&b.source_changes, expected, "held source edits");
-            assert_eq!(a.reused, Reused::default(), "the reuse of the full build");
-            assert_eq!(
-                b.reused.parsed,
-                held_parse(&inputs, layers, expected, &a.notes)
+            // The input fixture specifies the edited devices. A fixture with
+            // an inverse or a no-op supplies its final set explicitly.
+            let targets = layers
+                .iter()
+                .filter_map(|layer| match layer {
+                    Layer::Source(p) => Some(p.target().0.to_owned()),
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            let expected = changed.unwrap_or(&targets);
+            assert_reuse(&a, &b, &inputs, expected);
+            assert!(
+                expected.is_subset(&targets),
+                "expected an edit to an untargeted device"
             );
-            assert!(b.reused.summaries.is_subset(&b.reused.parsed));
-            assert!(b.reused.lowered.is_subset(&b.reused.parsed));
             same(&a, &b, &twin).expect("both scenario twins must build");
             Ok((a, b))
         }
@@ -116,38 +152,41 @@ fn builds(
     }
 }
 
+fn assert_reuse(full: &Estate, held: &Estate, inputs: &[Input], expected: &BTreeSet<String>) {
+    assert_eq!(&full.source_changes, expected, "full source edits");
+    assert_eq!(&held.source_changes, expected, "held source edits");
+    assert_eq!(
+        full.reused,
+        Reused::default(),
+        "the reuse of the full build"
+    );
+    assert_eq!(
+        held.reused.parsed,
+        held_parse(inputs, expected),
+        "held parse reuse"
+    );
+    assert!(held.reused.summaries.is_subset(&held.reused.parsed));
+    assert!(held.reused.lowered.is_subset(&held.reused.parsed));
+}
+
 /// The VyOS, NX-OS, IOS-XR and IOS-XE devices of `inputs` with a config
 /// that the full build reads unchanged after all layers. An edit followed
 /// by its inverse restores both the source and eligibility for reuse.
-fn held_parse(
-    inputs: &[Input],
-    layers: &[Layer],
-    changed: &BTreeSet<String>,
-    notes: &BTreeMap<String, Vec<String>>,
-) -> BTreeSet<String> {
-    let edited: BTreeSet<&str> = layers
-        .iter()
-        .filter_map(|l| match l {
-            Layer::Source(p) => Some(p.target().0),
-            _ => None,
-        })
-        .collect();
-    assert!(changed.iter().all(|d| edited.contains(d.as_str())));
+fn held_parse(inputs: &[Input], changed: &BTreeSet<String>) -> BTreeSet<String> {
     inputs
         .iter()
         .filter_map(|i| match i {
-            Input::Vyos { name, .. }
-            | Input::Nxos { name, .. }
-            | Input::Iosxr { name, .. }
-            | Input::Iosxe { name, .. } => Some(name),
+            // Invalid VyOS JSON cannot enter the parse cache. Warnings on
+            // an otherwise valid document do not affect its eligibility.
+            Input::Vyos { name, config, .. } if rsim_ingest::read_json(config).is_ok() => {
+                Some(name)
+            }
+            Input::Nxos { name, .. } | Input::Iosxr { name, .. } | Input::Iosxe { name, .. } => {
+                Some(name)
+            }
             _ => None,
         })
         .filter(|d| !changed.contains(*d))
-        .filter(|d| {
-            !notes
-                .get(*d)
-                .is_some_and(|n| n.iter().any(|t| t.starts_with("config not JSON")))
-        })
         .cloned()
         .collect()
 }
@@ -274,7 +313,7 @@ pub fn same_routes(
     for (x, y) in a.ordered().zip(b.ordered()) {
         assert_eq!(x.prefix, y.prefix);
         assert_eq!(x.kind, y.kind, "{}", x.prefix);
-        assert_eq!(x.group, y.group, "{}", x.prefix);
+        assert_eq!(x.group, y.group, "forwarding group for {}", x.prefix);
         assert_eq!(a.guard(&x.prefix), b.guard(&y.prefix), "{}", x.prefix);
         assert!(x.spans().eq(y.spans()), "route spans for {}", x.prefix);
     }
@@ -340,16 +379,38 @@ pub fn same_path(full: &Answer, held: &Answer) {
 /// would otherwise make distinct packet sets compare empty. Preserve raw
 /// session state, including any requests outside the branch.
 pub fn same_answer(full: &Answer, held: &Answer) {
+    compare_answer(full, held, true);
+}
+
+/// Queries which explicitly disabled replies must have no associations.
+pub fn same_answer_without_replies(full: &Answer, held: &Answer) {
+    compare_answer(full, held, false);
+}
+
+pub fn same_path_without_replies(full: &Answer, held: &Answer) {
+    assert_eq!(full.mode, rsim_engine::Mode::Path);
+    same_answer_without_replies(full, held);
+}
+
+fn compare_answer(full: &Answer, held: &Answer, replies: bool) {
     use rsim_core::{SetArena, TraceStep};
     assert_eq!(full.mode, held.mode);
     let arena = &SetArena::standalone();
-    assert_eq!(full.input.copy_to(arena), held.input.copy_to(arena));
+    assert_eq!(
+        full.input.copy_to(arena),
+        held.input.copy_to(arena),
+        "answer input"
+    );
     assert_eq!(full.runs.len(), held.runs.len());
     for (a, b) in full.runs.iter().zip(&held.runs) {
-        assert_eq!(a.ingress, b.ingress);
-        assert_eq!(a.assumption, b.assumption);
+        assert_eq!(a.ingress, b.ingress, "run ingress");
+        assert_eq!(a.assumption, b.assumption, "run assumption");
         assert_eq!(a.input.copy_to(arena), b.input.copy_to(arena));
-        assert_eq!(a.checked_branch_count(), b.checked_branch_count());
+        assert_eq!(
+            a.checked_branch_count(),
+            b.checked_branch_count(),
+            "run branch count"
+        );
     }
     assert_eq!(full.summary.len(), held.summary.len());
     for (a, b) in full.summary.iter().zip(&held.summary) {
@@ -360,7 +421,7 @@ pub fn same_answer(full: &Answer, held: &Answer) {
         full.checked_branch_count().unwrap(),
         held.checked_branch_count().unwrap()
     );
-    assert_eq!(full.replies.len(), held.replies.len());
+    assert_eq!(full.replies.len(), held.replies.len(), "reply count");
     for (a, b) in full.branches().zip(held.branches()) {
         assert_eq!((a.run, a.index), (b.run, b.index));
         let expected = full.runs[a.run].return_regions(a.end);
@@ -403,15 +464,21 @@ pub fn same_answer(full: &Answer, held: &Answer) {
             ..s.clone()
         };
         for (x, y) in a.steps.iter().zip(&b.steps) {
+            assert_eq!(x.provenance, y.provenance, "step provenance");
             assert_eq!(step(x), step(y));
         }
     }
-    if !full.replies.is_empty() {
-        assert_eq!(reply_owners(full), reply_owners(held));
+    if replies {
+        assert_eq!(reply_owners(full), reply_owners(held), "reply owners");
+    } else {
+        assert!(
+            full.replies.is_empty() && held.replies.is_empty(),
+            "unexpected nested or disabled reply"
+        );
     }
     for (a, b) in full.replies.iter().zip(&held.replies) {
         match (&a.result, &b.result) {
-            (ReplyResult::Ran(x), ReplyResult::Ran(y)) => same_answer(x, y),
+            (ReplyResult::Ran(x), ReplyResult::Ran(y)) => same_answer_without_replies(x, y),
             (ReplyResult::NotRun(x), ReplyResult::NotRun(y)) => assert_eq!(x, y),
             _ => panic!("reply execution differs"),
         }
@@ -437,12 +504,56 @@ mod tests {
         let (_, report) =
             held_scenario(vec![], &BTreeMap::new(), &SectionHashes::default(), &[]).unwrap();
         assert!(report.unwrap().parsed.is_empty());
+        let (_root, dir) = crate::fixture_store::temporary();
+        let store = Store::open_read(dir.join("store"), crate::fixture_store::keys(&dir)).unwrap();
+        let (reader, snapshot) = store.pinned_snapshot(None).unwrap().unwrap();
+        let (inputs, _) = estate::inputs(&reader, &snapshot).unwrap();
+        let (held, reuse) =
+            held_scenario(inputs, &BTreeMap::new(), &SectionHashes::default(), &[]).unwrap();
+        assert_eq!(held.reused.parsed, BTreeSet::from(["r1".to_owned()]));
+        assert_eq!(reuse.as_ref(), Some(&held.reused));
+    }
+
+    #[test]
+    fn parse_reuse_is_independent_of_warning_wording() {
+        let input = |name: &str, bytes: &[u8]| Input::Vyos {
+            name: name.into(),
+            file: format!("{name}/config"),
+            config: bytes.to_vec(),
+            collected: Default::default(),
+        };
+        let inputs = [input("r1", br#"{"interfaces":{}}"#), input("r2", b"{")];
+        let (mut full, mut held) = builds(
+            inputs.to_vec(),
+            &BTreeMap::new(),
+            &SectionHashes::default(),
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(held.reused.parsed, BTreeSet::from(["r1".to_owned()]));
+        for (warning, invalid) in [
+            ("a section is missing", "config not JSON"),
+            (
+                "config not JSON in a historical snapshot",
+                "invalid document",
+            ),
+        ] {
+            full.notes.insert("r1".into(), vec![warning.into()]);
+            full.notes.insert("r2".into(), vec![invalid.into()]);
+            assert_reuse(&full, &held, &inputs, &BTreeSet::new());
+        }
+        held.reused.parsed.clear();
+        evidence::rejected("held parse reuse", || {
+            assert_reuse(&full, &held, &inputs, &BTreeSet::new());
+        });
     }
 
     #[test]
     fn unread_sections_and_channel_thresholds_are_part_of_the_result() {
         let empty = || estate::assemble_with(vec![], &BTreeMap::new());
         let twin = empty().builder.build().unwrap();
+        assert!(same(&empty(), &empty(), &twin).is_some());
         for change in 0..2 {
             let mut changed = empty();
             if change == 0 {
@@ -456,14 +567,10 @@ mod tests {
                     .channel_min_links
                     .insert(("r1".into(), "Po1".into()), 2);
             }
-            assert!(
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| same(
-                    &empty(),
-                    &changed,
-                    &twin
-                )))
-                .is_err()
-            );
+            let field = ["the field unread_sections", "the field channel_min_links"][change];
+            super::evidence::rejected(field, || {
+                same(&empty(), &changed, &twin);
+            });
         }
     }
 }

@@ -36,6 +36,10 @@ fn candidates_with_one_kind_of_result_give_that_kind() {
 #[test]
 fn candidates_with_different_kinds_of_result_give_unknown() {
     let s = [deliver("hub1"), denied("rule 10")];
+    assert_eq!(
+        combine_paths(&s),
+        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]))
+    );
     let Summary::Same(Verdict::Unknown(r)) = combine_candidates(&select(), &s) else {
         panic!("the summary is not unknown");
     };
@@ -51,27 +55,11 @@ fn a_candidate_that_depends_on_its_path_gives_unknown() {
     let dep = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
     let s = [deliver("hub1"), dep];
     assert_eq!(
-        combine_candidates(&select(), &s).kind(),
-        Some(VerdictKind::Unknown)
-    );
-}
-
-#[test]
-fn candidates_with_different_depends_on_path_kinds_give_unknown() {
-    let a = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]));
-    let b = Summary::DependsOnPath(BTreeSet::from([VerdictKind::Exit, VerdictKind::Unknown]));
-    assert_eq!(
-        combine_candidates(&select(), &[a, b]).kind(),
-        Some(VerdictKind::Unknown)
-    );
-}
-
-#[test]
-fn the_paths_of_a_forwarding_choice_keep_their_rule() {
-    let s = [deliver("hub1"), denied("rule 10")];
-    assert_eq!(
-        combine_paths(&s),
-        Summary::DependsOnPath(BTreeSet::from([VerdictKind::Deliver, VerdictKind::Drop]))
+        combine_candidates(&select(), &s),
+        Summary::Same(Verdict::Unknown(Reason::new(
+            ReasonCode::SelectionNotCollected,
+            "the candidates of edge1/sdwan/select/0/hub1 end differently"
+        )))
     );
 }
 
@@ -132,14 +120,6 @@ fn flood_unknown_and_deliver_capable_ecmp_outrank_exit() {
         combine_flood(&[deliver("hub2"), deliver("hub1")]),
         Summary::SameKind(VerdictKind::Deliver)
     );
-}
-
-#[test]
-fn a_flood_with_a_delivered_copy_and_an_unknown_copy_has_the_kind_deliver() {
-    let unk = Summary::Same(Verdict::Unknown(Reason::new(
-        ReasonCode::NotCollected,
-        "mac table not collected",
-    )));
     assert_eq!(
         combine_flood(&[deliver("hub1"), unk.clone()]),
         Summary::SameKind(VerdictKind::Deliver)
@@ -188,6 +168,9 @@ fn agreement_is_idempotent_for_every_nonempty_set_of_path_outcomes() {
                 vec![b.clone(), a.clone(), b.clone()],
             ] {
                 let result = combine_candidates(&select(), &group);
+                if left != right {
+                    assert_eq!(result.kind(), Some(VerdictKind::Unknown), "{left} {right}");
+                }
                 if left == right {
                     assert_eq!(result, a);
                 } else {

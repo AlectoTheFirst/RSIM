@@ -35,12 +35,16 @@ type Slot<T> = Arc<Shared<T>>;
 struct Shared<T> {
     demand: crate::demand::Demand,
     value: Mutex<Option<Arc<T>>>,
+    #[cfg(test)]
+    waiting: std::sync::atomic::AtomicUsize,
 }
 impl<T> Default for Shared<T> {
     fn default() -> Self {
         Self {
             demand: Default::default(),
             value: Mutex::new(None),
+            #[cfg(test)]
+            waiting: Default::default(),
         }
     }
 }
@@ -65,7 +69,11 @@ impl<T> Cache<T> {
             Arc::clone(slots.entry(key.to_string()).or_default())
         };
         let reader = slot.demand.join();
-        let mut value = reader.lock(&slot.value, || {});
+        let mut value = reader.lock(&slot.value, || {
+            #[cfg(test)]
+            slot.waiting
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
         if let Some(v) = &*value {
             return Ok(Arc::clone(v));
         }
@@ -840,6 +848,8 @@ struct Held<T> {
     observed: u64,
     /// Last observed version of the source.
     newest: Option<u64>,
+    scheduled: u64,
+    completed: u64,
     /// The version that builds now.
     building: Option<u64>,
     /// The newest version that did not build, with the text of its error.
@@ -857,6 +867,8 @@ impl<T: Send + Sync + 'static> Reload<T> {
                 previous: None,
                 issued: 0,
                 observed: 0,
+                scheduled: 0,
+                completed: 0,
                 newest: None,
                 building: None,
                 failed: None,
@@ -906,6 +918,8 @@ impl<T: Send + Sync + 'static> Reload<T> {
             current: h.current.clone(),
             previous: h.previous.clone(),
             issued: h.issued,
+            scheduled: h.scheduled,
+            completed: h.completed,
             observed: h.observed,
             newest: h.newest,
             building: h.building,
@@ -1032,6 +1046,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
             });
             if let Some(head) = newer {
                 let retired = h.previous.take();
+                h.scheduled += 1;
                 h.building = Some(head);
                 drop(h);
                 if let (Some(r), Some(cb)) = (&retired, &self.on_retire) {
@@ -1058,6 +1073,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
         if let Some((_, text)) = h.failed.as_ref().filter(|_| failed(&h, head)) {
             return Err(store(text.clone()));
         }
+        h.scheduled += 1;
         h.building = Some(head);
         drop(h);
         let out = reader
@@ -1070,6 +1086,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
                 ))
             });
         let mut h = self.lock();
+        h.completed += 1;
         h.building = None;
         let out = match out {
             Ok(v) => {
@@ -1107,6 +1124,7 @@ impl<T: Send + Sync + 'static> Reload<T> {
             }
             Err(_) => {} // Admission can be retried at this same HEAD.
         }
+        h.completed += 1;
         h.building = None;
         drop(h);
         self.idle.notify_all();
@@ -1123,6 +1141,10 @@ impl<T: Send + Sync + 'static> Reload<T> {
 /// `SourceStore::removed_devices`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoreStatus {
+    /// Build attempts since opening this store, including the first load.
+    pub scheduled: u64,
+    /// Attempts that returned a result, including a failed construction.
+    pub completed: u64,
     pub held: Option<String>,
     pub changed_devices: Option<usize>,
     pub removed_devices: Option<usize>,
@@ -1502,6 +1524,8 @@ impl Models {
         };
         let source = st.current.as_deref().and_then(|t| t.source.as_ref());
         Some(StoreStatus {
+            scheduled: st.scheduled,
+            completed: st.completed,
             changed_devices: source.and_then(|s| s.changed_devices()),
             removed_devices: source.map(|s| s.removed_devices()),
             head_error: head.as_ref().err().cloned(),
@@ -2120,19 +2144,29 @@ mod tests {
                 let cache = Arc::clone(&cache);
                 let builds = Arc::clone(&builds);
                 std::thread::spawn(move || {
-                    *cache
+                    cache
                         .get_or_load("a", || {
                             builds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                            std::thread::yield_now();
+                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                            while cache.slots.lock().unwrap()["a"].waiting.load(SeqCst) < 3 {
+                                assert!(
+                                    std::time::Instant::now() < deadline,
+                                    "three readers must block on the retry"
+                                );
+                                std::thread::yield_now();
+                            }
                             Ok::<_, ()>(i)
                         })
                         .unwrap()
                 })
             })
             .collect();
-        let values: Vec<u32> = threads.into_iter().map(|t| t.join().unwrap()).collect();
+        let values: Vec<Arc<u32>> = threads.into_iter().map(|t| t.join().unwrap()).collect();
         assert_eq!(builds.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert!(values.windows(2).all(|w| w[0] == w[1]), "{values:?}");
+        assert!(
+            values.windows(2).all(|w| Arc::ptr_eq(&w[0], &w[1])),
+            "{values:?}"
+        );
     }
 }
 
@@ -2280,6 +2314,46 @@ mod capacity_tests {
             );
             assert_eq!(cache.stats().reserved_bytes, 0);
         }
+        let (root, _) = rsim_test_support::fixture_store::temporary();
+        let dir = root.path().join("small-mac");
+        rsim_test_support::fixture_store::write_mac_estate(&dir, 2, 1);
+        let base = commands::load_store(dir.to_str().unwrap()).unwrap();
+        assert_eq!(base.device_count(), 3);
+        assert!(base.identity.layers.is_empty());
+        assert_eq!(base.twin.alternatives().len(), 0);
+        let mut routes = 0;
+        let mut functions = 0;
+        for f in base.functions() {
+            functions += 1;
+            let any: &dyn std::any::Any = f.as_ref();
+            if let Some(lookup) = any.downcast_ref::<rsim_functions::RouteLookup>() {
+                routes += lookup.cache_bytes();
+            }
+        }
+        assert!(routes > 0);
+        let guard = base
+            .guard
+            .values()
+            .map(|v| v.capacity() * (std::mem::size_of::<rsim_guard::Row>() + 512))
+            .sum::<usize>();
+        let ospf = base
+            .ospf_guard
+            .values()
+            .map(|v| v.capacity() * (std::mem::size_of::<rsim_guard::ospf::LsaRow>() + 512))
+            .sum::<usize>();
+        let bytes =
+            std::mem::size_of::<Loaded>() + 3 * 65536 + functions * 4096 + routes + guard + ospf;
+        assert_eq!(base.cache_bytes(), bytes);
+        let prep = Estimate::preparation(&base);
+        assert_eq!(prep.minimum(false), 4 * bytes);
+        assert_eq!(prep.minimum(true), 3 * bytes);
+        assert_eq!(Estimate::change(&base, bytes).minimum(true), 7 * bytes);
+        let reservation = cache
+            .reserve(prep.minimum(false), 0, ModelPhase::Preparation)
+            .unwrap();
+        assert_eq!(cache.stats().reserved_bytes, 4 * bytes);
+        drop(reservation);
+        assert_eq!(cache.stats().reserved_bytes, 0);
     }
 
     #[test]
@@ -2597,7 +2671,11 @@ mod capacity_tests {
             assert!(cache.reserve(1, 0, ModelPhase::Change).is_err());
             panic!("simulated worker panic")
         });
-        assert!(result.is_err());
+        let payload = result.unwrap_err();
+        assert_eq!(
+            payload.downcast_ref::<&str>(),
+            Some(&"simulated worker panic")
+        );
         assert_eq!(cache.stats().reserved_bytes, 6);
         drop(held);
         assert_eq!(cache.stats().reserved_bytes, 0);

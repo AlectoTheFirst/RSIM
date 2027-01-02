@@ -1486,6 +1486,15 @@ pub fn lower_state(
         ));
     }
     let mut neighbours: rsim_functions::NeighbourTable = rows.into_iter().collect();
+    for row in col.unread_of("neighbours") {
+        if let Some(name) = &row.interface {
+            neighbours.unread_row(InterfaceId::new(names.resolve(name)), row.span.clone());
+        } else {
+            for i in &active {
+                neighbours.unread_row(InterfaceId::new(&i.name), row.span.clone());
+            }
+        }
+    }
     for an in &ext.added_neighbours {
         let iface = InterfaceId::new(&an.interface);
         if !neighbours.get(an.address).any(|n| n.interface == iface) {
@@ -1524,10 +1533,14 @@ pub fn lower_state(
     // (`profile::VXLAN_ENTRY`), also for a flood copy of `vxlan/mroute`.
     for i in &active {
         if (encapsulates || vxlan_out.contains(&i.name)) && (filtered_out(i) || i.nat.is_some()) {
-            let (why, span) = if gated.contains(&i.name) {
+            let (why, span) = if let Some((_, span)) = l
+                .iface_gates
+                .iter()
+                .find(|(g, _)| crate::collected::gates_interface(g, &i.name))
+            {
                 (
-                    format!("{}: collected links row not read", i.name),
-                    l.span(i.lines),
+                    format!("{}: {}", i.name, crate::collected::LINKS_NOT_READ),
+                    span.clone(),
                 )
             } else if let Some(why) = crate::bundles::reason(&l.channels.uncertain, &i.name) {
                 (
@@ -1540,11 +1553,32 @@ pub fn lower_state(
                 )
             } else if let Some(why) = unnumbered_problem(&cfg.interfaces, i) {
                 (format!("{}: {why}", i.name), l.span(i.lines))
+            } else if let Some((acl, lines)) = i.acl_out.as_ref().or(i.acl6_out.as_ref()) {
+                (
+                    format!(
+                        "{}: output ACL {acl} not lowered on the egress of a VXLAN packet",
+                        i.name
+                    ),
+                    l.span(*lines),
+                )
+            } else if let Some((role, lines)) = i.nat {
+                let name = match role {
+                    NatRole::Inside => "inside",
+                    NatRole::Outside => "outside",
+                };
+                (
+                    format!(
+                        "{}: NAT role {name} not lowered on the egress of a VXLAN packet",
+                        i.name
+                    ),
+                    l.span(lines),
+                )
             } else {
                 (
                     format!(
-                        "{}: output ACL, NAT role or line not lowered on the egress of a VXLAN packet",
-                        i.name
+                        "{}: {} not lowered on the egress of a VXLAN packet",
+                        i.name,
+                        i.unhandled.join(", ")
                     ),
                     l.span(i.lines),
                 )
@@ -3086,29 +3120,32 @@ impl L<'_> {
                             }
                         },
                     };
-                    let rule =
-                        match self.static_parts(protocol, global, global_port, local, local_port) {
-                            Ok((_, addr, _)) if self.own_address(addr) => {
-                                self.note(format!(
-                                    "{name}: translation to an address of the device not lowered"
-                                ));
-                                FRule::unhandled(name, span)
+                    let rule = match self.static_parts(
+                        protocol,
+                        global,
+                        global_port,
+                        local,
+                        local_port,
+                    ) {
+                        Ok((m, addr, port)) => {
+                            let fields = MatchFields {
+                                dst_ip: m.0,
+                                dst_port: m.1,
+                                ..m.2
+                            };
+                            for gap in
+                                self.static_fragment_gaps(&name, &fields, &span, r.vrf.is_some())
+                            {
+                                rules.push(gap);
+                                scopes.push(scope.clone());
                             }
-                            Ok((m, addr, port)) => {
-                                let fields = MatchFields {
-                                    dst_ip: m.0,
-                                    dst_port: m.1,
-                                    ..m.2
-                                };
-                                for gap in self.static_fragment_gaps(
-                                    &name,
-                                    &fields,
-                                    &span,
-                                    r.vrf.is_some(),
-                                ) {
-                                    rules.push(gap);
-                                    scopes.push(scope.clone());
-                                }
+                            if self.own_address(addr) {
+                                let why = format!(
+                                    "{name}: translation to an address of the device not lowered"
+                                );
+                                self.note(why.clone());
+                                FRule::unhandled_within(why, RulePredicate::exact(fields), span)
+                            } else {
                                 FRule::new(
                                     name.clone(),
                                     self.static_predicate(&name, uncertain, fields),
@@ -3116,11 +3153,12 @@ impl L<'_> {
                                 )
                                 .with_span(span)
                             }
-                            Err(x) => {
-                                self.note(format!("{name}: {x}"));
-                                FRule::unhandled(name, span)
-                            }
-                        };
+                        }
+                        Err(x) => {
+                            self.note(format!("{name}: {x}"));
+                            FRule::unhandled(name, span)
+                        }
+                    };
                     (rule, scope)
                 }
                 NatKind::List { .. } | NatKind::RouteMap { .. } => continue,

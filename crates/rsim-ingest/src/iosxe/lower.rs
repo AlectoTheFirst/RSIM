@@ -302,6 +302,7 @@ fn added_interfaces(
                 oper_up: Some(true),
                 admin_down: false,
                 mac: Some(crate::scenario::synthetic_mac(device, &i.name)),
+                bia: None,
                 speed_mbps: None,
                 full_duplex: None,
                 mtu: None,
@@ -557,9 +558,10 @@ pub fn lower_state(
             ));
         }
     }
-    for (v, status) in super::layer2::inactive_vlans(cfg, &st) {
+    let inactive = super::layer2::inactive_vlans(cfg, &st);
+    for (v, status) in &inactive {
         l.note(format!(
-            "VLAN {v}: status {status} in show vlan brief, each port that carries it unknown"
+            "VLAN {v}: status {status} in show vlan brief, forwarding in this VLAN unknown"
         ));
     }
     let active = ports(&mut l, cfg, &st, file);
@@ -604,7 +606,7 @@ pub fn lower_state(
     }
     let mut svi_links = BTreeMap::new();
     if super::layer2::has_layer2(cfg) {
-        let nst = super::layer2::switch_state(&st);
+        let nst = super::layer2::switch_state(&st, &inactive);
         let gws = super::layer2::gateways(&active, &groups, &st);
         let shared_active: Vec<nxos::config::Interface> =
             active.iter().map(|p| p.i.clone()).collect();
@@ -975,6 +977,7 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
                 .filter(|d| d.1);
             match native {
                 Some((v, _, lines)) => Unlowered {
+                    stacked: false,
                     name: p.i.name.clone(),
                     vlan: Some(v),
                     routed: true,
@@ -984,6 +987,7 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
                     lines,
                 },
                 None => Unlowered {
+                    stacked: false,
                     name: p.i.name.clone(),
                     vlan: None,
                     routed: true,
@@ -1013,6 +1017,7 @@ fn unlowered(cfg: &Config, st: &State, active: &[Port]) -> Vec<Unlowered> {
         }
         let sub = i.name.contains('.');
         out.push(Unlowered {
+            stacked: false,
             name: i.name.clone(),
             vlan: i.dot1q.map(|d| d.0),
             routed: true,

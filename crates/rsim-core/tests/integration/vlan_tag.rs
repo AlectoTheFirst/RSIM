@@ -31,13 +31,7 @@ fn a_push_tags_an_untagged_frame_with_an_unknown_priority() {
         .current;
     assert_eq!(w.vlan, FieldValue::Known(30));
     assert_eq!(w.l2_priority, FieldValue::Unknown);
-}
-
-#[test]
-fn a_pop_removes_the_tag_and_the_priority() {
-    let s =
-        PacketSet::single(&SetArena::standalone(), &request()).set_vlan(Some(VlanTag::dot1q(20)));
-    let p = s.set_vlan(None);
+    let p = t.set_vlan(None);
     let w = p.witness().unwrap().current;
     assert_eq!(w.vlan, FieldValue::Absent);
     assert_eq!(w.l2_priority, FieldValue::Absent);
@@ -46,6 +40,60 @@ fn a_pop_removes_the_tag_and_the_priority() {
         p.set_vlan(None).witness().unwrap().current.vlan,
         FieldValue::Absent
     );
+
+    let plain = PacketSet::single(s.arena(), &request().untagged());
+    for cleared in [&p, &p.set_vlan(None)] {
+        assert_eq!(cleared.project_original(), s);
+        assert_eq!(cleared.forget_original(), plain.forget_original());
+    }
+    let w = current(checked(&s.set_vlan(Some(VlanTag {
+        vlan: 300,
+        tpid: 0x88a8,
+    }))));
+    assert_eq!(w.vlan, FieldValue::Known(300));
+    assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
+    assert_eq!(w.l2_priority, FieldValue::Unknown);
+    assert_eq!(w.inner_vlan, FieldValue::Absent);
+
+    for (vid, image) in [(20, t.clone()), (30, t.set_vlan(Some(VlanTag::dot1q(30))))] {
+        assert_eq!(image.project_original(), s);
+        let mut current = frame(Some((vid, 0, 0x8100)), None);
+        current.l2_priority = FieldValue::Unknown;
+        assert_eq!(
+            image.filter_original(&plain).forget_original(),
+            PacketSet::single(s.arena(), &current).forget_original()
+        );
+        for priority in 0..=7 {
+            let from = PacketSet::single(s.arena(), &frame(Some((10, priority, 0x8100)), None));
+            current.l2_priority = FieldValue::Known(priority);
+            assert_eq!(
+                image.filter_original(&from).forget_original(),
+                PacketSet::single(s.arena(), &current).forget_original()
+            );
+        }
+    }
+    let tagged = checked(&s).set_vlan(Some(VlanTag {
+        vlan: 300,
+        tpid: 0x88a8,
+    }));
+    assert_eq!(tagged.project_original(), s);
+    let mut tag = request().untagged();
+    tag.vlan = FieldValue::Known(300);
+    tag.vlan_tpid = FieldValue::Known(0x88a8);
+    tag.l2_priority = FieldValue::Unknown;
+    assert_eq!(
+        tagged.filter_original(&plain).forget_original(),
+        PacketSet::single(s.arena(), &tag).forget_original()
+    );
+    for priority in 0..=7 {
+        let prior = PacketSet::single(s.arena(), &frame(Some((20, priority, 0x8100)), None));
+        assert!(prior.is_subset(&s));
+        tag.l2_priority = FieldValue::Known(priority);
+        assert_eq!(
+            tagged.filter_original(&prior).forget_original(),
+            PacketSet::single(s.arena(), &tag).forget_original()
+        );
+    }
 }
 
 fn with_tag(vlan: FieldValue<u16>, l2_priority: FieldValue<u8>) -> Header {
@@ -57,6 +105,13 @@ fn with_tag(vlan: FieldValue<u16>, l2_priority: FieldValue<u8>) -> Header {
 
 #[test]
 fn a_request_for_vlan_0_holds_no_untagged_frame() {
+    crate::cases::check!(
+        a_request_for_vlan_0_holds_no_untagged_frame_case,
+        an_untagged_request_holds_no_frame_of_vlan_0,
+    );
+}
+
+fn a_request_for_vlan_0_holds_no_untagged_frame_case() {
     let arena = SetArena::standalone();
     let vlan0 = PacketSet::single(
         &arena,
@@ -71,7 +126,6 @@ fn a_request_for_vlan_0_holds_no_untagged_frame() {
     assert!(tagged.is_subset(&vlan0));
 }
 
-#[test]
 fn an_untagged_request_holds_no_frame_of_vlan_0() {
     let arena = SetArena::standalone();
     let plain = PacketSet::single(&arena, &with_tag(FieldValue::Absent, FieldValue::Unstated));
@@ -84,7 +138,6 @@ fn an_untagged_request_holds_no_frame_of_vlan_0() {
     assert_eq!(plain, untagged);
 }
 
-#[test]
 fn an_unstated_tag_holds_tagged_and_untagged_frames() {
     let arena = SetArena::standalone();
     let unstated = PacketSet::single(&arena, &request());
@@ -222,7 +275,8 @@ fn a_push_and_then_a_pop_give_the_frame_again() {
         let (s, rest) = s.split_inner_vlan();
         assert!(s.is_empty());
         let p = rest.push_vlan(100, 0x88a8);
-        assert_eq!(checked(&p.done.pop_vlan()), &rest.difference(&p.full));
+        assert!(!rest.is_empty() && p.full.is_empty());
+        assert_eq!(checked(&p.done.pop_vlan()), &rest);
     }
 }
 
@@ -232,12 +286,18 @@ fn an_inner_tag_needs_an_outer_tag() {
     // A stated inner tag makes the outer tag present.
     let mut h = request();
     h.inner_vlan = FieldValue::Known(30);
-    let w = current(checked(&PacketSet::single(&a, &h)));
+    let stacked = PacketSet::single(&a, &h);
+    let plain = PacketSet::single(&a, &request().untagged());
+    assert!(stacked.split_inner_vlan().1.is_empty());
+    assert!(stacked.intersect(&plain).is_empty());
+    assert!(stacked.set_vlan(Some(VlanTag::dot1q(17))).has_valid_tags());
+    let w = current(checked(&stacked));
     assert!(w.vlan.is_present() && w.inner_vlan == FieldValue::Known(30));
     // An absent outer tag makes the inner tag absent.
     let mut h = request();
     h.vlan = FieldValue::Absent;
     h.inner_vlan = FieldValue::Known(30);
+    assert_eq!(PacketSet::single(&a, &h), plain);
     let w = current(checked(&PacketSet::single(&a, &h)));
     assert_eq!(w.inner_vlan, FieldValue::Absent);
     // An unstated request holds no frame with an inner tag and no outer tag.
@@ -248,6 +308,13 @@ fn an_inner_tag_needs_an_outer_tag() {
 
 #[test]
 fn a_request_that_does_not_state_the_inner_tag_has_no_inner_tag() {
+    crate::cases::check!(
+        a_request_that_does_not_state_the_inner_tag_has_no_inner_tag_case,
+        an_unstated_tag_holds_tagged_and_untagged_frames,
+    );
+}
+
+fn a_request_that_does_not_state_the_inner_tag_has_no_inner_tag_case() {
     let a = SetArena::standalone();
     let unstated = PacketSet::single(&a, &request());
     let (inner, rest) = unstated.split_inner_vlan();
@@ -317,17 +384,4 @@ fn a_set_input_has_no_inner_tag_and_the_tpid_of_802_1q() {
         let two = PacketSet::single(&a, &frame(Some((7, 1, 0x8100)), Some((8, 0, 0x8100))));
         assert!(two.intersect(&s).is_empty(), "{vlan:?}");
     }
-}
-
-#[test]
-fn a_set_vlan_tags_an_untagged_frame_with_the_tpid_of_the_tag() {
-    let s = PacketSet::single(&SetArena::standalone(), &request());
-    let w = current(checked(&s.set_vlan(Some(VlanTag {
-        vlan: 300,
-        tpid: 0x88a8,
-    }))));
-    assert_eq!(w.vlan, FieldValue::Known(300));
-    assert_eq!(w.vlan_tpid, FieldValue::Known(0x88a8));
-    assert_eq!(w.l2_priority, FieldValue::Unknown);
-    assert_eq!(w.inner_vlan, FieldValue::Absent);
 }

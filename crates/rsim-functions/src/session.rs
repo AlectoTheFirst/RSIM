@@ -1314,8 +1314,21 @@ mod tests {
             (PROTO_ICMPV6, 129, "invalid"),
             (PROTO_ICMPV6, 1, "invalid"),
             (PROTO_ICMPV6, 135, "unknown"),
+            (PROTO_ICMPV6, 136, "unknown"),
+            (PROTO_ICMPV6, 139, "new"),
+            (PROTO_ICMPV6, 140, "invalid"),
         ] {
             assert_eq!(state_of(&icmp(protocol, kind)), state, "type {kind}");
+            if state == "unknown" {
+                let (_, b) = lookup_state(
+                    &SetArena::standalone(),
+                    FirstPacket::Conntrack,
+                    &icmp(protocol, kind),
+                    &FlowState::new(),
+                );
+                assert_eq!(b.reason.code, ReasonCode::MatchUnknown);
+                assert!(b.reason.detail.contains("invalid or untracked"));
+            }
         }
         let udp = Header::request(
             "198.51.100.20".parse().unwrap(),
@@ -1359,8 +1372,26 @@ mod tests {
         assert!(out[0].packets.intersect(&out[1].packets).is_empty());
         let syn = PacketSet::single(input.arena(), &tcp(Some(0x02)));
         let syn_ack = PacketSet::single(input.arena(), &tcp(Some(0x12)));
-        assert!(syn.is_subset(&out[0].packets));
-        assert!(syn_ack.is_subset(&out[1].packets));
+        let new = out
+            .iter()
+            .find(|b| matches!(b.ctx.session, Attr::Known(SessionMatch::New { .. })))
+            .unwrap();
+        let invalid = out
+            .iter()
+            .find(|b| b.ctx.session == Attr::Known(SessionMatch::Invalid))
+            .unwrap();
+        assert!(syn.is_subset(&new.packets));
+        assert!(syn_ack.is_subset(&invalid.packets));
+        let mut valid = input.empty();
+        for flags in 0..=u8::MAX {
+            // New TCP connections have either SYN or a loose ACK. FIN and
+            // RST exclude both, while PSH, URG, ECE and CWR are immaterial.
+            if matches!(flags & 0x17, 0x02 | 0x10) {
+                valid = valid.union(&PacketSet::single(input.arena(), &tcp(Some(flags))));
+            }
+        }
+        assert_eq!(new.packets, valid);
+        assert_eq!(invalid.packets, input.difference(&valid));
     }
 
     #[test]
@@ -1631,7 +1662,27 @@ mod tests {
                     .iter()
                     .filter(|b| b.outcome == Outcome::Unknown)
                     .fold(reply.empty(), |s, b| s.union(&b.packets));
-                assert!(errors.is_subset(&unknown));
+                let literal = reply
+                    .split(&RulePredicate::exact(icmp_types(
+                        PROTO_ICMP,
+                        [3, 4, 5, 11, 12],
+                    )))
+                    .matched;
+                assert_eq!(errors, literal);
+                assert_eq!(unknown, errors);
+                let mut covered = reply.empty();
+                for b in &parts {
+                    assert!(covered.intersect(&b.packets).is_empty());
+                    covered = covered.union(&b.packets);
+                    if b.outcome == Outcome::Unknown {
+                        assert_eq!(b.reason.code, ReasonCode::MatchUnknown);
+                        assert!(b.reason.detail.contains("quoted flow"));
+                    } else {
+                        assert_eq!(b.outcome, Outcome::Forward(FunctionId::new("fw/next")));
+                        assert_eq!(b.reason.code, ReasonCode::SessionMatched);
+                    }
+                }
+                assert_eq!(covered, reply);
             } else {
                 assert_eq!(parts.len(), 1);
                 assert_eq!(parts[0].reason.code, ReasonCode::SessionMatched);
@@ -1752,6 +1803,14 @@ mod tests {
         l.states.related = StateAction::Continue;
         let out = l.apply(&input, &ctx(), &state);
         assert_eq!(out.len(), 1);
+        assert_eq!(out[0].outcome, Outcome::Forward(FunctionId::new("fw/next")));
+        assert_eq!(
+            out[0].ctx.session,
+            Attr::Known(SessionMatch::Related {
+                device: "fw".into(),
+                index: 0
+            })
+        );
         let policy = crate::policy::FirewallPolicy::new(
             meta("policy"),
             ObjectId::new("zone"),
@@ -1763,6 +1822,20 @@ mod tests {
         let b = policy.apply(&out[0].packets, &out[0].ctx, &out[0].state);
         assert_eq!(b.len(), 1);
         assert_eq!(b[0].outcome, Outcome::Drop, "{}", b[0].reason.detail);
+        assert_eq!(b[0].reason.code, ReasonCode::Denied);
+        assert!(b[0].reason.detail.contains("related"));
+        let allowed = policy.with_related(StateAction::Accept).apply(
+            &out[0].packets,
+            &out[0].ctx,
+            &out[0].state,
+        );
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(
+            allowed[0].outcome,
+            Outcome::Forward(FunctionId::new("fw/out"))
+        );
+        assert_eq!(allowed[0].reason.code, ReasonCode::SessionMatched);
+        assert_eq!(allowed[0].packets, out[0].packets);
     }
 
     #[test]
@@ -1784,6 +1857,61 @@ mod tests {
         ] {
             let (name, b) = lookup_state(&arena, FirstPacket::Conntrack, &h, &state);
             assert_eq!(name, expected, "{h:?}: {}", b.reason.detail);
+            if expected == "unknown" {
+                assert_eq!(b.reason.code, ReasonCode::MatchUnknown);
+                let field = match h.protocol {
+                    FieldValue::Known(PROTO_UDP) => "session",
+                    FieldValue::Known(PROTO_TCP) => "TCP flags",
+                    _ => "ICMP type",
+                };
+                assert!(
+                    b.reason.detail.contains(field) && b.reason.detail.contains("whole packet")
+                );
+            }
+        }
+        let track = lookup(StateAction::Continue, FirstPacket::Conntrack);
+        for (src, dst, sport, dport) in [
+            ("192.0.2.10", "203.0.113.53", 40000, 53),
+            ("203.0.113.53", "198.51.100.1", 53, 40000),
+        ] {
+            for delta in [0, 1] {
+                let original_dst = if sport == 53 { "192.0.2.10" } else { dst };
+                let packet = Header::request(
+                    src.parse().unwrap(),
+                    original_dst.parse().unwrap(),
+                    PROTO_UDP,
+                )
+                .with_src_port(sport)
+                .with_dst_port(dport);
+                // Keep the initiating tuple as the original header, reversed
+                // for a reply. Only the current tuple reflects the NAT.
+                let current = PacketSet::single(&arena, &packet).rewrite(&Rewrite {
+                    dst_ip: Some(FieldValue::Known(dst.parse().unwrap())),
+                    dst_port: Some(FieldValue::Known(dport + delta)),
+                    ..Default::default()
+                });
+                let full = track.apply(&current, &ctx(), &state);
+                assert_eq!(full.len(), 1);
+                assert_eq!(
+                    full[0].reason.code == ReasonCode::SessionMatched,
+                    delta == 0,
+                    "{src} {dst} {delta} {:?}",
+                    full[0].reason
+                );
+            }
+        }
+        for (valid, invalid) in [
+            (tcp(Some(2)), tcp(Some(0x12))),
+            (icmp(PROTO_ICMP, 8), icmp(PROTO_ICMP, 0)),
+        ] {
+            assert_eq!(
+                lookup_state(&arena, FirstPacket::Conntrack, &valid, &state).0,
+                "new"
+            );
+            assert_eq!(
+                lookup_state(&arena, FirstPacket::Conntrack, &invalid, &state).0,
+                "invalid"
+            );
         }
     }
 
@@ -1801,7 +1929,11 @@ mod tests {
             (0x03, "unknown"),
             (0x0a, "unknown"),
         ] {
-            let (name, _) = lookup_state(&arena, FirstPacket::TcpSyn, &tcp(Some(flags)), &none);
+            let (name, b) = lookup_state(&arena, FirstPacket::TcpSyn, &tcp(Some(flags)), &none);
+            if expected == "unknown" {
+                assert_eq!(b.reason.code, ReasonCode::MatchUnknown);
+                assert!(b.reason.detail.contains("SYN with other flags"));
+            }
             assert_eq!(name, expected, "TCP flags {flags:#04x}");
         }
         for (protocol, kind, expected) in [
@@ -1810,7 +1942,11 @@ mod tests {
             (PROTO_ICMPV6, 1, "unknown"),
             (PROTO_ICMPV6, 128, "new"),
         ] {
-            let (name, _) = lookup_state(&arena, FirstPacket::TcpSyn, &icmp(protocol, kind), &none);
+            let (name, b) = lookup_state(&arena, FirstPacket::TcpSyn, &icmp(protocol, kind), &none);
+            if expected == "unknown" {
+                assert_eq!(b.reason.code, ReasonCode::MatchUnknown);
+                assert!(b.reason.detail.contains("error state not known"));
+            }
             assert_eq!(name, expected, "type {kind}");
         }
         let input = PacketSet::single(&arena, &tcp(Some(0x10)));
@@ -1948,7 +2084,13 @@ mod tests {
             assert_eq!(results.len(), 1);
             let branch = &results[0];
             assert_eq!(branch.ctx.session, Attr::Known(SessionMatch::Invalid));
-            assert_eq!(branch.outcome == Outcome::Drop, action == StateAction::Drop);
+            if action == StateAction::Drop {
+                assert_eq!(branch.outcome, Outcome::Drop);
+                assert_eq!(branch.reason.code, ReasonCode::Denied);
+            } else {
+                assert_eq!(branch.outcome, Outcome::Forward(FunctionId::new("fw/next")));
+                assert_eq!(branch.reason.code, ReasonCode::Passed);
+            }
             assert_eq!(branch.packets, fin);
             assert_eq!(branch.state, state);
             assert!(
@@ -1996,6 +2138,25 @@ mod tests {
             .apply(&first.packets, &first.ctx, &first.state)
             .remove(0);
         c.ingress_interface = Attr::Known("eth2".into());
+        let dev = DeviceId::new("fw");
+        let revisit = lookup.apply(&input, &c, &session.state);
+        assert_eq!(revisit.len(), 1);
+        assert_eq!(
+            revisit[0].outcome,
+            Outcome::Forward(FunctionId::new("fw/next"))
+        );
+        assert_eq!(revisit[0].packets, input);
+        let response = lookup.apply(&input.reply(), &c, &session.state);
+        assert_eq!(response.len(), 1);
+        assert_eq!(response[0].packets, input.reply());
+        assert_eq!(response[0].reason.code, ReasonCode::Denied);
+        assert_eq!(response[0].state.phase(&dev, 0), SessionPhase::Tuple);
+        let mut same = c.clone();
+        same.ingress_interface = Attr::Known("eth0".into());
+        let again = lookup.apply(&input, &same, &response[0].state);
+        assert_eq!(again.len(), 1);
+        assert_eq!(again[0].outcome, Outcome::Drop);
+        assert_eq!(again[0].state.phase(&dev, 0), SessionPhase::Tuple);
         assert!(matches!(
             lookup.apply(&input, &c, &session.state)[0].ctx.session,
             Attr::Known(SessionMatch::Forward { .. })

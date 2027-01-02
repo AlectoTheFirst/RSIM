@@ -1018,17 +1018,6 @@ mod tests {
     }
 
     #[test]
-    fn an_as_path_with_a_set_and_a_confederation_segment() {
-        let p = as_path("(64512 64513) 64500 {64501,64502}").unwrap();
-        assert_eq!(p.segments.len(), 3);
-        assert_eq!(p.segments[0].kind, SegmentKind::ConfedSequence);
-        assert_eq!(p.segments[2].kind, SegmentKind::Set);
-        assert_eq!(p.len(), 2);
-        assert_eq!(as_path("").unwrap(), AsPath::default());
-        assert_eq!(as_path("64500 x"), None);
-    }
-
-    #[test]
     fn empty_coverage_requires_the_command_vrf() {
         for name in ["BLUE", "RED"] {
             let body = serde_json::json!({"BLUE":{"192.0.2.1":{"routes":{"answer":{
@@ -1038,11 +1027,23 @@ mod tests {
                 }}}}}}
             }}}}});
             let tables = read("nxos", Answer::Fresh(body.to_string().as_bytes(), "routes"));
-            assert_eq!(tables[0].complete(), name == "BLUE");
+            assert_eq!(tables.len(), 1);
+            let table = &tables[0];
+            assert_eq!(table.vrf, "BLUE");
+            assert!(table.rows.is_empty());
+            if name == "BLUE" {
+                assert_eq!(table.outcome, Outcome::CompleteEmpty);
+                assert!(table.detail.is_none());
+            } else {
+                assert_eq!(table.outcome, Outcome::Failed);
+                assert_eq!(
+                    table.detail.as_deref(),
+                    Some("VRF differs from the collected command")
+                );
+            }
         }
     }
 
-    #[test]
     fn truncated_siblings_do_not_prove_withdrawal() {
         use crate::bgp_table::{HEADER, print_row};
         for vendor in ["iosxe", "iosxr"] {
@@ -1060,6 +1061,14 @@ mod tests {
 
     #[test]
     fn a_cut_address_cannot_prove_an_empty_or_complete_command() {
+        crate::cases::check!(
+            a_cut_address_cannot_prove_an_empty_or_complete_command_case,
+            truncated_siblings_do_not_prove_withdrawal,
+            first_octet_fragments_do_not_certify_absence,
+        );
+    }
+
+    fn a_cut_address_cannot_prove_an_empty_or_complete_command_case() {
         use crate::bgp_table::{HEADER, print_row};
         let row = print_row(
             " *>",
@@ -1091,7 +1100,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn first_octet_fragments_do_not_certify_absence() {
         use crate::bgp_table::{HEADER, print_row};
         let sibling = print_row(" *>", "192.0.2.0/24", "192.0.2.1", "0", "", "0", "64500 i");
@@ -1496,6 +1504,21 @@ mod tests {
 
     #[test]
     fn path_segments_keep_their_kind_boundaries_and_full_as_numbers() {
+        let p = as_path("(64512 64513) 64500 {64501,64502}").unwrap();
+        assert_eq!(p.len(), 2);
+        let got: Vec<_> = p
+            .segments
+            .iter()
+            .map(|s| (s.kind, s.asns.iter().map(|a| a.0).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (SegmentKind::ConfedSequence, vec![64512, 64513]),
+                (SegmentKind::Sequence, vec![64500]),
+                (SegmentKind::Set, vec![64501, 64502]),
+            ]
+        );
         let path =
             as_path("(1.10 65536) (64500) [64501, 64502] {64503, 65535.65535} 64504").unwrap();
         let segments: Vec<_> = path
@@ -1520,6 +1543,8 @@ mod tests {
 
     #[test]
     fn malformed_segments_do_not_become_known_paths() {
+        assert_eq!(as_path(""), Some(AsPath::default()));
+        assert_eq!(as_path("64500 x"), None);
         for text in [
             "(1 (2)",
             "(1 {2} 3)",

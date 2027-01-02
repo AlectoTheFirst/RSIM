@@ -3,6 +3,8 @@
 // sizes from here, through the CSS custom properties that `applyTheme` sets
 // or through the numbers that the drawings read.
 
+import colours from "./colours.json";
+
 export type Scheme = "light" | "dark" | "darcula" | "mono";
 export type ThemePref = Scheme | "system";
 export type ColourPref = "standard" | "blue-orange";
@@ -13,100 +15,7 @@ export const THEMES: readonly ThemePref[] = [...SCHEMES, "system"];
 export const ROW_HEIGHTS: readonly RowHeight[] = [24, 28, 32];
 
 /** The colour tokens of each scheme. */
-export const COLOURS = {
-  light: {
-    ground: "#F4F5F8",
-    surface: "#FFFFFF",
-    raise: "#F8F9FB",
-    selected: "#EEF3FF",
-    rule: "#E3E6EB",
-    control: "#858E9C",
-    ink: "#15191F",
-    "ink-muted": "#5B6472",
-    forward: "#006C78",
-    reply: "#6B3FB0",
-    parameter: "#7A5A00",
-    deliver: "#2F6B00",
-    drop: "#B3261E",
-    "deliver-alt": "#1F5FAE",
-    "drop-alt": "#96400A",
-    action: "#2F5BEA",
-    "on-action": "#FFFFFF",
-    "action-ink": "#2A52D6",
-    rail: "#101828",
-    "rail-ink": "#FFFFFF",
-    tunnel: "#A6246E",
-  },
-  dark: {
-    ground: "#0F1318",
-    surface: "#161B22",
-    raise: "#1D242D",
-    selected: "#1E2B4A",
-    rule: "#2A323D",
-    control: "#6E7987",
-    ink: "#E8ECF0",
-    "ink-muted": "#9AA4B0",
-    forward: "#5FD0D8",
-    reply: "#C9A0F5",
-    parameter: "#F0CE4E",
-    deliver: "#B9E36A",
-    drop: "#FF8D75",
-    "deliver-alt": "#7DB4EE",
-    "drop-alt": "#F2A65A",
-    action: "#3565E0",
-    "on-action": "#FFFFFF",
-    "action-ink": "#8FB4FF",
-    rail: "#0A0E13",
-    "rail-ink": "#FFFFFF",
-    tunnel: "#F28BC8",
-  },
-  darcula: {
-    ground: "#1E1F22",
-    surface: "#2B2D30",
-    raise: "#35373B",
-    selected: "#27374F",
-    rule: "#43454A",
-    control: "#8B9095",
-    ink: "#D5D8DD",
-    "ink-muted": "#A9ADB2",
-    forward: "#8AC0E8",
-    reply: "#C7ACE2",
-    parameter: "#FFC66D",
-    deliver: "#A9C766",
-    drop: "#FF9C97",
-    "deliver-alt": "#8CC4F2",
-    "drop-alt": "#F2AC66",
-    action: "#365880",
-    "on-action": "#FFFFFF",
-    "action-ink": "#92BFEC",
-    rail: "#232425",
-    "rail-ink": "#FFFFFF",
-    tunnel: "#F0A0CF",
-  },
-  mono: {
-    ground: "#F5F5F5",
-    surface: "#FFFFFF",
-    raise: "#FAFAFA",
-    selected: "#E6E6E6",
-    rule: "#DDDDDD",
-    control: "#878787",
-    ink: "#111111",
-    "ink-muted": "#595959",
-    forward: "#111111",
-    reply: "#606060",
-    parameter: "#111111",
-    deliver: "#111111",
-    drop: "#111111",
-    "deliver-alt": "#111111",
-    "drop-alt": "#111111",
-    action: "#111111",
-    "on-action": "#FFFFFF",
-    "action-ink": "#111111",
-    rail: "#111111",
-    "rail-ink": "#FFFFFF",
-    tunnel: "#111111",
-  },
-} as const;
+export const COLOURS: { readonly [S in Scheme]: Readonly<typeof colours.light> } = colours;
 
 export type ColourToken = keyof (typeof COLOURS)["light"];
 

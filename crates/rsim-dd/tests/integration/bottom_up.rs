@@ -83,7 +83,6 @@ proptest! {
     }
 }
 
-#[test]
 fn a_node_with_equal_children_is_the_child() {
     let mut dd = Dd::new(LEVELS);
     let x = dd.var(5).unwrap();
@@ -92,6 +91,13 @@ fn a_node_with_equal_children_is_the_child() {
 
 #[test]
 fn a_node_above_its_level_or_outside_the_arena_is_refused() {
+    crate::cases::check!(
+        a_node_above_its_level_or_outside_the_arena_is_refused_case,
+        a_node_with_equal_children_is_the_child,
+    );
+}
+
+fn a_node_above_its_level_or_outside_the_arena_is_refused_case() {
     let mut dd = Dd::new(LEVELS);
     let x = dd.var(5).unwrap();
     assert!(matches!(

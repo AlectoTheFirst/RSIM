@@ -660,12 +660,29 @@ mod tests {
         )]);
         let result = base.elections(&unknown, &priority);
         assert_eq!(result.len(), 2);
-        assert!(
-            result
-                .values()
-                .flat_map(|r| r.values())
-                .all(|d| matches!(d.election, Election::Unknown(_)))
-        );
+        let group = &priority.first().unwrap().1;
+        for device in ["core1", "core2"] {
+            assert_eq!(result[device].len(), 1);
+            let d = &result[device][group];
+            assert!(
+                matches!(&d.election, Election::Unknown(why) if why.contains("path")),
+                "{device}: {:?}",
+                d.election
+            );
+        }
+        let together = base.elections(&base, &priority);
+        for device in ["core1", "core2"] {
+            assert!(
+                matches!(&together[device][group].election, Election::Active{device,..} if device=="core1")
+            );
+        }
+        let cut = view_with(&s, &devices, &|_, _, _, _| Some(false));
+        let split = base.elections(&cut, &priority);
+        for router in ["core1", "core2"] {
+            assert!(
+                matches!(&split[router][group].election, Election::Active{device,..} if device==router)
+            );
+        }
     }
 
     #[test]
@@ -802,6 +819,22 @@ mod tests {
         roles(&mut s, "remote", "Vlan10", FhrpState::Standby);
         let devices = [("edge", "leaf.7"), ("remote", "Vlan10")];
         let base = view(&s, &devices);
+        let group = ("Vlan10".to_owned(), true, 10, "192.0.2.1".parse().unwrap());
+        let priority = BTreeSet::from([("remote".to_string(), group.clone())]);
+        let observed = base.elections(&base, &priority);
+        assert!(
+            matches!(&observed["remote"][&group].election, Election::Active{device,..} if device=="edge")
+        );
+        let mut sibling = s.clone();
+        let router = sibling.get_mut("edge").unwrap();
+        router
+            .gateway_ports
+            .insert("leaf.8".into(), ("leaf".into(), Some(30)));
+        router.down_ports.insert("leaf.8".into());
+        let preserved = base.elections(&view(&sibling, &devices), &priority);
+        assert!(
+            matches!(&preserved["remote"][&group].election, Election::Active{device,..} if device=="edge")
+        );
         let mut down = s.clone();
         down.get_mut("edge")
             .unwrap()
@@ -984,6 +1017,7 @@ mod tests {
         target.preempt = Some(true);
         let after = View::read(&groups, &net, &BTreeSet::new(), &BTreeSet::new());
         let changes = base.elections(&after, &BTreeSet::new());
+        assert_eq!(changes.values().map(|m| m.len()).sum::<usize>(), 2);
         assert_eq!(changes.len(), 2);
         for r in ["r0", "r1"] {
             assert!(
@@ -999,6 +1033,23 @@ mod tests {
                 .sum::<usize>(),
             50000
         );
+        let mut addresses = BTreeSet::new();
+        for n in 0..10000u16 {
+            let router = format!("r{n}");
+            let [a, b] = n.to_be_bytes();
+            let hosts = &joined.devices[&router].endpoints;
+            assert_eq!(hosts.len(), 5);
+            for host in 1..=5 {
+                let endpoint = hosts
+                    .iter()
+                    .find(|e| e.port == format!("edge{host}"))
+                    .unwrap();
+                assert_eq!(endpoint.mac, Mac([2, 0, 0, a, b, host]));
+                let addr = std::net::IpAddr::from(Ipv4Addr::new(10, a, b, host));
+                assert_eq!(endpoint.addrs, [(addr, SourceSpan::line("arp", 1))]);
+                assert!(addresses.insert(addr));
+            }
+        }
     }
 
     #[test]
@@ -1095,11 +1146,26 @@ mod tests {
             matches!(&decision["sw2"].values().next().unwrap().election, Election::Active{device,..} if device=="sw1")
         );
         let cut = read(Some(false));
+        let peers = cut.0.values().next().unwrap();
+        assert_eq!(peers.len(), 2);
+        let mut owners = peers.values();
+        assert_ne!(
+            owners.next().unwrap().location.known,
+            owners.next().unwrap().location.known
+        );
         let decision = cut.elections(&cut, &edit);
         assert_eq!(decision.len(), 1);
-        assert!(matches!(
-            &decision["sw2"].values().next().unwrap().election,
-            Election::Unknown(_)
-        ));
+        assert_eq!(decision["sw2"].len(), 1);
+        let group = &edit.first().unwrap().1;
+        let election = &decision["sw2"][group].election;
+        assert!(
+            matches!(election,Election::Unknown(why) if why.ends_with("no router of the twin is active in the collected state")),
+            "{election:?}"
+        );
+        let restored = read(Some(true));
+        let again = restored.elections(&restored, &edit);
+        assert!(
+            matches!(&again["sw2"][group].election, Election::Active{device,..} if device=="sw1")
+        );
     }
 }

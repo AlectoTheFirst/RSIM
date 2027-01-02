@@ -1627,6 +1627,110 @@ mod tests {
     }
 
     #[test]
+    fn independently_signed_assertion_binds_recipient_audience_and_time() {
+        // Canonicalized with libxml2 (xmllint --exc-c14n), signed offline
+        // with Python cryptography. No private key or runtime issuer needed.
+        let keys=[CertPublicKey::EcP256(BASE64_STD.decode("BODVGGRw3QSVV1ddNScKVZfgsxodO6oIp2nDfaiG53QYAl1wBgzAzD+plUlqEqJe2q71A89kzxKYCAtYolTmJmU=").unwrap())];
+        let response = r##"<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol"
+    ID="_response" Version="2.0" IssueInstant="2026-12-04T20:00:00Z" InResponseTo="_login">
+  <samlp:Status><samlp:StatusCode Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>
+<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"
+    Version="2.0" ID="_example" IssueInstant="2026-12-04T20:00:00Z">
+  <saml:Issuer>https://idp.example.net</saml:Issuer><ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+    <ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">
+      <ds:CanonicalizationMethod Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+      <ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>
+      <ds:Reference URI="#_example">
+        <ds:Transforms>
+          <ds:Transform Algorithm="http://www.w3.org/2000/09/xmldsig#enveloped-signature"/>
+          <ds:Transform Algorithm="http://www.w3.org/2001/10/xml-exc-c14n#"/>
+        </ds:Transforms>
+        <ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>
+        <ds:DigestValue>RQW+DFoWzItKt3vOs1NvqN/vPrPzAbr7RW8FKCrSjHk=</ds:DigestValue>
+      </ds:Reference>
+    </ds:SignedInfo>
+    <ds:SignatureValue>kw7N9aWPaL2dTnKAV60lK5WhjzotV4PPU1Sma9N8JFvKncefvdVDxuhRL5gHcjzseFSMZ7nQY/7w9UgQ2KRIlQ==</ds:SignatureValue>
+  </ds:Signature>
+  <saml:Subject>
+    <saml:NameID>reader@example.net</saml:NameID>
+    <saml:SubjectConfirmation Method="urn:oasis:names:tc:SAML:2.0:cm:bearer">
+      <saml:SubjectConfirmationData Recipient="https://rsim.example.net/acs"
+          NotOnOrAfter="2026-12-04T20:15:00Z" InResponseTo="_login"/>
+    </saml:SubjectConfirmation>
+  </saml:Subject>
+  <saml:Conditions NotBefore="2026-12-04T20:00:00Z" NotOnOrAfter="2026-12-04T20:10:00Z">
+    <saml:AudienceRestriction><saml:Audience>urn:rsim:test</saml:Audience></saml:AudienceRestriction>
+  </saml:Conditions>
+  <saml:AttributeStatement>
+    <saml:Attribute Name="groups"><saml:AttributeValue>readers</saml:AttributeValue></saml:Attribute>
+    <saml:Attribute Name="username"><saml:AttributeValue>reader</saml:AttributeValue></saml:Attribute>
+  </saml:AttributeStatement>
+</saml:Assertion>
+</samlp:Response>"##;
+        let root = parse_xml(response).unwrap();
+        let validate = |recipient, audience, time| {
+            validate_saml_response(
+                &root,
+                "_login",
+                recipient,
+                audience,
+                "https://idp.example.net",
+                true,
+                &keys,
+                "groups",
+                "username",
+                parse_iso8601_utc(time).unwrap(),
+            )
+        };
+        let acs = "https://rsim.example.net/acs";
+        let audience = "urn:rsim:test";
+        let now = "2026-12-04T20:01:00Z";
+        let id = validate(acs, audience, now).unwrap();
+        assert_eq!(id.assertion_id, "_example");
+        assert_eq!(id.subject, "reader@example.net");
+        assert_eq!(id.preferred_name, "reader");
+        assert_eq!(id.groups, ["readers"]);
+        for (recipient, sp, time, cause) in [
+            (
+                "https://rsim.example.net/other",
+                audience,
+                now,
+                "SubjectConfirmationData Recipient mismatch",
+            ),
+            (
+                acs,
+                "urn:rsim:other",
+                now,
+                "AudienceRestriction does not match SP entity ID",
+            ),
+            (
+                acs,
+                audience,
+                "2026-12-04T19:58:59Z",
+                "Assertion not yet valid",
+            ),
+            (
+                acs,
+                audience,
+                "2026-12-04T20:11:00Z",
+                "Assertion Conditions expired",
+            ),
+            (
+                acs,
+                audience,
+                "2026-12-04T20:16:00Z",
+                "SubjectConfirmationData expired",
+            ),
+        ] {
+            assert_eq!(
+                validate(recipient, sp, time).unwrap_err(),
+                cause,
+                "{time} {recipient} {sp}"
+            );
+        }
+    }
+
+    #[test]
     fn validates_signed_assertion_and_rejects_tampering_and_xsw() {
         let (pem, kp) = test_idp_cert_and_key();
         let keys = parse_provider_keys(&[pem]);

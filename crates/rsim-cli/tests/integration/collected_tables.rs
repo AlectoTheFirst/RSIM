@@ -28,6 +28,43 @@ fn each_collected_column_is_a_store_column() {
         ["interfaces", "routes", "mac", "arp"]
     );
     for d in collected {
+        let (keys, fields): (&[&str], &[(&str, &str)]) = match d.name {
+            "interfaces" => (
+                &["device", "interface"],
+                &[
+                    ("links", "mtu"),
+                    ("link_speeds", "mbps"),
+                    ("addresses", "prefix"),
+                ],
+            ),
+            "routes" => (
+                &[
+                    "device",
+                    "vrf",
+                    "prefix",
+                    "protocol",
+                    "next_hop",
+                    "interface",
+                ],
+                &[("routes", "selected")],
+            ),
+            "mac" => (&["device", "vlan", "mac", "port"], &[("mac_table", "kind")]),
+            "arp" => (&["device", "interface", "ip"], &[("neighbours", "state")]),
+            _ => unreachable!(),
+        };
+        assert_eq!(d.key, keys, "{}", d.name);
+        assert_eq!(d.collected, fields.iter().map(|x| x.0).collect::<Vec<_>>());
+        for &(table, field) in fields {
+            assert!(d.column(field).is_some(), "{} {field}", d.name);
+            assert!(
+                rsim_store::table(table)
+                    .unwrap()
+                    .columns
+                    .iter()
+                    .any(|c| c.name == field),
+                "{table} {field}"
+            );
+        }
         let schemas: Vec<_> = d
             .collected
             .iter()
@@ -268,15 +305,26 @@ fn path_mtu_on_a_store_twin_reads_the_collected_mtu() {
         "{r1:?}"
     );
     // The egress of an interface with a collected `links` row has its MTU.
-    let egress: Vec<Option<u64>> = t
+    let egress: std::collections::BTreeMap<_, _> = t
         .functions()
         .filter_map(|f| {
             let any: &dyn std::any::Any = f.as_ref();
             let e = any.downcast_ref::<rsim_functions::Egress>()?;
-            (e.meta.device.as_str() == "r1").then_some(e.mtu)
+            (e.meta.device.as_str() == "r1").then_some((e.interface.as_str(), e.mtu))
         })
         .collect();
-    assert!(egress.contains(&Some(1500)), "{egress:?}");
+    assert_eq!(
+        egress,
+        std::collections::BTreeMap::from([
+            ("eth0", Some(1500)),
+            ("eth0.10", Some(1500)),
+            ("eth0.110", Some(1500)),
+            ("dum0", None),
+            ("eth1", None),
+            ("eth2", None),
+            ("pppoe0", None),
+        ])
+    );
 }
 
 #[test]
@@ -359,65 +407,96 @@ fn the_join_columns_of_a_store_twin_resolve_the_host_the_addresses_and_the_vlan(
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn two_twins_of_the_same_rows_share_the_frame_of_each_device() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-parts");
-    let _ = std::fs::remove_dir_all(&dir);
+    let (_root, dir) = fixture_store::temporary();
     fixture_store::write_l2(&dir);
     let topology = format!("store:{}", dir.display());
     let a = commands::load(&topology).unwrap();
     let b = commands::load(&topology).unwrap();
-    for name in ["interfaces", "routes", "mac", "arp"] {
-        let pa = rsim_cli::tables::parts(&a, name).unwrap();
-        let pb = rsim_cli::tables::parts(&b, name).unwrap();
-        assert_eq!(pa.len(), 1, "{name}");
-        assert!(std::sync::Arc::ptr_eq(&pa[0], &pb[0]), "{name}");
+    let tables = ["interfaces", "routes", "mac", "arp"];
+    let live = tables.map(|name| {
+        let parts = rsim_cli::tables::parts(&a, name).unwrap();
+        assert_eq!(parts.len(), 1, "{name}");
+        let records = rows(&topology, &a, name);
+        assert!(!records.is_empty(), "{name}");
+        // The global cache holds weak references. Keep the first view live.
+        (parts, records)
+    });
+    // The second model has the same manifest. A new parquet read would
+    // fail while the backing files of this temporary store are offline.
+    let files = dir.join("store/tables");
+    let offline = dir.join("offline");
+    std::fs::rename(&files, &offline).unwrap();
+    // Derived columns have independent lazy joins. Read the stored
+    // columns with the files offline, then evaluate the joins as well.
+    let selection = Selection {
+        columns: Some(vec!["device".into()]),
+        ..Default::default()
+    };
+    for (name, (_, expected)) in tables.into_iter().zip(&live) {
+        let projected = rsim_cli::tables::show(&topology, &b, name, &selection).unwrap();
+        assert_eq!(projected.rows.len(), expected.len(), "{name}");
+        assert!(projected.rows.iter().all(|r| r[0] == "r1"), "{name}");
+    }
+    std::fs::rename(&offline, &files).unwrap();
+    for (name, (_, expected)) in tables.into_iter().zip(&live) {
         assert_eq!(
-            rows(&topology, &a, name),
-            rows(&topology, &b, name),
+            rsim_cli::tables::parts(&b, name).unwrap().len(),
+            1,
             "{name}"
         );
+        assert_eq!(&rows(&topology, &b, name), expected, "{name}");
     }
+    fixture_store::write_join_snapshot(&dir, Some("mac_table"));
+    let changed = commands::load(&topology).unwrap();
+    assert!(rows(&topology, &changed, "mac").is_empty());
+    assert_eq!(rows(&topology, &changed, "interfaces"), live[0].1);
+    assert_eq!(rows(&topology, &b, "mac"), live[2].1);
 }
 
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn stale_mtu() {
-    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("rsim-cli-stale-mtu");
-    let _ = std::fs::remove_dir_all(&dir);
-    fixture_store::write(&dir);
+    let (root, _) = fixture_store::temporary();
+    let dir = root.path().join("mtu");
     let topology = format!("store:{}", dir.display());
-    let fresh = commands::load(&topology).unwrap();
-    let before = rows(&topology, &fresh, "interfaces");
-    assert_eq!(before[0][3], 1500);
-    let mut stale = commands::load(&topology).unwrap();
-    let device = stale
-        .source
-        .as_mut()
-        .unwrap()
-        .snapshot
-        .devices
-        .get_mut("r1")
-        .unwrap();
-    device
-        .sections
-        .iter_mut()
-        .find(|s| s.name == "links")
-        .unwrap()
-        .status = rsim_store::SectionStatus::Old {
-        error: "timeout".into(),
+    let observe = |stale| {
+        fixture_store::write_mtu_snapshot(&dir, stale);
+        commands::load(&topology).unwrap()
     };
-    stale.mtu.clear();
-    let key = ("r1".to_string(), "eth0".to_string());
-    assert!(
-        !rsim_cli::tables::collected_mtu(&stale)
-            .unwrap()
-            .contains_key(&key)
+    let fresh = observe(false);
+    let stale = observe(true);
+    let recovered = observe(false);
+    for (t, expected) in [
+        (&fresh, Some(1500)),
+        (&stale, None),
+        (&recovered, Some(1500)),
+    ] {
+        let mtus = rsim_cli::tables::collected_mtu(t).unwrap();
+        let interfaces = rows(&topology, t, "interfaces");
+        assert_eq!(
+            interfaces
+                .iter()
+                .map(|r| r[1].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["eth0", "eth0.10", "eth0.110", "pppoe0"]
+        );
+        assert!(interfaces[3][3].is_null());
+        for name in ["eth0", "eth0.10", "eth0.110"] {
+            let key = ("r1".to_string(), name.to_string());
+            assert_eq!(mtus.contains_key(&key), expected.is_some(), "{name}");
+            assert_eq!(mtus.get(&key).and_then(|v| v.0), expected, "{name}");
+            let matched: Vec<_> = interfaces
+                .iter()
+                .filter(|row| row[0] == "r1" && row[1] == name)
+                .collect();
+            assert_eq!(matched.len(), 1, "{name}: {interfaces:?}");
+            assert_eq!(matched[0][3], json!(expected), "{name}");
+        }
+    }
+    assert_eq!(
+        rows(&topology, &fresh, "interfaces"),
+        rows(&topology, &recovered, "interfaces")
     );
-    assert!(
-        rows(&topology, &stale, "interfaces")
-            .iter()
-            .all(|row| row[3].is_null())
-    );
-    assert_eq!(rows(&topology, &fresh, "interfaces"), before);
 }
 
 #[test]
@@ -571,8 +650,85 @@ fn projections_then_join_filters_and_full_reads_agree_on_every_cell() {
             columns: Some(vec!["device".into()]),
             ..Default::default()
         };
+        let (filter, values, fields, expected): (&str, &[&str], &[&str], Value) = match *name {
+            "interfaces" => (
+                "interface",
+                &["eth0.10", "pppoe0"],
+                &["interface", "prefix", "peer_device", "peer_interface"],
+                json!([
+                    ["eth0.10", [], "sw1", "port/1"],
+                    ["pppoe0", ["203.0.113.10/32"], null, null]
+                ]),
+            ),
+            "routes" => (
+                "interface",
+                &["eth0.10", "eth0.110"],
+                &["prefix", "interface", "next_hop_device"],
+                json!([
+                    ["192.0.2.0/26", "eth0.10", null],
+                    ["192.0.2.64/26", "eth0.110", null]
+                ]),
+            ),
+            "mac" => (
+                "vlan",
+                &["10"],
+                &[
+                    "vlan",
+                    "mac",
+                    "port",
+                    "host",
+                    "ip",
+                    "peer_device",
+                    "peer_interface",
+                ],
+                json!([
+                    [10, "00:00:5e:00:53:01", "eth0", "r1", null, "sw1", "port/1"],
+                    [
+                        10,
+                        "02:00:00:00:00:10",
+                        "eth0.10",
+                        null,
+                        ["198.51.100.10"],
+                        "sw1",
+                        "port/1"
+                    ]
+                ]),
+            ),
+            "arp" => (
+                "interface",
+                &["eth0.10"],
+                &[
+                    "interface",
+                    "ip",
+                    "mac",
+                    "vlan",
+                    "vlan_reason",
+                    "access_device_reason",
+                ],
+                json!([[
+                    "eth0.10",
+                    "198.51.100.10",
+                    "02:00:00:00:00:10",
+                    null,
+                    "not_found",
+                    "not_found"
+                ]]),
+            ),
+            _ => panic!("missing joined fixture for {name}"),
+        };
         let base = show(&device);
         assert_eq!(base.total, full.total);
+        let selected = show(&Selection {
+            columns: Some(fields.iter().map(|s| s.to_string()).collect()),
+            filters: [(
+                filter.into(),
+                values.iter().map(|s| s.to_string()).collect(),
+            )]
+            .into(),
+            ..Default::default()
+        });
+        assert_eq!(json!(selected.rows), expected, "{name}");
+        assert_eq!(selected.total, expected.as_array().unwrap().len(), "{name}");
         for col in *columns {
             let at = full.columns.iter().position(|c| c == col).unwrap();
             let projected = Selection {

@@ -1005,6 +1005,15 @@ mod tests {
 
     #[test]
     fn the_process_lines_give_the_process() {
+        crate::cases::check!(
+            the_process_lines_give_the_process_case,
+            the_interface_lines_give_the_interfaces,
+            each_read_line_of_the_process_lines_is_handled,
+            default_information_originate_with_a_route_map_and_no_always,
+        );
+    }
+
+    fn the_process_lines_give_the_process_case() {
         let t = process_lines();
         let c = ospf(&t);
         assert_eq!(c.processes.len(), 1);
@@ -1060,7 +1069,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn the_interface_lines_give_the_interfaces() {
         let t = process_lines();
         let c = ospf(&t);
@@ -1096,7 +1104,6 @@ mod tests {
         assert!(!tunnel.up);
     }
 
-    #[test]
     fn each_read_line_of_the_process_lines_is_handled() {
         read_is_handled(&process_lines());
     }
@@ -1222,6 +1229,13 @@ mod tests {
 
     #[test]
     fn a_line_that_the_reader_does_not_read_is_unhandled() {
+        crate::cases::check!(
+            a_line_that_the_reader_does_not_read_is_unhandled_case,
+            the_unread_process_lines_keep_the_state_of_the_routing_lines,
+        );
+    }
+
+    fn a_line_that_the_reader_does_not_read_is_unhandled_case() {
         let t = unread_lines();
         let c = ospf(&t);
         let p = &c.processes[0];
@@ -1279,7 +1293,6 @@ mod tests {
         assert_eq!(p.max_paths, None);
     }
 
-    #[test]
     fn the_unread_process_lines_keep_the_state_of_the_routing_lines() {
         let t = unread_lines();
         let doc = read_indented(&t);
@@ -1579,6 +1592,7 @@ mod tests {
         assert_eq!(eth.address, Some((ip("198.51.100.1"), 30)));
         assert_eq!(eth.area, Ipv4Addr::UNSPECIFIED);
         read_is_handled(&t);
+        assert!(eth.secondaries.is_empty());
     }
 
     #[test]
@@ -1594,7 +1608,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn default_information_originate_with_a_route_map_and_no_always() {
         let t = text(&[
             "router ospf 1",

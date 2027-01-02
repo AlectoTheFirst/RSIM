@@ -306,15 +306,43 @@ fn wan_preflight(store: &Store, snap: &Snapshot, layers: &[Layer]) {
         .run(&rsim_engine::Query::path(&scenario, &header))
         .unwrap();
     assert!(shop.branches().next().is_some());
-    for (i, branch) in shop.branches().enumerate() {
-        assert_eq!(branch.verdict.kind(), rsim_core::VerdictKind::Deliver);
-        let reply = shop.reply_of(i).expect("shop reply must run");
-        assert!(reply.branches().next().is_some());
+    use rsim_core::{Destination, Header, HeaderField, PacketSet, Verdict};
+    let owner = |address: &str| {
+        let endpoints = scenario
+            .endpoints()
+            .filter(|e| e.addresses.contains(&ip(address)))
+            .collect::<Vec<_>>();
+        assert_eq!(endpoints.len(), 1, "{address}");
+        Verdict::Deliver(Destination::Endpoint(endpoints[0].id.clone()))
+    };
+    let listener = owner("10.11.10.11");
+    let requester = owner("10.22.110.21");
+    let reverse = Header::request(ip("10.11.10.11"), ip("10.22.110.21"), rsim_core::PROTO_TCP)
+        .with_src_port(443)
+        .with_dst_port(40000);
+    let tuple = |packets: &PacketSet, expected: &Header| {
+        use HeaderField::{DstIp, DstPort, Protocol, SrcIp, SrcPort};
+        let fields = [SrcIp, DstIp, Protocol, SrcPort, DstPort];
         assert!(
-            reply
-                .branches()
-                .all(|b| b.verdict.kind() == rsim_core::VerdictKind::Deliver)
+            packets.project(&fields)
+                == PacketSet::single(packets.arena(), expected).project(&fields)
         );
+        assert!(packets.arena().fault().is_none());
+    };
+    for branch in shop.branches() {
+        assert_eq!(branch.verdict, &listener);
+        tuple(branch.packets, &header);
+        let reply = shop.reply_of(branch.index).expect("shop reply must run");
+        assert!(reply.branch_count() > 0);
+        tuple(&reply.input, &reverse);
+        for b in reply.branches() {
+            assert_eq!(b.verdict, &requester);
+            assert_eq!(
+                reply.runs[b.run].return_target(b.end),
+                rsim_engine::ReturnTarget::Sender
+            );
+            tuple(b.packets, &reverse);
+        }
     }
     drain();
 }

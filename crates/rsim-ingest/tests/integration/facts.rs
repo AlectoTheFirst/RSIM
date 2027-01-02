@@ -194,6 +194,15 @@ fn a_vendor_with_no_reader_has_facts_not_read() {
     assert_eq!(f.platform, NOT_READ);
     assert_eq!(f.serial, NOT_READ);
     assert_eq!(f.management_address.value(), Some("192.0.2.41"));
+    assert_eq!(f.os_version, NOT_READ);
+    assert_eq!(
+        f.management_address,
+        Fact::Known {
+            value: "192.0.2.41".into(),
+            span: None
+        }
+    );
+    assert!(f.spans().is_empty());
 }
 
 fn unifi_sections() -> Sections {

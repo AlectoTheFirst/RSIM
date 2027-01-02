@@ -2220,13 +2220,19 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_validator_accepts_a_good_arena() {
         assert_eq!(frozen(good()).validate(), Ok(()));
     }
 
     #[test]
     fn the_validator_rejects_each_fault() {
+        crate::cases::check!(
+            the_validator_rejects_each_fault_case,
+            the_validator_accepts_a_good_arena,
+        );
+    }
+
+    fn the_validator_rejects_each_fault_case() {
         let mut n = good();
         n[2].hi = n[2].hi.not();
         rejected(&frozen(n), "complemented 1 edge");
@@ -2337,7 +2343,14 @@ mod import_work {
         let b = source.mk_node(1, a, Edge::FALSE).unwrap();
         let mut saved = Imports::default();
         for (root, unique) in [(a, 80), (b, 81), (a.not(), 81), (b, 81)] {
-            targets.import(&source, root, &mut saved).unwrap();
+            let copied = targets.import(&source, root, &mut saved).unwrap();
+            for missing in [None, Some(1), Some(8), Some(87)] {
+                let assignment = |level| Some(level) != missing;
+                assert_eq!(
+                    targets.eval(copied, assignment).unwrap(),
+                    source.eval(root, assignment).unwrap()
+                );
+            }
             assert_eq!(saved.done.len(), unique);
             assert!(saved.stack.is_empty());
         }

@@ -25,6 +25,13 @@ mod tests {
 
     #[test]
     fn the_secrets_of_ios_xe_lines_are_masked() {
+        crate::cases::check!(
+            the_secrets_of_ios_xe_lines_are_masked_case,
+            a_line_with_no_secret_stays,
+        );
+    }
+
+    fn the_secrets_of_ios_xe_lines_are_masked_case() {
         let cases = [
             (
                 "enable secret 9 $9$FAKESALT$FAKEHASH",
@@ -141,7 +148,7 @@ snmp-server vrf MGMT
 
     #[test]
     fn every_listed_place_of_an_iosxe_config_is_masked() {
-        check::masked(
+        let lines = check::masked(
             "iosxe",
             Format::Text,
             CONFIG.as_bytes(),
@@ -157,9 +164,56 @@ snmp-server vrf MGMT
                 " action 1.0 mail server \"<secret>@192.0.2.25\" to a@example.com",
             ],
         );
+        let expected = r#"enable secret <secret>
+enable password <secret>
+username netops privilege 15 password <secret>
+aaa server radius dynamic-author
+ client 192.0.2.1 server-key <secret>
+ client 192.0.2.2 server-key <secret>
+ server-key <secret>
+router isis
+ area-password <secret>
+ domain-password <secret>
+interface GigabitEthernet0/0/1
+ ip address 192.0.2.2 255.255.255.192
+ standby 1 authentication <secret>
+ vrrp 2 authentication <secret>
+ ip ospf message-digest-key <secret>
+ isis password <secret>
+snmp mib community-map <secret>
+snmp-server community <secret>
+snmp-server host 192.0.2.7 <secret>
+snmp-server user u1 g1 v3 auth <secret>
+tacacs server t1
+ key <secret>
+radius-server key <secret>
+crypto isakmp key <secret>
+crypto keyring kr1
+ pre-shared-key <secret>
+key <secret>
+ key <secret>
+  key-string <secret>
+ntp authentication-key <secret>
+archive
+ path scp://<secret>@192.0.2.5/backup/$h
+crypto pki trustpoint tp1
+ enrollment url http://<secret>@192.0.2.9
+router bgp 65000
+ neighbor 198.51.100.1 password <secret>
+crypto pki token default user-pin <secret>
+crypto pki token usb0 user-pin <secret>
+event manager environment _email_pass <secret>
+event manager environment _email_server <secret>
+event manager applet MAIL
+ action 1.0 mail server "<secret>@192.0.2.25" to a@example.com from b@example.com subject x body y
+snmp-server vrf MGMT
+ host 192.0.2.8 <secret>"#;
+        for (n, (got, want)) in lines.iter().zip(expected.lines()).enumerate() {
+            assert_eq!(got, want, "line {}", n + 1);
+        }
+        assert_eq!(lines.len(), expected.lines().count());
     }
 
-    #[test]
     fn a_line_with_no_secret_stays() {
         for line in [
             "interface GigabitEthernet0/0/1.100",

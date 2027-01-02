@@ -3554,6 +3554,8 @@ export interface components {
             capacity?: components["schemas"]["ModelCapacity"];
             code: string;
             detail: string;
+            /** @description Node count of an oversized topology view */
+            node_count?: number;
             rsim_json: number;
             status: number;
             title: string;
@@ -3637,6 +3639,11 @@ export interface components {
             capacity?: components["schemas"]["ModelCapacity"] | null;
             code: components["schemas"]["ErrorCode"];
             detail: string;
+            /**
+             * Format: uint
+             * @description Number of nodes in a topology view rejected for exceeding the limit.
+             */
+            node_count?: number | null;
         };
         /** @description Query input */
         QueryJson: components["schemas"]["QueryEcho"] | components["schemas"]["SetEcho"];

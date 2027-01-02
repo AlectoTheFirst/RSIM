@@ -77,6 +77,13 @@ fn xr_prepends_the_stated_as_or_the_most_recent_as_once_by_default() {
 
 #[test]
 fn xr_out_of_range_prepend_counts_cannot_change_or_empty_the_path() {
+    crate::cases::check!(
+        xr_out_of_range_prepend_counts_cannot_change_or_empty_the_path_case,
+        xr_rejects_reserved_zero_as_in_both_prepend_forms,
+    );
+}
+
+fn xr_out_of_range_prepend_counts_cannot_change_or_empty_the_path_case() {
     for value in ["64503", "most-recent"] {
         for count in ["64", "0", "4096", "65536", "18446744073709551616"] {
             let text = format!("{value} {count}");
@@ -89,7 +96,6 @@ fn xr_out_of_range_prepend_counts_cannot_change_or_empty_the_path() {
     }
 }
 
-#[test]
 fn xr_rejects_reserved_zero_as_in_both_prepend_forms() {
     for text in ["0", "0 2"] {
         let result = import(text);

@@ -51,7 +51,7 @@ impl<'a> Request<'a> {
         })
     }
 
-    fn run(self, twin: &Twin, options: ExecOptions) -> Result<Answer, QueryError> {
+    pub(crate) fn run(self, twin: &Twin, options: ExecOptions) -> Result<Answer, QueryError> {
         let query = match self {
             Request::Path(input) => {
                 #[cfg(test)]

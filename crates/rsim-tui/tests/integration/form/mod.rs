@@ -86,14 +86,28 @@ fn the_query_does_not_run_with_a_field_that_is_not_valid() {
 fn the_source_completes_from_the_attachments() {
     let (mut a, api) = started_trace(false);
     typed(&mut a, &api, "10.1.0");
-    let jobs = a.tick(Duration::from_millis(100));
-    assert!(jobs.is_empty());
-    let jobs = a.tick(Duration::from_millis(150));
+    assert!(a.tick(Duration::from_millis(199)).is_empty());
+    let stale = a.tick(Duration::from_millis(1));
+    assert_eq!(stale.len(), 1);
+    typed(&mut a, &api, ".1");
+    run(&mut a, &api, stale);
+    assert!(a.form.popup.is_none());
+    let stale = a.tick(Duration::from_millis(200));
+    assert_eq!(stale.len(), 1);
+    press_run(&mut a, &api, KeyCode::Tab);
+    run(&mut a, &api, stale);
+    assert!(a.form.popup.is_none());
+    press_run(&mut a, &api, KeyCode::BackTab);
+    press_run(&mut a, &api, KeyCode::Backspace);
+    press_run(&mut a, &api, KeyCode::Backspace);
+    assert!(a.tick(Duration::from_millis(199)).is_empty());
+    let jobs = a.tick(Duration::from_millis(1));
     assert_eq!(jobs.len(), 1);
     run(&mut a, &api, jobs);
     let p = a.form.popup.clone().unwrap();
     assert!(p.items.iter().all(|(v, _)| v.contains("10.1.0")), "{p:?}");
     assert_eq!(p.selected, None);
+    assert_eq!(p.items[0].0, "10.1.0.10");
     check("form-completion", &draw(&mut a, 120, 24));
     press_run(&mut a, &api, KeyCode::Down);
     press_run(&mut a, &api, KeyCode::Enter);
@@ -245,8 +259,30 @@ fn a_set_query_runs_from_the_form() {
     typed(&mut a, &api, "10.1.0.0/24");
     press_run(&mut a, &api, KeyCode::Tab);
     typed(&mut a, &api, "10.2.0.10");
-    press_run(&mut a, &api, KeyCode::Enter);
-    assert!(a.query.as_ref().unwrap().set);
+    let jobs = press(&mut a, KeyCode::Enter);
+    let [rsim_tui::app::Job::Post { path, body, .. }] = jobs.as_slice() else {
+        panic!("{jobs:?}")
+    };
+    assert_eq!(path, "/v1/twins/builtin.leaf-spine/queries");
+    assert_eq!(
+        body,
+        &serde_json::json!({"source.ip":"10.1.0.0/24","destination.ip":"10.2.0.10","mode":"set"})
+    );
+    run(&mut a, &api, jobs);
+    assert_eq!(a.error, None);
+    let q = a.query.as_ref().unwrap();
+    let answer = q.answer.as_ref().unwrap();
+    assert!(q.set && answer.set && answer.full);
+    let rest = "10.1.0.0/29, 10.1.0.8/31, 10.1.0.11/32, 10.1.0.12/30, 10.1.0.16/28, 10.1.0.32/27, 10.1.0.64/26, 10.1.0.128/25";
+    assert_eq!(answer.parts.len(), 4);
+    for (index, source) in [rest, rest, "10.1.0.10", "10.1.0.10"]
+        .into_iter()
+        .enumerate()
+    {
+        let part = &answer.parts[index];
+        assert_eq!(part.branch, index);
+        assert_eq!(part.fields, [("source.ip".into(), source.into())]);
+    }
 }
 
 #[test]
@@ -255,9 +291,19 @@ fn enter_on_a_recent_query_runs_it_again() {
     filled(&mut a, &api);
     press_run(&mut a, &api, KeyCode::Enter);
     press_run(&mut a, &api, KeyCode::Char('e'));
+    a.form.values[0] = "192.0.2.99".into();
     a.form.item = Item::Recent;
     let before = a.query.as_ref().unwrap().qid.clone();
-    press_run(&mut a, &api, KeyCode::Enter);
+    let expected = a.query.as_ref().unwrap().body.clone();
+    let generation = a.recent[0].generation;
+    let jobs = press(&mut a, KeyCode::Enter);
+    let [rsim_tui::app::Job::Post { path, body, .. }] = jobs.as_slice() else {
+        panic!("{jobs:?}")
+    };
+    assert_eq!(path, "/v1/twins/builtin.leaf-spine/queries");
+    assert_eq!(body.as_object(), Some(&expected));
+    run(&mut a, &api, jobs);
+    assert!(a.recent[0].generation > generation);
     assert_eq!(a.recent.len(), 1);
     assert_eq!(a.query.as_ref().unwrap().qid, before);
     assert!(!a.form.open);
@@ -267,13 +313,35 @@ fn enter_on_a_recent_query_runs_it_again() {
 fn the_form_draws_at_4_sizes() {
     let (mut a, api) = started_trace(false);
     filled(&mut a, &api);
-    for (w, h) in [(120, 40), (80, 24), (40, 10), (24, 5)] {
-        draw(&mut a, w, h);
-    }
+    let visible = |a: &mut App, item: Item, label: &str, value: &str| {
+        assert_eq!(a.form.item, item);
+        for (w, h) in [(120, 40), (80, 24), (40, 10), (24, 5)] {
+            let buf = draw(a, w, h);
+            let (_, rect) = a
+                .form
+                .rows
+                .iter()
+                .find(|(i, _)| *i == item)
+                .unwrap_or_else(|| panic!("{item:?} missing at {w}x{h}"));
+            let row = &rows(&buf)[usize::from(rect.y)];
+            let short = |n: usize, limit| if w == 24 { n.min(limit) } else { n };
+            assert!(
+                row.contains(&label[..short(label.len(), 14)]),
+                "{w}x{h}: {row:?}"
+            );
+            assert!(
+                row.contains(&value[..short(value.len(), 5)]),
+                "{w}x{h}: {row:?}"
+            );
+            assert_eq!(buf[(2, rect.y)].fg, a.theme.action_ink);
+        }
+    };
+    visible(&mut a, Item::Field(4), "Destination port", "22");
     press_run(&mut a, &api, KeyCode::Enter);
     press_run(&mut a, &api, KeyCode::Char('e'));
     a.form.more = true;
-    for (w, h) in [(120, 40), (80, 24), (40, 10), (24, 5)] {
-        draw(&mut a, w, h);
-    }
+    visible(&mut a, Item::Field(4), "Destination port", "22");
+    a.form.item = Item::Field(7);
+    typed(&mut a, &api, "02:00:00:00:00:10");
+    visible(&mut a, Item::Field(7), "Source MAC", "02:00:00:00:00:10");
 }

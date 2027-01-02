@@ -1566,7 +1566,7 @@ async fn an_old_nxos_lldp_table_cannot_override_the_current_member_cables() {
             );
             assert_eq!(base.member_links.get(&far), Some(&near));
         }
-        let check = |e: estate::Estate, joined: bool| {
+        let check = |e: estate::Estate, joined: bool, disabled: Option<&str>| {
             for n in [1, 2] {
                 assert_eq!(
                     e.links
@@ -1593,19 +1593,40 @@ async fn an_old_nxos_lldp_table_cannot_override_the_current_member_cables() {
                     )
                     .unwrap();
                 let b = answer.branches().next().unwrap();
-                assert_eq!(
-                    b.verdict.kind() == VerdictKind::Deliver,
-                    joined,
-                    "cycle {cycle} n{n} {b:?}"
-                );
+                assert_eq!(answer.branch_count(), 1, "cycle {cycle} n{n}");
+                if joined {
+                    assert_eq!(b.verdict.kind(), VerdictKind::Deliver);
+                    assert!(
+                        matches!(b.verdict,rsim_core::Verdict::Deliver(rsim_core::Destination::Device(id)) if id.as_str()==format!("n{}",3-n))
+                    );
+                } else {
+                    // Without current cables only n2's own cut can prove that
+                    // the bundle is below its two-member minimum.
+                    let (kind, reason) = if cycle == 3 && !(n == 2 && disabled == Some("n2")) {
+                        (VerdictKind::Unknown, rsim_core::ReasonCode::NoLink)
+                    } else {
+                        (VerdictKind::Drop, rsim_core::ReasonCode::NoRoute)
+                    };
+                    assert_eq!(
+                        b.verdict.kind(),
+                        kind,
+                        "cycle {cycle} n{n} disabled {disabled:?}"
+                    );
+                    assert_eq!(
+                        b.steps.last().unwrap().reason.code,
+                        reason,
+                        "cycle {cycle} n{n} disabled {disabled:?}"
+                    );
+                }
             }
         };
-        check(base, cycle != 3);
+        check(base, cycle != 3, None);
         for (d, port) in [near, far] {
             let layer = Layer::link_down(&format!("{d}:{port}")).unwrap();
             check(
                 estate::build_scenario(c.store(), &snap, &[layer]).unwrap(),
                 false,
+                Some(&d),
             );
         }
     }

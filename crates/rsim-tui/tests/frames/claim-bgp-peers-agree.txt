@@ -1,4 +1,4 @@
-  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                        http://127.0.0.1:8787  builtin.leaf-spine   
+  1 Trace   2 Topology   3 Tables   4 Claims   5 Changes                                http://127.0.0.1:8787  snapshot-2026-11-22-140512   
 ╭ bgp-peers-agree ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
 │ claim run bgp-peers-agree                                                                                                                │
 │ refuted  scope twin  8 confirmed  5 refuted  5 unknown                                                                                   │

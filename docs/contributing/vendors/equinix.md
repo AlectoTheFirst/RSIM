@@ -28,10 +28,10 @@ The Fabric ports and the `EVPL_VC` circuit must be `ACTIVE` and operationally `U
 The ingress gate at `port/<uuid>/in` matches each leg and leaves unmatched frames `Unknown`. Match the endpoint protocol to the port encapsulation using `LINK_PROTOCOLS`. Accept a 16-bit `tagProtocolId` in hexadecimal with a `0x` or `0X` prefix, or in decimal from 33024 to 65535 as a string or number.
 
 - A `DOT1Q` port uses one tag. Its default TPID is `0x8100`.
-- A `QINQ` port requires an explicit outer TPID. The inner TPID is `0x8100`. Only an absent `vlanCTag` matches every inner tag under the S-tag and preserves it across the circuit. Both ends must support that operation. A null, malformed or out-of-range C-tag gives `Unknown`. Valid VLAN IDs run from 1 to 4094.
+- A `QINQ` port requires an explicit outer TPID. The inner TPID is `0x8100`. Between two QinQ ports, match only the S-tag and preserve the customer frame. Reject a requested C-tag translation. A mixed DOT1Q to QinQ circuit still needs an explicit C-tag. A null, malformed or out-of-range C-tag gives `Unknown`. Valid VLAN IDs run from 1 to 4094.
 - An `UNTAGGED` port accepts `UNTAGGED` or `NULL` endpoints. Both ends must be port-based. Preserve the frame's tags.
 
-Two circuits that claim overlapping frames on a port are uncertain. A port-based leg claims every frame. An outer-only leg overlaps every C-tag under its S-tag. Distinct fixed C-tags under the same S-tag can coexist.
+Two circuits that claim overlapping frames on a port are uncertain. A port-based leg claims every frame. An outer-only leg overlaps every C-tag under its S-tag. Two QinQ-to-QinQ services at the same port and S-tag conflict even when their C-tags differ.
 
 ## Network Edge
 
@@ -49,7 +49,7 @@ In a two-member group, flood misses to the other eligible member. In larger grou
 
 The [account summary](../../../crates/rsim-ingest/src/equinix/mod.rs) resolves Fabric bindings by UUID, then by unique name. Operator bindings take precedence over descriptions. A description must identify one Fabric port. If it lists cable IDs, at least one must match a cross-connect ID. Even an ambiguous reference to an unbound Fabric port excludes direct neighbour and subnet inference. If `lag.enabled` is false or the port records conflict, [Infrahub](../../../crates/rsim-ingest/src/infrahub/mod.rs) cannot combine multiple cables at that Fabric port into one link.
 
-Resolve Network Edge devices by UUID first, then by name or host name, ignoring case. Remove ambiguous bindings before checking whether two devices bind to the same target. Match each bound interface to exactly one target port by MAC. Report missing or ambiguous matches without creating a link. Unbound devices remain separate twins with terminal interfaces. Preserve the reason for a refused binding.
+Resolve Network Edge devices by UUID first, then by name or host name, ignoring case. Remove ambiguous bindings before checking whether two devices bind to the same target. Match each bound interface to exactly one target port by MAC. Report missing or ambiguous matches without creating a link. Unbound devices remain separate twins with terminal interfaces, including interfaces without a circuit or link group. Only an observed attachment creates a link. Preserve the reason for a refused binding.
 
 The [link join](../../../crates/rsim-ingest/src/links.rs) uses only unambiguous, reciprocal Fabric transits for endpoint placement. A single-tag circuit can translate VLANs when both bound ports accept the corresponding tags. A port-based circuit preserves the tag or uses the far native VLAN for an untagged frame. Exclude QinQ and Network Edge legs from placement. For VLAN connectivity notes, a tagged circuit joins sites only when the tags agree.
 

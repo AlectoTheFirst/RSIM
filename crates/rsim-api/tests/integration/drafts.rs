@@ -95,41 +95,27 @@ fn layer(kind: &str, text: &str) -> Value {
 
 /// The devices of the one path of the test query on a twin.
 fn path_devices(s: &State, twin: &str, token: Option<&str>) -> Vec<String> {
-    let body = json!({
-        "ingress": "r1/Ethernet1/3",
-        "source.ip": "203.0.113.10",
-        "destination.ip": "203.0.113.74",
-        "network.transport": "tcp",
-        "source.port": 40000,
-        "destination.port": 22,
-        "reply": false
-    });
-    let r = call(
-        s,
-        "POST",
-        &format!("/v1/twins/{twin}/queries"),
-        Some(&body),
-        token,
-    );
-    assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
-    let location = r.header("location").unwrap().to_string();
-    let v = expect(
-        call(s, "GET", &format!("{location}?form=full"), None, token),
-        200,
-    );
-    let mut out: Vec<String> = Vec::new();
-    for step in v["answer"]["branches"][0]["steps"].as_array().unwrap() {
-        let d = step["function"]
-            .as_str()
-            .unwrap()
-            .split('/')
-            .next()
-            .unwrap();
-        if out.last().map(String::as_str) != Some(d) {
-            out.push(d.to_string());
-        }
-    }
-    out
+    super::scenarios::triangle_paths(twin, |destination| {
+        let body = super::scenarios::triangle_query(destination);
+        let r = call(
+            s,
+            "POST",
+            &format!("/v1/twins/{twin}/queries"),
+            Some(&body),
+            token,
+        );
+        assert_eq!(r.status, 303, "{}", String::from_utf8_lossy(&r.body));
+        let location = r.header("location").unwrap();
+        assert!(
+            location.starts_with(&format!("/v1/twins/{twin}/queries/")),
+            "{location}"
+        );
+        expect(
+            call(s, "GET", &format!("{location}?form=full"), None, token),
+            200,
+        )
+    })
+    .0
 }
 
 #[test]
@@ -158,8 +144,17 @@ fn a_disabled_draft_retains_its_revision_in_blast_preview_and_execution() {
         if preview {
             assert_eq!(sweep["combinations"], 1);
             assert!(sweep.get("completion").is_none());
+            assert_eq!(sweep["members"], json!([]));
         } else {
-            assert_eq!(sweep["members"][0]["layers"].as_array().unwrap().len(), 3);
+            assert_eq!(sweep["members"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                sweep["members"][0]["layers"],
+                json!([
+                    "link-down r1:Ethernet1/1",
+                    "link-down r1:Ethernet1/2",
+                    "link-down r2:Ethernet1/2"
+                ])
+            );
             assert_eq!(
                 sweep["completion"],
                 json!({"requested":1,"completed":1,"incomplete":0,"refused":0})
@@ -190,6 +185,7 @@ fn a_draft_takes_each_edit_kind_answers_queries_and_is_removed() {
     let twin = d["twin"]["id"].as_str().unwrap().to_string();
     assert_eq!(path_devices(&s, &twin, None), ["r1", "r3", "r2"]);
 
+    let mut edits = vec![first["layer"]["edits"].clone()];
     for l in [
         layer("state", "device-down r3"),
         layer("semantic", "ospf-cost r1:Ethernet1/2 100"),
@@ -203,6 +199,7 @@ fn a_draft_takes_each_edit_kind_answers_queries_and_is_removed() {
     ] {
         let path = format!("/v1/drafts/{id}/layers");
         expect(post(&path, &l), 201);
+        edits.push(l["edits"].clone());
     }
     let d = expect(get(&format!("/v1/drafts/{id}")), 200);
     assert_eq!(d["layers"].as_array().unwrap().len(), 5);
@@ -213,6 +210,20 @@ fn a_draft_takes_each_edit_kind_answers_queries_and_is_removed() {
     let spec = expect(get(&format!("/v1/drafts/{id}/export")), 200);
     assert_eq!(spec["name"], id);
     assert_eq!(spec["layers"].as_array().unwrap().len(), 5);
+    for (i, (edit, title)) in edits
+        .iter()
+        .zip([
+            "link-down r1:Ethernet1/1",
+            "device-down r3",
+            "ospf-cost r1:Ethernet1/2 100",
+            "drain-device r2",
+            "merge-snippet r1/config dc6172564f6c81962696a7cfc161eb655fc6b9a40caa53704741256bc7922550",
+        ])
+        .enumerate()
+    {
+        assert_eq!(spec["layers"][i]["edits"], *edit, "export layer {i}");
+        assert_eq!(d["layers"][i]["edits"], json!([title]), "layer {i}");
+    }
     let bad = call(
         &s,
         "PATCH",
@@ -617,9 +628,22 @@ fn two_connections_compete_for_one_draft_slot_and_only_the_owner_can_renew() {
     rt.block_on(client.batch_execute("UPDATE scenarios SET expires_at=now()+interval '1 hour'"))
         .unwrap();
     let deadline = || {
-        rt.block_on(db.list_scenarios(&["draft"])).unwrap()[0]
-            .expires_at
-            .clone()
+        rt.block_on(client.query(
+            "SELECT name,(extract(epoch from expires_at)*1000000)::bigint FROM scenarios",
+            &[],
+        ))
+        .unwrap()
+        .iter()
+        .map(|r| (r.get::<_, String>(0), r.get::<_, i64>(1)))
+        .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let renewed = || {
+        rt.block_on(client.query_one(
+            "SELECT (extract(epoch from clock_timestamp()+interval '24 hours')*1000000)::bigint",
+            &[],
+        ))
+        .unwrap()
+        .get::<_, i64>(0)
     };
     let before = deadline();
     assert_eq!(first.summaries().unwrap().len(), 8);
@@ -629,8 +653,14 @@ fn two_connections_compete_for_one_draft_slot_and_only_the_owner_can_renew() {
     assert!(shared.drafts(user + 1).read(id).is_err());
     assert!(shared.read(id).is_err());
     assert_eq!(deadline(), before);
+    let lower = renewed();
     first.read(id).unwrap();
-    assert!(deadline() > before);
+    let upper = renewed();
+    let mut after = deadline();
+    assert!((lower..=upper).contains(&after[id]));
+    assert!(after[id] > before[id]);
+    after.insert(id.to_string(), before[id]);
+    assert_eq!(after, before);
     rt.block_on(client.batch_execute(
         "UPDATE scenarios SET expires_at=now()-interval '1 second' WHERE name='d-0000000000000000'",
     ))

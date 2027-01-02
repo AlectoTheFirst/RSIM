@@ -5,6 +5,8 @@ use crate::{iosxe, names::Names, nxos, stanza::Stanza};
 use rsim_core::SourceSpan;
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(super) const MISSING_PORT: &str = "no observed spanning tree port identifier";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Mode {
     Stp,
@@ -465,7 +467,7 @@ impl Evidence {
     /// and unambiguous interface-wide settings can come from another VLAN.
     pub(crate) fn port(&self, vlan: u16, name: &str) -> Result<Port, Issue> {
         use Kind::*;
-        let missing = || issue(Missing, "no observed spanning tree port identifier", &[]);
+        let missing = || issue(Missing, MISSING_PORT, &[]);
         let target = self
             .vlans
             .get(&vlan)
@@ -489,7 +491,13 @@ impl Evidence {
             vlan
         };
         let settings = settings(
-            self.interfaces.get(name).ok_or_else(missing)?,
+            self.interfaces.get(name).ok_or_else(|| {
+                issue(
+                    Missing,
+                    "no configured interface for the spanning tree port",
+                    &[],
+                )
+            })?,
             id,
             is_mst,
             true,
@@ -538,6 +546,15 @@ impl Evidence {
             } else {
                 donor = Some(port.clone());
             }
+        }
+        if donor.is_none()
+            && (settings.edge || settings.cost.is_some() || settings.priority.is_some())
+        {
+            return Err(issue(
+                Missing,
+                "cannot establish the port vector from interface settings alone",
+                &settings.spans,
+            ));
         }
         let mut port = donor.ok_or_else(missing)?;
         port.observed = false;
@@ -1140,7 +1157,6 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
         );
     }
 
-    #[test]
     fn a_repeated_priority_without_an_address_cannot_confirm_the_root() {
         let text = TREE.replace("Interface ", "  Root ID    Priority    8202\nInterface ");
         let evidence = observe(XE, &text, false);
@@ -1209,6 +1225,13 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
 
     #[test]
     fn uncertain_or_inconsistent_evidence_cannot_validate_a_tree() {
+        crate::cases::check!(
+            uncertain_or_inconsistent_evidence_cannot_validate_a_tree_case,
+            a_repeated_priority_without_an_address_cannot_confirm_the_root,
+        );
+    }
+
+    fn uncertain_or_inconsistent_evidence_cannot_validate_a_tree_case() {
         for (tree,kind) in [
             (TREE.replace("Altn BLK","Altn FWD"),Kind::Contradiction),
             (TREE.replace("128.43","128.42"),Kind::Contradiction),
@@ -1292,6 +1315,23 @@ Gi1/0/5             Altn BLK 4         128.43   P2p
             e.port(10, "GigabitEthernet1/0/43").unwrap_err().kind,
             Kind::Missing
         );
+        let interface = "GigabitEthernet1/0/43";
+        let new = format!("{XE}interface {interface}\n switchport mode trunk\n");
+        assert_eq!(
+            observe(&new, &tree, true)
+                .port(10, interface)
+                .unwrap_err()
+                .detail,
+            MISSING_PORT
+        );
+        for setting in ["portfast", "cost 1999", "port-priority 64"] {
+            let configured = observe(&format!("{new} spanning-tree {setting}\n"), &tree, true);
+            assert_ne!(
+                configured.port(10, interface).unwrap_err().detail,
+                MISSING_PORT,
+                "{setting}"
+            );
+        }
         let scoped = observe(&format!("{XE} spanning-tree vlan 20 cost 4\n"), &tree, true);
         assert_eq!(scoped.port(10, P).unwrap_err().kind, Kind::Missing);
     }

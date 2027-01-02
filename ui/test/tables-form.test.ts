@@ -1,5 +1,6 @@
 // The forms, the hidden columns, the filter chips, the function names,
 // the source spans and the row panel of the Tables view.
+import { checkCases } from "./cases";
 import { describe, expect, it } from "vitest";
 import type { Column, TableDef } from "../src/api/types";
 import {
@@ -44,15 +45,16 @@ const FIB: TableDef = {
 };
 
 describe("forms", () => {
-  it("gives a tab for each verb of the table and the tab Columns", () => {
-    expect(formsOf(FIB).map((v) => FORM_LABELS[v])).toEqual(["Rows", "Summary", "Distinct", "Top", "Longest match", "Columns"]);
-    expect(formsOf({ ...FIB, verbs: ["show", "summarize"] }).map((v) => FORM_LABELS[v])).toEqual(["Rows", "Summary", "Columns"]);
-    expect(formsOf(null)).toEqual([]);
-  });
-
-  it("opens the row panel only for the forms whose rows are rows of the table", () => {
-    expect((["show", "summarize", "unique", "top", "lpm", "describe"] as const).filter(rowsForm)).toEqual(["show", "top", "lpm"]);
-  });
+  it("gives a tab for each verb of the table and the tab Columns", checkCases([
+    ["gives a tab for each verb of the table and the tab Columns", () => {
+      expect(formsOf(FIB).map((v) => FORM_LABELS[v])).toEqual(["Rows", "Summary", "Distinct", "Top", "Longest match", "Columns"]);
+      expect(formsOf({ ...FIB, verbs: ["show", "summarize"] }).map((v) => FORM_LABELS[v])).toEqual(["Rows", "Summary", "Columns"]);
+      expect(formsOf(null)).toEqual([]);
+    }],
+    ["opens the row panel only for the forms whose rows are rows of the table", () => {
+      expect((["show", "summarize", "unique", "top", "lpm", "describe"] as const).filter(rowsForm)).toEqual(["show", "top", "lpm"]);
+    }],
+  ]));
 });
 
 describe("hidden columns", () => {
@@ -70,6 +72,8 @@ describe("hidden columns", () => {
 
   it("keeps the hidden columns through the URL", () => {
     const s = { ...EMPTY, table: "fib", hide: ["vrf", "next_hops"] };
+    expect(writeState(s)).toBe("?table=fib&hide=vrf%2Cnext_hops");
+    expect(readState("?table=fib&hide=vrf,next_hops")).toEqual(s);
     expect(readState(writeState(s))).toEqual(s);
     expect(readState("").hide).toEqual([]);
   });
@@ -89,13 +93,14 @@ describe("filter chips", () => {
     { column: "prefix", op: "in_prefix" as const, value: "203.0.113.0/24" },
   ];
 
-  it("prints the values, or the op and the value", () => {
-    expect(filters.map(chipValue)).toEqual(["192.0.2.0/24,198.51.100.0/24", "in_prefix 203.0.113.0/24"]);
-  });
-
-  it("removes one filter of a column and keeps the other", () => {
-    expect(withoutFilter(filters, filters[1]!)).toEqual([filters[0]]);
-  });
+  it("prints the values, or the op and the value", checkCases([
+    ["prints the values, or the op and the value", () => {
+      expect(filters.map(chipValue)).toEqual(["192.0.2.0/24,198.51.100.0/24", "in_prefix 203.0.113.0/24"]);
+    }],
+    ["removes one filter of a column and keeps the other", () => {
+      expect(withoutFilter(filters, filters[1]!)).toEqual([filters[0]]);
+    }],
+  ]));
 
   it("offers each column except a reason column of another column", () => {
     const def = { ...FIB, columns: [col("device", "text"), col("serial", "text"), col("serial_reason", "text"), col("drop_reason", "text")] };
@@ -130,14 +135,15 @@ describe("source spans", () => {
     const spans = ["core-01/config@ab12:1-2", "core-01/routes@cd34#row:4-4"];
     expect(cellLabel(cellText(spans, FIB.columns[5]), FIB.columns[5], spans)).toBe("config:1-2, routes row 4");
     expect(cellLabel(cellText(["x"], FIB.columns[4]), FIB.columns[4], ["x"])).toBe("x");
+    expect(cellLabel(cellText(spans, FIB.columns[4]), FIB.columns[4], spans)).toBe(spans.join(", "));
   });
 
   it("lists the spans of a row with the span of each", () => {
     const row = ["core-01", "default", "192.0.2.0/24", "core-01/route", ["192.0.2.1@eth0"], ["core-01/config@ab12:1-2", "core-01/routes@cd34#row:4-4"]];
     const cols = FIB.columns.map((c) => c.name);
-    expect(rowSpans(cols, FIB.columns, row).map((e) => [e.text, e.span?.first_line])).toEqual([
-      ["core-01/config@ab12:1-2", 1],
-      ["core-01/routes@cd34#row:4-4", 4],
+    expect(rowSpans(cols, FIB.columns, row).map((e) => [e.text, e.span])).toEqual([
+      ["core-01/config@ab12:1-2", { file: "core-01/config@ab12", first_line: 1, last_line: 2 }],
+      ["core-01/routes@cd34#row:4-4", { file: "core-01/routes@cd34#row", first_line: 4, last_line: 4 }],
     ]);
   });
 });

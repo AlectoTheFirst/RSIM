@@ -1021,6 +1021,88 @@ mod tests {
         });
         let filled = scale_estate_control(small());
         assert!(filled.counts.full_table_routes > 0);
+        let baseline = empty.builder.build().unwrap();
+        let augmented = filled.builder.build().unwrap();
+        assert_eq!(baseline.function_count(), augmented.function_count());
+        let mut changed_hubs = 0;
+        for (a, b) in baseline.functions().zip(augmented.functions()) {
+            assert_eq!(a.id(), b.id());
+            let left: &dyn Any = a.as_ref();
+            let right: &dyn Any = b.as_ref();
+            if left.is::<FirewallPolicy>() {
+                assert!(a.same(b.as_ref()) && b.same(a.as_ref()), "{}", a.id());
+            }
+            let Some(route) = left.downcast_ref::<RouteLookup>() else {
+                continue;
+            };
+            let after = right.downcast_ref::<RouteLookup>().unwrap();
+            assert_eq!(route.tables.len(), after.tables.len());
+            for (vrf, original) in &route.tables {
+                let table = &after.tables[vrf];
+                if a.id().as_str() != "s0000-edge/route" {
+                    assert!(original.same_routes(table), "{}", a.id());
+                    continue;
+                }
+                changed_hubs += 1;
+                let mut extra = [0; 2];
+                for (prefix, entry) in table.entries() {
+                    let before = original.get(&prefix);
+                    if before.as_ref() == Some(&entry) {
+                        continue;
+                    }
+                    if before.is_none() {
+                        extra[usize::from(!prefix.is_ipv4())] += 1;
+                    }
+                    let network = if prefix.is_ipv4() {
+                        "10.128.0.0/9"
+                    } else {
+                        "2001:db8::/32"
+                    };
+                    assert!(crate::pfx(network).contains(prefix.addr()));
+                    assert_eq!(entry.kind, RouteKind::Learned(RouteProtocol::Bgp));
+                    assert_eq!(
+                        entry.next_hops(),
+                        [RouteNextHop {
+                            interface: "internet".into(),
+                            gateway: Some(crate::ip("198.51.100.1")),
+                            next: "s0000-edge/nexthop".into(),
+                        }]
+                    );
+                }
+                assert!(extra.into_iter().all(|count| count > 0));
+                assert_eq!(
+                    extra.into_iter().sum::<usize>(),
+                    filled.counts.full_table_routes
+                );
+                assert_eq!(
+                    table.len(),
+                    original.len() + filled.counts.full_table_routes
+                );
+            }
+        }
+        assert_eq!(changed_hubs, 1);
+        let mut known = Node::new("hub".into(), nxos(), "nexthop");
+        let up = known.iface("internet", None);
+        full_table(
+            &mut known,
+            &mut Lcg(1),
+            (2, 2),
+            up,
+            crate::ip("198.51.100.1"),
+        );
+        let keys: BTreeSet<_> = known.fib.entries().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(
+            keys,
+            [
+                "10.136.127.160/31",
+                "10.164.18.245/32",
+                "2001:db8:d697:1035::/64",
+                "2001:db8:a69d:f4a9::/64"
+            ]
+            .map(crate::pfx)
+            .into_iter()
+            .collect()
+        );
         assert_eq!(
             filled.counts,
             ScaleCounts {
@@ -1038,11 +1120,24 @@ mod tests {
         let c = e.counts;
         assert_eq!(c.routers, 4 * 10);
         assert_eq!(c.firewalls, 4);
-        assert_eq!(c.rules, 4 * RULES);
-        assert_eq!(c.endpoints, 4 * (USERS + SERVERS));
+        assert_eq!((RULES, USERS, SERVERS), (60, 54, 6));
+        assert_eq!(c.rules, 240);
+        assert_eq!(c.endpoints, 240);
         assert_eq!(c.hubs, 2);
         let twin = e.builder.build().unwrap();
         assert_eq!(twin.device_count(), c.routers + c.firewalls);
+        assert_eq!(twin.device_count(), 44);
+        let policies: Vec<_> = twin
+            .functions()
+            .filter(|f| f.kind() == rsim_core::FunctionKind::FirewallPolicy)
+            .map(|f| (f.id().to_string(), f.predicates().len()))
+            .collect();
+        assert_eq!(
+            policies,
+            (0..4)
+                .map(|site| (format!("s{site:04}-fw/policy"), 60))
+                .collect::<Vec<_>>()
+        );
         assert_eq!(twin.endpoints().count(), c.endpoints);
     }
 
@@ -1196,6 +1291,13 @@ mod tests {
 
     #[test]
     fn two_builds_give_the_same_estate() {
+        crate::cases::check!(
+            two_builds_give_the_same_estate_case,
+            a_user_reaches_a_server_of_another_site_and_the_reply_comes_back,
+        );
+    }
+
+    fn two_builds_give_the_same_estate_case() {
         let a = scale_estate(small());
         let b = scale_estate(small());
         assert_eq!(a.counts, b.counts);
@@ -1240,7 +1342,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn a_user_reaches_a_server_of_another_site_and_the_reply_comes_back() {
         let twin = scale_estate(small()).builder.build().unwrap();
         assert_eq!(user(3, 5), (1, 1, crate::ip("10.0.101.10")));
@@ -1293,5 +1394,22 @@ mod tests {
             .with_dst_port(444);
         let a = Executor::new(&twin).run(&Query::path(&twin, &h)).unwrap();
         assert_eq!(kinds(&a), vec![Some(VerdictKind::Drop)], "{:?}", a.summary);
+        assert!(h.tcp_flags.is_unstated());
+        assert_eq!(a.branch_count(), 2);
+        for branch in a.branches() {
+            assert!(
+                matches!(branch.verdict, Verdict::Drop(reason) if reason.code == rsim_core::ReasonCode::Denied)
+            );
+            let decision = branch.steps.last().unwrap();
+            assert_eq!(decision.function.as_str(), "s0003-fw/policy");
+            assert!(
+                decision.reason.detail.contains("deny-all"),
+                "{:?}",
+                decision.reason
+            );
+            assert!(tuple(branch.packets, &h));
+            assert!(tuple(&branch.packets.project_original(), &h));
+        }
+        assert!(a.replies.is_empty());
     }
 }

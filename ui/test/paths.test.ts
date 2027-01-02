@@ -110,6 +110,7 @@ describe("the site of a device", () => {
   it("takes the inventory device of the same name, else of the store device", () => {
     expect(deviceSite("core-01", sites, store)).toBe("site-a");
     expect(deviceSite("ap-01", sites, store)).toBe("site-b");
+    expect(deviceSite("ap-01", new Map(sites).set("ap-01", "site-c"), store)).toBe("site-c");
     expect(deviceSite("edge-01", sites, store)).toBeNull();
   });
 });
@@ -151,7 +152,8 @@ describe("an answer with 64 paths", () => {
     expect(p).toHaveLength(64);
     expect(p[63]!.number).toBe("64");
     expect(p[63]!.devices).toEqual(["r1", "spine-64"]);
-    expect(new Set(p.map((x) => x.devices[1])).size).toBe(64);
+    expect(p.map((x) => [x.number, x.devices])).toEqual(Array.from({ length: 64 }, (_, i) =>
+      [String(i + 1), i % 4 === 3 ? ["r1", "spine-" + String(i + 1).padStart(2, "0")] : ["r1", "spine-" + String(i + 1).padStart(2, "0"), "r4"]]));
   });
 
   it("counts 48 paths that deliver and 16 that drop, and filters to the 16", () => {
@@ -175,7 +177,10 @@ describe("a flood of 500 copies", () => {
 
   it("has one row for each copy, with the endpoint of the copy", () => {
     expect(p).toHaveLength(500);
-    expect(p[499]!.verdict.destination?.endpoint).toBe("host-500");
+    expect(p.map((x) => x.verdict.destination?.endpoint)).toEqual(Array.from({ length: 500 }, (_, i) => "host-" + (i + 1)));
+    const last = ladder(a, "function", p[499]!.ref).rows.at(-1)!;
+    expect(last.path).toEqual({ replyOf: null, branch: 499 });
+    expect(last.steps.at(-1)!.flood_copy).toEqual({ flood: "sw-01/flood", port: "port/500", index: 499, count: 500 });
     expect(tally(p.map((x) => x.verdict.kind))).toEqual([["deliver", 500]]);
     expect(a.branches[499]!.steps.at(-1)!.flood_copy).toEqual({ flood: "sw-01/flood", port: "port/500", index: 499, count: 500 });
   });
@@ -399,14 +404,15 @@ describe("collapsing L2 flood copies", () => {
     };
     const mkHostFlood = (baseIdx: number, srcIp: string): Branch[] => {
       const pkt = mkPkt(srcIp);
-      return [0, 1].map((i) => ({
-        ...floodBranch(baseIdx + i, `port/${i + 1}`, 2, "unknown"),
-        packets: pkt,
-        steps: floodBranch(baseIdx + i, `port/${i + 1}`, 2, "unknown").steps.map((s) => ({ ...s, input: pkt })),
-      }));
+      return [0, 1].map((i) => {
+        const branch = floodBranch(i, "port/" + (i + 1), 2, "unknown");
+        return { ...branch, index: baseIdx + i, packets: pkt, steps: branch.steps.map((s) => ({ ...s, input: pkt, output: pkt })) };
+      });
     };
     const answer: Answer = {
       ...baseAnswer,
+      mode: "set",
+      input: { members: [...mkPkt("198.51.100.10").members, ...mkPkt("198.51.100.11").members] },
       branches: [...mkHostFlood(0, "198.51.100.10"), ...mkHostFlood(2, "198.51.100.11")],
       replies: [],
     };
@@ -414,6 +420,8 @@ describe("collapsing L2 flood copies", () => {
     expect(collapsed.hiddenCopies).toBe(2);
     expect(collapsed.answer.branches).toHaveLength(2);
     expect(collapsed.answer.branches.map((b) => b.index)).toEqual([0, 2]);
+    expect(collapsed.answer.branches.map((b) => b.packets)).toEqual([mkPkt("198.51.100.10"), mkPkt("198.51.100.11")]);
+    expect(collapsed.representativeOf).toEqual(new Map([[0, 0], [1, 0], [2, 2], [3, 2]]));
   });
 
   it("summarizes diff parts compactly and collapses flood copies in branch diffs", () => {

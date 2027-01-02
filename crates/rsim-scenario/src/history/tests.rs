@@ -219,20 +219,16 @@ fn slot_positions_survive_deletes_and_a_new_append() {
 fn history_growth() {
     for count in [8, 32, 128, 256, 512] {
         let mut history = new_history();
-        let (mut total, mut copied, mut last) = (0, 0, 0);
-        let start = std::time::Instant::now();
         for i in 0..count {
             let patch = append(&mut history, i);
-            copied += patch["nodes"].as_object().unwrap().len();
-            last = serde_json::to_vec(&patch).unwrap().len();
-            total += last;
+            assert!(!patch["nodes"].as_object().unwrap().is_empty());
         }
-        let write_us = start.elapsed().as_micros();
         let file = history.materialize();
-        let bytes = serde_json::to_vec(&file).unwrap().len();
-        let records = history.parameters();
-        let distinct = records["nodes"].as_object().unwrap().len();
-        let normalized = serde_json::to_vec(&records).unwrap().len();
+        assert_eq!(file.revisions.len(), count + 1);
+        for (i, revision) in file.revisions.iter().enumerate() {
+            assert_eq!(revision.layers.len(), i);
+            assert_eq!(revision.layers, file.revisions[count].layers[..i]);
+        }
         let (mut view, _) = history
             .select(
                 Select {
@@ -242,12 +238,18 @@ fn history_growth() {
                 ScenarioMeta::default(),
             )
             .unwrap();
-        let active = serde_json::to_vec(&view.file).unwrap().len();
+        assert_eq!(view.file.revisions, [file.revisions[count].clone()]);
         let mut out = layers::out(&view.file, 0, None).unwrap();
         view.complete(&mut out).unwrap();
-        let response = serde_json::to_vec(&out).unwrap().len();
-        println!(
-            "layers={count} nodes={distinct} copied={copied} export={bytes} normalized={normalized} last_delta={last} cumulative_delta={total} active={active} full_reply={response} append_us={write_us}"
+        assert_eq!(out.layers.len(), count);
+        assert_eq!(out.revisions.len(), count + 1);
+        assert_eq!(out.revision, format!("r{}", count + 1));
+        for (i, row) in out.layers.iter().enumerate() {
+            assert_eq!(row.edits, [format!("device-down r{i}")]);
+        }
+        assert_eq!(
+            serde_json::to_value(&out).unwrap(),
+            serde_json::to_value(layers::out(&file, count, None).unwrap()).unwrap()
         );
     }
 }

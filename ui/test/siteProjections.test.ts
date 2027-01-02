@@ -16,7 +16,7 @@ it.each([0, 1, 299, 300, 301])("reads only selected site assignments for %i memb
   const bytes: number[] = [];
   vi.stubGlobal("fetch", async (path: string) => {
     const url = new URL(path, "https://example.test");
-    calls.push(url.pathname);
+    calls.push(path);
     const page = url.pathname.endsWith("/site-names")
       ? { version, names, sites: [site], more: false }
       : { version, total: n, devices: n <= 300 ? members : [] };
@@ -27,6 +27,7 @@ it.each([0, 1, 299, 300, 301])("reads only selected site assignments for %i memb
   expect(await mapSites(null, false, true, signal)).toBeNull();
   expect(await mapSites("lab", true, false, signal)).toBeNull();
   const picker = await sitePages("", signal).next();
+  expect(calls).toEqual(["/v1/inventory/site-names?q=&offset=0"]);
   expect(picker.value?.names).toEqual(names);
   expect(picker.value?.records.has("lab")).toBe(false);
   expect(siteLabel(picker.value!.records.get("branch")!)).toBe("branch - Warsaw, Poland");
@@ -40,7 +41,7 @@ it.each([0, 1, 299, 300, 301])("reads only selected site assignments for %i memb
   const scope = await resolveScope({ kind: "site", site: "lab" }, api, selected!.devices, null, true, selected?.total);
   expect(scope.state).toBe(n > 300 ? "too-many" : n ? "draw" : "none");
   if (scope.state === "too-many") expect(scope.count).toBe(n);
-  expect(calls).toEqual(["/v1/inventory/site-names", "/v1/inventory/site-members"]);
+  expect(calls).toEqual(["/v1/inventory/site-names?q=&offset=0", "/v1/inventory/site-members?site=lab"]);
   expect(bytes[0]).toBeLessThan(200);
   expect(bytes[1]).toBeLessThan(n > 300 ? 64 : 64 + n * 32);
 });

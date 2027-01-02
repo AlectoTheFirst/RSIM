@@ -45,6 +45,24 @@ pub mod vyos;
 pub use coverage::{Coverage, Entry, Reach, State, Table, classify, unread};
 pub use stanza::{Body, Document, Stanza, read_indented, read_json};
 
+#[cfg(test)]
+fn consumed(
+    doc: &Document,
+    table: &Table,
+    read: &std::collections::BTreeSet<u32>,
+    paths: &[&[&str]],
+) {
+    for path in paths {
+        let line = doc
+            .root
+            .at(path)
+            .unwrap_or_else(|| panic!("missing {path:?}"))
+            .first_line;
+        assert_eq!(table.state(path), State::Handled, "{path:?}");
+        assert!(read.contains(&line), "unread {path:?} at {line}");
+    }
+}
+
 /// Only a rule's parsed identifier is public. A malformed field can hold
 /// arbitrary text. Preserve the affected match kind without echoing it.
 fn rule_group(kind: &str, name: &str) -> String {
@@ -59,3 +77,7 @@ fn rule_group(kind: &str, name: &str) -> String {
         kind.into()
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

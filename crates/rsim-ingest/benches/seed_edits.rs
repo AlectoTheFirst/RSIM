@@ -31,13 +31,39 @@ fn seed(i: usize) -> Seed {
     }
 }
 
+fn preflight() {
+    let target = seed(3);
+    let missing = seed(6);
+    let key = |s: &Seed| (s.key, s.neighbor, "edge", "outside");
+    let mut second = target.clone();
+    second.received = false;
+    for count in [7, 8] {
+        let mut seeds = vec![seed(1), target.clone(), seed(2), second.clone(), seed(4)];
+        let edits = std::iter::repeat_n(key(&target), count - 1)
+            .chain([key(&missing)])
+            .collect::<Vec<_>>();
+        let mut index = edit_index::Positions::new(&seeds, edits.into_iter());
+        assert_eq!(index.indexed(), count == 8);
+        let mut removed = Vec::new();
+        assert_eq!(index.paths(&seeds, key(&target)), &[1, 3]);
+        assert!(index.paths(&seeds, key(&missing)).is_empty());
+        for s in [&missing, &target, &target] {
+            index.withdraw(&mut seeds, key(s), &mut removed);
+            assert!(index.paths(&seeds, key(s)).is_empty());
+        }
+        edit_index::compact(&mut seeds, removed);
+        assert_eq!(seeds, [seed(1), seed(2), seed(4)]);
+    }
+}
+
 fn main() {
+    preflight();
     let counted = std::env::var("RSIM_EDIT_COUNT").as_deref() == Ok("1");
     capped::COUNT.store(counted, Ordering::Relaxed);
     run::report("seed_edits", counted, false);
     for n in [256, 4096, 32768] {
         let input: Vec<_> = (0..n).map(seed).collect();
-        for count in [1, 8, 32, 256] {
+        for count in [1, 7, 8, 32, 256] {
             let targets: Vec<_> = input
                 .iter()
                 .rev()
@@ -46,6 +72,9 @@ fn main() {
                 .collect();
             for sample in 0..if counted { 1 } else { 4 } {
                 for indexed in [sample % 2 == 0, sample % 2 != 0] {
+                    if indexed && count < 8 {
+                        continue;
+                    }
                     let mut seeds = input.clone();
                     let before = capped::reset_peak();
                     let start = Instant::now();
@@ -56,9 +85,10 @@ fn main() {
                             .copied()
                             .take(if indexed { count } else { 0 }),
                     );
+                    assert_eq!(index.indexed(), indexed);
                     let mut removed = Vec::new();
-                    for &target in &targets {
-                        assert_eq!(index.paths(&seeds, target).len(), 1);
+                    for (i, &target) in targets.iter().enumerate() {
+                        assert_eq!(index.paths(&seeds, target), &[n - 1 - i]);
                         index.withdraw(&mut seeds, target, &mut removed);
                     }
                     edit_index::compact(&mut seeds, removed);

@@ -112,7 +112,19 @@ impl App {
         let right = area.right();
         let current = tab_of(self.screen);
         let mut x = area.x + 1;
-        for (i, (tab, name)) in TABS.iter().enumerate() {
+        // On narrow terminals scroll the tab strip far enough to keep the selection visible.
+        let mut first = 0;
+        let active = tab_index(current);
+        let mut needed = TABS[..=active]
+            .iter()
+            .map(|(_, label)| width(label) + 5)
+            .sum::<usize>();
+        while first < active && needed > usize::from(area.width) {
+            needed -= width(TABS[first].1) + 5;
+            self.hits.tabs[first] = Rect::default();
+            first += 1;
+        }
+        for (i, (tab, name)) in TABS.iter().enumerate().skip(first) {
             let start = x;
             let on = *tab == current;
             let bg = if on { t.selected } else { t.raise };
@@ -237,7 +249,7 @@ impl App {
         let h = (body + 2).min(main.height);
         let r = Rect::new(
             main.x + (main.width - w) / 2,
-            main.y + main.height.min(2) / 2,
+            main.y + (main.height - h).min(1),
             w,
             h,
         );

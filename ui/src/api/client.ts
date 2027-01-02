@@ -64,6 +64,7 @@ export class ApiProblem extends Error {
     readonly title: string = detail,
     /** The seconds of the `Retry-After` header, or null with none. */
     readonly retryAfter: number | null = null,
+    readonly nodeCount?: number,
   ) {
     super(detail);
   }
@@ -93,9 +94,9 @@ async function problem(r: Response): Promise<ApiProblem> {
   const wait = retryAfterSeconds(r.headers.get("retry-after"));
   const reason = r.statusText || `HTTP ${r.status}`;
   try {
-    const p = (await r.json()) as { code?: string; detail?: string; title?: string };
+    const p = (await r.json()) as { code?: string; detail?: string; title?: string; node_count?: number };
     const detail = p.detail ?? p.title ?? reason;
-    return new ApiProblem(r.status, p.code ?? "", detail, p.title ?? detail, wait);
+    return new ApiProblem(r.status, p.code ?? "", detail, p.title ?? detail, wait, p.node_count);
   } catch {
     return new ApiProblem(r.status, "", reason, reason, wait);
   }

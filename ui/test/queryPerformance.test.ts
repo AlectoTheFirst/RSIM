@@ -55,7 +55,12 @@ it("loads a deep link once and rejects reuse across query ids, twins and ordered
   await queryForMap(twin, qid, []);
   await queryForMap(twin, qid, [], { ...trace, qid: "other" });
   await queryForMap(twin, qid, [], { ...trace, twin: "other" });
-  await queryForMap(twin, qid, ["a", "b"], { ...trace, down: ["b", "a"] });
+  const cached = { ...trace, down: ["b", "a"] };
+  expect((await queryForMap(twin, qid, ["b", "a"], cached)).trace).toBe(cached);
+  expect(send).toHaveBeenCalledTimes(3);
+  const fresh = await queryForMap(twin, qid, ["a", "b"], cached);
+  expect(fresh.trace).not.toBe(cached);
+  expect(fresh.trace.down).toEqual(["a", "b"]);
   const url = target + "?form=full&compact=true&drawing=true";
   expect(send.mock.calls.map(([u]) => u)).toEqual([url, url, url, url + "&down=a&down=b"]);
 });
@@ -88,7 +93,12 @@ it("falls back to separate centres when a proxy rejects the combined URL", async
   const view = await resolveScope({ kind: "device", device: "leaf1", expand: ["leaf2"] }, scopeApi(twin), null, null);
   expect(view.state).toBe("draw");
   expect(send).toHaveBeenCalledTimes(4);
-  expect(send.mock.calls[3]![0]).toContain("device=");
+  const params = send.mock.calls.map(([url]) => new URL(url, "https://example.test").searchParams);
+  expect(params.map((p) => p.getAll("around"))).toEqual([["leaf1", "leaf2"], ["leaf1"], ["leaf2"], []]);
+  expect(params[3]!.get("device")).toBe("leaf1,leaf2,leaf3,leaf4,spine1,spine2");
+  if (view.state !== "draw") throw new Error("Missing topology");
+  expect(view.devices.slice().sort()).toEqual(["leaf1", "leaf2", "leaf3", "leaf4", "spine1", "spine2"]);
+  expect(view.topology.edges).toEqual(topology.edges);
 });
 
 it("requests a single induced graph for all path devices and expansions", async () => {

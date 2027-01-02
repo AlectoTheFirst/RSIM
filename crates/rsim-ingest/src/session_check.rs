@@ -452,9 +452,9 @@ impl Check<'_> {
             .collect()
     }
 
-    /// Evaluates BFD packets between `ends` when BFD is configured on either
-    /// peer/interface (`scopes`). `at` holds the interfaces that receive the
-    /// packets of each end.
+    /// BGP fast detection requires both endpoints. A one-sided configuration
+    /// cannot take an established BGP session down when an ACL changes.
+    /// OSPF interface checks retain their separate activation rule.
     fn bfd_changed(
         &self,
         scopes: [(&str, BfdScope); 2],
@@ -462,7 +462,12 @@ impl Check<'_> {
         at: [&[(String, String)]; 2],
         devices: &mut BTreeSet<String>,
     ) -> BfdResult {
-        if !scopes.iter().any(|(d, s)| (self.bfd)(d, s)) {
+        let enabled = |(d, s): &(&str, BfdScope)| (self.bfd)(d, s);
+        let active = match scopes[0].1 {
+            BfdScope::BgpNeighbor(_) => scopes.iter().all(enabled),
+            BfdScope::OspfInterface { .. } => scopes.iter().any(enabled),
+        };
+        if !active {
             return BfdResult::Unaffected;
         }
         let mut blocked = false;
@@ -661,8 +666,8 @@ impl Check<'_> {
         }
         if direct_a
             && direct_b
-            && ((self.bfd)(&a.device, &BfdScope::BgpNeighbor(a.neighbor))
-                || (self.bfd)(&b.device, &BfdScope::BgpNeighbor(b.neighbor)))
+            && (self.bfd)(&a.device, &BfdScope::BgpNeighbor(a.neighbor))
+            && (self.bfd)(&b.device, &BfdScope::BgpNeighbor(b.neighbor))
         {
             let ends = [(&a.device, addr_a), (&b.device, addr_b)];
             let at = [&at_b, &at_a];

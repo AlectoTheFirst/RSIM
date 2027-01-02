@@ -49,7 +49,6 @@ fn good_gadget_converges_to_its_unique_solution() {
     assert_eq!(spp_paths(&s, &r, None), stable[0]);
 }
 
-#[test]
 fn bad_gadget_has_no_convergence_and_its_routes_are_unknown() {
     let s = spp(&[
         &[&[1, 3, 0], &[1, 0]],
@@ -79,7 +78,6 @@ fn bad_gadget_has_no_convergence_and_its_routes_are_unknown() {
     assert!(r.events.iter().any(|e| matches!(e, Event::Search { .. })));
 }
 
-#[test]
 fn disagree_has_exactly_2_stable_outcomes() {
     let s = spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]);
     let stable = spp_stable(&s);
@@ -100,7 +98,6 @@ fn disagree_has_exactly_2_stable_outcomes() {
     ));
 }
 
-#[test]
 fn a_unique_solution_with_a_dispute_wheel_converges_with_the_note() {
     let s = spp(&[
         &[&[1, 0], &[1, 3, 0]],
@@ -167,30 +164,66 @@ fn rfc3345_type_1(always_compare_med: bool) -> Lab {
 }
 
 #[test]
-fn rfc_3345_type_1_route_reflection_with_med_has_no_convergence() {
-    let r = rfc3345_type_1(false).run();
-    assert!(
-        matches!(only_group(&r), Convergence::NoConvergence { .. }),
-        "{:?}",
-        r.groups[0].convergence
-    );
-}
-
-#[test]
 fn rfc_3345_type_1_with_always_compare_med_converges_on_the_exit_of_re() {
-    let r = rfc3345_type_1(true).run();
-    assert!(
-        matches!(only_group(&r), Convergence::Converged { .. }),
-        "{:?}",
-        r.groups[0].convergence
-    );
-    for d in ["ra", "rb", "rc", "rd", "re"] {
-        assert_eq!(
-            best(&r, d, SPP_PREFIX).unwrap().best.next_hop,
-            Some(ip("198.51.100.6")),
-            "{d}"
-        );
-    }
+    crate::cases::run(&[
+        ("per-neighbor MED", &|| {
+            let r = rfc3345_type_1(false).run();
+            assert!(
+                matches!(only_group(&r), Convergence::NoConvergence { .. }),
+                "{:?}",
+                r.groups[0].convergence
+            );
+            // Ra drops Rc's MED 1 when Rd offers Re's MED 0. Rd
+            // selects Re unless it receives Rb's closer exit from Ra.
+            let mut stable = Vec::new();
+            for a in ["rb", "rc"] {
+                for d in ["rb", "re"] {
+                    let ra = if d == "re" { "rb" } else { "rc" };
+                    let rd = if a == "rb" { "rb" } else { "re" };
+                    if (a, d) == (ra, rd) {
+                        stable.push((a, d));
+                    }
+                }
+            }
+            assert!(stable.is_empty(), "{stable:?}");
+            let Convergence::NoConvergence { cycle } = only_group(&r) else {
+                unreachable!()
+            };
+            assert!(cycle.length > 1);
+            assert_eq!(r.groups[0].outcome_count(), Some(0));
+            for (actor, first, second) in [
+                ("ra", "192.0.2.10", "192.0.2.6"),
+                ("rd", "192.0.2.10", "198.51.100.6"),
+            ] {
+                let at = r.routes.at(actor, "default", &key(SPP_PREFIX)).unwrap();
+                let offers = &cycle.changing[&at];
+                assert_eq!(offers.len(), cycle.length);
+                let hops = offers
+                    .iter()
+                    .map(|offer| match offer {
+                        rsim_routing::bgp::BestPath::Path(p) => p.next_hop.unwrap(),
+                        other => panic!("{actor} {other:?}"),
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(hops, [ip(first), ip(second)].into(), "{actor}");
+            }
+        }),
+        ("always compare MED", &|| {
+            let r = rfc3345_type_1(true).run();
+            assert!(
+                matches!(only_group(&r), Convergence::Converged { .. }),
+                "{:?}",
+                r.groups[0].convergence
+            );
+            for d in ["ra", "rb", "rc", "rd", "re"] {
+                assert_eq!(
+                    best(&r, d, SPP_PREFIX).unwrap().best.next_hop,
+                    Some(ip("198.51.100.6")),
+                    "{d}"
+                );
+            }
+        }),
+    ]);
 }
 
 /// Figure 3 of RFC 3345: the member ASs 65500 (Rc, Rd), 65501 (Ra, Rb)
@@ -247,40 +280,77 @@ fn rfc3345_type_2(always_compare_med: bool) -> Lab {
 }
 
 #[test]
-fn rfc_3345_type_2_confederation_with_med_has_no_convergence() {
-    let r = rfc3345_type_2(false).run();
-    assert!(
-        matches!(only_group(&r), Convergence::NoConvergence { .. }),
-        "{:?}",
-        r.groups[0].convergence
-    );
-}
-
-#[test]
 fn rfc_3345_type_2_with_always_compare_med_converges() {
-    let r = rfc3345_type_2(true).run();
-    assert!(
-        matches!(only_group(&r), Convergence::Converged { .. }),
-        "{:?}",
-        r.groups[0].convergence
-    );
-    for (d, nh) in [
-        ("ra", "192.0.2.200"),
-        ("rb", "192.0.2.200"),
-        ("rc", "192.0.2.30"),
-        ("rd", "192.0.2.30"),
-        ("re", "192.0.2.30"),
-        ("rf", "192.0.2.30"),
-        ("rg", "192.0.2.30"),
-    ] {
-        assert_eq!(
-            best(&r, d, SPP_PREFIX).unwrap().best.next_hop,
-            Some(ip(nh)),
-            "{d}"
-        );
-    }
-    let rc = best(&r, "rc", SPP_PREFIX).unwrap();
-    assert_eq!(rc.best.as_path.to_string(), "(65502) 300 400");
+    crate::cases::run(&[
+        ("per-neighbor MED", &|| {
+            let r = rfc3345_type_2(false).run();
+            assert!(
+                matches!(only_group(&r), Convergence::NoConvergence { .. }),
+                "{:?}",
+                r.groups[0].convergence
+            );
+            // AS 65500 drops Rg's MED 1 in favor of Ra's MED 0,
+            // but prefers the closer Rf to Ra. At Re the offer of Ra
+            // suppresses Rg, making Rf the closer eligible exit.
+            let mut stable = Vec::new();
+            for middle in ["ra", "rf"] {
+                for right in ["rg", "rf"] {
+                    let via_middle = if right == "rg" { "ra" } else { "rf" };
+                    let via_right = if middle == "ra" { "rf" } else { "rg" };
+                    if (middle, right) == (via_middle, via_right) {
+                        stable.push((middle, right));
+                    }
+                }
+            }
+            assert!(stable.is_empty(), "{stable:?}");
+            let Convergence::NoConvergence { cycle } = only_group(&r) else {
+                unreachable!()
+            };
+            assert!(cycle.length > 1);
+            assert_eq!(r.groups[0].outcome_count(), Some(0));
+            for (actor, first, second) in [
+                ("rc", "192.0.2.200", "192.0.2.30"),
+                ("re", "192.0.2.201", "192.0.2.30"),
+            ] {
+                let at = r.routes.at(actor, "default", &key(SPP_PREFIX)).unwrap();
+                let offers = &cycle.changing[&at];
+                assert_eq!(offers.len(), cycle.length);
+                let hops = offers
+                    .iter()
+                    .map(|offer| match offer {
+                        rsim_routing::bgp::BestPath::Path(p) => p.next_hop.unwrap(),
+                        other => panic!("{actor} {other:?}"),
+                    })
+                    .collect::<BTreeSet<_>>();
+                assert_eq!(hops, [ip(first), ip(second)].into(), "{actor}");
+            }
+        }),
+        ("always compare MED", &|| {
+            let r = rfc3345_type_2(true).run();
+            assert!(
+                matches!(only_group(&r), Convergence::Converged { .. }),
+                "{:?}",
+                r.groups[0].convergence
+            );
+            for (d, nh) in [
+                ("ra", "192.0.2.200"),
+                ("rb", "192.0.2.200"),
+                ("rc", "192.0.2.30"),
+                ("rd", "192.0.2.30"),
+                ("re", "192.0.2.30"),
+                ("rf", "192.0.2.30"),
+                ("rg", "192.0.2.30"),
+            ] {
+                assert_eq!(
+                    best(&r, d, SPP_PREFIX).unwrap().best.next_hop,
+                    Some(ip(nh)),
+                    "{d}"
+                );
+            }
+            let rc = best(&r, "rc", SPP_PREFIX).unwrap();
+            assert_eq!(rc.best.as_path.to_string(), "(65502) 300 400");
+        }),
+    ]);
 }
 
 #[test]
@@ -368,6 +438,13 @@ fn a_chain_of_201_routers_converges_after_more_than_200_rounds() {
     assert_eq!(last, Some(201));
     assert!(r.groups[0].rounds > 201);
     assert_eq!(as_path_of(&r, "r200", SPP_PREFIX).unwrap().len(), 200);
+    assert_eq!(
+        as_path_of(&r, "r200", SPP_PREFIX).unwrap(),
+        (65000..65200).rev().collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(r.events.iter().rev().find(|e| matches!(e, Event::Round { .. })), Some(Event::Round {round,changed,..}) if *round == r.groups[0].rounds && changed.is_empty())
+    );
 }
 
 /// All simple paths from `u` to 0 over the nodes `0..n`.
@@ -490,6 +567,12 @@ fn the_same_input_in_another_order_gives_the_same_result() {
     assert_eq!(format!("{a:?}"), format!("{:?}", lab.run()));
     assert_eq!(a.groups.len(), 2);
     assert_eq!(a.worst, rsim_routing::bgp::ConvergenceKind::NoConvergence);
+    assert_eq!(a, b);
+    assert_eq!(a, lab.run());
+    assert_eq!(a.affected, [key(SPP_PREFIX)].into());
+    for d in ["ra", "rd"] {
+        assert_eq!(as_path_of(&a, d, "192.0.2.128/25"), Some(vec![]));
+    }
 }
 
 #[test]
@@ -569,6 +652,10 @@ fn a_reflector_with_no_path_of_the_group_keeps_the_uniqueness_check() {
     let r = lab.run();
     assert_eq!(only_group(&r), &Convergence::Converged { note: None });
     assert!(!r.events.iter().any(|e| matches!(e, Event::Search { .. })));
+    assert_eq!(spp_paths(&good, &r, None), spp_stable(&good)[0]);
+    for d in ["rrx", "cx"] {
+        assert!(state(&r, d, SPP_PREFIX).is_none());
+    }
     let wheel = spp(&[
         &[&[1, 0], &[1, 3, 0]],
         &[&[2, 3, 0], &[2, 0], &[2, 1, 0]],
@@ -581,6 +668,20 @@ fn a_reflector_with_no_path_of_the_group_keeps_the_uniqueness_check() {
         panic!("{:?}", r.groups[0].convergence);
     };
     assert_eq!(note.wheel.len(), 2);
+    assert_eq!(
+        note.wheel
+            .iter()
+            .map(|w| (
+                r.routes.device(w.at).unwrap(),
+                r.routes.device(w.through).unwrap()
+            ))
+            .collect::<BTreeSet<_>>(),
+        [("n2", "n3"), ("n3", "n2")].into()
+    );
+    assert_eq!(spp_paths(&wheel, &r, None), spp_stable(&wheel)[0]);
+    for d in ["rrx", "cx"] {
+        assert!(state(&r, d, SPP_PREFIX).is_none());
+    }
 }
 
 /// The router `r1` on IOS-XE with the 3 iBGP paths of a MED cycle: P1 from
@@ -605,6 +706,14 @@ fn med_cycle(deterministic_med: Option<bool>) -> Lab {
 
 #[test]
 fn a_med_cycle_with_no_deterministic_med_has_one_outcome_for_each_order_winner() {
+    crate::cases::check!(
+        a_med_cycle_with_no_deterministic_med_has_one_outcome_for_each_order_winner_case,
+        a_med_cycle_with_deterministic_med_converges_on_p2_with_the_unchecked_note,
+        a_med_cycle_with_11_more_candidates_has_one_outcome_for_each_order_winner,
+    );
+}
+
+fn a_med_cycle_with_no_deterministic_med_has_one_outcome_for_each_order_winner_case() {
     let r = med_cycle(None).run();
     let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
         panic!("{:?}", r.groups[0].convergence);
@@ -657,20 +766,29 @@ fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
     assert_eq!(limited.len(), 1, "{:?}", r.groups[0].parts);
     let part = limited[0];
     assert_eq!(part.steps, 1);
-    let text = format!(
-        "the search of the component of {} variables with the prefixes {SPP_PREFIX} ends at the \
-         limit of 1 steps after 1 steps, the uniqueness check stops at r1 in vrf default for \
-         {SPP_PREFIX}: the med decides and the candidates have more than 1 neighbour as between \
-         the paths with the next hops 198.51.100.1 and 198.51.100.3, the check of the collected \
-         state stops: r1 in vrf default for {SPP_PREFIX}: a tie with no collected selection",
-        part.variables
-    );
     assert_eq!(reason.reason, Reason::ConvergenceNotDetermined);
-    assert_eq!(reason.details, BTreeSet::from([text.clone()]));
+    assert_eq!(reason.details.len(), 1);
+    let text = reason.details.first().unwrap();
+    let count = format!("{} variables", part.variables);
+    for fact in [
+        count.as_str(),
+        SPP_PREFIX,
+        "limit of 1",
+        "r1",
+        "vrf default",
+        "uniqueness",
+        "med",
+        "neighbour as",
+        "198.51.100.1",
+        "198.51.100.3",
+        "no collected selection",
+    ] {
+        assert!(text.contains(fact), "missing {fact} in {text}");
+    }
     assert!(matches!(
         state(&r, "r1", SPP_PREFIX),
         Some(RouteState::Unknown(u))
-            if u.reason == Reason::ConvergenceNotDetermined && u.details.contains(&text)
+            if u.reason == Reason::ConvergenceNotDetermined && u.details == reason.details
     ));
     assert!(r.affected.contains(&key(SPP_PREFIX)));
     let cause = |result: &BgpResult| {
@@ -702,7 +820,6 @@ fn a_search_that_reaches_the_step_limit_gives_convergence_not_determined() {
     assert_eq!(cause(&r), rsim_core::ReasonCode::RoutingBudget);
 }
 
-#[test]
 fn a_med_cycle_with_deterministic_med_converges_on_p2_with_the_unchecked_note() {
     let r = med_cycle(Some(true)).run();
     let Convergence::Converged { note: Some(note) } = only_group(&r) else {
@@ -775,9 +892,43 @@ fn an_unhandled_term_inside_bad_gadget_gives_an_unknown_convergence() {
             state(&r, d, SPP_PREFIX)
         );
     }
+    assert!(
+        reason
+            .details
+            .iter()
+            .any(|d| d.contains("match rpki valid")),
+        "{reason:?}"
+    );
+    assert!(matches!(
+        only_group(&spp_lab(&s).run()),
+        Convergence::NoConvergence { .. }
+    ));
+    let denied = spp(&[&[&[1, 0]], &[&[2, 1, 0], &[2, 0]], &[&[3, 2, 0], &[3, 0]]]);
+    let completions = spp_stable(&denied);
+    assert_eq!(completions.len(), 1);
+    let mut deny = spp_lab(&s);
+    let PolicyBody::RouteMap(map) = &mut deny
+        .proc("n1")
+        .policy
+        .policies
+        .get_mut("from-3")
+        .unwrap()
+        .body
+    else {
+        panic!()
+    };
+    map.clear();
+    assert_eq!(spp_paths(&denied, &deny.run(), None), completions[0]);
+    lab.router("isolated", Platform::Iosxe, 65400, "10.55.1.1");
+    lab.originate("isolated", "198.51.100.0/24");
+    let other = lab.run();
+    assert_eq!(other.affected, [key(SPP_PREFIX)].into());
+    assert_eq!(
+        as_path_of(&other, "isolated", "198.51.100.0/24"),
+        Some(vec![])
+    );
 }
 
-#[test]
 fn a_med_cycle_with_11_more_candidates_has_one_outcome_for_each_order_winner() {
     let mut lab = med_cycle(None);
     for i in 0..11u32 {
@@ -970,6 +1121,32 @@ fn non_as_set_aggregate_with_definite_contributor_and_unknown_suppressor_are_han
         state(&r2, "r2", "192.0.2.128/25"),
         Some(RouteState::Unknown(_))
     ));
+    let Some(RouteState::Unknown(missing)) = state(&r2, "r1", "192.0.2.0/25") else {
+        panic!("{r2:?}")
+    };
+    assert_eq!(missing.reason, Reason::ConvergenceNotDetermined);
+    assert_eq!(
+        missing.details,
+        [
+            "path attributes not collected: path from 198.51.100.1".into(),
+            "selection not known: summary-only aggregate".into()
+        ]
+        .into()
+    );
+    lab2.input.seeds[0].path.attributes_collected = true;
+    // Resolve the remaining age tie with a longer received AS path.
+    lab2.input.seeds[1].path.as_path = rsim_routing::bgp::AsPath::sequence(&[64501, 64502]);
+    let restored = lab2.run();
+    assert!(
+        best(&restored, "r2", "192.0.2.0/24").is_some(),
+        "{:?} {:?}",
+        restored.groups,
+        restored.routes
+    );
+    for child in ["192.0.2.0/25", "192.0.2.128/25"] {
+        assert!(best(&restored, "r1", child).is_some());
+        assert_eq!(state(&restored, "r2", child), None);
+    }
 }
 
 #[test]
@@ -990,6 +1167,39 @@ fn unknowable_detects_multipath_truncation_with_unknown_router_id() {
         state(&r, "r1", SPP_PREFIX),
         Some(RouteState::Unknown(_))
     ));
+    let Some(RouteState::Unknown(cause)) = state(&r, "r1", SPP_PREFIX) else {
+        unreachable!()
+    };
+    assert_eq!(cause.reason, Reason::ConvergenceNotDetermined);
+    assert_eq!(
+        cause.details,
+        ["router id not known: path from 192.0.2.3".into()].into()
+    );
+    let paths = |lab: &Lab| {
+        best(&lab.run(), "r1", SPP_PREFIX)
+            .unwrap()
+            .multipath()
+            .map(|p| p.next_hop.unwrap())
+            .collect::<BTreeSet<_>>()
+    };
+    // Mark the best peer, independently of the unobserved third ID.
+    lab.input.observed.push(rsim_routing::bgp::Observed {
+        device: "r1".into(),
+        vrf: "default".into(),
+        key: key(SPP_PREFIX),
+        peers: [ip("192.0.2.1")].into(),
+        next_hops: [ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3")].into(),
+    });
+    lab.proc("r1").options.maximum_paths_ebgp = Some(3);
+    assert_eq!(
+        paths(&lab),
+        [ip("192.0.2.1"), ip("192.0.2.2"), ip("192.0.2.3")].into()
+    );
+    lab.proc("r1").options.maximum_paths_ebgp = Some(2);
+    lab.input.observed.clear();
+    lab.proc("r1").options.compare_routerid = true;
+    lab.input.seeds[2].path.peer.router_id = Some(v4("10.1.0.3"));
+    assert_eq!(paths(&lab), [ip("192.0.2.1"), ip("192.0.2.2")].into());
 }
 
 #[test]
@@ -1161,10 +1371,31 @@ fn the_search_event_counts_all_four_combinations_of_two_ties() {
             .iter()
             .any(|e| matches!(e, Event::Search { outcomes: 4, .. }))
     );
+    let pairs = outcomes
+        .iter()
+        .map(|o| {
+            ["r0", "r1"].map(|device| {
+                let at = r.routes.at(device, "default", &key(SPP_PREFIX)).unwrap();
+                let RouteState::Selected(s) = &o.routes[&at] else {
+                    panic!("{device}: {o:?}")
+                };
+                s.best.next_hop.unwrap()
+            })
+        })
+        .collect::<BTreeSet<_>>();
+    let (a, b) = (ip("192.0.2.1"), ip("192.0.2.5"));
+    assert_eq!(pairs, [[a, a], [a, b], [b, a], [b, b]].into());
 }
 
 #[test]
 fn twenty_independent_ties_have_a_million_effects_and_bounded_examples() {
+    crate::cases::check!(
+        twenty_independent_ties_have_a_million_effects_and_bounded_examples_case,
+        the_number_of_stable_outcomes_must_fit_the_counter,
+    );
+}
+
+fn twenty_independent_ties_have_a_million_effects_and_bounded_examples_case() {
     let r = independent_ties(20);
     assert_eq!(r.groups[0].outcome_count(), Some(1 << 20));
     let Convergence::MultipleStableOutcomes { outcomes } = only_group(&r) else {
@@ -1180,7 +1411,6 @@ fn twenty_independent_ties_have_a_million_effects_and_bounded_examples() {
     )));
 }
 
-#[test]
 fn the_number_of_stable_outcomes_must_fit_the_counter() {
     let r = independent_ties(usize::BITS as usize);
     assert_eq!(r.groups[0].outcome_count(), None);
@@ -1207,6 +1437,26 @@ fn held_groups_respect_the_requested_budget_and_round_events() {
     ];
     for before in options {
         let result = compute_with(&lab.input, &lab.igp, &before, None).unwrap();
+        assert_eq!(
+            result
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::Round { .. })),
+            before.round_events
+        );
+        if before.limit == 1 {
+            assert!(
+                matches!(only_group(&result),Convergence::Unknown{reason} if reason.reason==Reason::ConvergenceNotDetermined)
+            );
+            assert!(
+                result.groups[0]
+                    .parts
+                    .iter()
+                    .any(|p| p.method == Method::StepLimit && p.steps == 1)
+            );
+        } else {
+            assert_eq!(result.groups[0].outcome_count(), Some(3));
+        }
         let held = BaseBgp {
             input: &lab.input,
             igp: &lab.igp,
@@ -1223,6 +1473,13 @@ fn held_groups_respect_the_requested_budget_and_round_events() {
 
 #[test]
 fn synchronous_cycle_is_distinct_from_the_two_stable_serial_schedules() {
+    crate::cases::check!(
+        synchronous_cycle_is_distinct_from_the_two_stable_serial_schedules_case,
+        disagree_has_exactly_2_stable_outcomes,
+    );
+}
+
+fn synchronous_cycle_is_distinct_from_the_two_stable_serial_schedules_case() {
     use rsim_routing::bgp::{BaseBgp, BestPath, compute_on};
     let problem = spp(&[&[&[1, 2, 0], &[1, 0]], &[&[2, 1, 0], &[2, 0]]]);
     let lab = spp_lab(&problem);
@@ -1293,6 +1550,14 @@ fn synchronous_cycle_is_distinct_from_the_two_stable_serial_schedules() {
 
 #[test]
 fn search_keeps_wheel_spokes_independently_of_the_synchronous_schedule() {
+    crate::cases::check!(
+        search_keeps_wheel_spokes_independently_of_the_synchronous_schedule_case,
+        bad_gadget_has_no_convergence_and_its_routes_are_unknown,
+        a_unique_solution_with_a_dispute_wheel_converges_with_the_note,
+    );
+}
+
+fn search_keeps_wheel_spokes_independently_of_the_synchronous_schedule_case() {
     use rsim_routing::bgp::{BaseBgp, compute_on};
     for (problem, expected, stable) in [
         (
@@ -1526,6 +1791,7 @@ fn shared_cycles_and_wheels_match_separate_searches_after_group_renumbering() {
         for (i, network) in origin.networks.iter_mut().enumerate().skip(1) {
             network.spans.push(SourceSpan::line("origins", i as u32));
         }
+        let origin_networks = origin.networks.clone();
         let shared = lab.run_with_rounds();
         let held = compute_with(&lab.input, &lab.igp, &options, Some(&base)).unwrap();
         assert_eq!(held, shared);
@@ -1553,6 +1819,22 @@ fn shared_cycles_and_wheels_match_separate_searches_after_group_renumbering() {
         let reference = compute_with(&separate, &lab.igp, &options, None).unwrap();
         assert_eq!(reference.groups.len(), 5);
         assert_eq!(shared, reference);
+        let mut remapped = 0;
+        for net in &origin_networks {
+            let at = shared.routes.at("n0", "default", &net.key).unwrap();
+            let row = shared.routes.get(at).unwrap();
+            remapped += usize::from(matches!(row, std::borrow::Cow::Owned(_)));
+            assert!(matches!(
+                reference.routes.get(at),
+                Some(std::borrow::Cow::Borrowed(_))
+            ));
+            match row.as_ref() {
+                RouteState::Selected(s) => assert_eq!(s.best.spans, net.spans),
+                RouteState::Unknown(u) if count == 0 => assert_eq!(u.reason, Reason::NoConvergence),
+                _ => panic!("{row:?}"),
+            }
+        }
+        assert!(remapped > 0);
         for group in &shared.groups {
             match (&group.convergence, count) {
                 (Convergence::NoConvergence { cycle }, 0) => assert!(!cycle.changing.is_empty()),
@@ -1581,10 +1863,19 @@ fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
         gateway: Some(ip("192.0.2.1")),
         next: rsim_core::FunctionId::new("r1/eth1"),
     };
+    let bgp_only = install(candidates.clone(), false);
+    assert!(
+        bgp_only
+            .lookup(ip("203.0.113.42"))
+            .unwrap()
+            .1
+            .unknown
+            .is_some()
+    );
     candidates.push(Candidate::new(
         pfx(SPP_PREFIX),
         110,
-        Route::new(ospf, vec![via], vec![]),
+        Route::new(ospf, vec![via.clone()], vec![]),
     ));
     let fib = install(candidates, false);
     let (prefix, group) = fib.lookup(ip("203.0.113.42")).unwrap();
@@ -1595,6 +1886,7 @@ fn an_unknown_route_with_ibgp_paths_only_leaves_a_known_ospf_route() {
     let route = fib.get(&prefix).unwrap();
     assert_eq!(route.kind, ospf);
     assert!(route.unknown_reason().is_none());
+    assert_eq!(route.next_hops(), [via]);
 }
 
 #[test]

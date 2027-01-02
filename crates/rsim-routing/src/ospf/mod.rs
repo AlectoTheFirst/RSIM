@@ -1322,6 +1322,20 @@ pub struct Gap {
     pub reach: GapReach,
 }
 
+impl Gap {
+    /// A v3 area change can lack just the type of the destination area.
+    /// Keep other Router LSA holes with a zero link-state ID distinct.
+    fn missing_v3_area_type(area: AreaId) -> Self {
+        Self {
+            lsa_type: LsaType::Router,
+            lsid: Ipv4Addr::UNSPECIFIED,
+            area: Some(area),
+            detail: format!("the type of area {area} is not known"),
+            reach: GapReach::All,
+        }
+    }
+}
+
 /// The result of the calculation of one router over one database.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Calculation {

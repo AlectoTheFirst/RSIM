@@ -48,7 +48,9 @@ fn staged_peer_capture_survives_cancellation_and_reopens_with_exact_rows() {
             ssh.reply(&device.id, &command, result);
         }
     }
-    let routes = vec![json!({"protocol": "static", "selected": true}); 2049];
+    let routes = (0..2049)
+        .map(|i| json!({"protocol": "static", "selected": true, "metric": i}))
+        .collect::<Vec<_>>();
     for spec in source.sections(&device) {
         let value = match spec.name {
             "config" => json!({}),
@@ -195,6 +197,50 @@ fn staged_peer_capture_survives_cancellation_and_reopens_with_exact_rows() {
         batches.iter().map(|(_, b)| b.num_rows()).sum::<usize>(),
         rows
     );
+    use arrow_array::{Array, BooleanArray, StringArray, UInt64Array};
+    let mut ordinal = 0u64;
+    for (device, batch) in &batches {
+        assert_eq!(device, "router");
+        let text = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let numbers = |name: &str| {
+            batch
+                .column_by_name(name)
+                .unwrap()
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+        };
+        let selected = batch
+            .column_by_name("selected")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        for row in 0..batch.num_rows() {
+            for (field, expected) in [
+                ("device", "router"),
+                ("prefix", "198.51.100.0/24"),
+                ("protocol", "static"),
+            ] {
+                assert!(text(field).is_valid(row));
+                assert_eq!(text(field).value(row), expected, "{ordinal} {field}");
+            }
+            assert!(selected.is_valid(row) && selected.value(row), "{ordinal}");
+            for field in ["index", "metric"] {
+                assert!(numbers(field).is_valid(row));
+                assert_eq!(numbers(field).value(row), ordinal, "{ordinal} {field}");
+            }
+            ordinal += 1;
+        }
+    }
+    assert_eq!(ordinal, 2049);
     for (index, bytes) in expected.blobs {
         let hash = expected.sections[index].blob.unwrap();
         assert_eq!(reopened.read_blob(&hash).unwrap(), bytes);

@@ -657,6 +657,8 @@ mod tests {
     fn each_ospf_route_of_the_default_vrf_is_a_route_of_the_ospf_calculation() {
         let e = super::super::build::estate(1);
         let t = tables(&e);
+        let mut routers = std::collections::BTreeSet::new();
+        let mut proven = false;
         for (d, rib) in t.ribs.iter().enumerate() {
             let Some(computed) = super::super::ospf::routes(&e, d, e.devs[d].os, &t.redistributed)
             else {
@@ -666,6 +668,20 @@ mod tests {
                 .iter()
                 .filter(|r| r.vrf == "default" && r.kind == Kind::Ospf)
             {
+                routers.insert(e.devs[d].name.as_str());
+                if e.devs[d].name == "fra-core1" && r.prefix == (ip(10, 18, 255, 2), 32) {
+                    assert!(!proven);
+                    assert_eq!((r.external, r.metric), (false, 11));
+                    assert_eq!(
+                        r.paths,
+                        [Path {
+                            next_hop: Some(ip(10, 12, 250, 2)),
+                            iface: Some("Vlan900".into()),
+                            vxlan: None
+                        }]
+                    );
+                    proven = true;
+                }
                 assert!(
                     computed.iter().any(|c| c.prefix == r.prefix),
                     "{}: {:?}",
@@ -673,6 +689,10 @@ mod tests {
                     r.prefix
                 );
             }
+        }
+        assert!(proven, "missing Frankfurt loopback");
+        for dev in ["fra-core1", "fra-core2", "par-core1", "par-core2"] {
+            assert!(routers.contains(dev), "empty OSPF RIB at {dev}");
         }
     }
 

@@ -1274,9 +1274,38 @@ mod tests {
             of(Some(ReasonCode::NoLink), "no link on interface eth0"),
             None
         );
-        // Each cause of the list has a reason and the data that it needs.
-        for c in CAUSES {
-            assert!(!c.reason.is_empty() && !c.needs.is_empty(), "{}", c.cause);
+        let expected = [
+            (
+                "U15",
+                "a base whose computed route agrees with the collected route of the prefix",
+            ),
+            ("U16", "the BGP calculation of the route in the base"),
+            (
+                "U17",
+                "the BGP table of each device at the boundary of the twin",
+            ),
+            ("W0", "a route calculation of the protocol of the route"),
+            ("S4", "a spanning tree calculation"),
+            ("S4", "a spanning tree calculation"),
+            ("unhandled-stanza", "a handler of the stanza"),
+            (
+                "routing_budget",
+                "a complete calculation of the affected routes within the stated limits",
+            ),
+            ("routing_internal", "a corrected routing calculation"),
+            (
+                "convergence",
+                "a route calculation that converges to one state",
+            ),
+            (
+                "session",
+                "a decided filter result and a known route to the peer",
+            ),
+        ];
+        assert_eq!(CAUSES.len(), expected.len());
+        for (c, (id, need)) in CAUSES.iter().zip(expected) {
+            assert!(!c.reason.is_empty(), "{id}");
+            assert_eq!((c.cause, c.needs), (id, need), "{id}");
         }
     }
 

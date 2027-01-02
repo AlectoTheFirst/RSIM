@@ -89,38 +89,40 @@ fn each_tunnel_is_a_candidate_and_both_deliver() {
         );
         let reply = a.reply_of(i).expect("the reply ran");
         assert_eq!(reply.verdict(), Some(&deliver("host1")));
+        let b = &b[i];
+        let (src, dst) = [
+            ("198.51.100.1", "203.0.113.1"),
+            ("172.16.1.1", "172.16.9.1"),
+        ][i];
+        let step = b
+            .steps
+            .iter()
+            .find(|s| s.function.as_str() == format!("{transport}/route"))
+            .unwrap();
+        let w = step.input.witness().unwrap().current;
+        assert_eq!(w.src_ip, FieldValue::Known(ip(src)));
+        assert_eq!(w.dst_ip, FieldValue::Known(ip(dst)));
+        assert_eq!(w.protocol, FieldValue::Known(PROTO_UDP));
+        assert_eq!(w.dst_port, FieldValue::Known(2426));
+        assert_eq!(
+            w.encap,
+            vec![Encap::Vcmp {
+                src: ip(src),
+                dst: ip(dst),
+                segment: 0,
+            }]
+        );
+        let inner = w.inner.expect("the inner header");
+        assert_eq!(inner.dst_ip, FieldValue::Known(ip("10.9.0.10")));
+        assert_eq!(inner.dst_port, FieldValue::Known(443));
+        let end = b.packets.witness().unwrap().current;
+        assert!(end.encap.is_empty() && end.inner.is_none());
+        assert_eq!(end, *inner);
+        assert_eq!(end.src_ip, FieldValue::Known(ip("10.1.0.10")));
+        assert_eq!(end.src_port, FieldValue::Known(40000));
+        assert_eq!(end.protocol, FieldValue::Known(rsim_core::PROTO_TCP));
     }
     assert_eq!(a.verdict(), Some(&deliver("host9")));
-}
-
-#[test]
-fn the_packets_on_a_transport_have_the_vcmp_header_and_the_inner_header() {
-    let twin = twin(SdwanOpts::default());
-    let a = run(&twin, &web());
-    let b = &a.branches().next().unwrap();
-    let step = b
-        .steps
-        .iter()
-        .find(|s| s.function.as_str() == "internet/route")
-        .unwrap();
-    let w = step.input.witness().unwrap().current;
-    assert_eq!(w.src_ip, FieldValue::Known(ip("198.51.100.1")));
-    assert_eq!(w.dst_ip, FieldValue::Known(ip("203.0.113.1")));
-    assert_eq!(w.protocol, FieldValue::Known(PROTO_UDP));
-    assert_eq!(w.dst_port, FieldValue::Known(2426));
-    assert_eq!(
-        w.encap,
-        vec![Encap::Vcmp {
-            src: ip("198.51.100.1"),
-            dst: ip("203.0.113.1"),
-            segment: 0,
-        }]
-    );
-    let inner = w.inner.expect("the inner header");
-    assert_eq!(inner.dst_ip, FieldValue::Known(ip("10.9.0.10")));
-    assert_eq!(inner.dst_port, FieldValue::Known(443));
-    let end = b.packets.witness().unwrap().current;
-    assert!(end.encap.is_empty() && end.inner.is_none());
 }
 
 #[test]
@@ -169,16 +171,65 @@ fn a_tunnel_that_is_down_is_no_candidate() {
 }
 
 #[test]
-fn a_tunnel_state_that_is_not_collected_gives_unknown() {
-    let twin = twin(SdwanOpts {
-        private_tunnel: TunnelState::NotCollected,
-        ..SdwanOpts::default()
-    });
-    let a = run(&twin, &web());
-    let b: Vec<_> = a.branches().collect();
-    assert_eq!(b.len(), 1);
-    assert_eq!(code(b[0].verdict), Some(ReasonCode::NotCollected));
-    assert_eq!(b[0].steps.last().unwrap().function.as_str(), SELECT);
+fn an_unread_private_tunnel_changes_the_verdict_only_when_its_outcome_differs() {
+    for deny in [false, true] {
+        let network = |private_tunnel| {
+            twin(SdwanOpts {
+                private_tunnel,
+                internet_denies_vcmp: deny,
+                ..SdwanOpts::default()
+            })
+        };
+        let a = run(&network(TunnelState::NotCollected), &web());
+        let b: Vec<_> = a.branches().collect();
+        assert_eq!(b.len(), 2);
+        let select = b[1]
+            .steps
+            .iter()
+            .find(|step| step.function.as_str() == SELECT)
+            .unwrap();
+        assert!(
+            select
+                .assumption
+                .as_deref()
+                .unwrap()
+                .contains("tunnel state to hub1 not collected")
+        );
+        assert!(select.provenance.iter().any(|s| s.first_line == 24));
+        assert_eq!(
+            select.alternative.as_ref().unwrap().kind,
+            AlternativeKind::Candidate
+        );
+        assert_eq!(b[1].verdict, &deliver("host9"));
+        let reverse = a.reply_of(1).unwrap();
+        let paths: Vec<_> = reverse.branches().collect();
+        assert_eq!(paths.len(), 2);
+        assert_eq!(paths[1].verdict, &deliver("host1"));
+        if deny {
+            assert!(matches!(paths[0].verdict, Verdict::Drop(r) if r.code == ReasonCode::Denied));
+            assert_eq!(
+                paths[0].steps.last().unwrap().function.as_str(),
+                "internet/acl"
+            );
+            assert!(matches!(reverse.verdict(), Some(Verdict::Unknown(r))
+                if r.code == ReasonCode::SelectionNotCollected && r.detail.contains("hub1/sdwan/select/0/branch1")));
+        } else {
+            assert_eq!(reverse.verdict(), Some(&deliver("host1")));
+        }
+        let down = run(&network(TunnelState::Down), &web());
+        assert_eq!(down.branches().count(), 1);
+        assert_eq!(down.verdict(), Some(b[0].verdict));
+        if deny {
+            assert!(matches!(b[0].verdict, Verdict::Drop(r) if r.code == ReasonCode::Denied));
+            assert_eq!(b[0].steps.last().unwrap().function.as_str(), "internet/acl");
+            assert!(a.reply_for(&b[0]).is_none());
+            assert!(matches!(a.verdict(), Some(Verdict::Unknown(r))
+                if r.code == ReasonCode::SelectionNotCollected && r.detail.contains(SELECT)));
+        } else {
+            assert_eq!(b[0].verdict, &deliver("host9"));
+            assert_eq!(a.verdict(), Some(&deliver("host9")));
+        }
+    }
 }
 
 #[test]

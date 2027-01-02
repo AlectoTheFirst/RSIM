@@ -5,9 +5,10 @@ import pathJson from "../../crates/rsim-cli/tests/golden/leaf-spine.json?raw";
 import setJson from "../../crates/rsim-cli/tests/golden/set-mini-enterprise.json?raw";
 import missedRoute from "../../crates/rsim-cli/tests/golden/leaf-spine-no-route.json?raw";
 import routingJson from "../../crates/rsim-cli/tests/integration/routing_reasons.json?raw";
-import { useMemo } from "preact/hooks";
+import { useTraceLadder } from "../src/ladder/Trace";
+import * as layout from "../src/ladder/layout";
 import { act } from "preact/test-utils";
-import { answerFunctionWidth, functionNames, functionWidth, ladderOf, decidingStep, detailSources, ladder } from "../src/ladder/layout";
+import { decidingStep, detailSources, ladder } from "../src/ladder/layout";
 import { VerdictText } from "../src/ladder/Ladder";
 import { StepPanel } from "../src/ladder/StepPanel";
 import { unknownLabel } from "../src/ladder/setLayout";
@@ -48,10 +49,21 @@ it.each([["path", pathJson], ["set", setJson]])("restores every listed %s field,
 it("shares repeated evidence across 512 paths without merging their identities", () => {
   const wire = compact(path);
   const answer = wire.result.answer;
-  answer.replies = [];
+  const forward = wire.trace.branches[0]!, returns = wire.trace.branches.slice(2);
+  const distinct = (ids: number[], fn: string) => [
+    ...ids.slice(0, -1), wire.trace.steps.push({ ...wire.trace.steps[ids.at(-1)!]!, function: fn }) - 1,
+  ];
   answer.branches = Array.from({ length: 512 }, (_, index) => ({ ...answer.branches[0]!, index }));
-  wire.trace.branches = answer.branches.map(() => [...wire.trace.branches[0]!]);
-  const { branches } = expandTrace(wire).answer;
+  answer.replies[1]!.forward_branch = 257;
+  wire.trace.branches = [
+    ...answer.branches.map((b) => b.index === 257 ? distinct(forward, "leaf2/alternate") : [...forward]),
+    ...returns.map((ids, i) => distinct(ids, "leaf1/return-" + i)),
+  ];
+  const { branches, replies } = expandTrace(wire).answer;
+  expect(branches[257]!.steps.at(-1)!.function).toBe("leaf2/alternate");
+  expect(replies.map((r) => [r.forward_branch, r.answer!.branches.map((b) => b.steps.at(-1)!.function)])).toEqual([
+    [0, ["leaf1/return-0", "leaf1/return-1"]], [257, ["leaf1/return-2", "leaf1/return-3"]],
+  ]);
   expect(branches.map(b => b.index)).toEqual(Array.from({ length: 512 }, (_, i) => i));
   expect(branches[511]!.steps).toStrictEqual(path.answer.branches[0]!.steps);
   expect(branches[511]!.steps[0]).toBe(branches[0]!.steps[0]);
@@ -101,7 +113,9 @@ function visibleText(children: ComponentChildren): string {
     : String(node)).join("");
 }
 
-it.each(routingReasons)("renders the forwarding cause $reason.detail with its evidence", ({ reason, provenance }) => {
+it.each(routingReasons.map(row => ({
+  ...row, cause: row.reason.detail.split(", ")[1]?.split(":")[0],
+})))("renders $reason.code with $cause evidence", ({ reason, provenance }) => {
   const file = JSON.parse(missedRoute) as PathAnswer;
   const failure = file.answer.branches[0]!;
   const last = failure.steps.at(-1)!;
@@ -166,17 +180,17 @@ it("sizes repeated reply steps without expanding unselected paths on a rerender"
   const container = { childNodes: [] } as unknown as HTMLElement;
   const widths: number[] = [];
   const keys: string[] = [];
-  const measured = vi.fn(answerFunctionWidth);
+  const measured = vi.spyOn(layout, "answerFunctionWidth");
   function Probe(props: { a: Answer; pixels: number; branch: number; level: "function" | "device" }) {
     const { a, pixels, branch, level } = props;
-    widths.push(useMemo(() => measured(a, pixels), [a, pixels]));
-    const model = ladderOf(a, level, [{ replyOf: null, branch: 0 }, { replyOf: 0, branch }]);
-    keys.push(model.rows.at(-1)!.key);
+    const { model, fnWidth } = useTraceLadder(a, a, level, { replyOf: null, branch: 0 }, { replyOf: 0, branch }, false, pixels);
+    widths.push(fnWidth);
+    keys.push(model!.rows.at(-1)!.key);
     return null;
   }
   for (const count of [32, 1024]) {
     const a = make("x".repeat(26), count);
-    const unselected = vi.spyOn(a.branches[1]!, "steps", "get");
+    const unselected = [...a.branches.slice(1), ...a.replies[0]!.answer!.branches.slice(2)].map((b) => vi.spyOn(b, "steps", "get"));
     measured.mockClear();
     const draw = async (answer: Answer, pixels: number, branch: number, level: "function" | "device") =>
       act(() => render(h(Probe, { a: answer, pixels, branch, level }), container));
@@ -187,12 +201,11 @@ it("sizes repeated reply steps without expanding unselected paths on a rerender"
     expect(keys.slice(-3)).toEqual(["r0.0.51", "r0.1.51", "r0.1.51"]);
     await draw(a, 11, 1, "function");
     expect(measured).toHaveBeenCalledTimes(2);
-    expect(unselected).not.toHaveBeenCalled();
-    const legacy = functionNames(a);
-    expect(widths.slice(-4)).toEqual([8, 8, 8, 11].map(pixels => functionWidth(legacy, pixels)));
+    expect(unselected.flatMap((spy) => spy.mock.calls)).toEqual([]);
+    expect(widths.slice(-4)).toEqual([218, 218, 218, 248]);
     const other = make("out", count);
     await draw(other, 11, 1, "function");
-    expect(widths.at(-1)).toBe(functionWidth(["out"], 11));
+    expect(widths.at(-1)).toBe(152);
   }
   await act(() => render(null, container));
 });

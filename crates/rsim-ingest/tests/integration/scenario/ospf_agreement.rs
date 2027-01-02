@@ -37,18 +37,29 @@ router bgp 64502
 fn configured_default_attributes_are_independent_of_flooded_observations() {
     use rsim_guard::ospf::Category;
 
-    // The later numbered deny cannot override permit 10. NX-OS ignores
-    // the match for this command. A tag-only change leaves the path intact.
-    let map =
-        "route-map ANNOUNCE deny 20\nroute-map ANNOUNCE permit 10\n  match tag 999\n  set tag 42\n";
-    for tag in [42, 7, 0, 42] {
-        let inputs = mapped_inputs(tag, map);
+    // NX-OS 10.1 Unicast Routing Guide, OSPFv2 default-information
+    // originate: match statements are ignored for this command. Exercise
+    // a matching and a nonmatching observed tag and a map with no match.
+    for (tag, clause) in [
+        (42, "match tag 42"),
+        (42, "match tag 999"),
+        (7, "match tag 7"),
+        (7, "match tag 999"),
+        (0, ""),
+    ] {
+        let map = format!(
+            "route-map ANNOUNCE deny 20\nroute-map ANNOUNCE permit 10\n  {clause}\n  set tag 42\n"
+        );
+        let inputs = mapped_inputs(tag, &map);
         let held = assemble(inputs.clone());
         for device in ["r1", "r2", "r3"] {
-            let row = held.ospf_guard[device]
+            let rows = held.ospf_guard[device]
                 .iter()
-                .find(|r| r.lsa_type == LsaType::External)
-                .unwrap();
+                .filter(|r| r.lsa_type == LsaType::External)
+                .collect::<Vec<_>>();
+            let [row] = rows.as_slice() else {
+                panic!("{device}: {rows:?}")
+            };
             assert_eq!(
                 row.collected_spans,
                 [SourceSpan::line(format!("{device}/ospf"), 104)]
@@ -94,7 +105,13 @@ fn configured_default_attributes_are_independent_of_flooded_observations() {
                 (route.metric, route.tag, route.next_hop),
                 (1, Some(42), Some(ip("198.51.100.10")))
             );
-            let (devices, verdict) = path(&run(&twin(e), "198.18.0.1"));
+            let a = run(&twin(e), "198.18.0.1");
+            assert!(
+                matches!(a.verdict(),Some(rsim_core::Verdict::Drop(r)) if r.code==rsim_core::ReasonCode::NoRoute),
+                "{:?}",
+                text(&a)
+            );
+            let (devices, verdict) = path(&a);
             assert_eq!(devices, expected);
             assert_eq!(verdict, VerdictKind::Drop);
         }

@@ -119,6 +119,18 @@ async fn the_first_cycle_keeps_each_text_answer() {
     assert!(r.snapshot.is_some() && r.failed.is_empty(), "{r:?}");
     for s in ["config", "version", "interfaces", "lldp", "vrfs", "rib"] {
         assert_eq!(status(&e, s), SectionStatus::Fresh, "{s}");
+        let hash = latest(&e).devices["x1"]
+            .sections
+            .iter()
+            .find(|r| r.name == s)
+            .unwrap()
+            .blob
+            .unwrap();
+        assert_eq!(
+            e.c.store().read_blob(&hash).unwrap(),
+            fixture(file(s).unwrap()).replace("HOST", "x1").as_bytes(),
+            "{s}"
+        );
     }
     for s in ["cdp", "arp", "inventory", "hsrp", "vrrp"] {
         assert!(matches!(status(&e, s), SectionStatus::Absent { .. }), "{s}");

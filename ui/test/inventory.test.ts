@@ -1,5 +1,6 @@
 // The Inventory page as data, on a hand-built inventory with documentation
 // addresses.
+import { checkCases } from "./cases";
 import { afterEach, describe, expect, it } from "vitest";
 import { ignoreDevice, listIgnoredDevices, stopIgnoringDevice } from "../src/api/client";
 import {
@@ -8,6 +9,7 @@ import {
   type Vendors,
   ageText,
   arrange,
+  foldKey,
   cellState,
   sshState,
   sshText,
@@ -62,7 +64,6 @@ import {
   deviceMatches,
   draftOrigin,
   factNames,
-  foldKey,
   listRows,
   seenChars,
   ignoredChars,
@@ -192,20 +193,20 @@ describe("arrangement", () => {
 });
 
 describe("cells of the settings", () => {
-  it("draws a hairline for an inherited value under its group row", () => {
-    expect(cellState("cred-a", "group", true)).toEqual({ kind: "inherit" });
-    expect(cellState(null, "default", true)).toEqual({ kind: "inherit" });
-  });
-
-  it("prints an override in each arrangement", () => {
-    expect(cellState("cred-a", "device", true)).toEqual({ kind: "override", text: "cred-a" });
-    expect(cellState("cred-a", "device", false)).toEqual({ kind: "override", text: "cred-a" });
-  });
-
-  it("prints an inherited value with no group row, and a hatch for no value", () => {
-    expect(cellState("cred-a", "group", false)).toEqual({ kind: "value", text: "cred-a" });
-    expect(cellState(null, "default", false)).toEqual({ kind: "none" });
-  });
+  it("draws a hairline for an inherited value under its group row", checkCases([
+    ["draws a hairline for an inherited value under its group row", () => {
+      expect(cellState("cred-a", "group", true)).toEqual({ kind: "inherit" });
+      expect(cellState(null, "default", true)).toEqual({ kind: "inherit" });
+    }],
+    ["prints an override in each arrangement", () => {
+      expect(cellState("cred-a", "device", true)).toEqual({ kind: "override", text: "cred-a" });
+      expect(cellState("cred-a", "device", false)).toEqual({ kind: "override", text: "cred-a" });
+    }],
+    ["prints an inherited value with no group row, and a hatch for no value", () => {
+      expect(cellState("cred-a", "group", false)).toEqual({ kind: "value", text: "cred-a" });
+      expect(cellState(null, "default", false)).toEqual({ kind: "none" });
+    }],
+  ]));
 
   it("gives the SSH algorithms and mode and the TLS trust, with the defaults for none", () => {
     expect(sshText(null, undefined)).toBe("modern exec");
@@ -217,6 +218,8 @@ describe("cells of the settings", () => {
 
   it("prints the SSH cell of a device as an override when the device sets one of its 2 settings", () => {
     expect(sshState(R2.settings, true)).toEqual({ kind: "override", text: "legacy shell" });
+    expect(sshState({ ...R1.settings, ssh_algorithms: r("legacy", "device") }, true)).toEqual({ kind: "override", text: "legacy exec" });
+    expect(sshState({ ...R1.settings, ssh_mode: r("shell", "device") }, true)).toEqual({ kind: "override", text: "modern shell" });
     expect(sshState(R1.settings, true)).toEqual({ kind: "inherit" });
     expect(sshState(R1.settings, false)).toEqual({ kind: "value", text: "modern exec" });
     expect(trustState(R1.settings, true)).toEqual({ kind: "inherit" });
@@ -228,13 +231,14 @@ describe("the trust cell of an SSH device", () => {
   const pin = { device: "r1", address: "192.0.2.1", port: 22, key_type: "ssh-ed25519", fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU", snapshot: "snapshot-2026-12-10-080000" };
   const pins = pinsByDevice([pin]);
 
-  it("gives the key type and the fingerprint of a device with a pin", () => {
-    expect(pinState(pins.get("r1"))).toEqual({ kind: "value", text: "ssh-ed25519 SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU" });
-  });
-
-  it("gives no value for a device with no pin", () => {
-    expect(pinState(pins.get("r2"))).toEqual({ kind: "none" });
-  });
+  it("gives the key type and the fingerprint of a device with a pin", checkCases([
+    ["gives the key type and the fingerprint of a device with a pin", () => {
+      expect(pinState(pins.get("r1"))).toEqual({ kind: "value", text: "ssh-ed25519 SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU" });
+    }],
+    ["gives no value for a device with no pin", () => {
+      expect(pinState(pins.get("r2"))).toEqual({ kind: "none" });
+    }],
+  ]));
 
   it("gives the key types of the pins of the devices of a group, and null for a group with no pin", () => {
     expect(groupPinText([R1, R2], pins)).toBe("ssh-ed25519");
@@ -295,17 +299,18 @@ describe("the calls of Ignore and Stop ignoring", () => {
     globalThis.fetch = real;
   });
 
-  it("puts the name of the device and gives the inventory version", async () => {
-    answer({ version: 8 });
-    await expect(ignoreDevice("ap 7")).resolves.toBe(8);
-    expect(sent).toEqual(["PUT /v1/inventory/ignored-devices/ap%207"]);
-  });
-
-  it("deletes the name of the device and gives the inventory version", async () => {
-    answer({ version: 9 });
-    await expect(stopIgnoringDevice("ap-7")).resolves.toBe(9);
-    expect(sent).toEqual(["DELETE /v1/inventory/ignored-devices/ap-7"]);
-  });
+  it("puts the name of the device and gives the inventory version", checkCases([
+    ["puts the name of the device and gives the inventory version", async () => {
+      answer({ version: 8 });
+      await expect(ignoreDevice("ap 7")).resolves.toBe(8);
+      expect(sent).toEqual(["PUT /v1/inventory/ignored-devices/ap%207"]);
+    }],
+    ["deletes the name of the device and gives the inventory version", async () => {
+      answer({ version: 9 });
+      await expect(stopIgnoringDevice("ap-7")).resolves.toBe(9);
+      expect(sent).toEqual(["DELETE /v1/inventory/ignored-devices/ap-7"]);
+    }],
+  ]));
 
   it("reads the ignored devices", async () => {
     const devices = [{ name: "ap-7", actor: "ana", at: "2026-12-10T08:15:30.123456Z" }];
@@ -333,6 +338,14 @@ describe("facts of the twin", () => {
   it("gives a store device with no row of its own the newest time of its rows", () => {
     expect(facts.get("console-1")).toEqual({ serial: null, serialReason: null, platform: null, platformReason: null, collectedAt: "2026-01-01T00:01:00Z" });
     expect(facts.get("ap-1")?.collectedAt).toBe("2026-01-01T00:01:00Z");
+    const children = [
+      ["first", "console", "A", "2026-01-01T00:00:00Z"],
+      ["last", "console", "B", "2026-01-01T00:01:00Z"],
+    ];
+    for (const list of [children, [...children].reverse()]) {
+      const byDevice = factsByName(["device", "store_device", "serial", "collected_at"], list);
+      expect(byDevice.get("console")).toEqual({ serial: null, serialReason: null, platform: null, platformReason: null, collectedAt: "2026-01-01T00:01:00Z" });
+    }
   });
 
   it("gives the age of the last cycle, not known with no facts row, and a hatch with no collector", () => {
@@ -348,11 +361,18 @@ describe("facts of the twin", () => {
     const rows = factsByName(["device", "store_device", "collected_at", "collection_state", "config_collected_at", "failed_sections"], [
       ["r1", "r1", time, "failed", good, ["config"]],
       ["ap-1", "console-1", time, "partial", null, ["clients"]],
+      ["r2", "r2", time, "unavailable", null, ["interfaces", "arp"]],
     ]);
     expect(lastCycle(VENDORS, R1, rows.get("r1"), Date.parse(time))).toEqual({
       kind: "failure", text: "failed", detail: `${time}, config, Last configuration ${good}`,
     });
     expect(rows.get("console-1")?.collection?.state).toBe("partial");
+    expect(lastCycle(VENDORS, R1, rows.get("console-1"), Date.parse(time))).toEqual({
+      kind: "failure", text: "partial", detail: time + ", clients",
+    });
+    expect(lastCycle(VENDORS, R2, rows.get("r2"), Date.parse(time))).toEqual({
+      kind: "failure", text: "unavailable", detail: time + ", interfaces, arp",
+    });
   });
 
   it("writes an age in seconds, minutes, hours and days", () => {
@@ -374,10 +394,17 @@ describe("credentials and routes", () => {
     expect(usedByRoutes(INV, "cred-a")).toBe(false);
   });
 
-  it("names the source of a credential", () => {
-    expect(secretFrom(INV.credentials[0]!)).toBe("env file, key");
-    expect(secretFrom(INV.credentials[2]!)).toBe("env URL, key");
-  });
+  it("names the source of a credential", checkCases([
+    ["names the source of a credential", () => {
+      expect(secretFrom(INV.credentials[0]!)).toBe("env file, key");
+      expect(secretFrom(INV.credentials[2]!)).toBe("env URL, key");
+    }],
+    ["names a managed source by its kind", () => {
+      const managed = { name: "lab", source: "managed" as const, kind: "password" as const, user: "ro", description: "lab routers", secret_revision: 2 };
+      expect(secretFrom(managed)).toBe("managed password");
+      expect(secretFrom({ ...managed, kind: "api-key", user: null })).toBe("managed API key");
+    }],
+  ]));
 
   it("gives the hops of a route and its credentials", () => {
     expect(hops(INV, INV.routes[0]!)).toEqual([]);
@@ -554,6 +581,7 @@ describe("edits of routes and jump hosts", () => {
   it("changes the order of the jump hosts and keeps the proxy", () => {
     const r = INV.routes[2]!;
     expect(routeBody(r, { ...routeFields(r), jumps: ["hop-1"] })).toEqual({ ...r, jumps: ["hop-1"] });
+    expect(routeBody(r, { ...routeFields(r), jumps: ["hop-1", "hop-2"] })).toEqual({ ...r, jumps: ["hop-1", "hop-2"] });
     expect(routeBody(r, routeFields(r))).toEqual(r);
   });
 
@@ -600,11 +628,6 @@ describe("view in the URL", () => {
 describe("the credential form", () => {
   const managed = { name: "lab", source: "managed" as const, kind: "password" as const, user: "ro", description: "lab routers", secret_revision: 2 };
   const PEM = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n-----END OPENSSH PRIVATE KEY-----\n";
-
-  it("names a managed source by its kind", () => {
-    expect(secretFrom(managed)).toBe("managed password");
-    expect(secretFrom({ ...managed, kind: "api-key", user: null })).toBe("managed API key");
-  });
 
   it("needs the secret of a new managed credential and keeps a stored one", () => {
     const f = { ...credentialFields(), user: "ro" };
@@ -682,16 +705,18 @@ describe("the device list", () => {
     expect(rows.map((r) => (r.kind === "group" ? `group ${r.section.key} ${r.count}` : `device ${r.device.name}`))).toEqual(["group g-vyos 1", "device r1"]);
   });
 
-  it("gives a section with no key its own fold key", () => {
-    const bySite = arrange(INV, DEVICES, "site");
-    expect(bySite.map(foldKey)).toEqual(["=s1", "=s2", ""]);
-  });
-
   it("draws 10,000 devices in 40 groups as 10,040 rows", () => {
     const groups = Array.from({ length: 40 }, (_, i) => ({ name: `g-${String(i).padStart(2, "0")}`, vendor: "vyos", settings: {} }));
     const devices = Array.from({ length: 10_000 }, (_, i) => resolved(`d-${i}`, groups[i % 40]!.name, "vyos", {}));
     const inv: Inventory = { ...INV, groups, devices: [] };
-    expect(listRows(arrange(inv, devices, "device group"), new Set(), "").length).toBe(10_040);
+    const rows = listRows(arrange(inv, devices, "device group"), new Set(), "");
+    expect(rows).toHaveLength(10_040);
+    for (const [i, group] of groups.entries()) {
+      const start = 251 * i;
+      expect(rows[start]).toMatchObject({ kind: "group", section: { key: group.name }, count: 250 });
+      const names = rows.slice(start + 1, start + 251).map((row) => row.kind === "device" ? row.device.name : null);
+      expect(names.sort(), group.name).toEqual(Array.from({ length: 250 }, (_, j) => "d-" + (i + 40 * j)).sort());
+    }
   });
 
   it("sizes each text column by its longest text, with a floor", () => {
@@ -719,17 +744,18 @@ describe("the device list", () => {
 describe("origins of the settings in a panel", () => {
   const field = (k: string) => SETTING_FIELDS.find((f) => f.key === k)!;
 
-  it("gives the device for a set text, else the group, else the default", () => {
-    const group = { credential: "cred-a" };
-    expect(draftOrigin(field("credential"), { credential: "cred-hop" }, group, "device")).toBe("device");
-    expect(draftOrigin(field("credential"), { credential: " " }, group, "device")).toBe("group");
-    expect(draftOrigin(field("ssh_mode"), {}, group, "device")).toBe("default");
-  });
-
-  it("gives the group for a set text of a group, else the default", () => {
-    expect(draftOrigin(field("interval_seconds"), { interval_seconds: "300" }, null, "group")).toBe("group");
-    expect(draftOrigin(field("interval_seconds"), { interval_seconds: "" }, null, "group")).toBe("default");
-  });
+  it("gives the device for a set text, else the group, else the default", checkCases([
+    ["gives the device for a set text, else the group, else the default", () => {
+      const group = { credential: "cred-a" };
+      expect(draftOrigin(field("credential"), { credential: "cred-hop" }, group, "device")).toBe("device");
+      expect(draftOrigin(field("credential"), { credential: " " }, group, "device")).toBe("group");
+      expect(draftOrigin(field("ssh_mode"), {}, group, "device")).toBe("default");
+    }],
+    ["gives the group for a set text of a group, else the default", () => {
+      expect(draftOrigin(field("interval_seconds"), { interval_seconds: "300" }, null, "group")).toBe("group");
+      expect(draftOrigin(field("interval_seconds"), { interval_seconds: "" }, null, "group")).toBe("default");
+    }],
+  ]));
 
   it("hides BGP on HTTPS, TLS CA file unless trust is ca, and interval when manual", () => {
     expect(usedSetting(field("capture_bgp"), VENDORS, "vyos")).toBe(true);

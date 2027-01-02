@@ -119,6 +119,13 @@ const HANDLED_WORDS: &[&str] = &[
 
 #[test]
 fn the_neighbour_lines_are_handled_and_read_in_each_vrf_state() {
+    crate::cases::check!(
+        the_neighbour_lines_are_handled_and_read_in_each_vrf_state_case,
+        a_vrf_without_rows_keeps_its_routing_lines_unhandled,
+    );
+}
+
+fn the_neighbour_lines_are_handled_and_read_in_each_vrf_state_case() {
     for (vendor, path) in FIXTURES {
         let config = fixture(path);
         for rows in [Rows::All, Rows::None, Rows::DefaultOnly] {
@@ -154,7 +161,6 @@ fn the_neighbour_lines_are_handled_and_read_in_each_vrf_state() {
     }
 }
 
-#[test]
 fn a_vrf_without_rows_keeps_its_routing_lines_unhandled() {
     let (cov, _) = coverage("iosxe", &fixture(IOSXE), Rows::DefaultOnly);
     let paths: Vec<&str> = cov.unhandled.keys().map(String::as_str).collect();
@@ -335,6 +341,13 @@ fn iosxr_groups_local_as_and_the_vrf_neighbour() {
 
 #[test]
 fn iosxe_templates_peer_groups_default_activation_and_a_listen_range() {
+    crate::cases::check!(
+        iosxe_templates_peer_groups_default_activation_and_a_listen_range_case,
+        iosxe_no_bgp_default_ipv4_unicast_needs_an_activate_line,
+    );
+}
+
+fn iosxe_templates_peer_groups_default_activation_and_a_listen_range_case() {
     let e = estate("iosxe", fixture(IOSXE), SessionSections::new());
     let f = &e.bgp["d1"];
     let isp = peer(f, "default", "198.51.100.1");
@@ -362,7 +375,6 @@ fn iosxe_templates_peer_groups_default_activation_and_a_listen_range() {
     assert_eq!(f.len(), 4);
 }
 
-#[test]
 fn iosxe_no_bgp_default_ipv4_unicast_needs_an_activate_line() {
     let config = String::from_utf8(fixture(IOSXE)).unwrap().replace(
         " bgp router-id 192.0.2.255\n",
@@ -467,6 +479,19 @@ fn a_failed_read_keeps_the_neighbours_with_the_outcome() {
     )]);
     let e = estate("iosxe", fixture(IOSXE), sessions);
     let f = &e.bgp["d1"];
+    assert_eq!(f.len(), 4);
+    for (vrf, address) in [
+        ("default", "198.51.100.1"),
+        ("default", "192.0.2.254"),
+        ("default", "198.51.100.128/26"),
+        ("RED", "203.0.113.2"),
+    ] {
+        assert_eq!(peer(f, vrf, address).section.outcome, Outcome::Failed);
+    }
+    assert_eq!(
+        peer(f, "default", "198.51.100.128/26").source,
+        PeerSource::ListenRange
+    );
     assert!(f.iter().all(|x| x.section.outcome == Outcome::Failed));
     assert!(f.iter().all(|x| x.sessions.is_empty()));
 }

@@ -412,15 +412,23 @@ fn settings(data: &Path) -> Settings {
 }
 
 fn with_db(name: &str, data: &Path, key: bool) -> Option<(State, tokio::runtime::Runtime)> {
+    with_database(name, data, key).map(|(s, rt, _)| (s, rt))
+}
+
+fn with_database(
+    name: &str,
+    data: &Path,
+    key: bool,
+) -> Option<(State, tokio::runtime::Runtime, Arc<rsim_inventory::Db>)> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .unwrap();
-    let db = rt.block_on(rsim_inventory::test_database(name))?;
+    let db = Arc::new(rt.block_on(rsim_inventory::test_database(name))?);
     let scenarios = rsim_api::whatif_store::PgScenarioStore::new(&db, rt.handle().clone());
     let suites = rsim_api::whatif_store::PgSuiteStore::new(&db, rt.handle().clone());
-    let mut inv = InventoryHandle::new(Arc::new(db), rt.handle().clone());
+    let mut inv = InventoryHandle::new(db.clone(), rt.handle().clone());
     if key {
         inv = inv.with_secret_key(rsim_inventory::SecretKey::parse(&"cd".repeat(32)).unwrap());
     }
@@ -429,7 +437,7 @@ fn with_db(name: &str, data: &Path, key: bool) -> Option<(State, tokio::runtime:
         .with_scenarios(Scenarios::with_store(Arc::new(scenarios)))
         .with_suites(rsim_cli::suites::Suites::with_store(Arc::new(suites)))
         .with_github_test_mode();
-    Some((s, rt))
+    Some((s, rt, db))
 }
 
 fn send(
@@ -631,6 +639,15 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
         "1111111111111111111111111111111111111111"
     );
     assert_eq!(wan1["description"], "from git");
+    let link = |scenario: &Value, port: u8| {
+        assert_eq!(scenario["layers"].as_array().unwrap().len(), 1);
+        assert_eq!(scenario["layers"][0]["title"], "link");
+        assert_eq!(
+            scenario["layers"][0]["edits"],
+            json!([format!("link-down r1:Ethernet1/{port}")])
+        );
+    };
+    link(&wan1, 1);
     assert_eq!(wan1["revisions"][0]["action"], "sync 1111111");
     assert_eq!(wan1["revisions"][0]["author"], "github:ann");
     assert!(wan1.get("sync_error").is_none(), "{wan1:#}");
@@ -641,7 +658,7 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
     );
     assert_eq!(bad["layers"], json!([]));
     let suites = expect(call(&s, "GET", "/v1/suites", None, &admin), 200);
-    assert!(suites.to_string().contains("\"edge\""), "{suites:#}");
+    assert_eq!(suites["suites"], json!([{"suite":"edge","assertions":0}]));
     let r = call(
         &s,
         "PATCH",
@@ -685,6 +702,7 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
     assert_eq!(pr["pr_number"], 7);
     assert_eq!(pr["source_ref"], "change-wan1");
     assert_eq!(pr["source_sha"], head1);
+    link(&pr, 2);
     assert_eq!(pr["revisions"][0]["author"], "github:bob");
     let head2 = "8888888888888888888888888888888888888888";
     {
@@ -695,6 +713,7 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
     sync(&s, &admin);
     let pr = scenario(&s, "wan1--pr-7", &admin);
     assert_eq!(pr["source_sha"], head2);
+    link(&pr, 3);
     assert_eq!(pr["revisions"].as_array().unwrap().len(), 2);
     assert_eq!(pr["revisions"][1]["action"], "sync 8888888");
     repo.lock().unwrap().pulls.clear();
@@ -769,6 +788,7 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
     let wan1 = scenario(&s, "wan1", &admin);
     assert_eq!(wan1["revisions"].as_array().unwrap().len(), 2);
     assert_eq!(wan1["revisions"][1]["action"], "sync 2222222");
+    link(&wan1, 2);
     assert_eq!(
         call(&s, "GET", "/v1/scenarios/bad", None, &admin).status,
         404
@@ -783,6 +803,7 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
     s.wait_store();
     let wan1 = scenario(&s, "wan1", &admin);
     assert_eq!(wan1["base"], second.as_str());
+    link(&wan1, 2);
     assert_eq!(
         wan1["revisions"][2]["action"],
         format!("rebase to {second}")
@@ -836,7 +857,7 @@ fn a_source_syncs_its_branch_and_its_pull_requests() {
         404
     );
     let suites = expect(call(&s, "GET", "/v1/suites", None, &admin), 200);
-    assert!(!suites.to_string().contains("\"edge\""), "{suites:#}");
+    assert_eq!(suites["suites"], json!([]));
 }
 
 #[test]
@@ -898,9 +919,8 @@ fn a_server_with_no_inventory_has_no_git_source() {
 #[ignore = "slow-e2e"]
 fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried() {
     let data = data("partial");
-    let Some((s, rt)) = with_db("api_github_partial", &data, true) else {
-        return;
-    };
+    let (s, rt, db) = with_database("api_github_partial", &data, true)
+        .expect("the slow GitHub sync test requires RSIM_TEST_DATABASE_URL");
     let repo = Arc::new(Mutex::new(repo()));
     let api = rt.block_on(start_mock(repo.clone()));
     let admin = setup(&s);
@@ -936,6 +956,27 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
     let head = || scenario(&s, "zz--pr-7", &admin)["source_sha"].clone();
     let listed =
         |name: &str| call(&s, "GET", &format!("/v1/scenarios/{name}"), None, &admin).status;
+    let check_pull = |count: usize, sha: &str| {
+        let listing = expect(call(&s, "GET", "/v1/scenarios", None, &admin), 200);
+        let mut actual = Vec::new();
+        for row in listing["scenarios"].as_array().unwrap() {
+            let name = row["scenario"].as_str().unwrap();
+            if name.ends_with("--pr-7") || row["pr_number"] == 7 {
+                assert_eq!(row["pr_number"], 7, "{name}");
+                assert_eq!(row["source_slug"], "infra", "{name}");
+                assert_eq!(row["source_sha"], sha, "{name}");
+                actual.push(name);
+            }
+        }
+        actual.sort_unstable();
+        let mut expected: Vec<_> = (0..count.saturating_sub(1))
+            .map(|i| format!("f{i:03}--pr-7"))
+            .collect();
+        if count > 0 {
+            expected.push("zz--pr-7".to_owned());
+        }
+        assert_eq!(actual, expected);
+    };
     let suite_present = || {
         expect(call(&s, "GET", "/v1/suites", None, &admin), 200)
             .to_string()
@@ -943,6 +984,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
     };
     let original = sync_now()["last_sha"].clone();
     assert_eq!(head(), first);
+    check_pull(199, &first);
     assert_eq!(listed("f197--pr-7"), 200);
     {
         let mut r = repo.lock().unwrap();
@@ -951,6 +993,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
     }
     sync_now();
     assert_eq!(head(), second);
+    check_pull(200, &second);
     assert_eq!(listed("f198--pr-7"), 200);
     {
         let mut r = repo.lock().unwrap();
@@ -960,6 +1003,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
     for _ in 0..2 {
         assert!(sync_now()["last_error"].as_str().unwrap().contains("200"));
         assert_eq!(head(), second);
+        check_pull(200, &second);
         assert_eq!(listed("f199--pr-7"), 404);
     }
     repo.lock().unwrap().pulls[0].files = files(200);
@@ -980,6 +1024,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
                 .contains(&status.to_string())
         );
         assert_eq!(head(), second);
+        check_pull(200, &second);
         assert!(suite_present());
         assert_eq!(listed("wan1"), 200);
         repo.lock().unwrap().failures.clear();
@@ -987,6 +1032,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
     repo.lock().unwrap().log.clear();
     sync_now();
     assert_eq!(head(), third);
+    check_pull(200, &third);
     assert!(
         repo.lock()
             .unwrap()
@@ -994,13 +1040,16 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
             .iter()
             .any(|entry| entry.0.ends_with("page=3"))
     );
-    // An interrupted earlier sync can leave a subset of rows at this head.
-    repo.lock().unwrap().pulls[0].files = files(199);
-    sync_now();
+    // Simulate an interrupted write without changing any upstream file or SHA.
+    assert!(
+        rt.block_on(db.delete_scenario("f198--pr-7", "fixture"))
+            .unwrap()
+    );
+    check_pull(199, &third);
     assert_eq!(listed("f198--pr-7"), 404);
-    repo.lock().unwrap().pulls[0].files = files(200);
     sync_now();
     assert_eq!(listed("f198--pr-7"), 200);
+    check_pull(200, &third);
     let new_branch = "d".repeat(40);
     {
         let mut r = repo.lock().unwrap();
@@ -1015,6 +1064,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
     assert!(partial["last_error"].as_str().unwrap().contains("404"));
     assert_eq!(listed("wan1"), 200);
     assert_eq!(head(), third);
+    check_pull(200, &third);
     assert!(suite_present());
     repo.lock().unwrap().failures.clear();
     assert_eq!(sync_now()["last_sha"], new_branch);
@@ -1025,6 +1075,7 @@ fn partial_listings_keep_the_completed_head_until_the_same_commit_can_be_retried
         r.pulls[0].files = vec![("scenarios/zz.json".into(), "removed".into(), String::new())];
     }
     sync_now();
+    check_pull(0, "");
     assert_eq!(listed("zz--pr-7"), 404);
     assert_eq!(listed("wan1"), 404);
     assert!(!suite_present());

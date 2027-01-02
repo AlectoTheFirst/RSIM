@@ -67,7 +67,7 @@ pub enum Event {
 }
 
 impl Event {
-    fn withdrawn(self, site: usize, node: usize) -> bool {
+    pub(super) fn withdrawn(self, site: usize, node: usize) -> bool {
         match self {
             Self::Healthy => false,
             Self::Withdraw => site == 0 && node == 0,

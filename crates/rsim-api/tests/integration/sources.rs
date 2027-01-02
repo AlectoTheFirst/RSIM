@@ -27,13 +27,8 @@ fn req(method: &str, path: &str) -> Request {
     Request {
         method: method.into(),
         path: path.into(),
-        query: q
-            .split('&')
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                (k.to_string(), v.to_string())
-            })
+        query: url::form_urlencoded::parse(q.as_bytes())
+            .into_owned()
             .collect(),
         headers: [("host".to_string(), format!("127.0.0.1:{PORT}"))].into(),
         body: Vec::new(),
@@ -87,6 +82,74 @@ fn fixture_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+const VYOS: &[u8] = include_bytes!("../../../rsim-ingest/tests/fixtures/vyos/r1-config.json");
+
+/// Function coverage in the canonical r1 fixture, independent of the
+/// server's span index. Only the four credential lines change.
+pub(super) fn vyos_page(file: &str, first: usize, last: usize) -> Value {
+    const SPANS: &[(usize, usize)] = &[
+        (1, 1),
+        (6, 16),
+        (30, 131),
+        (136, 141),
+        (145, 248),
+        (253, 255),
+        (258, 287),
+        (293, 305),
+        (308, 324),
+        (330, 351),
+        (367, 390),
+        (394, 460),
+        (465, 469),
+        (478, 478),
+    ];
+    let canonical = String::from_utf8(rsim_store::canonical(Format::Json, VYOS).unwrap()).unwrap();
+    let raw: Vec<_> = canonical.lines().collect();
+    assert_eq!(raw.len(), 505);
+    let shown = last.min(first + 199);
+    let mut lines = vec![];
+    let mut gaps = vec![];
+    let mut labels = vec![];
+    let mut next = first;
+    let mut gap = |a, b| {
+        gaps.push(json!({"first_line":a,"last_line":b}));
+        labels.push(if a == b {
+            format!("{a}")
+        } else {
+            format!("{a}-{b}")
+        });
+    };
+    for number in first..=shown {
+        if SPANS.iter().any(|&(a, b)| (a..=b).contains(&number)) {
+            if number > next {
+                gap(next, number - 1);
+            }
+            next = number + 1;
+            let text = match number {
+                295 | 425 | 455 => r#"          "password": "<secret>","#,
+                323 => r#"        "private-key": "<secret>""#,
+                _ => raw[number - 1],
+            };
+            lines.push(json!({"number":number,"text":text}));
+        }
+    }
+    if next <= shown {
+        gap(next, shown);
+    }
+    let mut note = vec![];
+    if !labels.is_empty() {
+        note.push(format!("lines {} are outside every source span of a function of the twin or not in the section and are left out",labels.join(", ")));
+    }
+    if last > shown {
+        note.push(format!(
+            "the answer has at most 200 lines; lines {} to {last} are cut",
+            shown + 1
+        ));
+    }
+    json!({"file":file,"first_line":first,"last_line":last,"lines":lines,"left_out":gaps,
+        "cut":last-shown,"note":(!note.is_empty()).then(||note.join("; "))})
+}
+
 /// The served lines of a range of a file, or the code of the refusal.
 fn served(s: &State, id: &str, file: &str, first: usize, last: usize) -> Result<Value, String> {
     let r = get(
@@ -108,6 +171,7 @@ fn the_lines_of_a_vyos_config_have_no_secret_and_the_same_bytes_each_time() {
     let id = twin(&s);
     let file = file_of(&dir, "r1", "config");
     let n = fixture_lines("vyos/r1-config.json");
+    assert_eq!(n, 505);
     let mut first = 1;
     let mut seen = 0;
     let mut given = 0;
@@ -121,16 +185,12 @@ fn the_lines_of_a_vyos_config_have_no_secret_and_the_same_bytes_each_time() {
         for (i, secret) in secrets.into_iter().enumerate() {
             assert!(!text.contains(secret), "secret {i} in lines {first}-{last}");
         }
-        if r.status == 403 {
-            assert_eq!(json(&r)["code"], "not_a_source_span");
-            first = last + 1;
-            continue;
-        }
         assert_eq!(r.status, 200, "{text}");
         let v = json(&r);
         assert_eq!(v["kind"], "source_lines");
         assert_eq!(v["source"]["cut"], 0);
         let lines = v["source"]["lines"].as_array().unwrap();
+        assert_eq!(v["source"], vyos_page(&file, first, last), "{first}-{last}");
         let left: usize = v["source"]["left_out"]
             .as_array()
             .unwrap()
@@ -148,7 +208,7 @@ fn the_lines_of_a_vyos_config_have_no_secret_and_the_same_bytes_each_time() {
         first = last + 1;
     }
     assert!(given > 0);
-    assert!(seen >= 1, "{seen} masked lines");
+    assert_eq!(seen, 4);
 }
 
 #[test]
@@ -160,6 +220,7 @@ fn a_long_span_is_cut_with_a_note() {
     let n = fixture_lines("vyos/r1-config.json");
     assert!(n > 210, "{n}");
     let v = served(&s, &id, &file, 1, n).unwrap();
+    assert_eq!(v["source"], vyos_page(&file, 1, n));
     let lines = v["source"]["lines"].as_array().unwrap();
     assert!(!lines.is_empty() && lines.len() <= 200);
     assert!(lines.iter().all(|l| l["number"].as_u64().unwrap() <= 200));
@@ -198,6 +259,22 @@ fn no_answer_gives_the_line_count_of_a_section() {
     let id = twin(&s);
     let file = file_of(&dir, "r1", "config");
     let n = fixture_lines("vyos/r1-config.json");
+    let mut padded: Value = serde_json::from_slice(VYOS).unwrap();
+    padded["service"]["dns"]["forwarding"]["listen-address"] = json!(vec!["FAKE-EXTRA"; 250]);
+    let bytes = serde_json::to_vec(&padded).unwrap();
+    let second = dir.join("padded");
+    fixture_store::write_vyos_config(&second, &bytes);
+    let second_state = state(&second);
+    let other = twin(&second_state);
+    let other_file = file_of(&second, "r1", "config");
+    assert_ne!(file, other_file);
+    assert!(
+        String::from_utf8(rsim_store::canonical(Format::Json, &bytes).unwrap())
+            .unwrap()
+            .lines()
+            .count()
+            > n + 200
+    );
     for (first, last) in [
         (1, 999_999),
         (2, 999_999),
@@ -210,6 +287,34 @@ fn no_answer_gives_the_line_count_of_a_section() {
         );
         let v = json(&r);
         let text = v.to_string();
+        let reply = get(
+            &second_state,
+            &format!("/v1/twins/{other}/sources?file={other_file}&lines={first}-{last}"),
+        );
+        assert_eq!(r.status, reply.status, "{first}-{last}: {}", json(&reply));
+        let mut more = json(&reply);
+        if first <= n {
+            assert_eq!(v["source"], vyos_page(&file, first, last));
+            assert_eq!(more["source"], vyos_page(&other_file, first, last));
+            let mut keys: Vec<_> = more
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, ["kind", "rsim_json", "source", "topology", "twin"]);
+            assert_eq!(v.as_object().unwrap().len(), keys.len());
+            assert_eq!(more["twin"]["id"], other);
+            assert_eq!(v["twin"]["id"], id);
+        } else {
+            let expected = format!(
+                "lines {first}-{last} of {other_file} are outside every source span of a function of the twin {other}, so they are not given"
+            );
+            assert_eq!(more["detail"], expected);
+            more["detail"] = json!(expected.replace(&other_file, &file).replace(&other, &id));
+            assert_eq!(v, more);
+        }
         assert!(
             !text.contains(&format!("{n} lines")),
             "{first}-{last}: {text}"
@@ -264,6 +369,15 @@ fn a_unifi_section_is_not_served_by_its_rows() {
             &format!("/v1/twins/{id}/sources?file={file}%23row&lines=1-1"),
         );
         assert_eq!(r.status, 404, "{file}");
+        let denied = json(&r);
+        assert_eq!(denied["code"], "no_source_text");
+        assert!(
+            denied["detail"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{file}#row names the rows")),
+            "{denied}"
+        );
         let r = get(
             &s,
             &format!("/v1/twins/{id}/sources?file={file}#row&lines=1-1"),
@@ -439,6 +553,29 @@ fn the_links_table_keeps_each_vpc_members_neighbour_rows_separate() {
             &format!("/v1/twins/{id}/tables/links/rows?columns=device,peer_device,provenance"),
         ));
         let links = table["rows"].as_array().unwrap();
+        let mut physical = vec![("a", "b")];
+        if member {
+            physical.extend([("a", "c"), ("b", "c")]);
+        }
+        let mut actual: Vec<_> = edges["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| (edge["from"].as_str().unwrap(), edge["to"].as_str().unwrap()))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, physical, "member={member}");
+        let mut directed: Vec<_> = physical
+            .iter()
+            .flat_map(|&(a, b)| [(a, b), (b, a)])
+            .collect();
+        directed.sort_unstable();
+        let mut actual: Vec<_> = links
+            .iter()
+            .map(|r| (r[0].as_str().unwrap(), r[1].as_str().unwrap()))
+            .collect();
+        actual.sort_unstable();
+        assert_eq!(actual, directed, "member={member}");
         assert_eq!(links.len(), if member { 6 } else { 2 }, "{links:?}");
         for row in links {
             let local = row[0].as_str().unwrap();
@@ -503,33 +640,20 @@ fn a_step_gives_the_masked_lines_of_its_spans_on_request() {
     let q = r.header("location").unwrap().to_string();
     let answer = json(&get(&s, &format!("{q}?form=full")));
     let steps = answer["answer"]["branches"][0]["steps"].as_array().unwrap();
-    let at = steps
-        .iter()
-        .position(|st| {
-            st["provenance"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["file"].as_str().unwrap().starts_with("r1/config@"))
-        })
-        .expect("a step of the config of r1");
+    let at = 8;
+    let file = file_of(&dir, "r1", "config");
+    let span = json!([{"file":file,"first_line":274,"last_line":277}]);
+    assert_eq!(steps[at]["function"], "r1/in/eth0.110");
+    assert_eq!(steps[at]["provenance"], span);
     let plain = json(&get(&s, &format!("{q}/branches/0/steps/{at}")));
     assert!(plain.get("source_lines").is_none());
     let v = json(&get(
         &s,
         &format!("{q}/branches/0/steps/{at}?source_lines=true"),
     ));
-    let sources = v["source_lines"].as_array().unwrap();
-    assert_eq!(
-        sources.len(),
-        v["trace_step"]["provenance"].as_array().unwrap().len()
-    );
-    assert!(
-        sources
-            .iter()
-            .any(|x| x["lines"].as_array().is_some_and(|l| !l.is_empty())),
-        "{v}"
-    );
+    assert_eq!(plain["trace_step"]["provenance"], span);
+    assert_eq!(v["trace_step"], plain["trace_step"]);
+    assert_eq!(v["source_lines"], json!([vyos_page(&file, 274, 277)]));
 }
 
 /// A data folder with one device of a vendor with no mask.
@@ -573,6 +697,9 @@ fn a_section_of_a_vendor_with_no_mask_is_not_served() {
     let s = state(&dir);
     let id = twin(&s);
     let file = file_of(&dir, "fw1", "config");
+    // The FortiOS sample exercises the coverage guard, separate from the
+    // missing-mask guard below.
+
     let r = get(&s, &format!("/v1/twins/{id}/sources?file={file}&lines=1-2"));
     assert_eq!(r.status, 403);
     let v = json(&r);
@@ -580,6 +707,30 @@ fn a_section_of_a_vendor_with_no_mask_is_not_served() {
     // gate refuses it before the mask is asked.
     assert_eq!(v["code"], "not_a_source_span", "{v}");
     assert!(!String::from_utf8_lossy(&r.body).contains("FAKEPASSWORD"));
+
+    // Retain a genuinely indexed VyOS function span and simulate an
+    // unsupported format for that section before mask dispatch.
+    let indexed = fixture_dir("rsim-api-sources-indexed");
+    let file = file_of(&indexed, "r1", "config");
+    let mut model = rsim_cli::model::load_store(indexed.to_str().unwrap()).unwrap();
+    let source = model.source.as_mut().unwrap();
+    let index = rsim_cli::sources::SpanIndex::of(&model.twin);
+    assert_eq!(index.covered(&file, 295, 295), [(295, 295)]);
+    source.spans.set(index).unwrap();
+    source
+        .snapshot
+        .devices
+        .get_mut("r1")
+        .unwrap()
+        .sections
+        .iter_mut()
+        .find(|e| e.name == "config")
+        .unwrap()
+        .format = Format::Text;
+    let denied = rsim_cli::sources::text(&model, &file, 295, 295).unwrap_err();
+    assert_eq!(denied.code.as_str(), "not_masked");
+    assert!(!denied.detail.contains("FAKEVYOSPASSWORD"));
+    assert!(!denied.detail.contains("FAKEPEERGROUPPASSWORD"));
 }
 
 /// A data folder with the VyOS router `r1` of the fixture, whose config has
@@ -677,17 +828,13 @@ fn a_partly_covered_range_gives_only_the_covered_lines() {
     let s = state(&dir);
     let id = twin(&s);
     let file = file_of(&dir, "r1", "config");
-    let k = (b + 1..=lines.len())
-        .find(|&k| served(&s, &id, &file, k, k).is_ok())
-        .expect("a line of a span after the container section");
+    assert_eq!((a, b), (2, 18));
+    // The state-policy function starts at line 6 plus 17 container lines.
+    let k = 23;
+    let start = r#"      "state-policy": {"#;
+    assert_eq!(lines[k - 1], start);
     let v = served(&s, &id, &file, a, k).unwrap();
-    let got: Vec<usize> = v["source"]["lines"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| l["number"].as_u64().unwrap() as usize)
-        .collect();
-    assert_eq!(got, vec![k]);
+    assert_eq!(v["source"]["lines"], json!([{"number":k,"text":start}]));
     assert_eq!(
         v["source"]["left_out"],
         json!([{"first_line": a, "last_line": k - 1}])
@@ -700,6 +847,7 @@ fn a_partly_covered_range_gives_only_the_covered_lines() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)]
 fn each_span_of_a_step_is_served_whole() {
     let dir = fixture_dir("rsim-api-sources-whole");
     let s = state(&dir);
@@ -719,12 +867,78 @@ fn each_span_of_a_step_is_served_whole() {
     let steps = answer["answer"]["branches"][0]["steps"].as_array().unwrap();
     let mut seen = 0;
     let mut rows = 0;
+    let config = file_of(&dir, "r1", "config");
+    let client = |n| json!({"file":format!("{}#row",file_of(&dir,"site1","clients")),"first_line":n,"last_line":n});
+    let device = |n| json!({"file":format!("{}#row",file_of(&dir,"site1","devices")),"first_line":n,"last_line":n});
+    let wlan = json!({"file":format!("{}#row",file_of(&dir,"site1","wlans")),"first_line":1,"last_line":1});
+    let section = |a, b| json!({"file":config,"first_line":a,"last_line":b});
+    let table = |name: &str, n| {
+        let store = Store::open_read(dir.join("store"), fixture_store::keys(&dir)).unwrap();
+        let snap = store.latest().unwrap().unwrap();
+        let section = if name == "routes" {
+            "routes_ipv4"
+        } else {
+            name
+        };
+        let hash = snap.devices["r1"].section(section).unwrap().blob.unwrap();
+        json!({"file":format!("r1/{name}@{hash}#row"),"first_line":n,"last_line":n})
+    };
+    let link = table("links", 1);
+    let route = table("routes", 2);
+    let zones = vec![
+        section(145, 169),
+        section(170, 200),
+        section(201, 221),
+        section(222, 248),
+    ];
+    let mut policy = zones.clone();
+    policy.push(section(33, 40));
+    let expected = [
+        (
+            "ap1/host/wlan/guest",
+            vec![client(2), device(1), link.clone()],
+        ),
+        ("ap1/wlan/guest/in", vec![wlan]),
+        ("ap1/mac", vec![device(2), device(1), link.clone()]),
+        ("ap1/port/1/out", vec![device(2), device(1)]),
+        ("sw1/port/3/in", vec![device(1)]),
+        ("sw1/mac", vec![device(1), link.clone()]),
+        ("sw1/port/1/out", vec![device(1)]),
+        ("r1/handoff/eth0", vec![device(1), link.clone()]),
+        ("r1/in/eth0.110", vec![section(274, 277)]),
+        ("r1/vrf", vec![section(1, 1)]),
+        ("r1/zone-src", zones.clone()),
+        ("r1/session-lookup", vec![section(6, 16)]),
+        ("r1/pbr", vec![section(367, 390)]),
+        ("r1/dnat", vec![section(1, 1)]),
+        ("r1/route", vec![section(1, 1), route]),
+        ("r1/zone-dst", zones),
+        ("r1/local-out", vec![section(1, 1)]),
+        ("r1/policy", policy),
+        ("r1/snat", vec![section(330, 342), section(343, 351)]),
+        ("r1/session-commit", vec![section(6, 16)]),
+        ("r1/nexthop", vec![section(1, 1), client(1)]),
+        ("r1/out/eth0.10", vec![section(267, 273), device(1), link]),
+        ("sw1/port/1/in", vec![device(1)]),
+        ("sw1/mac", vec![device(1), client(1)]),
+        ("sw1/port/2/out", vec![device(1)]),
+    ];
+    assert_eq!(steps.len(), expected.len());
     for i in 0..steps.len() {
         let v = json(&get(
             &s,
             &format!("{q}/branches/0/steps/{i}?source_lines=true"),
         ));
-        for src in v["source_lines"].as_array().unwrap() {
+        let (function, spans) = &expected[i];
+        assert_eq!(steps[i]["function"], *function, "step {i}");
+        assert_eq!(steps[i]["provenance"], json!(spans), "step {i}");
+        assert_eq!(v["trace_step"]["provenance"], json!(spans), "step {i}");
+        let sources = v["source_lines"].as_array().unwrap();
+        assert_eq!(sources.len(), spans.len(), "step {i}");
+        for (src, span) in sources.iter().zip(spans) {
+            for key in ["file", "first_line", "last_line"] {
+                assert_eq!(src[key], span[key], "step {i} {key}");
+            }
             let file = src["file"].as_str().unwrap();
             if file.ends_with("#row") {
                 // A row span names the rows of a table: it stays a label.
@@ -733,16 +947,14 @@ fn each_span_of_a_step_is_served_whole() {
                 rows += 1;
                 continue;
             }
-            // The table sections of the fixture store hold no readable text.
-            if !file.contains("/config@") {
-                continue;
-            }
+            assert_eq!(file, config);
             assert!(src.get("error").is_none(), "step {i}: {src}");
             assert_eq!(src["left_out"], json!([]), "step {i}: {src}");
             let a = src["first_line"].as_u64().unwrap() as usize;
             let b = src["last_line"].as_u64().unwrap() as usize;
             assert_eq!(src["lines"].as_array().unwrap().len(), (b - a + 1).min(200));
             let r = served(&s, &id, file, a, b).unwrap();
+            assert_eq!(*src, vyos_page(file, a, b), "step {i}");
             assert_eq!(r["source"], *src);
             seen += 1;
         }

@@ -181,6 +181,11 @@ pub fn vrrp_vmac(vrid: u32) -> Option<rsim_core::Mac> {
     Some(rsim_core::Mac([0x00, 0x00, 0x5e, 0x00, 0x01, id]))
 }
 
+/// RFC 9568 section 7.3 assigns the IPv6 VRRP MAC by virtual router ID.
+pub fn vrrp6_vmac(id: u8) -> rsim_core::Mac {
+    rsim_core::Mac([0, 0, 0x5e, 0, 2, id])
+}
+
 /// The HSRP version of a group with no version line: `hsrp <group> version
 /// <n>` and `hsrp version <n>` of the address family set another version
 /// (Cisco IOS XR IP Addresses and Services Command Reference, HSRP

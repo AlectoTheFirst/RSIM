@@ -81,8 +81,38 @@ mod tests {
 
     #[test]
     fn each_builtin_topology_builds_and_each_function_has_a_device() {
-        for name in names() {
+        let cases = [
+            (
+                "mini-enterprise",
+                "guest-client",
+                "172.31.10.20",
+                "fra01-fgt-01",
+                "port2",
+            ),
+            ("edge-dnat", "server-clone", "10.20.0.11", "edge-01", "eth1"),
+            ("ecmp", "server", "10.4.0.10", "r4", "eth9"),
+            ("routing-loop", "client", "10.1.0.10", "r1", "eth0"),
+            ("hairpin", "server", "10.1.0.20", "r1", "eth0"),
+            ("chain", "client", "10.254.0.10", "r0", "west"),
+            ("leaf-spine", "host1", "10.1.0.10", "leaf1", "eth9"),
+            ("equinix-fabric", "ha", "192.0.2.10", "sw-a", "port/2"),
+        ];
+        assert_eq!(names(), cases.map(|c| c.0));
+        for (name, host, address, device, interface) in cases {
             let twin = builtin(name).expect("listed name");
+            assert!(twin.function_count() > 0, "{name}");
+            let attachments = twin
+                .attachments()
+                .iter()
+                .filter(|a| a.host == host)
+                .collect::<Vec<_>>();
+            assert_eq!(attachments.len(), 1, "{name}");
+            let seen = attachments[0];
+            assert_eq!(
+                (seen.address, seen.device.as_str(), seen.interface.as_str()),
+                (ip(address), device, interface),
+                "{name}"
+            );
             assert!(twin.functions().all(|f| f.device().is_some()), "{name}");
         }
     }
@@ -92,3 +122,7 @@ mod tests {
         assert!(builtin("no-such-topology").is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/cases.rs"]
+mod cases;

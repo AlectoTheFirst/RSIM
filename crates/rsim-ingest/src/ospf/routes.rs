@@ -177,6 +177,7 @@ fn metrics(db: &Database, area: rsim_routing::ospf::AreaId) -> Metrics {
 pub struct CostGuard {
     base: Metrics,
     alternatives: BTreeSet<Metrics>,
+    pub(crate) incomplete: bool,
 }
 
 impl CostGuard {
@@ -189,10 +190,119 @@ impl CostGuard {
         let base = metrics(configured, area);
         let mut delta = metrics(observed, area);
         delta.retain(|key, cost| base.get(key).is_some_and(|old| *old != *cost));
+        if !self.incomplete {
+            self.incomplete = !replayable(configured, observed, &base);
+        }
         if !delta.is_empty() {
             self.base = base;
             self.alternatives.insert(delta);
         }
+    }
+}
+
+/// A stub-only router from outside the configured graph has no reciprocal
+/// adjacency. Removing it and restoring the configured metrics must account
+/// for every discrepancy before using a link-cut proof.
+fn replayable(configured: &Database, observed: &Database, base: &Metrics) -> bool {
+    if configured.version != Version::V2
+        || configured.router_id != observed.router_id
+        || [configured, observed].iter().any(|db| {
+            !db.gaps.is_empty() || !db.own_gaps.is_empty() || db.conflicts().next().is_some()
+        })
+    {
+        return false;
+    }
+    let mut normalized = observed.clone();
+    normalized.materialize_lsas();
+    normalized.lsas.retain(|key, lsa| {
+        let Body::Router { links } = &lsa.body else {
+            return true;
+        };
+        key.adv_router != key.lsid
+            || links.iter().any(|link| link.kind != LinkKind::Stub)
+            || configured
+                .iter_lsas()
+                .any(|l| l.adv_router == key.adv_router)
+    });
+    apply_metrics(&mut normalized, base);
+    rsim_guard::ospf::compare_databases(configured, &normalized)
+        .iter()
+        .all(|row| row.category == rsim_guard::ospf::Category::Match)
+}
+
+fn apply_metrics(db: &mut Database, changes: &Metrics) {
+    db.materialize_lsas();
+    for (&key, lsa) in &mut db.lsas {
+        if let Body::Router { links } = &mut lsa.body {
+            for link in links {
+                if let Some(cost) = changes.get(&MetricKey::new(key, link)) {
+                    link.metric = *cost;
+                }
+            }
+        }
+    }
+}
+
+/// Compare complete SPF results on the surviving graph. Keep each observer's
+/// metrics together. An absent route in both worlds is a proven withdrawal.
+/// A missing network LSA or another unsupported difference keeps the guard.
+pub(crate) fn check_link_cuts(
+    devices: &mut BTreeMap<String, crate::scenario::DeviceScenario>,
+    input: &BTreeMap<String, RouterInput>,
+    built: &BTreeMap<ProcessKey, &Database>,
+) {
+    for ((device, vrf, version, process), &db) in built {
+        let (Some(scenario), Some(router), Some(root)) =
+            (devices.get_mut(device), input.get(device), db.router_id)
+        else {
+            continue;
+        };
+        let mut scopes = scenario.ospf_differs.iter().filter(|(v, _)| v == vrf);
+        // Only a single process's AS scope and its one area can be
+        // discharged together. Leave any unqualified scope in force.
+        let (Some((_, Some(as_scope))), Some((_, Some(scope))), None) =
+            (scopes.next(), scopes.next(), scopes.next())
+        else {
+            continue;
+        };
+        if as_scope.process != scope.process
+            || as_scope.area.is_some()
+            || scope.area.is_none()
+            || !scope
+                .process
+                .as_ref()
+                .is_some_and(|(v, p)| v == version && p == process)
+            || scope.costs.incomplete
+            || !db.gaps.is_empty()
+            || !db.own_gaps.is_empty()
+        {
+            continue;
+        }
+        let profile = OspfProfile::of(router.platform);
+        let mut conflicts = BTreeSet::new();
+        let routes = |db: &Database| {
+            compute(db, root, &profile)
+                .routes
+                .into_iter()
+                .map(|r| (r.prefix, r))
+                .collect::<BTreeMap<_, _>>()
+        };
+        if !scope.costs.alternatives.is_empty() {
+            let primary = routes(db);
+            for delta in &scope.costs.alternatives {
+                let mut trial = db.clone();
+                apply_metrics(&mut trial, delta);
+                let other = routes(&trial);
+                conflicts.extend(
+                    primary
+                        .keys()
+                        .chain(other.keys())
+                        .filter(|p| primary.get(p) != other.get(p))
+                        .copied(),
+                );
+            }
+        }
+        Arc::make_mut(&mut scenario.ospf_cut_conflicts).insert(vrf.clone(), conflicts);
     }
 }
 

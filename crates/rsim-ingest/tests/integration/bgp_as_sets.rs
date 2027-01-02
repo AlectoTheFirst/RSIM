@@ -62,7 +62,7 @@ fn vyos_historical_sets_do_not_authorise_a_wire_result_after_a_rejection_edit() 
             ..Collected::default()
         },
     }];
-    let mut reject = config;
+    let mut reject = config.clone();
     reject["protocols"]["bgp"]["parameters"]["reject-as-sets"] = json!({});
     let layer = Layer::Source(SourcePatch::ReplaceSection {
         device: "v".into(),
@@ -120,6 +120,13 @@ fn vyos_historical_sets_do_not_authorise_a_wire_result_after_a_rejection_edit() 
                     .find(|s| s.key == key && s.neighbor == ip(peer))
                     .unwrap();
                 assert!(!seed.received);
+                assert_eq!(
+                    coverage.commands[0].direction,
+                    rsim_ingest::bgp_routes::Direction::Accepted
+                );
+                assert_eq!(coverage.commands[0].peer, ip(peer));
+                assert_eq!(coverage.commands[0].paths, 1);
+                assert!(!b.input.seeds.iter().any(|s| s.received && s.key == key));
                 assert_eq!(seed.path.as_path.segments[1].kind, kind);
                 assert!(
                     seed.path
@@ -153,7 +160,7 @@ fn vyos_historical_sets_do_not_authorise_a_wire_result_after_a_rejection_edit() 
                         .unwrap();
                     if rejected {
                         assert!(
-                            matches!(branch.verdict,Verdict::Unknown(r) if r.detail.contains(gap)),
+                            matches!(branch.verdict,Verdict::Unknown(r) if r.code==ReasonCode::IncompleteTable&&r.detail.contains(gap)),
                             "{path} {branch:?}"
                         );
                         assert!(!route.reason.detail.contains("via "));
@@ -182,5 +189,65 @@ fn vyos_historical_sets_do_not_authorise_a_wire_result_after_a_rejection_edit() 
             delta::same_path(&a, &b);
             delta::same_path(&c, &d);
         }
+        let mut raw_config = config.clone();
+        raw_config["protocols"]["bgp"]["neighbor"][peer]["remote-as"] = json!("64499");
+        let mut raw_devices = devices.clone();
+        let Input::Vyos { config: before, .. } = &mut raw_devices[0] else {
+            unreachable!()
+        };
+        *before = raw_config.to_string().into_bytes();
+        let mut denied = raw_config;
+        denied["policy"]["route-map"]["DENY"]["rule"]["10"] = json!({"action":"deny"});
+        denied["protocols"]["bgp"]["neighbor"][peer]["address-family"]["ipv4-unicast"]["route-map"]
+            ["import"] = json!("DENY");
+        let raw = json!({"default":{(peer):{"received-routes":{"answer":{"totalPrefixCounter":1,"receivedRoutes":{(prefix):{
+            "network":prefix,"nextHop":peer,"path":path,"origin":"IGP","metric":0,"weight":0,"locPrf":100,"community":{"string":"64496:1"}
+        }}}}}}});
+        let raw_tables = BTreeMap::from([(
+            "v".into(),
+            BTreeMap::from([(
+                ROUTES.into(),
+                Section::Fresh(raw.to_string().into_bytes(), "v/bgp_routes".into()),
+            )]),
+        )]);
+        let reject = Layer::Source(SourcePatch::ReplaceSection {
+            device: "v".into(),
+            section: "config".into(),
+            base_blob_hash: "original".into(),
+            text: denied.to_string(),
+        });
+        let e = estate::assemble_scenario(raw_devices, &raw_tables, &hashes, &[reject]).unwrap();
+        let coverage = &e.bgp_coverage["v"];
+        assert_eq!(coverage.commands.len(), 1);
+        assert_eq!(coverage.commands[0].outcome, Outcome::Complete);
+        assert_eq!(
+            coverage.commands[0].direction,
+            rsim_ingest::bgp_routes::Direction::Received
+        );
+        let b = e.bgp_routing.as_ref().unwrap();
+        assert!(
+            b.input.seeds.iter().any(|s| s.received
+                && s.neighbor == ip(peer)
+                && s.key.prefix.to_string() == prefix)
+        );
+        assert!(
+            b.installed
+                .get(&("v".into(), "default".into()))
+                .is_none_or(|r| !r.routes.contains_key(&prefix.parse().unwrap()))
+        );
+        let twin = e.builder.build().unwrap();
+        let h = Header::request(ip("192.0.2.7"), ip("198.51.100.130"), PROTO_TCP)
+            .with_src_port(40000)
+            .with_dst_port(443)
+            .with_tcp_flags(2);
+        let a = Executor::new(&twin)
+            .run(&Query::path(&twin, &h).with_ingress("v", "eth1"))
+            .unwrap();
+        assert!(
+            matches!(a.verdict(),Some(Verdict::Drop(r)) if r.code==ReasonCode::NoRoute),
+            "{:?}",
+            a.verdict()
+        );
+        assert!(a.reply_of(0).is_none());
     }
 }

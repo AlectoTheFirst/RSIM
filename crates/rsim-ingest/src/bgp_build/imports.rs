@@ -303,7 +303,7 @@ mod tests {
             ),
         );
         let condition = Guard::Or(vec![broad.clone(), ipv6.clone()]);
-        for body in [
+        for (case, body) in [
             vec![If {
                 branches: vec![(condition.clone(), vec![Apply("sub".into())])],
                 otherwise: vec![],
@@ -333,7 +333,10 @@ mod tests {
                 )],
                 otherwise: vec![Drop],
             }],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             p.policy.policies.insert("IN".into(), policy("IN", body));
             let mut sources = Vec::new();
             let ranges = project(&p, "IN", &all, &mut 4096, &mut sources).unwrap();
@@ -377,6 +380,9 @@ mod tests {
                 "2001:db8:1::1",
                 "2001:db8:2::1",
             ] {
+                let in_v4 = addr.starts_with("10.1.");
+                let in_denied = addr == "10.1.8.1";
+                let in_v6 = addr == "2001:db8:1::1";
                 let addr = addr.parse().unwrap();
                 for len in 0..=Prefix::host(addr).len() {
                     let prefix = Prefix::new(addr, len);
@@ -390,6 +396,24 @@ mod tests {
                         PolicyResult::Deny => false,
                         other => panic!("{other:?}"),
                     };
+                    let denied = in_denied && (23..=26).contains(&len);
+                    let eligible = in_v4 && (16..=32).contains(&len);
+                    let v6 = in_v6 && (61..=96).contains(&len);
+                    let want = match case {
+                        0 => eligible && !denied || v6,
+                        1 => v6,
+                        2 => eligible,
+                        3 | 4 => eligible && !denied,
+                        _ => unreachable!(),
+                    };
+                    assert_eq!(accepted, want, "case {case} {prefix}");
+                    assert_eq!(
+                        v4.iter()
+                            .any(|(root, min, max)| root.contains(addr)
+                                && (*min..=*max).contains(&len)),
+                        want && in_v4,
+                        "case {case} {prefix}"
+                    );
                     assert_eq!(
                         accepted,
                         ranges

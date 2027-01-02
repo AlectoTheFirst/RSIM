@@ -1,5 +1,6 @@
 // The model of the config dialog: the marks of the search, the steps over
 // the matches, the picked lines, the text of an action and the columns.
+import { checkCases } from "./cases";
 import { describe, expect, it } from "vitest";
 import {
   type ConfigLine,
@@ -27,17 +28,25 @@ const LINES: ConfigLine[] = [
 ];
 
 describe("the marks of the search in a line", () => {
-  it("mark each match with the case of the line, and keep the text between them", () => {
-    expect(markParts(" description to R2 interface", "INTER")).toEqual([
-      { text: " description to R2 ", mark: false },
-      { text: "inter", mark: true },
-      { text: "face", mark: false },
-    ]);
-    expect(markParts("interface Loopback0", "interface")).toEqual([
-      { text: "interface", mark: true },
-      { text: " Loopback0", mark: false },
-    ]);
-  });
+  it("mark each match with the case of the line, and keep the text between them", checkCases([
+    ["mark each match with the case of the line, and keep the text between them", () => {
+      expect(markParts(" description to R2 interface", "INTER")).toEqual([
+        { text: " description to R2 ", mark: false },
+        { text: "inter", mark: true },
+        { text: "face", mark: false },
+      ]);
+      expect(markParts("interface Loopback0", "interface")).toEqual([
+        { text: "interface", mark: true },
+        { text: " Loopback0", mark: false },
+      ]);
+    }],
+    ["mark the digits of a line number", () => {
+      expect(markParts("415", "15")).toEqual([
+        { text: "4", mark: false },
+        { text: "15", mark: true },
+      ]);
+    }],
+  ]));
 
   it("mark 2 matches that touch as 2 runs, and no match that starts in the match before it", () => {
     expect(markParts("aaaa", "aa")).toEqual([
@@ -59,55 +68,51 @@ describe("the marks of the search in a line", () => {
   it("join to the text of the line", () => {
     for (const l of LINES) {
       for (const q of ["i", "ip address", "255", "0/0", "R2"]) {
-        expect(markParts(l.text, q).map((p) => p.text).join("")).toBe(l.text);
+        const parts = markParts(l.text, q);
+        expect(parts.map((p) => p.text).join("")).toBe(l.text);
+        expect(parts.filter((p) => p.mark).map((p) => p.text)).toEqual(l.text.match(new RegExp(q, "gi")) ?? []);
       }
     }
-  });
-
-  it("mark the digits of a line number", () => {
-    expect(markParts("415", "15")).toEqual([
-      { text: "4", mark: false },
-      { text: "15", mark: true },
-    ]);
   });
 });
 
 describe("the matches of the search", () => {
-  it("are the rows that the filter keeps, by the text or by the line number", () => {
-    expect(matchRows(LINES, "interface")).toEqual([1, 3, 4]);
-    expect(matchRows(LINES, "4")).toEqual([3, 4, 5]);
-    for (const q of ["interface", "4", "ip", "zzz"]) {
-      expect(matchRows(LINES, q).map((i) => LINES[i])).toEqual(filterConfigLines(LINES, q));
-    }
-  });
+  it("are the rows that the filter keeps, by the text or by the line number", checkCases([
+    ["are the rows that the filter keeps, by the text or by the line number", () => {
+      expect(matchRows(LINES, "interface")).toEqual([1, 3, 4]);
+      expect(matchRows(LINES, "4")).toEqual([3, 4, 5]);
+      for (const q of ["interface", "4", "ip", "zzz"]) {
+        expect(matchRows(LINES, q).map((i) => LINES[i])).toEqual(filterConfigLines(LINES, q));
+      }
+    }],
+    ["are none with no search text", () => {
+      expect(matchRows(LINES, "")).toEqual([]);
+      expect(matchRows(LINES, "  ")).toEqual([]);
+    }],
+  ]));
 
-  it("are none with no search text", () => {
-    expect(matchRows(LINES, "")).toEqual([]);
-    expect(matchRows(LINES, "  ")).toEqual([]);
-  });
-
-  it("step to the next and the previous match around the ends of the list", () => {
-    const m = [1, 3, 4];
-    expect(stepMatch(m, null, 1)).toBe(1);
-    expect(stepMatch(m, null, -1)).toBe(4);
-    expect(stepMatch(m, 1, 1)).toBe(3);
-    expect(stepMatch(m, 4, 1)).toBe(1);
-    expect(stepMatch(m, 3, -1)).toBe(1);
-    expect(stepMatch(m, 1, -1)).toBe(4);
-  });
-
-  it("step from a row that is not a match to the nearest match in the direction", () => {
-    const m = [1, 3, 4];
-    expect(stepMatch(m, 2, 1)).toBe(3);
-    expect(stepMatch(m, 2, -1)).toBe(1);
-    expect(stepMatch(m, 0, -1)).toBe(4);
-    expect(stepMatch(m, 5, 1)).toBe(1);
-  });
-
-  it("do not step with no match", () => {
-    expect(stepMatch([], 2, 1)).toBeNull();
-    expect(stepMatch([], null, -1)).toBeNull();
-  });
+  it("step to the next and the previous match around the ends of the list", checkCases([
+    ["step to the next and the previous match around the ends of the list", () => {
+      const m = [1, 3, 4];
+      expect(stepMatch(m, null, 1)).toBe(1);
+      expect(stepMatch(m, null, -1)).toBe(4);
+      expect(stepMatch(m, 1, 1)).toBe(3);
+      expect(stepMatch(m, 4, 1)).toBe(1);
+      expect(stepMatch(m, 3, -1)).toBe(1);
+      expect(stepMatch(m, 1, -1)).toBe(4);
+    }],
+    ["step from a row that is not a match to the nearest match in the direction", () => {
+      const m = [1, 3, 4];
+      expect(stepMatch(m, 2, 1)).toBe(3);
+      expect(stepMatch(m, 2, -1)).toBe(1);
+      expect(stepMatch(m, 0, -1)).toBe(4);
+      expect(stepMatch(m, 5, 1)).toBe(1);
+    }],
+    ["do not step with no match", () => {
+      expect(stepMatch([], 2, 1)).toBeNull();
+      expect(stepMatch([], null, -1)).toBeNull();
+    }],
+  ]));
 
   it("have the place of the current row as their label", () => {
     expect(matchText([1, 3, 4], 3, "interface")).toBe("2 of 3");
@@ -128,17 +133,18 @@ describe("the picked lines", () => {
     expect([...one]).toEqual([15]);
   });
 
-  it("take the lines of a range of rows in either order, and keep the lines picked before", () => {
-    const before = new Set([1]);
-    expect([...pickRange(LINES, 1, 3, before)].sort((a, b) => a - b)).toEqual([1, 15, 16, 40]);
-    expect([...pickRange(LINES, 3, 1, before)].sort((a, b) => a - b)).toEqual([1, 15, 16, 40]);
-    expect([...before]).toEqual([1]);
-  });
-
-  it("take only the rows of the list for a range past its ends", () => {
-    expect([...pickRange(LINES, -2, 0, new Set())]).toEqual([1]);
-    expect([...pickRange(LINES, 4, 99, new Set())].sort((a, b) => a - b)).toEqual([41, 42]);
-  });
+  it("take the lines of a range of rows in either order, and keep the lines picked before", checkCases([
+    ["take the lines of a range of rows in either order, and keep the lines picked before", () => {
+      const before = new Set([1]);
+      expect([...pickRange(LINES, 1, 3, before)].sort((a, b) => a - b)).toEqual([1, 15, 16, 40]);
+      expect([...pickRange(LINES, 3, 1, before)].sort((a, b) => a - b)).toEqual([1, 15, 16, 40]);
+      expect([...before]).toEqual([1]);
+    }],
+    ["take only the rows of the list for a range past its ends", () => {
+      expect([...pickRange(LINES, -2, 0, new Set())]).toEqual([1]);
+      expect([...pickRange(LINES, 4, 99, new Set())].sort((a, b) => a - b)).toEqual([41, 42]);
+    }],
+  ]));
 
   it("take the shown lines of a filtered list by their line numbers", () => {
     const shown = filterConfigLines(LINES, "ip address");
@@ -156,14 +162,15 @@ describe("the text of an action of the dialog", () => {
     expect(chosenText(LINES, new Set([16]), shown, true)).toBe(" ip address 192.0.2.1 255.255.255.255");
   });
 
-  it("is the shown lines of a filtered list with no picked line", () => {
-    const shown = filterConfigLines(LINES, "ip address");
-    expect(chosenText(LINES, new Set(), shown, true)).toBe(" ip address 192.0.2.1 255.255.255.255\n ip address 198.51.100.1 255.255.255.252");
-  });
-
-  it("is empty with no picked line when the list shows all lines", () => {
-    expect(chosenText(LINES, new Set(), LINES, false)).toBe("");
-  });
+  it("is the shown lines of a filtered list with no picked line", checkCases([
+    ["is the shown lines of a filtered list with no picked line", () => {
+      const shown = filterConfigLines(LINES, "ip address");
+      expect(chosenText(LINES, new Set(), shown, true)).toBe(" ip address 192.0.2.1 255.255.255.255\n ip address 198.51.100.1 255.255.255.252");
+    }],
+    ["is empty with no picked line when the list shows all lines", () => {
+      expect(chosenText(LINES, new Set(), LINES, false)).toBe("");
+    }],
+  ]));
 });
 
 describe("the columns of the list", () => {
@@ -191,13 +198,14 @@ describe("the scroll of the list after a step of the search", () => {
     expect(jumpScroll(26, 160, 320, 16)).toBeNull();
   });
 
-  it("puts a row at an edge of the view or outside it one third of the height below the top", () => {
-    expect(jumpScroll(27, 160, 320, 16)).toBe(27 * 16 - 106);
-    expect(jumpScroll(12, 160, 320, 16)).toBe(12 * 16 - 106);
-    expect(jumpScroll(200, 0, 300, 16)).toBe(3100);
-  });
-
-  it("is the top of the list for a row in the first third", () => {
-    expect(jumpScroll(2, 800, 320, 16)).toBe(0);
-  });
+  it("puts a row at an edge of the view or outside it one third of the height below the top", checkCases([
+    ["puts a row at an edge of the view or outside it one third of the height below the top", () => {
+      expect(jumpScroll(27, 160, 320, 16)).toBe(27 * 16 - 106);
+      expect(jumpScroll(12, 160, 320, 16)).toBe(12 * 16 - 106);
+      expect(jumpScroll(200, 0, 300, 16)).toBe(3100);
+    }],
+    ["is the top of the list for a row in the first third", () => {
+      expect(jumpScroll(2, 800, 320, 16)).toBe(0);
+    }],
+  ]));
 });

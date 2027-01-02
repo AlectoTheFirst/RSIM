@@ -126,4 +126,5 @@ fn main() {
         failures += sampling.wave(&model, work, answer);
     }
     assert_eq!(failures, 0, "deadline misses or failed requests");
+    println!("combined complete mode={mode} sites={sites}");
 }

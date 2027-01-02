@@ -93,8 +93,15 @@ fn wrong_private_seed_and_corrupt_envelopes_fail() {
         open(&wrong[..], &envelope),
         Err(StoreError::Integrity(_))
     ));
-    assert!(open(&seed[..], &envelope[..envelope.len() - 1]).is_err());
-    assert!(open(&seed[..], &[]).is_err());
+    for len in [0, 1, envelope.len() - 1] {
+        assert!(
+            matches!(
+                open(&seed[..], &envelope[..len]),
+                Err(StoreError::Integrity(_))
+            ),
+            "len {len}"
+        );
+    }
     *envelope.last_mut().unwrap() ^= 1;
     assert!(matches!(
         open(&seed[..], &envelope),

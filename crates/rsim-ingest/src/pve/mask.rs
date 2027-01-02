@@ -48,18 +48,44 @@ mod tests {
             "hookscript": "local:snippets/FAKEHOOK",
             "smbios1": "uuid=FAKEUUID",
         }}});
-        check::masked(
+        let got = check::masked(
             "pve",
             Format::Json,
             v.to_string().as_bytes(),
             &[],
             &["vm1", "bridge=vmbr0"],
         );
+        let mut expected = v.clone();
+        for field in [
+            "cipassword",
+            "sshkeys",
+            "description",
+            "args",
+            "hookscript",
+            "smbios1",
+        ] {
+            expected["101"]["config"][field] = json!("<secret>");
+        }
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&got.join("\n")).unwrap(),
+            expected
+        );
     }
 
     #[test]
     fn each_section_has_a_mask() {
-        for v in [
+        let keys = [
+            "args",
+            "cicustom",
+            "cipassword",
+            "description",
+            "hookscript",
+            "meta",
+            "smbios1",
+            "sshkeys",
+            "vmgenid",
+        ];
+        for (i,v) in [
             json!({"version": "9.2.21", "release": "9.2"}),
             json!([{"type": "node", "id": "node/pve1", "name": "pve1", "ip": "192.0.2.21"}]),
             json!([{"type": "qemu", "id": "qemu/101", "vmid": 101, "node": "pve1"}]),
@@ -68,8 +94,13 @@ mod tests {
             json!({"cluster": {"options": {"enable": 1, "digest": "0"}}, "nodes": {}, "guests": {}}),
             json!({"zones": [], "controllers": [], "vnets": [], "subnets": {}}),
             json!({"101": {"gap": "HTTP 500: QEMU guest agent is not running"}}),
-        ] {
-            check::masked("pve", Format::Json, v.to_string().as_bytes(), &[], &[]);
+        ].into_iter().enumerate() {
+            let key = keys[i];
+            let mut item = json!({"payload":v,"section":i, key: format!("FAKE{i}")});
+            let got = check::masked("pve", Format::Json, item.to_string().as_bytes(), &[], &[]);
+            item[key] = json!("<secret>");
+            assert_eq!(got, serde_json::to_string_pretty(&item).unwrap().lines().collect::<Vec<_>>(), "{key}");
         }
+        assert!(super::secret_key("vmgenid", false));
     }
 }

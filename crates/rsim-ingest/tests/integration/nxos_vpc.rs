@@ -488,7 +488,23 @@ fn the_host_below_the_pair_is_one_endpoint() {
 
 #[test]
 fn the_port_channel_to_the_pair_is_a_forwarding_choice() {
+    crate::cases::check!(
+        the_port_channel_to_the_pair_is_a_forwarding_choice_case,
+        each_vpc_alternative_has_only_its_own_neighbour_proof,
+    );
+}
+
+fn the_port_channel_to_the_pair_is_a_forwarding_choice_case() {
     let t = estate().builder.build().expect("the twin builds");
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("vpca/port/port-channel20/in", "vpca/config", 23, 28),
+            ("vpcb/port/port-channel20/in", "vpcb/config", 23, 28),
+            ("acc1/port/port-channel30/in", "acc1/config", 3, 7),
+        ],
+    );
     let a = run(&t, "192.0.2.41");
     let branches = show(&a);
     assert_eq!(branches.len(), 2, "{branches:#?}");
@@ -505,6 +521,17 @@ fn the_port_channel_to_the_pair_is_a_forwarding_choice() {
             .iter()
             .any(|b| has(&b.1, "vpcb/port/port-channel1/out"))
     );
+    for peer in ["vpca", "vpcb"] {
+        let via = branches
+            .iter()
+            .filter(|(_, path)| has(path, &format!("{peer}/port/port-channel20/in")))
+            .collect::<Vec<_>>();
+        assert_eq!(via.len(), 1, "{peer}: {branches:?}");
+        assert_eq!(
+            has(&via[0].1, "vpcb/port/port-channel1/out"),
+            peer == "vpcb"
+        );
+    }
 }
 
 #[test]
@@ -585,7 +612,25 @@ fn a_vpc_domain_with_no_state_gives_unknown() {
         "{:#?}",
         e.notes
     );
-    e.builder.build().expect("the twin builds");
+    let t = e.builder.build().expect("the twin builds");
+    let f = t
+        .function(&FunctionId::new("vpca/port/port-channel20/in"))
+        .unwrap();
+    let mut h = Header::request(ip("192.0.2.40"), ip("192.0.2.41"), PROTO_TCP);
+    h.vlan = rsim_core::FieldValue::Known(10);
+    let set = rsim_core::PacketSet::single(&t.arena(None), &h);
+    let branches = f.apply(&set, &Default::default(), &Default::default());
+    rsim_engine::check_partition(&set, &branches).unwrap();
+    let [b] = branches.as_slice() else {
+        panic!("{branches:?}")
+    };
+    assert_eq!(b.outcome, rsim_core::Outcome::Unknown, "{b:?}");
+    assert!(
+        b.reason
+            .detail
+            .contains("port-channel20: vPC domain not known"),
+        "{b:?}"
+    );
 }
 
 fn run_reply(t: &Twin, dst: &str) -> Answer {
@@ -627,6 +672,13 @@ fn the_pair_reports_no_false_notes_and_the_reply_comes_back() {
         let rsim_engine::ReplyResult::Ran(r) = &r.result else {
             panic!("the reply did not run");
         };
+        assert!(r.branch_count() > 0);
+        for b in r.branches() {
+            assert_eq!(
+                r.runs[b.run].return_target(b.end),
+                rsim_engine::ReturnTarget::Sender
+            );
+        }
         for (verdict, steps) in show(r) {
             assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
             assert!(has(
@@ -790,10 +842,20 @@ fn the_loop_avoidance_rule_follows_the_state_of_the_member_on_the_peer() {
         ..Opts::default()
     };
     let t = estate_with(&o).builder.build().expect("the twin builds");
-    let all: Vec<String> = routed_by_b(&t, "192.0.2.43")
-        .into_iter()
-        .flat_map(|b| b.1)
-        .collect();
+    let paths = routed_by_b(&t, "192.0.2.43");
+    let [(verdict, steps)] = paths.as_slice() else {
+        panic!("{paths:?}")
+    };
+    assert_eq!(*verdict, VerdictKind::Unknown, "{paths:?}");
+    assert!(
+        steps
+            .last()
+            .unwrap()
+            .contains("vpca/port/port-channel20/out no known host or link"),
+        "{steps:?}"
+    );
+    assert!(has(steps, "vpcb/port/port-channel1/out"), "{paths:?}");
+    let all = steps.clone();
     assert!(!has(&all, "vpc/loop"), "{all:#?}");
     assert!(has(&all, "vpca/port/port-channel20/out"), "{all:#?}");
 
@@ -803,11 +865,20 @@ fn the_loop_avoidance_rule_follows_the_state_of_the_member_on_the_peer() {
         ..Opts::default()
     };
     let t = estate_with(&o).builder.build().expect("the twin builds");
-    let all: Vec<String> = routed_by_b(&t, "192.0.2.43")
-        .into_iter()
-        .flat_map(|b| b.1)
-        .collect();
+    let paths = routed_by_b(&t, "192.0.2.43");
+    let [(verdict, steps)] = paths.as_slice() else {
+        panic!("{paths:?}")
+    };
+    assert_eq!(*verdict, VerdictKind::Unknown, "{paths:?}");
+    assert!(has(steps, "vpcb/port/port-channel1/out"), "{paths:?}");
+    let all = steps.clone();
     assert!(has(&all, "vpca/vpc/unknown/port-channel20"), "{all:#?}");
+    assert!(
+        all.last()
+            .unwrap()
+            .contains("vpca/vpc/unknown/port-channel20"),
+        "{all:?}"
+    );
 }
 
 #[test]
@@ -824,20 +895,10 @@ fn a_domain_id_alone_makes_no_pair() {
         "{:#?}",
         e.notes
     );
+    let port = ("acc1".to_string(), "port-channel30".to_string());
+    assert!(!e.links.contains_key(&port), "{:?}", e.links);
+    assert!(!e.links.values().flatten().any(|other| other == &port));
     e.builder.build().expect("the twin builds");
-}
-
-#[test]
-fn a_routed_port_channel_to_the_pair_has_its_hand_off() {
-    let o = Opts {
-        acc_routed: true,
-        ..Opts::default()
-    };
-    let t = estate_with(&o).builder.build().expect("the twin builds");
-    assert!(
-        t.function(&FunctionId::new("acc1/handoff/port-channel30"))
-            .is_some()
-    );
 }
 
 /// The assumptions of the steps of the branches of an answer.
@@ -964,6 +1025,12 @@ fn a_standby_group_with_no_virtual_mac_gives_no_gateway_candidate() {
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "10.9.9.9");
     assert!(assumptions(&a).is_empty(), "{:#?}", show(&a));
+    let paths = show(&a);
+    let [(verdict, path)] = paths.as_slice() else {
+        panic!("{paths:?}")
+    };
+    assert_eq!(*verdict, VerdictKind::Unknown, "{path:?}");
+    assert!(path.last().unwrap().contains("gateway"), "{path:?}");
 }
 
 #[test]
@@ -995,15 +1062,67 @@ fn a_mac_with_rows_on_2_ports_of_one_vlan_is_unknown() {
 
 #[test]
 fn a_flood_copy_toward_an_svi_with_no_collected_mac_is_unknown() {
-    let o = Opts {
-        b_svi_mac: false,
-        ..Opts::default()
-    };
-    let e = estate_with(&o);
-    let t = e.builder.build().expect("the twin builds");
-    let id = FunctionId::new("vpcb/svi/Vlan10/no-mac");
-    let f = t.function(&id).expect("the sink of the SVI");
-    assert!(format!("{f:?}").contains("Vlan10: no collected MAC of the SVI"));
+    let mut inputs = observed_vpc_tree("vpca", true);
+    for input in &mut inputs[..2] {
+        let Input::Nxos { collected, .. } = input else {
+            unreachable!()
+        };
+        collected.macs.retain(|r| r.mac != HOST);
+    }
+    for missing in [false, true] {
+        let mut devices = inputs.clone();
+        let Input::Nxos {
+            collected, name, ..
+        } = &mut devices[1]
+        else {
+            unreachable!()
+        };
+        assert_eq!(name, "vpcb");
+        if missing {
+            collected.links.retain(|l| l.interface.as_ref() != "Vlan10");
+        }
+        let a = from_bound_orphan(
+            devices,
+            &[
+                "link-down vpca:port-channel20",
+                "link-down vpcb:port-channel20",
+            ],
+        );
+        let paths = show(&a);
+        let copies = paths
+            .iter()
+            .filter(|(_, steps)| {
+                has(
+                    steps,
+                    if missing {
+                        "vpcb/flood-peer flood copy to port svi-no-mac/Vlan10,"
+                    } else {
+                        "vpcb/flood-peer flood copy to port svi/Vlan10,"
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(copies.len(), 1, "{paths:?}");
+        let (verdict, steps) = copies[0];
+        if missing {
+            assert_eq!(*verdict, VerdictKind::Unknown);
+            assert!(
+                has(steps, "vpcb/svi/Vlan10/no-mac")
+                    && has(steps, "Vlan10: no collected MAC of the SVI"),
+                "{steps:?}"
+            );
+        } else {
+            assert_eq!(*verdict, VerdictKind::Drop);
+        }
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|(_, s)| has(s, "vpcb/port/Ethernet1/5/out"))
+                .count(),
+            1,
+            "{paths:?}"
+        );
+    }
 }
 
 #[test]
@@ -1013,6 +1132,10 @@ fn a_routed_port_channel_to_the_2_switches_of_the_pair_is_a_forwarding_choice() 
         ..Opts::default()
     };
     let t = estate_with(&o).builder.build().expect("the twin builds");
+    assert!(
+        t.function(&FunctionId::new("acc1/handoff/port-channel30"))
+            .is_some()
+    );
     // acc1 routes the packet on its default route out of port-channel30.
     let h = Header::request(ip("192.0.2.50"), ip("10.9.9.9"), PROTO_TCP)
         .with_src_port(40000)
@@ -1063,11 +1186,6 @@ fn a_routed_port_channel_to_the_2_switches_of_the_pair_is_a_forwarding_choice() 
 use rsim_test_support::spans;
 
 #[test]
-fn each_function_of_the_vpc_pair_has_a_source_span() {
-    spans::assert_spans(&estate().builder.build().expect("the twin builds"));
-}
-
-#[test]
 fn a_standby_gateway_with_only_gated_switch_ports_keeps_the_svi_lookup() {
     let mut config = leaf("vpcb", "192.0.2.3", &Opts::default());
     config.push_str("ip load-sharing address source-destination\n");
@@ -1101,7 +1219,6 @@ fn a_standby_gateway_with_only_gated_switch_ports_keeps_the_svi_lookup() {
     ));
 }
 
-#[test]
 fn each_vpc_alternative_has_only_its_own_neighbour_proof() {
     use rsim_core::SourceSpan;
     let t = estate().builder.build().unwrap();
@@ -1460,11 +1577,45 @@ fn an_unread_access_member_cannot_prove_the_orphan_path_after_a_cut() {
             .any(|(_, steps)| has(steps, "Ethernet1/2") && has(steps, "bundle_members")),
         "{paths:#?}"
     );
-    for b in answer.branches() {
-        assert_eq!(
-            answer.reply_for(&b).is_some(),
-            b.verdict.kind() == VerdictKind::Deliver
-        );
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert!(
+        paths[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("acc1/port/port-channel30/out"),
+        "{paths:?}"
+    );
+    assert!(
+        paths[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("0 to 1 active members of port-channel30, 1 required")
+    );
+    assert!(answer.replies.is_empty());
+    // Resolve the missing observation in each direction. Only a
+    // participating survivor can carry either leg of the conversation.
+    for state in ["P", "D"] {
+        let mut inputs = forwarding_pair();
+        let Input::Nxos { sections, .. } = inputs.last_mut().unwrap() else {
+            unreachable!()
+        };
+        sections.get_mut("bundle_members").unwrap().0 =
+            format!("30 Po30(SU) Eth LACP Eth1/1(P) Eth1/2({state})\n").into_bytes();
+        let t = cut_vpc(inputs, &["link-down vpca:port-channel20"])
+            .builder
+            .build()
+            .unwrap();
+        let answer = run_reply(&t, "192.0.2.41");
+        if state == "P" {
+            check_orphan_path(&answer);
+        } else {
+            let paths = show(&answer);
+            assert!(!paths.is_empty());
+            assert!(paths.iter().all(|(k,p)|*k==VerdictKind::Drop && !has(p,"vpcb/port/port-channel1/out")),"{paths:?}");
+            assert!(answer.replies.is_empty());
+        }
     }
 }
 
@@ -1850,6 +2001,21 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
         let estate = cut_vpc(inputs.clone(), &edits);
         let port = ("acc1".into(), "port-channel30".into());
         let peers = estate.links.get(&port).map_or(0, Vec::len);
+        let expected = ["vpca", "vpcb"]
+            .into_iter()
+            .filter(|dev| !edits.iter().any(|e| e.contains(dev)))
+            .collect::<BTreeSet<_>>();
+        let observed = estate
+            .links
+            .get(&port)
+            .into_iter()
+            .flatten()
+            .map(|(dev, port)| {
+                assert_eq!(port, "port-channel20");
+                dev.as_str()
+            })
+            .collect::<BTreeSet<_>>();
+        assert_eq!(observed, expected, "{edits:?}");
         assert_eq!(peers, 2 - edits.len(), "{edits:?} {:?}", estate.notes);
         let t = estate.builder.build().unwrap();
         let local = gateway_probe(&t, "198.51.100.1");
@@ -1861,20 +2027,22 @@ fn the_loss_of_both_vpc_gateways_cannot_turn_the_virtual_ip_into_an_exit() {
         assert!(remote.replies.is_empty(), "{edits:?}");
         let branches = show(&remote);
         assert_eq!(branches.len(), peers.max(1), "{edits:?} {branches:?}");
+        let mut routed = BTreeSet::new();
         for (verdict, steps) in branches {
+            let names = ["vpca", "vpcb"]
+                .into_iter()
+                .filter(|dev| has(&steps, &format!("{dev}/route")))
+                .collect::<Vec<_>>();
+            assert_eq!(names.len(), usize::from(peers > 0), "{edits:?} {steps:?}");
+            routed.extend(names);
             assert_eq!(verdict, VerdictKind::Drop, "{edits:?} {steps:?}");
             assert_eq!(
                 has(&steps, "acc1/out/port-channel30"),
                 peers > 0,
                 "{edits:?} {steps:?}"
             );
-            if peers > 0 {
-                assert!(
-                    has(&steps, "vpca/route") || has(&steps, "vpcb/route"),
-                    "{edits:?} {steps:?}"
-                );
-            }
         }
+        assert_eq!(routed, expected, "{edits:?}");
     }
 }
 
@@ -1885,7 +2053,7 @@ fn missing_peer_link_stp_cannot_certify_hsrp_across_a_routed_vpc_access_link() {
         if let Input::Nxos { name, sections, .. } = input
             && name != "acc1"
         {
-            sections.remove("spanning_tree");
+            assert!(sections.remove("spanning_tree").is_some());
         }
     }
     // Without spanning-tree evidence on the peer-link Po1, the routed
@@ -1910,6 +2078,34 @@ fn missing_peer_link_stp_cannot_certify_hsrp_across_a_routed_vpc_access_link() {
         "{:#?}",
         show(&vip)
     );
+    let paths = show(&vip);
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    for terminal in [
+        "vpcb/port/Ethernet1/5/out no known host or link",
+        "Vlan10: HSRP group 10: active router not known after a layer changes the group: no router of the twin is active in the collected state",
+    ] {
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|(k, p)| *k == VerdictKind::Unknown && p.last().unwrap().contains(terminal))
+                .count(),
+            1,
+            "{paths:?}"
+        );
+    }
+    assert!(vip.replies.is_empty());
+    let t = cut_vpc(bundled_pair(gateway_inputs(), true), &["device-down vpca"])
+        .builder
+        .build()
+        .unwrap();
+    let recovered = gateway_probe(&t, "192.0.2.1");
+    assert_eq!(
+        recovered.single_summary().unwrap().kind(),
+        Some(VerdictKind::Deliver),
+        "{:?}",
+        show(&recovered)
+    );
+    assert!(show(&recovered).iter().all(|(_, p)| has(p, "vpcb/route")));
 }
 
 fn orphan_packet(t: &Twin, ingress: &str) -> Answer {
@@ -2217,6 +2413,21 @@ fn a_unique_observed_sender_cost_resolves_contradictory_vpc_roles() {
     *raw = String::from_utf8_lossy(raw)
         .replace("secondary", "primary")
         .into_bytes();
+    for input in &inputs {
+        let Input::Nxos { name, sections, .. } = input else {
+            unreachable!()
+        };
+        if name == "acc1" {
+            let tree = String::from_utf8_lossy(&sections["spanning_tree"].0);
+            assert!(
+                tree.contains("Cost        4") && tree.contains("Po30                Root FWD 2"),
+                "{tree}"
+            );
+        } else {
+            let status: serde_json::Value = serde_json::from_slice(&sections["vpc"].0).unwrap();
+            assert_eq!(status["vpc-role"], "primary", "{name}");
+        }
+    }
     let layers = [Layer::Source(SourcePatch::MergeSnippet {
         device: "acc1".into(),
         section: "config".into(),
@@ -3150,15 +3361,59 @@ fn unresolved_channels_preserve_both_possible_carriers_of_the_svi() {
             "{:#?}",
             show(&answer)
         );
-        let steps: Vec<_> = show(&answer).into_iter().flat_map(|b| b.1).collect();
-        for item in [
-            "Ethernet1/2",
-            "port-channel30",
-            "Ethernet1/5",
-            "port-channel40",
-        ] {
-            assert!(has(&steps, item), "{edits:?} {steps:#?}");
+        let paths = show(&answer);
+        let mut states = BTreeSet::new();
+        for branch in answer.branches() {
+            let steps = &paths[branch.index].1;
+            // The first possible carrier makes the second immaterial. Its
+            // VLAN role is still unknown until the autostate choice.
+            let mut selected = Vec::new();
+            for step in &branch.steps {
+                if let Some(alt) = &step.alternative {
+                    assert_eq!((alt.kind, alt.count), (AlternativeKind::Candidate, 2));
+                    assert!(
+                        step.reason
+                            .detail
+                            .contains("port-channel30: no member state of Ethernet1/2")
+                    );
+                    assert!(
+                        step.reason
+                            .detail
+                            .contains("port-channel40: no member state of Ethernet1/5")
+                    );
+                    let state = step
+                        .reason
+                        .detail
+                        .rsplit_once('(')
+                        .unwrap()
+                        .1
+                        .trim_end_matches(')');
+                    assert_eq!(alt.index, u32::from(state.ends_with(" inactive")));
+                    selected.push(state);
+                }
+            }
+            let delivered = selected.last() == Some(&"Vlan10 active");
+            assert_eq!(
+                branch.verdict.kind(),
+                if delivered {
+                    VerdictKind::Deliver
+                } else {
+                    VerdictKind::Drop
+                },
+                "{edits:?} {steps:?}"
+            );
+            assert_eq!(answer.reply_for(&branch).is_some(), delivered);
+            assert!(states.insert(selected.join(", ")), "{edits:?} {paths:?}");
         }
+        let expected = [
+            "port-channel30 active, Vlan10 active",
+            "port-channel30 active, Vlan10 inactive",
+            "port-channel30 inactive, port-channel40 active, Vlan10 active",
+            "port-channel30 inactive, port-channel40 active, Vlan10 inactive",
+            "port-channel30 inactive, port-channel40 inactive",
+        ]
+        .map(str::to_owned);
+        assert_eq!(states, BTreeSet::from(expected), "{edits:?}");
     }
 }
 

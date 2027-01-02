@@ -416,6 +416,13 @@ mod tests {
 
     #[test]
     fn the_second_stanza_with_a_key_goes_with_the_second_stanza_of_the_base() {
+        crate::cases::check!(
+            the_second_stanza_with_a_key_goes_with_the_second_stanza_of_the_base_case,
+            a_comment_that_moves_inside_a_stanza_gives_the_lines_of_its_stanzas_only,
+        );
+    }
+
+    fn the_second_stanza_with_a_key_goes_with_the_second_stanza_of_the_base_case() {
         let base = "route-map A permit 10\n match x\nroute-map A permit 10\n match y\n";
         let candidate = "route-map A permit 10\n match x\nroute-map A permit 10\n match z\n";
         let m = text_map(base, candidate);
@@ -423,7 +430,6 @@ mod tests {
         assert_eq!(m.keys, map(&[(3, 3)]));
     }
 
-    #[test]
     fn a_comment_that_moves_inside_a_stanza_gives_the_lines_of_its_stanzas_only() {
         let base = "interface eth1\n description a\n !\n mtu 1500\n";
         let candidate = "interface eth1\n !\n description a\n mtu 1500\n";

@@ -280,16 +280,71 @@ fn each_test_topology_loads_by_name() {
 
 #[test]
 fn a_path_query_with_its_reply_gives_the_stored_json() {
+    let mut checked = [0; 2];
     for (topology, flags) in QUERIES {
         let o = rsim(&path_args(topology, flags));
         assert_eq!(o.status.code(), Some(0), "{topology}");
+        let v = json_of(&o);
+        let replies = v["answer"]["replies"].as_array().unwrap();
+        let (endpoint, session, returned, branches, reverse) = match topology {
+            "mini-enterprise" => ("fra01-dns", Some(0), "guest-client", 1, 1),
+            "edge-dnat" => ("server", Some(0), "client", 1, 1),
+            "chain" => ("server", None, "client", 1, 1),
+            "ecmp" => ("server", None, "no_route", 1, 1),
+            "hairpin" => ("server", None, "no_neighbour", 1, 1),
+            "equinix-fabric" => ("hb", None, "ha", 1, 1),
+            "leaf-spine" => ("host2", None, "host1", 2, 2),
+            "routing-loop" => ("", None, "", 0, 0),
+            _ => panic!("missing reply expectation for {topology}"),
+        };
+        assert_eq!(replies.len(), branches, "{topology}");
+        let forwards = v["answer"]["branches"].as_array().unwrap();
+        for (index, reply) in replies.iter().enumerate() {
+            let branch = &forwards[index];
+            assert_eq!(branch["index"], index, "{topology}");
+            assert_eq!(branch["verdict"]["kind"], "deliver", "{topology} {index}");
+            assert_eq!(
+                branch["verdict"]["destination"]["endpoint"], endpoint,
+                "{topology} {index}"
+            );
+            assert_eq!(reply["ran"], true, "{topology} {index}");
+            assert_eq!(reply["forward_branch"], index, "{topology}");
+            assert_eq!(
+                reply.get("session").cloned(),
+                session.map(Value::from),
+                "{topology} {index}"
+            );
+            let back = reply["answer"]["branches"].as_array().unwrap();
+            assert_eq!(back.len(), reverse, "{topology} {index}");
+            for (position, row) in back.iter().enumerate() {
+                assert_eq!(row["index"], position);
+                let verdict = &row["verdict"];
+                if matches!(topology, "ecmp" | "hairpin") {
+                    assert_eq!(verdict["kind"], "drop");
+                    assert_eq!(
+                        verdict["reason"]["code"], returned,
+                        "{topology} {index} {position}"
+                    );
+                } else {
+                    assert_eq!(verdict["kind"], "deliver");
+                    assert_eq!(
+                        verdict["destination"]["endpoint"], returned,
+                        "{topology} {index} {position}"
+                    );
+                }
+            }
+        }
+        if let Some(index) = ["edge-dnat", "leaf-spine"]
+            .iter()
+            .position(|name| *name == topology)
+        {
+            checked[index] += 1;
+        }
         assert_eq!(
             stdout(&o),
             stored(topology),
             "{topology} differs from its file"
         );
-        let v = json_of(&o);
-        let replies = v["answer"]["replies"].as_array().unwrap();
         let delivered = v["answer"]["branches"]
             .as_array()
             .unwrap()
@@ -301,22 +356,7 @@ fn a_path_query_with_its_reply_gives_the_stored_json() {
         text.truncate(text.len() - 2);
         assert!(rsim(&text).status.success(), "{topology}");
     }
-}
-
-#[test]
-fn a_reply_through_a_session_gives_its_session_and_a_reply_through_no_session_gives_no_session() {
-    let reply = |topology: &str| {
-        let (_, flags) = QUERIES.iter().find(|(t, _)| *t == topology).unwrap();
-        let o = rsim(&path_args(topology, flags));
-        assert_eq!(o.status.code(), Some(0), "{topology}");
-        json_of(&o)["answer"]["replies"][0].clone()
-    };
-    let through = reply("edge-dnat");
-    assert_eq!(through["ran"], true);
-    assert_eq!(through["session"], 0);
-    let without = reply("leaf-spine");
-    assert_eq!(without["ran"], true);
-    assert!(without.as_object().unwrap().get("session").is_none());
+    assert_eq!(checked, [1, 1], "edge-dnat and leaf-spine");
 }
 
 #[test]
@@ -336,19 +376,19 @@ fn the_brief_forms_give_the_stored_json() {
 
 #[test]
 fn the_fabric_queries_give_the_stored_json() {
-    for (file, flags) in FABRIC_QUERIES {
-        let o = rsim(&path_args("leaf-spine", flags));
-        assert_eq!(o.status.code(), Some(0), "{file}");
-        assert_eq!(stdout(&o), stored(file), "{file} differs from its file");
-    }
-}
-
-#[test]
-fn the_equinix_queries_give_the_stored_json() {
-    for (file, flags) in EQUINIX_QUERIES {
-        let o = rsim(&path_args("equinix-fabric", flags));
-        assert_eq!(o.status.code(), Some(0), "{file}");
-        assert_eq!(stdout(&o), stored(file), "{file} differs from its file");
+    for (name, flags) in [
+        ("leaf-spine", FABRIC_QUERIES.as_slice()),
+        ("equinix-fabric", EQUINIX_QUERIES.as_slice()),
+    ] {
+        for &(file, flags) in flags {
+            let o = rsim(&path_args(name, flags));
+            assert_eq!(o.status.code(), Some(0), "{name} {file}");
+            assert_eq!(
+                stdout(&o),
+                stored(file),
+                "{name} {file} differs from its file"
+            );
+        }
     }
 }
 
@@ -383,6 +423,13 @@ fn the_same_query_gives_the_same_bytes() {
 
 #[test]
 fn explain_gives_the_step_of_the_answer() {
+    crate::cases::check!(
+        explain_gives_the_step_of_the_answer_case,
+        an_index_that_is_not_in_the_answer_is_no_such_step,
+    );
+}
+
+fn explain_gives_the_step_of_the_answer_case() {
     let (topology, flags) = QUERIES[1];
     let answer: Value = serde_json::from_str(&stored(topology)).unwrap();
     let mut args = vec!["explain", topology];
@@ -414,7 +461,6 @@ fn explain_gives_the_step_of_the_answer() {
     );
 }
 
-#[test]
 fn an_index_that_is_not_in_the_answer_is_no_such_step() {
     let (topology, flags) = QUERIES[1];
     for idx in [
@@ -779,18 +825,100 @@ fn set_args(extra: &[&'static str]) -> Vec<&'static str> {
 #[test]
 fn a_set_query_gives_the_stored_json_and_the_same_bytes() {
     let want = stored("set-mini-enterprise");
-    for _ in 0..2 {
+    for run in 1..=2 {
         let o = rsim(&set_args(&["--format", "json"]));
         assert_eq!(o.status.code(), Some(0));
-        assert_eq!(stdout(&o), want);
+        let v = json_of(&o);
+        assert_eq!(v["kind"], "set_answer");
+        assert_eq!(v["answer"]["mode"], "set");
+        let parts = v["answer"]["summary"].as_array().unwrap();
+        let partitions = [
+            (
+                0,
+                1023,
+                53,
+                "drop",
+                "denied, ACL tp:fra01-inline rule 1b-block-low-source-port, line 13",
+            ),
+            (1024, 65535, 53, "deliver", "fra01-dns"),
+            (
+                0,
+                65535,
+                80,
+                "drop",
+                "denied, policy fgt:root:policy default action",
+            ),
+        ];
+        assert_eq!(parts.len(), partitions.len());
+        for (part, (lo, hi, dport, kind, cause)) in parts.iter().zip(partitions) {
+            let verdict = &part["result"]["verdict"];
+            assert_eq!(part["result"]["kind"], "same");
+            assert_eq!(verdict["kind"], kind);
+            if kind == "drop" {
+                assert_eq!(verdict["reason"]["code"], "denied");
+                assert_eq!(verdict["reason"]["detail"], cause);
+            } else {
+                assert_eq!(verdict["destination"]["endpoint"], cause);
+            }
+            let members = part["packets"]["members"].as_array().unwrap();
+            assert_eq!(members.len(), 2, "{cause}");
+            for (m, vlan) in members.iter().zip([
+                serde_json::json!("absent"),
+                serde_json::json!({"in":[[0,4095]]}),
+            ]) {
+                let h = &m["original"];
+                assert_eq!(h["source.ip"]["known"], "172.31.10.20");
+                assert_eq!(h["destination.ip"]["known"], "10.20.0.53");
+                assert_eq!(h["network.iana_number"]["known"], 17);
+                assert_eq!(h["network.vlan.id"], vlan);
+                assert_eq!(
+                    h["source.port"],
+                    serde_json::json!({"in":[[lo,hi]]}),
+                    "{cause}"
+                );
+                assert_eq!(
+                    h["destination.port"],
+                    serde_json::json!({"known":dport}),
+                    "{cause}"
+                );
+            }
+        }
+        let replies = v["answer"]["replies"].as_array().unwrap();
+        let [reply] = replies.as_slice() else {
+            panic!("only the permitted DNS slice receives a reply")
+        };
+        assert_eq!(reply["forward_branch"], 1);
+        assert_eq!(reply["session"], 0);
+        assert_eq!(reply["ran"], true);
+        let delivered = &v["answer"]["branches"][1];
+        assert_eq!(delivered["verdict"]["destination"]["endpoint"], "fra01-dns");
+        let forward = delivered["packets"]["members"].as_array().unwrap();
+        let reverse = reply["answer"]["input"]["members"].as_array().unwrap();
+        assert_eq!((forward.len(), reverse.len()), (2, 2));
+        for (request, response) in forward.iter().zip(reverse) {
+            assert_eq!(request["current"]["source.ip"]["known"], "10.20.0.254");
+            assert_eq!(
+                response["current"]["destination.ip"],
+                request["current"]["source.ip"]
+            );
+            assert_eq!(response["original"]["source.port"]["known"], 53);
+            assert_eq!(
+                response["original"]["destination.port"]["in"],
+                serde_json::json!([[1024, 65535]])
+            );
+        }
+        let back = &reply["answer"]["branches"][0];
+        let restore = &back["steps"][12];
+        assert_eq!(restore["function"], "fra01-fgt-01/session-lookup");
+        assert_eq!(restore["reason"]["code"], "session_matched");
+        let outputs = restore["output"]["members"].as_array().unwrap();
+        assert_eq!(outputs.len(), 2);
+        for packet in outputs {
+            assert_eq!(packet["current"]["destination.ip"]["known"], "172.31.10.20");
+        }
+        assert_eq!(back["verdict"]["destination"]["endpoint"], "guest-client");
+        assert_eq!(stdout(&o), want, "run {run}");
     }
-    let v: Value = serde_json::from_str(&want).unwrap();
-    assert_eq!(v["kind"], "set_answer");
-    assert_eq!(v["answer"]["mode"], "set");
-    // The source ports 0 to 1023 are denied by the IPS, the other source
-    // ports to port 53 are delivered, and port 80 is denied by the policy.
-    let parts = v["answer"]["summary"].as_array().unwrap();
-    assert_eq!(parts.len(), 3, "{parts:?}");
     assert!(rsim(&set_args(&[])).status.success());
 }
 
@@ -1094,6 +1222,9 @@ fn a_path_query_on_a_store_crosses_layer_2_and_the_router() {
     assert!(shown.contains("store"), "{shown}");
 }
 
+#[path = "../../../rsim-test-support/tests/support/fib.rs"]
+mod fib;
+
 #[test]
 fn a_table_export_writes_the_csv_bytes_of_the_library() {
     let o = rsim(&["leaf-spine", "fib", "export", "--device", "leaf1"]);
@@ -1108,6 +1239,7 @@ fn a_table_export_writes_the_csv_bytes_of_the_library() {
     let o = rsim(&["leaf-spine", "fib", "export", "--as", "parquet"]);
     assert_eq!(o.status.code(), Some(0));
     assert!(o.stdout.starts_with(b"PAR1"));
+    fib::check_parquet(o.stdout, &fib::COLUMNS, &fib::all());
 }
 
 #[test]
@@ -1412,15 +1544,6 @@ fn unstated_defaults_give_tcp_syn_and_the_reply_syn_ack() {
         out["answer"]["summary"][0]["result"],
         golden["answer"]["summary"][0]["result"]
     );
-    let text = serde_json::to_string(&out["answer"]["replies"]).unwrap();
-    // SYN and ACK: 0x12.
-    assert!(text.contains(r#""tcp_flags":{"known":18}"#), "{text}");
-    let request = serde_json::to_string(&out["answer"]["summary"]).unwrap();
-    assert!(request.contains(r#""tcp_flags":{"known":2}"#), "{request}");
-}
-
-#[test]
-fn an_explicit_tcp_reply_preserves_the_request_flags() {
     let output = json_of(&rsim(&path_args(
         "edge-dnat",
         &[
@@ -1442,16 +1565,55 @@ fn an_explicit_tcp_reply_preserves_the_request_flags() {
         output["query"]["reply_tcp_flags"],
         serde_json::json!(["rst", "ack"])
     );
-    assert!(
-        output["answer"]["replies"][0]["answer"]["input"]
-            .to_string()
-            .contains(r#""tcp_flags":{"known":20}"#)
-    );
-    assert!(
-        output["answer"]["summary"]
-            .to_string()
-            .contains(r#""tcp_flags":{"known":2}"#)
-    );
+    for (result, flags) in [(&out, 18), (&output, 20)] {
+        let answer = &result["answer"];
+        let branches = answer["branches"].as_array().unwrap();
+        let replies = answer["replies"].as_array().unwrap();
+        assert!(!branches.is_empty());
+        assert_eq!(replies.len(), branches.len());
+        for (index, branch) in branches.iter().enumerate() {
+            assert_eq!(branch["index"], index);
+            let request = branch["packets"]["members"].as_array().unwrap();
+            assert!(!request.is_empty());
+            assert_eq!(request.len(), 1);
+            assert_eq!(branch["verdict"]["destination"]["endpoint"], "server");
+            assert_eq!(
+                request[0]["original"]["source.port"]["in"],
+                serde_json::json!([[49152, 65535]])
+            );
+            assert_eq!(request[0]["current"]["destination.port"]["known"], 8443);
+            for member in request {
+                assert_eq!(member["original"]["tcp_flags"]["known"], 2);
+                assert_eq!(member["current"]["tcp_flags"]["known"], 2);
+            }
+            let reply = &replies[index];
+            assert_eq!(reply["forward_branch"], index);
+            assert_eq!(reply["ran"], true);
+            let inputs = reply["answer"]["input"]["members"].as_array().unwrap();
+            assert!(!inputs.is_empty());
+            for input in inputs {
+                assert_eq!(input["original"]["tcp_flags"]["known"], flags);
+                assert_eq!(
+                    input["current"]["source.port"],
+                    request[0]["current"]["destination.port"]
+                );
+                assert_eq!(
+                    input["original"]["destination.port"],
+                    request[0]["original"]["source.port"]
+                );
+                assert_eq!(input["current"]["destination.port"], "original");
+                assert_eq!(input["current"]["tcp_flags"]["known"], flags);
+                assert_eq!(
+                    input["current"]["source.ip"],
+                    request[0]["current"]["destination.ip"]
+                );
+                assert_eq!(
+                    input["current"]["destination.ip"],
+                    request[0]["current"]["source.ip"]
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1615,6 +1777,13 @@ fn unstated_defaults_give_a_stated_inner_tag_the_outer_tpid_of_802_1ad() {
     stated.extend_from_slice(&["--network.vlan.tpid", "37120"]);
     let v = json_of(&rsim(&stated));
     assert_eq!(v["notes"][0], "defaults: dscp 0, ecn 0");
+    for h in tag_headers(&v) {
+        assert_eq!(
+            h["network.vlan.tpid"],
+            serde_json::json!({"known":37120}),
+            "{h:?}"
+        );
+    }
     let all: Vec<&str> = a
         .iter()
         .map(|s| if *s == "defaults" { "all" } else { *s })
@@ -1647,13 +1816,22 @@ fn a_set_query_with_an_inner_tag_holds_only_frames_with_2_tags() {
         "network.inner.vlan.id is given and network.vlan.id is not"
     );
     assert!(v["query"].get("network.vlan.tpid").is_none());
-    let first = &v["answer"]["branches"][0]["steps"][0]["input"]["members"];
-    for m in first.as_array().unwrap() {
+    let check = |packets: &Value| {
+        let members = packets["members"].as_array().unwrap();
+        assert_eq!(members.len(), 1);
+        let h = &members[0]["original"];
+        assert_eq!(h["network.vlan.id"], serde_json::json!({"known":10}));
         assert_eq!(
-            m["original"]["network.vlan.id"],
-            serde_json::json!({"known": 10})
+            h["network.inner.vlan.id"],
+            serde_json::json!({"in":[[20,21]]})
         );
-        assert!(m["original"].get("network.inner.vlan.id").is_some(), "{m}");
+    };
+    check(&v["answer"]["input"]);
+    let branches = v["answer"]["branches"].as_array().unwrap();
+    assert_eq!(branches.len(), 3);
+    for branch in branches {
+        check(&branch["steps"][0]["input"]);
+        check(&branch["packets"]);
     }
 }
 

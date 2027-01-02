@@ -149,6 +149,67 @@ fn check_path(answer: &Answer, src: usize, dst: usize, reply: bool) {
     }
 }
 
+/// Compare the ordered stream with the installed tables without retaining
+/// a second copy of the estate or relying on the cursor to count matches.
+fn verify_pages(loaded: &Loaded) {
+    let mut tables = BTreeMap::new();
+    for f in loaded.twin.functions() {
+        let any: &dyn std::any::Any = f.as_ref();
+        if let Some(lookup) = any.downcast_ref::<RouteLookup>() {
+            for (vrf, table) in &lookup.tables {
+                let key = (f.device().unwrap().as_str(), vrf.as_str());
+                assert!(
+                    tables.insert(key, table).is_none(),
+                    "unexpected duplicate FIB {key:?}"
+                );
+            }
+        }
+    }
+    let count = tables.values().map(|fib| fib.len()).sum::<usize>();
+    let mut expected = tables
+        .into_iter()
+        .flat_map(|((device, vrf), table)| table.ordered().map(move |route| (device, vrf, route)));
+    let mut selection = Selection::default();
+    let mut seen = 0;
+    loop {
+        let page = tables::show("scale", loaded, "fib", &selection).unwrap();
+        assert_eq!(page.total, count);
+        for row in &page.rows {
+            let (device, vrf, route) = expected.next().expect("extra FIB row");
+            assert_eq!(row[0], device);
+            assert_eq!(row[1], vrf);
+            assert_eq!(row[2], route.prefix.to_string());
+            let mut hops = route
+                .group
+                .next_hops
+                .iter()
+                .map(|h| match h.gateway {
+                    Some(ip) => format!("{ip}@{}", h.interface),
+                    None => h.interface.to_string(),
+                })
+                .collect::<Vec<_>>();
+            if route.group.discard {
+                hops.push("discard".into());
+            }
+            if let Some(w) = &route.group.withdrawal {
+                hops.push(w.description());
+            }
+            assert_eq!(
+                row[5],
+                serde_json::json!(hops),
+                "{device} {vrf} {}",
+                route.prefix
+            );
+            seen += 1;
+        }
+        let Some(next) = page.next_cursor else { break };
+        assert!(!page.rows.is_empty() && seen < count);
+        selection.cursor = Some(next);
+    }
+    assert_eq!(seen, count);
+    assert!(expected.next().is_none());
+}
+
 fn main() {
     let count = std::env::var("RSIM_SCALE_COUNT").as_deref() != Ok("0");
     COUNT.store(count, Ordering::Relaxed);
@@ -370,6 +431,15 @@ fn main() {
             r.total,
             page_measurement(took, peak, r.rows.len(), Some(held)),
         ));
+        let other = rsim_cli::model::load("leaf-spine").unwrap();
+        let other_page = tables::show("leaf-spine", &other, "fib", &page).unwrap();
+        assert!(!other_page.rows.is_empty());
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            serde_json::to_value(tables::show("scale", &loaded, "fib", &page).unwrap()).unwrap()
+        );
+        drop((other, other_page));
+        verify_pages(&loaded);
         let Some(device) = r
             .rows
             .first()

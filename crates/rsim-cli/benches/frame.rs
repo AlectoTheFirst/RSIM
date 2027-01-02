@@ -48,13 +48,25 @@ fn ms(d: Duration) -> String {
 
 /// The time of the first selection, which builds the index, and the median
 /// time of 21 selections after it.
-fn lookup(what: &str, def: &'static table::TableDef, f: &Frame, sel: &Selection) {
+fn lookup(
+    what: &str,
+    def: &'static table::TableDef,
+    f: &Frame,
+    sel: &Selection,
+    expected: usize,
+) -> frame::Page {
     let t = Instant::now();
     let p = frame::show(def, f, sel).unwrap();
     let first = t.elapsed();
+    assert_eq!(p.total, expected, "{what}");
+    assert_eq!(p.rows.len(), expected.min(100), "{what}");
     let later = median(21, || {
         frame::show(def, f, sel).unwrap();
     });
+    let again = frame::show(def, f, sel).unwrap();
+    assert_eq!(again.total, p.total, "{what}");
+    assert_eq!(again.rows, p.rows, "{what}");
+    assert_eq!(again.next, p.next, "{what}");
     out(format!(
         "{} {what}: {} rows, first {}, then {}",
         def.name,
@@ -62,6 +74,7 @@ fn lookup(what: &str, def: &'static table::TableDef, f: &Frame, sel: &Selection)
         ms(first),
         ms(later)
     ));
+    p
 }
 
 /// The cells of a row of the table `def`: the named cells, and null in each
@@ -94,6 +107,92 @@ fn filter(column: &str, value: &str) -> Selection {
         filters: [(column.to_string(), vec![value.to_string()])].into(),
         limit: Some(100),
         ..Selection::default()
+    }
+}
+
+fn verify_mac(
+    def: &'static table::TableDef,
+    f: &Frame,
+    joined: &Frame,
+    devices: usize,
+    per: usize,
+) {
+    use arrow_array::{Array, cast::AsArray, types::UInt64Type};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    let selection = Selection::default();
+    let export = frame::export(def, f, &selection).unwrap();
+    let csv = frame::csv(f, &export);
+    let joined_export = frame::export(def, joined, &selection).unwrap();
+    assert!(
+        csv == frame::csv(joined, &joined_export),
+        "per-device frames differ from a single frame"
+    );
+    let mut records = std::str::from_utf8(&csv).unwrap().lines();
+    assert_eq!(
+        records.next().unwrap(),
+        def.columns
+            .iter()
+            .map(|c| c.name)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let parquet = frame::parquet(f, &export).unwrap();
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(parquet))
+        .unwrap()
+        .build()
+        .unwrap();
+    // Device, VLAN, MAC and port form the primary key. Neither the order
+    // of insertion nor either serialization defines the expected order.
+    let mut offsets = (0..per).collect::<Vec<_>>();
+    offsets.sort_by_cached_key(|&r| (r % 20, r % 65536, format!("eth{}", r % 48)));
+    let mut device_order = (0..devices).collect::<Vec<_>>();
+    device_order.sort_by_cached_key(|d| format!("sw{d:05}"));
+    let mut expected = device_order
+        .iter()
+        .flat_map(|&d| offsets.iter().map(move |&r| (d, r)));
+    for batch in reader {
+        let b = batch.unwrap();
+        for i in 0..b.num_rows() {
+            let (d, r) = expected.next().expect("surplus MAC");
+            let device = format!("sw{d:05}");
+            let port = format!("eth{}", r % 48);
+            let vlan = 10 + r % 20;
+            let mac = mac_of(r, d);
+            // The first five fixture cells are scalars without quoting.
+            let line = records.next().expect("missing CSV row");
+            let cells = line.split(',').take(5).collect::<Vec<_>>();
+            assert_eq!(
+                cells,
+                [device.as_str(), &vlan.to_string(), &mac, &port, "dynamic"]
+            );
+            for (col, target) in [(0, device.as_str()), (2, &mac), (3, &port), (4, "dynamic")] {
+                assert!(!b.column(col).is_null(i));
+                assert_eq!(b.column(col).as_string::<i32>().value(i), target);
+            }
+            assert!(!b.column(1).is_null(i));
+            assert_eq!(
+                b.column(1).as_primitive::<UInt64Type>().value(i),
+                vlan as u64
+            );
+            assert!(b.column(5).is_null(i));
+        }
+    }
+    assert!(records.next().is_none() && expected.next().is_none());
+    let device = format!("sw{:05}", devices / 2);
+    let page = frame::show(def, joined, &filter("device", &device)).unwrap();
+    assert_eq!(page.total, per);
+    assert_eq!(page.rows.len(), per.min(100));
+    for (row, r) in page.rows.iter().zip(offsets) {
+        assert_eq!(row[0], device);
+        assert_eq!(row[2], mac_of(r, devices / 2));
+    }
+    if devices > 3 && per > 7 && devices <= 65536 && per <= 65536 {
+        let selected = frame::show(def, joined, &filter("mac", "02:00:00:07:00:03")).unwrap();
+        assert_eq!((selected.total, selected.rows.len()), (1, 1));
+        assert_eq!(
+            serde_json::json!(&selected.rows[0][..5]),
+            serde_json::json!(["sw00003", 17, "02:00:00:07:00:03", "eth7", "dynamic"])
+        );
     }
 }
 
@@ -168,17 +267,29 @@ fn main() {
         joined.len(),
         ms(t.elapsed())
     ));
-    drop(joined);
+    verify_mac(mac, &f, &joined, devices, per);
     drop(parts);
     let one = format!("sw{:05}", devices / 2);
-    lookup("one device", mac, &f, &filter("device", &one));
-    lookup(
-        "one MAC address",
-        mac,
-        &f,
-        &filter("mac", "02:00:00:07:00:03"),
-    );
-    lookup("one port, no index", mac, &f, &filter("port", "eth7"));
+    for (label, select, total) in [
+        ("one device", filter("device", &one), per),
+        (
+            "one MAC address",
+            filter("mac", "02:00:00:07:00:03"),
+            (3..devices).step_by(65536).count() * (7..per).step_by(65536).count(),
+        ),
+        (
+            "one port, no index",
+            filter("port", "eth7"),
+            devices * (7..per).step_by(48).count(),
+        ),
+    ] {
+        let expected = frame::show(mac, &joined, &select).unwrap();
+        let actual = lookup(label, mac, &f, &select, total);
+        assert_eq!(actual.total, expected.total, "{label}");
+        assert_eq!(actual.rows, expected.rows, "{label}");
+        assert_eq!(actual.next, expected.next, "{label}");
+    }
+    drop(joined);
     let all = Selection::default();
     let t = Instant::now();
     let e = frame::export(mac, &f, &all).unwrap();
@@ -232,6 +343,24 @@ fn main() {
         limit: Some(100),
         ..Selection::default()
     };
-    lookup("addresses inside a /24", arp, &f, &inside);
-    lookup("one device", arp, &f, &filter("device", "r00007"));
+    let in_prefix = if devices > 7 {
+        per.saturating_sub(250).min(250)
+    } else {
+        0
+    };
+    let page = lookup("addresses inside a /24", arp, &f, &inside, in_prefix);
+    for row in page.rows {
+        assert_eq!(row[0], "r00007");
+        assert!(
+            row.iter()
+                .any(|v| v.as_str().is_some_and(|s| s.starts_with("10.7.1.")))
+        );
+    }
+    lookup(
+        "one device",
+        arp,
+        &f,
+        &filter("device", "r00007"),
+        if devices > 7 { per } else { 0 },
+    );
 }

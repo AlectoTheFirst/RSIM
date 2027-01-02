@@ -71,6 +71,42 @@ fn each_nic_of_each_guest_is_a_row() {
     let (columns, rows) = rows(&t);
     assert_eq!(rows.len(), 13);
     let col = |name: &str| columns.iter().position(|c| c == name).unwrap();
+    let owners = [
+        ("101", "web", "net0", "tap101i0"),
+        ("102", "db", "net0", "tap102i0"),
+        ("103", "tagged", "net0", "tap103i0"),
+        ("104", "off", "net0", "veth104i0"),
+        ("105", "linkdown", "net0", "tap105i0"),
+        ("105", "linkdown", "net1", "tap105i1"),
+        ("106", "trunk", "net0", "tap106i0"),
+        ("107", "access", "net0", "tap107i0"),
+        ("108", "ovs", "net0", "tap108i0"),
+        ("109", "vnet", "net0", "tap109i0"),
+        ("110", "fw", "net0", "tap110i0"),
+        ("111", "fwgap", "net0", "tap111i0"),
+        ("9000", "tmpl", "net0", ""),
+    ];
+    for (i, (guest, name, nic, port)) in owners.into_iter().enumerate() {
+        let actual = row(&rows, guest, nic);
+        let bound = guest != "9000";
+        assert_eq!(actual[0], N, "{guest} {nic}");
+        assert_eq!(actual[col("name")], name, "{guest} {nic}");
+        assert_eq!(
+            actual[col("mac")],
+            format!("00:00:5e:00:53:{:02x}", 0xe1 + i),
+            "{guest} {nic}"
+        );
+        assert_eq!(
+            actual[col("port")],
+            json!(bound.then_some(port)),
+            "{guest} {nic}"
+        );
+        assert_eq!(
+            actual[col("endpoint")],
+            json!(bound.then(|| format!("{name}-{guest}-{nic}"))),
+            "{guest} {nic}"
+        );
+    }
     let web = row(&rows, "101", "net0");
     assert_eq!(web[0], N);
     assert_eq!(web[col("port")], "tap101i0");

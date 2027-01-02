@@ -205,8 +205,13 @@ proptest! {
         let a = build_tt(&mut dd, &t, n);
         let cube = dd.literals(&lits).unwrap();
         let inside = dd.and(a, cube).unwrap();
-        let t_inside = table(&dd, inside, n);
-        let fs = [(a, t.clone()), (a.not(), table(&dd, a.not(), n)), (inside, t_inside)];
+        let t_inside: Tt = t.iter().enumerate().map(|(i, &included)| {
+            included && lits.iter().all(|&(level, expected)| bit(i,level) == expected)
+        }).collect();
+        let outside: Tt = t.iter().map(|v| !v).collect();
+        prop_assert_eq!(table(&dd, inside, n), t_inside.clone());
+        prop_assert_eq!(table(&dd, a.not(), n), outside.clone());
+        let fs = [(a, t.clone()), (a.not(), outside), (inside, t_inside)];
         let mut want = Vec::new();
         for (f, tf) in &fs {
             let w = explicit_queries(tf, n, &lits, stride, offset);

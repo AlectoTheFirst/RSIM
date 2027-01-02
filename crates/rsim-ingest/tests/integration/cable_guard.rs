@@ -600,10 +600,20 @@ fn assert_forwards_across_the_pair(e: Estate) {
             "{steps:#?}"
         );
     }
-    assert!(
-        branches
-            .iter()
-            .any(|b| has(&b.1, "leaf2/port/port-channel1/out")),
+    let mut paths: Vec<_> = branches
+        .iter()
+        .map(|(_, steps)| {
+            (
+                has(steps, "leaf1/port/port-channel20/in"),
+                has(steps, "leaf2/port/port-channel20/in"),
+                has(steps, "leaf2/port/port-channel1/out"),
+            )
+        })
+        .collect();
+    paths.sort_unstable();
+    assert_eq!(
+        paths,
+        [(false, true, true), (true, false, false)],
         "{branches:#?}"
     );
 }
@@ -684,6 +694,13 @@ fn an_access_uplink_requires_a_continuous_panel_path() {
 
 #[test]
 fn a_fabric_with_no_neighbour_record_has_its_links_from_the_cables() {
+    crate::cases::check!(
+        a_fabric_with_no_neighbour_record_has_its_links_from_the_cables_case,
+        a_host_below_a_vpc_link_of_the_cables_is_1_endpoint,
+    );
+}
+
+fn a_fabric_with_no_neighbour_record_has_its_links_from_the_cables_case() {
     let e = fabric(&Opts::default());
     let only = CableStatus::CableOnly;
     assert_eq!(
@@ -728,7 +745,6 @@ fn a_fabric_with_no_neighbour_record_has_its_links_from_the_cables() {
     assert_forwards_across_the_pair(e);
 }
 
-#[test]
 fn a_host_below_a_vpc_link_of_the_cables_is_1_endpoint() {
     let t = fabric(&Opts::default())
         .builder
@@ -1115,6 +1131,19 @@ fn a_branch_cannot_cable_same_named_switches_at_another_inventory_site() {
             });
         }
         let e = assemble(inputs);
+        for (local, remote) in [("spine1", "spine2"), ("spine2", "spine1")] {
+            let expected = if site == "ktw-1" {
+                vec![format!("{remote} Ethernet1/1")]
+            } else {
+                vec![]
+            };
+            assert_eq!(
+                far(&e, local, "Ethernet1/1"),
+                expected,
+                "{site} {local} {:?}",
+                e.notes
+            );
+        }
         assert_eq!(
             far(&e, "spine1", "Ethernet1/1").is_empty(),
             site == "waw-1",

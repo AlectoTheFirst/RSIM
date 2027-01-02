@@ -435,6 +435,10 @@ mod tests {
             assert_eq!(Pattern::parse(&text).is_ok(), depth <= 64);
         }
         assert!(Pattern::parse(&"1".repeat(65537)).is_err());
+        assert!(Pattern::parse(&"1".repeat(65536)).is_ok());
+        assert_eq!(Pattern::parse(&"1".repeat(65537)).unwrap_err().at, 65536);
+        let nested = format!("{}1{}", "(".repeat(65), ")".repeat(65));
+        assert_eq!(Pattern::parse(&nested).unwrap_err().at, 64);
     }
 
     #[test]

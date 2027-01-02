@@ -36,8 +36,17 @@ fn the_file_gives_the_keys_and_the_quotes_are_removed() {
 
 #[test]
 fn a_variable_of_the_process_replaces_the_value_of_the_file() {
-    let file = env::parse("RSIM_URL=http://127.0.0.1:8787\n").unwrap();
-    let process = |k: &str| (k == "RSIM_URL").then(|| "https://rsim.example.net".to_string());
+    let file = env::parse(&format!(
+        "RSIM_URL=http://127.0.0.1:8787\nRSIM_TOKEN={}\n",
+        token()
+    ))
+    .unwrap();
+    assert_eq!(env::settings(&file, &none).unwrap().token, Some(token()));
+    let process = |k: &str| match k {
+        "RSIM_URL" => Some("https://rsim.example.net".into()),
+        "RSIM_TOKEN" => Some(String::new()),
+        _ => None,
+    };
     let e = env::settings(&file, &process).unwrap();
     assert_eq!(e.url, "https://rsim.example.net");
     assert_eq!(e.token, None);
@@ -98,9 +107,11 @@ fn a_file_that_the_group_or_other_users_can_read_is_refused() {
         format!("RSIM_URL=http://127.0.0.1:8787\nRSIM_TOKEN={}\n", token()),
     )
     .unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let e = env::load(&path, true, &none).unwrap_err();
-    assert!(e.contains("0600"), "{e}");
+    for mode in [0o644, 0o640, 0o604, 0o620, 0o602] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        let e = env::load(&path, true, &none).unwrap_err();
+        assert!(e.contains("0600"), "{mode:o} {e}");
+    }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let ok = env::load(&path, true, &none).unwrap();
     assert_eq!(ok.token, Some(token()));

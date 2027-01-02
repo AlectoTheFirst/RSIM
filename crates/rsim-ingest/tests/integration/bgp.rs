@@ -215,6 +215,13 @@ fn vrfs_text(red: &str) -> String {
 
 #[test]
 fn iosxr_reads_the_columns_of_each_vrf_and_a_failed_vrf_is_partial() {
+    crate::cases::check!(
+        iosxr_reads_the_columns_of_each_vrf_and_a_failed_vrf_is_partial_case,
+        iosxr_outcomes_of_no_bgp_a_misread_and_an_empty_table,
+    );
+}
+
+fn iosxr_reads_the_columns_of_each_vrf_and_a_failed_vrf_is_partial_case() {
     let global = fixture("iosxr/bgp_sessions.txt");
     let red = fixture("iosxr/bgp_vrf_red.txt");
     let vrfs = vrfs_text(&red);
@@ -242,7 +249,6 @@ fn iosxr_reads_the_columns_of_each_vrf_and_a_failed_vrf_is_partial() {
     assert_eq!(s.outcome.scope, ipv4(&["default"]));
 }
 
-#[test]
 fn iosxr_outcomes_of_no_bgp_a_misread_and_an_empty_table() {
     let none = "Tue Nov 17 10:00:00.000 UTC\n% BGP instance 'default' not active\n";
     let s = bgp::iosxr(fresh(none), fresh(""));

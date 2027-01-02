@@ -469,6 +469,51 @@ fn the_vxlan_and_anycast_lines_are_handled_and_read() {
         assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
         assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
     }
+    let t = e.builder.build().unwrap();
+    for n in 1..=2 {
+        let config = config(n, &Opts::default());
+        let doc = nxos::read_text(config.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        for (path, line) in [
+            (vec!["interface nve1", "member vni 50001 associate-vrf"], 25),
+            (
+                vec!["interface Vlan10", "fabric forwarding mode anycast-gateway"],
+                36,
+            ),
+            (vec!["interface Vlan3001", "ip forward"], 45),
+            (vec!["evpn", "vni 10010 l2", "route-target import auto"], 53),
+        ] {
+            assert_eq!(
+                doc.root.at(&path).unwrap().first_line,
+                line,
+                "leaf{n}: {path:?}"
+            );
+            assert_eq!(
+                table.state(&path),
+                rsim_ingest::State::Handled,
+                "leaf{n}: {path:?}"
+            );
+            assert!(cfg.read.contains(&line), "leaf{n}: {path:?}");
+        }
+        crate::binding_spans(
+            &t,
+            &[
+                (
+                    &format!("leaf{n}/in/Vlan3001"),
+                    &format!("leaf{n}/config"),
+                    42,
+                    45,
+                ),
+                (
+                    &format!("leaf{n}/vxlan/encap-l3"),
+                    &format!("leaf{n}/config"),
+                    17,
+                    25,
+                ),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -477,6 +522,14 @@ fn a_routed_packet_crosses_the_layer_3_vni_and_the_reply_comes_back() {
         .builder
         .build()
         .expect("the twin builds");
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("leaf1/vxlan/encap-l3", "leaf1/config", 17, 25),
+            ("leaf2/vxlan-decap-l3", "leaf2/config", 17, 25),
+        ],
+    );
     let a = run(&t);
     let branches = show(&a);
     assert_eq!(branches.len(), 1, "{branches:#?}");
@@ -855,6 +908,41 @@ fn advertise_virtual_rmac_on_the_local_tunnel_end_makes_the_encapsulation_unknow
         ),
         "{branches:#?}"
     );
+    let receiver = Opts {
+        nve_line: "  advertise virtual-rmac\n",
+        ..Default::default()
+    };
+    let t = pair(&Opts::default(), &receiver).builder.build().unwrap();
+    let forward = run(&t);
+    let paths = show(&forward);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(paths[0].0, VerdictKind::Unknown, "{paths:?}");
+    assert!(
+        has(&paths[0].1, "leaf1/vxlan/encap-l3 VXLAN VNI 50001")
+            && paths[0]
+                .1
+                .last()
+                .unwrap()
+                .contains("leaf2/vxlan-decap-l3 advertise virtual-rmac not lowered"),
+        "{paths:?}"
+    );
+    assert!(forward.replies.is_empty());
+    let h = Header::request(ip("203.0.113.12"), ip("198.51.100.11"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let reverse = Executor::new(&t).run(&Query::path(&t, &h)).unwrap();
+    let paths = show(&reverse);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(paths[0].0, VerdictKind::Unknown, "{paths:?}");
+    assert!(
+        paths[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("leaf2/vxlan/encap-l3 advertise virtual-rmac not lowered"),
+        "{paths:?}"
+    );
+    assert!(reverse.replies.is_empty());
 }
 
 #[test]
@@ -915,11 +1003,12 @@ fn a_layer_3_vni_packet_to_the_multicast_group_of_a_layer_2_vni_is_not_decapsula
     assert_eq!(b.len(), 1, "{b:#?}");
     assert_eq!(b[0].outcome, svi, "{b:#?}");
     let b = decap_l3_of(&t, "233.252.0.20");
-    assert!(!b.is_empty());
-    assert!(
-        b.iter()
-            .all(|x| matches!(x.outcome, Outcome::Drop | Outcome::Unknown)),
-        "{b:#?}"
+    assert_eq!(b.len(), 1);
+    assert_eq!(b[0].outcome, Outcome::Unknown, "{b:?}");
+    assert_eq!(b[0].reason.code, rsim_core::ReasonCode::UnhandledStanza);
+    assert_eq!(
+        b[0].reason.detail,
+        "encapsulated packets reach leaf2 with no decapsulation"
     );
 }
 
@@ -936,6 +1025,34 @@ fn an_anycast_gateway_with_no_mac_is_unknown() {
             .any(|n| n.contains("an anycast gateway with no anycast gateway MAC")),
         "{:?}",
         e.notes["leaf1"]
+    );
+    let t = e.builder.build().unwrap();
+    let implicit = run(&t);
+    let paths = show(&implicit);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    assert_eq!(paths[0].0, VerdictKind::Unknown);
+    assert!(
+        paths[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("leaf1/host/Ethernet1/5 no gateway"),
+        "{paths:?}"
+    );
+    assert!(implicit.replies.is_empty());
+    let h = Header::request(ip("198.51.100.11"), ip("203.0.113.12"), PROTO_TCP)
+        .with_src_port(40000)
+        .with_dst_port(443);
+    let explicit = Executor::new(&t)
+        .run(&Query::path(&t, &h).with_ingress("leaf1", "Vlan10"))
+        .unwrap();
+    let paths = show(&explicit);
+    assert_eq!(paths.len(), 1);
+    assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:?}");
+    assert!(has(&paths[0].1, "leaf2/vxlan-decap-l3 VXLAN VNI 50001"));
+    assert_eq!(
+        show(explicit.reply_of(0).unwrap())[0].0,
+        VerdictKind::Unknown
     );
 }
 
@@ -1165,8 +1282,41 @@ fn a_vxlan_next_hop_in_the_vrf_of_the_underlay_is_lowered() {
         ..Opts::default()
     };
     let t = estate(&o).builder.build().expect("the twin builds");
-    let branches = show(&run(&t));
+    let a = run(&t);
+    let branches = show(&a);
     assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:#?}");
+    assert_eq!(branches.len(), 1);
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/route 203.0.113.12/32 (bgp) in VRF RED via 192.0.2.2 on nve1"
+        ),
+        "{branches:?}"
+    );
+    assert!(
+        has(
+            &branches[0].1,
+            "leaf1/vxlan/route 192.0.2.2/32 (ospf) in VRF default"
+        ),
+        "{branches:?}"
+    );
+    assert!(has(
+        &branches[0].1,
+        "VXLAN VNI 50001 from 192.0.2.1 to 192.0.2.2"
+    ));
+    let reply = a.reply_of(0).unwrap();
+    let back = show(reply);
+    assert_eq!(back.len(), 1);
+    assert_eq!(back[0].0, VerdictKind::Deliver, "{back:?}");
+    assert!(has(
+        &back[0].1,
+        "VXLAN VNI 50001 from 192.0.2.2 to 192.0.2.1"
+    ));
+    let b = reply.branches().next().unwrap();
+    assert_eq!(
+        reply.runs[b.run].return_target(b.end),
+        rsim_engine::ReturnTarget::Sender
+    );
 }
 
 /// The config of leaf2 as a device of an add-device layer, with no
@@ -1442,6 +1592,39 @@ fn a_collected_peer_with_no_router_mac_is_unknown_in_a_scenario_with_an_added_tu
     );
 }
 
+fn check_added_session(e: &Estate, active: bool) {
+    let b = e.bgp_routing.as_ref().unwrap();
+    assert_eq!(
+        b.input.sessions.len(),
+        usize::from(active),
+        "{}",
+        red_states(b)
+    );
+    if let Some(session) = b.input.sessions.first() {
+        let mut endpoints = [&session.a, &session.b];
+        endpoints.sort_by_key(|end| &end.device);
+        assert_eq!(
+            endpoints.map(|end| (end.device.as_str(), end.vrf.as_str(), end.neighbor)),
+            [
+                ("leaf1", "default", ip("192.0.2.2")),
+                ("leaf2", "default", ip("192.0.2.1"))
+            ]
+        );
+    }
+    let overlay = leaf2_red_overlay(b);
+    assert_eq!(
+        overlay
+            .iter()
+            .any(|o| o.prefix.to_string() == "198.51.100.11/32"
+                && o.tunnel_ends == [ip("192.0.2.1")]),
+        active,
+        "{overlay:?}"
+    );
+    if !active {
+        assert!(overlay.is_empty(), "{overlay:?}");
+    }
+}
+
 #[test]
 fn an_added_tunnel_end_whose_filter_drops_bgp_has_no_evpn_route() {
     let text = added_leaf2_config().replace(
@@ -1457,12 +1640,23 @@ fn an_added_tunnel_end_whose_filter_drops_bgp_has_no_evpn_route() {
                 == "bgp neighbor 192.0.2.1: the filters of the scenario take the session down"),
         "{notes:#?}"
     );
+    check_added_session(&e, false);
     let branches = from_added_leaf2(e);
     assert!(
         !branches
             .iter()
             .any(|(_, steps)| has(steps, "via 192.0.2.1 on nve1")),
         "{branches:#?}"
+    );
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert_eq!(branches[0].0, VerdictKind::Drop, "{branches:?}");
+    assert!(
+        branches[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("leaf2/route no route in VRF RED"),
+        "{branches:?}"
     );
 }
 
@@ -1475,7 +1669,11 @@ fn an_added_tunnel_end_that_only_waits_for_a_connection_that_its_filter_drops_is
         )
     };
     // leaf2 opens the connection, and its filter lets the reply through.
-    let branches = from_added_leaf2(added_leaf2_scenario(filtered(added_leaf2_config())));
+    let e = added_leaf2_scenario(filtered(added_leaf2_config()));
+    check_added_session(&e, true);
+    let branches = from_added_leaf2(e);
+    assert_eq!(branches.len(), 1);
+    assert_eq!(branches[0].0, VerdictKind::Deliver, "{branches:?}");
     assert!(
         branches
             .iter()
@@ -1494,6 +1692,33 @@ fn an_added_tunnel_end_that_only_waits_for_a_connection_that_its_filter_drops_is
         notes.iter().any(|n| n
             == "bgp gap: neighbor 192.0.2.1: session filters not decided: the end that opens the connection is not read on leaf2"),
         "{notes:#?}"
+    );
+    check_added_session(&e, false);
+    let b = e.bgp_routing.as_ref().unwrap();
+    let unresolved = b
+        .changed
+        .iter()
+        .filter(|c| {
+            c.state == rsim_ingest::control::SessionState::Unknown
+                && c.cause
+                    .contains("the end that opens the connection is not read")
+        })
+        .map(|c| c.end.device.as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(unresolved, ["leaf1", "leaf2"].into());
+    let paths = from_added_leaf2(e);
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    // The session remains undecided. No import is installed on
+    // this added leaf, which has no fallback in RED.
+    assert_eq!(paths[0].0, VerdictKind::Drop, "{paths:?}");
+    assert!(!has(&paths[0].1, "via 192.0.2.1 on nve1"), "{paths:?}");
+    assert!(
+        paths[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("leaf2/route no route in VRF RED"),
+        "{paths:?}"
     );
 }
 
@@ -1693,16 +1918,7 @@ fn a_collected_row_on_a_local_port_stays_beside_a_mac_ip_route() {
         }
     });
     let port = mac_port(e, "leaf1", 20, HOST2);
-    assert!(
-        port.as_deref().is_some_and(|p| !p.starts_with("nve1")),
-        "{port:?}"
-    );
-}
-
-#[test]
-fn a_host_with_no_arp_row_gives_no_mac_at_the_far_leaf() {
-    let e = evpn_estate_with(|c| c.neighbours.retain(|n| n.ip != "203.0.113.12"));
-    assert_eq!(mac_port(e, "leaf1", 20, HOST2), None);
+    assert!(port.as_deref() == Some("Ethernet1/5"), "{port:?}");
 }
 
 #[test]
@@ -1715,6 +1931,7 @@ fn a_collected_evpn_host_route_of_a_host_with_no_arp_row_in_the_twin_is_not_comp
             .contains("EVPN MAC-IP host route with no host entry in the twin"),
         "{row:#?}"
     );
+    assert_eq!(mac_port(e, "leaf1", 20, HOST2), None);
 }
 
 #[test]
@@ -1726,6 +1943,28 @@ fn a_host_whose_mac_is_on_the_nve_port_gives_no_mac_ip_route() {
     });
     let row = red_row(&e, "203.0.113.12/32");
     assert_eq!(row.category, Category::NotComputed, "{row:#?}");
+    assert!(
+        row.reason
+            .contains("EVPN MAC-IP host route with no host entry"),
+        "{row:?}"
+    );
+    let b = e.bgp_routing.as_ref().unwrap();
+    let local = b
+        .input
+        .processes
+        .iter()
+        .find(|p| p.device == "leaf2" && p.vrf == "default")
+        .unwrap();
+    assert!(!local.mac_ips.iter().any(|x| x.mac == mac_bytes(HOST2)));
+    let result = b.result.as_deref().unwrap().as_ref().unwrap();
+    let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+    assert!(
+        !overlay
+            .get(&("leaf1".into(), "RED".into()))
+            .into_iter()
+            .flatten()
+            .any(|o| o.prefix.to_string() == "203.0.113.12/32")
+    );
 }
 
 #[test]
@@ -2045,16 +2284,6 @@ fn an_evpn_route_whose_tunnel_end_is_reachable_only_in_the_default_vrf_is_not_im
         b.gaps.values().flatten().all(|g| !g.contains("UNDERLAY")),
         "{:#?}",
         b.gaps
-    );
-}
-
-#[test]
-fn each_function_of_the_irb_leaves_has_a_source_span() {
-    spans::assert_spans(
-        &estate(&Opts::default())
-            .builder
-            .build()
-            .expect("the twin builds"),
     );
 }
 
@@ -2594,7 +2823,14 @@ fn sole_attachment_restoration_recovers_forward_and_reply_on_a_held_base() {
                         .all(|(k, _)| !matches!(k, VerdictKind::Deliver | VerdictKind::Exit)),
                     "{forward:?}"
                 );
-                assert!(answer.reply_of(0).is_none());
+                assert_eq!(forward.len(), 1, "{forward:?}");
+                assert_eq!(forward[0].0, VerdictKind::Unknown, "{forward:?}");
+                assert!(has(
+                    &forward[0].1,
+                    "leaf1/route 203.0.113.0/24 in VRF RED connected on Vlan20"
+                ));
+                assert!(forward[0].1.last().unwrap().contains("leaf1/nexthop 203.0.113.12 not in the ARP table of leaf1 on Vlan20, table incomplete"),"{forward:?}");
+                assert!(answer.replies.is_empty());
             } else {
                 assert_eq!(forward.len(), 1, "{forward:?}");
                 assert_eq!(forward[0].0, VerdictKind::Deliver, "{forward:?}");
@@ -2772,6 +3008,26 @@ fn disjoint_host_evidence_cannot_change_tenant_coverage_or_the_packet() {
                     "{row:?}"
                 );
                 for estate in attachment_scenarios(inputs, edit) {
+                    let b = estate.bgp_routing.as_ref().unwrap();
+                    let result = b.result.as_deref().unwrap().as_ref().unwrap();
+                    let overlay = rsim_routing::bgp::overlay_candidates(result, &b.input.processes);
+                    assert!(
+                        !overlay
+                            .get(&("leaf1".into(), "RED".into()))
+                            .into_iter()
+                            .flatten()
+                            .any(|o| o.prefix.to_string() == "203.0.113.12/32")
+                    );
+                    // The separate L2 EVI for VLAN 10 still imports the local sender.
+                    let macs = rsim_routing::bgp::remote_macs(result, &b.input.processes);
+                    assert!(
+                        macs.get("leaf2")
+                            .into_iter()
+                            .flatten()
+                            .any(|r| r.mac == mac_bytes(HOST1)
+                                && r.tunnel_end == Ok(ip("192.0.2.1"))),
+                        "{macs:?}"
+                    );
                     let answer = path_in(
                         estate,
                         "198.51.100.11",
@@ -2779,8 +3035,36 @@ fn disjoint_host_evidence_cannot_change_tenant_coverage_or_the_packet() {
                         "leaf1",
                         "Ethernet1/5",
                     );
+                    let paths = show(&answer);
+                    assert_eq!(paths.len(), 1, "{paths:?}");
+                    if edit.is_none() {
+                        // With no edit the collected route remains authoritative.
+                        assert_eq!(paths[0].0, VerdictKind::Deliver, "{paths:?}");
+                        assert!(has(
+                            &paths[0].1,
+                            "leaf1/route 203.0.113.12/32 (bgp) in VRF RED via 192.0.2.2 on nve1"
+                        ));
+                        assert!(
+                            paths[0]
+                                .1
+                                .last()
+                                .unwrap()
+                                .contains("deliver to leaf2/vlan20/00:00:5e:00:53:12"),
+                            "{paths:?}"
+                        );
+                    } else {
+                        assert_eq!(paths[0].0, VerdictKind::Unknown, "{paths:?}");
+                        assert!(
+                            paths[0]
+                                .1
+                                .last()
+                                .unwrap()
+                                .contains("EVPN MAC-IP host route with no host entry"),
+                            "{paths:?}"
+                        );
+                    }
                     if let Some(first) = &reference {
-                        rsim_test_support::delta::same_path(first, &answer);
+                        rsim_test_support::delta::same_path_without_replies(first, &answer);
                     } else {
                         reference = Some(answer);
                     }
@@ -3323,11 +3607,17 @@ fn unread_binding(table: &'static str, interface: Option<&str>) {
 
 #[test]
 fn type_two_with_a_missing_neighbour_ip_is_uncertain_only_on_that_svi() {
+    crate::cases::check!(
+        type_two_with_a_missing_neighbour_ip_is_uncertain_only_on_that_svi_case,
+        type_two_with_a_missing_vlan_has_no_usable_mac_table,
+    );
+}
+
+fn type_two_with_a_missing_neighbour_ip_is_uncertain_only_on_that_svi_case() {
     unread_binding("neighbours", Some("Vlan10"));
     unread_binding("neighbours", Some("Vlan20"));
 }
 
-#[test]
 fn type_two_with_a_missing_vlan_has_no_usable_mac_table() {
     unread_binding("mac_table", None);
 }
@@ -3438,7 +3728,10 @@ fn transit_attachment_is_uncertain_until_the_parallel_trunk_is_removed() {
                     "{:?}",
                     show(&answer)
                 );
-                assert!(answer.reply_of(0).is_none());
+                let paths = show(&answer);
+                assert_eq!(paths.len(), 1, "{paths:?}");
+                assert!(paths[0].1.last().unwrap().contains("flushed"), "{paths:?}");
+                assert!(answer.replies.is_empty());
             } else {
                 same_path(&original, &answer);
             }

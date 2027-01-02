@@ -881,6 +881,22 @@ fn a_binding_links_a_fabric_port_with_no_record_at_the_far_end() {
     assert_eq!(p["sw-a:e1"], ["acct/port/fp-a/in"]);
     assert_eq!(p["sw-b:e1"], ["acct/port/fp-b/in"]);
     assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(p.len(), 4);
+    assert_eq!(p["acct:port/fp-b"], ["sw-b/in/e1"]);
+    let j = join(&devices, &BTreeSet::new(), &BTreeSet::new());
+    for (device, port, n) in [
+        ("acct", "port/fp-a", 1),
+        ("acct", "port/fp-b", 2),
+        ("sw-a", "e1", 1),
+        ("sw-b", "e1", 2),
+    ] {
+        assert!(
+            j.devices[device].peers[port][0]
+                .provenance
+                .contains(&SourceSpan::line("acct/bindings", n)),
+            "{device} {port}"
+        );
+    }
 }
 
 #[test]
@@ -958,6 +974,55 @@ fn trunk(name: &str, tagged: &[u16]) -> Summary {
     s
 }
 
+/// An ARP row on the near switch can only identify the far host
+/// when the circuit carries the tag on both trunks.
+fn fabric_walk(devices: &BTreeMap<String, Summary>, a: u16, b: u16, carries: bool) {
+    let m = mac("00:00:5e:00:53:41");
+    for (near, far, from, to) in [("sw-a", "sw-b", a, b), ("sw-b", "sw-a", b, a)] {
+        let mut d = devices.clone();
+        let source = d.get_mut(near).unwrap();
+        source.arp.push((
+            Some(from),
+            "192.0.2.41".parse().unwrap(),
+            m,
+            SourceSpan::line("near/arp", 1),
+        ));
+        source
+            .macs
+            .insert((from, m), ("e1".into(), SourceSpan::line("near/mac", 1)));
+        let dest = d.get_mut(far).unwrap();
+        dest.ports.insert(
+            "e5".into(),
+            Some(PortVlans {
+                native: Some(to),
+                edge: true,
+                ..PortVlans::default()
+            }),
+        );
+        dest.macs
+            .insert((to, m), ("e5".into(), SourceSpan::line("far/mac", 1)));
+        let j = join(&d, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(
+            placed(&j).len(),
+            usize::from(carries),
+            "{near}:{from} {far}:{to} {:?}",
+            j.notes
+        );
+        if carries {
+            let at = &j.devices[far].endpoints[0];
+            assert_eq!(at.port, "e5");
+            assert_eq!(at.mac, m);
+            assert_eq!(
+                at.addrs,
+                [(
+                    "192.0.2.41".parse().unwrap(),
+                    SourceSpan::line("near/arp", 1)
+                )]
+            );
+        }
+    }
+}
+
 #[test]
 fn a_circuit_vlan_that_a_bound_port_does_not_carry_gives_a_note() {
     let mut acct = account(&[("fp-a", "sw-a", "e1"), ("fp-b", "sw-b", "e1")]);
@@ -982,6 +1047,12 @@ fn a_circuit_vlan_that_a_bound_port_does_not_carry_gives_a_note() {
             "circuit c2: no bound port carries its VLAN: VLAN 300 on sw-a e1, VLAN 300 on sw-b e1",
         ]
     );
+    fabric_walk(&devices, 100, 200, false);
+    fabric_walk(&devices, 300, 300, false);
+    let mut admitted = devices;
+    admitted.insert("sw-b".into(), trunk("sw-b", &[100, 200]));
+    fabric_walk(&admitted, 100, 200, true);
+    fabric_walk(&admitted, 300, 300, false);
 }
 
 /// An account with a Fabric port and an operator binding for each of
@@ -1052,6 +1123,7 @@ fn a_vlan_that_a_circuit_joins_gives_no_note() {
     ]);
     let (_, notes) = peers(&devices);
     assert!(notes.is_empty(), "{notes:?}");
+    fabric_walk(&devices, 100, 100, true);
 }
 
 #[test]
@@ -1324,6 +1396,13 @@ fn a_mac_that_is_not_known_skips_only_the_hosts_of_its_layer_2_component() {
 
 #[test]
 fn a_mac_that_is_not_known_skips_the_hosts_across_a_tunnel_segment() {
+    crate::cases::check!(
+        a_mac_that_is_not_known_skips_the_hosts_across_a_tunnel_segment_case,
+        one_segment_on_2_tunnel_ends_joins_their_host_tables,
+    );
+}
+
+fn a_mac_that_is_not_known_skips_the_hosts_across_a_tunnel_segment_case() {
     let a = (10, "192.0.2.41", "00:00:5e:00:53:41");
     let b = (20, "192.0.2.42", "00:00:5e:00:53:42");
     let c = (10, "192.0.2.43", "00:00:5e:00:53:43");
@@ -1369,7 +1448,6 @@ fn vtep(name: &str, addr: &str, peer: &str, segment: u32, host: (u16, &str, &str
     s
 }
 
-#[test]
 fn one_segment_on_2_tunnel_ends_joins_their_host_tables() {
     let a = (10, "192.0.2.41", "00:00:5e:00:53:41");
     let b = (20, "192.0.2.42", "00:00:5e:00:53:42");
@@ -1867,6 +1945,13 @@ fn vpc_switch(name: &str, peer: &str, m: &str, pl_mac: &str) -> Summary {
 
 #[test]
 fn each_vpc_peer_has_only_the_rows_that_prove_its_link() {
+    crate::cases::check!(
+        each_vpc_peer_has_only_the_rows_that_prove_its_link_case,
+        the_2_links_of_a_vpc_pair_to_a_port_with_no_neighbour_section_are_1_vpc_link,
+    );
+}
+
+fn each_vpc_peer_has_only_the_rows_that_prove_its_link_case() {
     for reciprocal in [true, false] {
         let rows = [
             ("cpo", Some("b"), "po10", None),
@@ -2093,6 +2178,19 @@ fn an_arp_row_of_a_downstream_switch_leads_to_an_endpoint_behind_the_vpc_pair() 
     let e = &j.devices["a"].endpoints;
     assert_eq!(e.len(), 1, "{:?}", j.notes);
     assert_eq!(e[0].port, "e7");
+    assert_eq!(placed(&j).len(), 1);
+    assert_eq!(
+        e[0].addrs,
+        [("192.0.2.40".parse().unwrap(), SourceSpan::line("c/arp", 1))]
+    );
+    assert_eq!(e[0].mac, m);
+    for file in ["c/macs", "a/macs"] {
+        assert!(
+            e[0].spans.contains(&SourceSpan::line(file, 1)),
+            "{file} {:?}",
+            e[0].spans
+        );
+    }
 }
 
 #[test]
@@ -2238,6 +2336,26 @@ fn a_circuit_on_a_port_that_2_links_claim_leads_to_no_endpoint() {
         "{:?}",
         j.notes
     );
+    assert!(
+        j.notes
+            .values()
+            .flatten()
+            .any(|n| n.contains("2 links claim the port") && n.contains("e1")),
+        "{:?}",
+        j.notes
+    );
+    let mut unrelated = devices;
+    unrelated.insert("other".into(), arp_switch("192.0.2.55"));
+    let conflict = join(&unrelated, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(placed(&conflict).len(), 1);
+    unrelated.get_mut("acct").unwrap().bindings.pop();
+    let recovered = join(&unrelated, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(placed(&recovered).len(), 2, "{:?}", recovered.notes);
+    assert_eq!(
+        recovered.devices["other"].endpoints,
+        conflict.devices["other"].endpoints
+    );
+    assert_eq!(recovered.devices["sw-b"].endpoints[0].port, "e5");
 }
 
 #[test]
@@ -2634,6 +2752,16 @@ fn arp_on_a_trunk(sub_mac: Option<&str>) -> (Summary, Summary) {
     (r, sw)
 }
 
+fn assert_unambiguous_tag() {
+    let (r, sw) = arp_on_a_trunk(Some("00:00:5e:00:53:21"));
+    let (n, notes) = endpoints_of(
+        &BTreeMap::from([("r".to_owned(), r), ("sw".to_owned(), sw)]),
+        "sw",
+    );
+    assert_eq!(n, 1, "{notes:?}");
+    assert!(!notes.iter().any(|n| n.contains("no endpoint")));
+}
+
 #[test]
 fn an_arp_row_of_a_router_sub_interface_with_no_mac_leads_to_no_endpoint() {
     let (r, sw) = arp_on_a_trunk(None);
@@ -2680,6 +2808,17 @@ fn an_arp_row_of_a_sub_interface_of_a_port_with_no_link_gives_a_note() {
     let (_, notes) = endpoints_of(&devices, "r");
     let want = "ARP row 192.0.2.41: eth1 has no link, no endpoint";
     assert!(notes.contains(&want.to_string()), "{notes:?}");
+    assert!(placed(&join(&devices, &BTreeSet::new(), &BTreeSet::new())).is_empty());
+    let mut connected = devices;
+    let (active, sw) = arp_on_a_trunk(Some("00:00:5e:00:53:21"));
+    let r = connected.get_mut("r").unwrap();
+    r.neighbours = active.neighbours;
+    r.neighbour_section = true;
+    r.sub_macs = active.sub_macs;
+    connected.insert("sw".into(), sw);
+    let linked = join(&connected, &BTreeSet::new(), &BTreeSet::new());
+    assert_eq!(placed(&linked).len(), 1, "{:?}", linked.notes);
+    assert_eq!(linked.devices["sw"].endpoints[0].port, "p1");
 }
 
 /// A router `r` with the ARP row of 192.0.2.41 on VLAN 10 and the routed
@@ -2710,26 +2849,36 @@ fn tagged_router(ports: &[(&str, &str, &str, u8)]) -> Summary {
 
 #[test]
 fn an_arp_row_in_the_subnet_of_2_routed_ports_leads_to_no_endpoint() {
+    crate::cases::check!(
+        an_arp_row_in_the_subnet_of_2_routed_ports_leads_to_no_endpoint_case,
+        an_arp_row_of_a_tag_on_2_routed_ports_leads_to_no_endpoint,
+    );
+}
+
+fn an_arp_row_in_the_subnet_of_2_routed_ports_leads_to_no_endpoint_case() {
     let r = tagged_router(&[
         ("eth1", "00:00:5e:00:53:21", "192.0.2.2", 24),
         ("eth2", "00:00:5e:00:53:22", "192.0.2.3", 24),
     ]);
     let devices = BTreeMap::from([("r".to_string(), r)]);
-    let (_, notes) = endpoints_of(&devices, "r");
+    let (count, notes) = endpoints_of(&devices, "r");
+    assert_eq!(count, 0);
     let want = "ARP row 192.0.2.41: 2 routed ports of VLAN 10 have its subnet, no endpoint";
     assert!(notes.contains(&want.to_string()), "{notes:?}");
+    assert_unambiguous_tag();
 }
 
-#[test]
 fn an_arp_row_of_a_tag_on_2_routed_ports_leads_to_no_endpoint() {
     let r = tagged_router(&[
         ("eth1", "00:00:5e:00:53:21", "192.0.2.2", 24),
         ("eth2", "00:00:5e:00:53:22", "198.51.100.2", 24),
     ]);
     let devices = BTreeMap::from([("r".to_string(), r)]);
-    let (_, notes) = endpoints_of(&devices, "r");
+    let (count, notes) = endpoints_of(&devices, "r");
+    assert_eq!(count, 0);
     let want = "ARP row 192.0.2.41: VLAN 10 is the tag of 2 routed ports, no endpoint";
     assert!(notes.contains(&want.to_string()), "{notes:?}");
+    assert_unambiguous_tag();
 }
 
 #[test]
@@ -2737,9 +2886,11 @@ fn an_arp_row_of_a_tag_that_is_also_a_vlan_of_the_switch_leads_to_no_endpoint() 
     let mut r = tagged_router(&[("eth1", "00:00:5e:00:53:21", "192.0.2.2", 24)]);
     r.vlans.insert(10, VlanInfo::default());
     let devices = BTreeMap::from([("r".to_string(), r)]);
-    let (_, notes) = endpoints_of(&devices, "r");
+    let (count, notes) = endpoints_of(&devices, "r");
+    assert_eq!(count, 0);
     let want = "ARP row 192.0.2.41: VLAN 10 is the tag of a routed sub-interface and a VLAN of the switch, no endpoint";
     assert!(notes.contains(&want.to_string()), "{notes:?}");
+    assert_unambiguous_tag();
 }
 
 #[test]
@@ -2901,6 +3052,24 @@ fn an_arp_row_at_the_far_end_of_a_circuit_whose_bound_port_ends_2_circuits_leads
         "{:?}",
         j.notes
     );
+    assert!(
+        j.notes["acct"]
+            .iter()
+            .any(|n| n.contains("sw-a e1 VLAN 10 is the end of another circuit, no transit"))
+    );
+    for keep in ["c1", "c2"] {
+        let mut allowed = devices.clone();
+        allowed
+            .get_mut("acct")
+            .unwrap()
+            .transits
+            .retain(|t| t.circuit == keep);
+        let one = join(&allowed, &BTreeSet::new(), &BTreeSet::new());
+        let reached = &one.devices["sw-a"].endpoints;
+        assert_eq!(reached.len(), 1, "{keep} {:?}", one.notes);
+        assert_eq!(reached[0].port, "e5");
+        assert_eq!(reached[0].mac, m);
+    }
 }
 
 #[test]
@@ -2999,6 +3168,18 @@ fn an_arp_row_of_a_routed_sub_interface_gives_no_link_by_address() {
     let (links, notes) = peers(&devices);
     assert!(!links.contains_key("edge:lan"), "{links:?} {notes:?}");
     assert!(!links.contains_key("sw:p1"), "{links:?}");
+    assert!(
+        notes.iter().any(|n| n.contains("192.0.2.40")
+            && n.contains("VLAN 10 is the tag of a routed sub-interface")),
+        "{notes:?}"
+    );
+    let mut fixed = devices;
+    let sw = fixed.get_mut("sw").unwrap();
+    sw.l3.remove("r1");
+    sw.entries.remove("r1");
+    let (links, notes) = peers(&fixed);
+    assert_eq!(links["sw:p1"], ["edge/in/lan"], "{notes:?}");
+    assert_eq!(links["edge:lan"], ["sw/in/p1"]);
 }
 
 #[test]
@@ -3070,6 +3251,10 @@ fn a_vpc_port_toward_a_routed_port_knows_the_mac_and_the_addresses_of_the_far_en
             "{s}: {:?} {:?}",
             ext.peers,
             j.notes
+        );
+        assert_eq!(
+            ext.far_addresses["po10"],
+            BTreeMap::from([(None, vec![("192.0.2.2".parse().unwrap(), 24)])])
         );
         assert!(
             ext.far_addresses
@@ -3251,7 +3436,6 @@ fn a_bound_peer_link_makes_a_vpc_pair() {
     assert_eq!(p["b:po10"], ["c/in/cpo"]);
 }
 
-#[test]
 fn the_2_links_of_a_vpc_pair_to_a_port_with_no_neighbour_section_are_1_vpc_link() {
     let devices = BTreeMap::from([
         (
@@ -3544,7 +3728,13 @@ fn a_cdp_section_does_not_contradict_an_lldp_row() {
     let mut b = device("b", &[("q1", "00:00:5e:00:53:02")], &[], true);
     b.neighbour_protocols.insert("cdp");
     let mut devices = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b)]);
-    assert_eq!(peers(&devices).0.len(), 2);
+    assert_eq!(
+        peers(&devices).0,
+        BTreeMap::from([
+            ("a:p1".to_string(), vec!["b/in/q1".to_string()]),
+            ("b:q1".to_string(), vec!["a/in/p1".to_string()])
+        ])
+    );
     devices
         .get_mut("b")
         .unwrap()
@@ -3638,6 +3828,13 @@ fn a_vpc_link_with_an_end_that_is_not_lowered_gives_a_note() {
             .iter()
             .any(|n| n.contains("cpo: link end not a lowered port")),
         "{notes:?}"
+    );
+    assert_eq!(
+        links,
+        BTreeMap::from([
+            ("a:pl".to_string(), vec!["b/in/pl".to_string()]),
+            ("b:pl".to_string(), vec!["a/in/pl".to_string()])
+        ])
     );
 }
 

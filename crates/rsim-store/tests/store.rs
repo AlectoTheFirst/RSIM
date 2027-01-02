@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use agrafe_crypto::Key;
 use agrafe_crypto::streaming::{Layout, decrypt, encrypt};
-use arrow_array::{Array, StringArray};
+use arrow_array::{Array, StringArray, UInt64Array};
 use rsim_store::*;
 
 /// `N` random bytes from the operating system.
@@ -92,6 +92,38 @@ fn files(dir: &Path) -> Vec<String> {
     out
 }
 
+fn contents(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    files(dir)
+        .into_iter()
+        .map(|name| {
+            let bytes = fs::read(dir.join(&name)).unwrap();
+            (name, bytes)
+        })
+        .collect()
+}
+
+fn speed_cells(batch: &arrow_array::RecordBatch) -> Vec<(&str, &str, u64)> {
+    let strings = |name| {
+        batch
+            .column_by_name(name)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+    };
+    let device = strings("device");
+    let interface = strings("interface");
+    let mbps = batch
+        .column_by_name("mbps")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert_eq!(mbps.null_count(), 0);
+    (0..batch.num_rows())
+        .map(|i| (device.value(i), interface.value(i), mbps.value(i)))
+        .collect()
+}
 fn section(name: &str, blob: Hash, class: Class) -> SectionEntry {
     SectionEntry {
         name: name.into(),
@@ -281,11 +313,13 @@ fn a_cycle_with_no_change_writes_nothing() {
     .unwrap();
     assert!(first.manifest.checkpoint);
     let before = files(dir.path());
+    let original = contents(dir.path());
     // The same sections at a later time, with no new table rows.
     let mut same = update(&store, "r1", "a", None);
     same.sections = first.devices["r1"].sections.clone();
     same.collected_at = 99;
     assert!(commit(&store, 20, vec![same]).is_none());
+    assert_eq!(contents(dir.path()), original);
     assert_eq!(files(dir.path()), before);
     assert_eq!(store.head().unwrap(), Some(0));
 }
@@ -299,6 +333,23 @@ fn the_snapshot_manifest_has_the_schema_version_of_each_table() {
         .iter()
         .map(|t| (t.name.to_string(), t.version))
         .collect();
+    let fixed: BTreeMap<String, u32> = [
+        ("addresses", 1),
+        ("clients", 1),
+        ("link_speeds", 1),
+        ("links", 2),
+        ("mac_table", 1),
+        ("neighbours", 1),
+        ("routes", 3),
+        ("velocloud_bgp_session", 1),
+        ("velocloud_edge_state", 1),
+        ("velocloud_link_state", 1),
+        ("velocloud_route", 1),
+    ]
+    .into_iter()
+    .map(|(name, v)| (name.to_owned(), v))
+    .collect();
+    assert_eq!(s.manifest.schemas, fixed);
     assert_eq!(s.manifest.schemas, want);
     let r = &store.snapshot(0).unwrap();
     assert_eq!(r, &s);
@@ -329,6 +380,25 @@ fn a_table_loads_across_parents_and_checkpoints() {
     .unwrap();
     assert_eq!(s2.devices["r1"].tables["link_speeds"].cycle, 0);
     assert_eq!(s2.devices["r2"].tables["link_speeds"].cycle, 2);
+    let check = |snapshot: &Snapshot, expected: &[(&str, &str, u64)]| {
+        let rows = store.read_table(snapshot, &LINK_SPEEDS).unwrap();
+        assert_eq!(
+            rows.iter()
+                .flat_map(|(_, b)| speed_cells(b))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    };
+    check(
+        &s1,
+        &[
+            ("r1", "eth0", 1000),
+            ("r2", "eth0", 100),
+            ("r2", "eth1", 100),
+        ],
+    );
+    let after = [("r1", "eth0", 1000), ("r2", "eth9", 10)];
+    check(&s2, &after);
     let at = |c| speeds(&store, &store.snapshot(c).unwrap());
     let r1 = ("r1".to_string(), vec!["eth0".to_string()]);
     assert_eq!(
@@ -353,12 +423,14 @@ fn a_table_loads_across_parents_and_checkpoints() {
     }
     let cp = store.snapshot(CHECKPOINT_INTERVAL).unwrap();
     assert_eq!(cp.manifest.devices.len(), 2);
+    check(&cp, &after);
     // The checkpoint stops the walk: the snapshot after it loads with the
     // older snapshot manifests removed.
     for c in 0..CHECKPOINT_INTERVAL {
         fs::remove_file(dir.path().join("snapshots").join(format!("{c:020}"))).unwrap();
     }
     let last = store.latest().unwrap().unwrap();
+    check(&last, &after);
     assert_eq!(
         speeds(&store, &last),
         vec![r1, ("r2".into(), vec!["eth9".into()])]
@@ -658,6 +730,13 @@ fn a_removed_device_that_comes_back_has_only_its_new_state() {
 
 #[test]
 fn a_snapshot_manifest_without_removed_devices_reads() {
+    crate::cases::check!(
+        a_snapshot_manifest_without_removed_devices_reads_case,
+        a_snapshot_records_the_inventory_version_and_an_older_manifest_has_none,
+    );
+}
+
+fn a_snapshot_manifest_without_removed_devices_reads_case() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
     commit(&store, 0, vec![update(&store, "r1", "a", None)]);
@@ -674,7 +753,6 @@ fn a_snapshot_manifest_without_removed_devices_reads() {
     assert!(m.removed.is_empty());
 }
 
-#[test]
 fn a_snapshot_records_the_inventory_version_and_an_older_manifest_has_none() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
@@ -701,6 +779,15 @@ fn a_snapshot_records_the_inventory_version_and_an_older_manifest_has_none() {
 
 #[test]
 fn a_device_manifest_records_the_management_address_and_an_older_manifest_has_none() {
+    crate::cases::check!(
+        a_device_manifest_records_the_management_address_and_an_older_manifest_has_none_case,
+        a_device_manifest_records_the_ssh_host_key_and_an_older_manifest_has_none,
+        a_device_manifest_records_the_other_names_and_an_older_manifest_has_none,
+        a_device_manifest_records_the_ha_setting_and_an_older_manifest_has_none,
+    );
+}
+
+fn a_device_manifest_records_the_management_address_and_an_older_manifest_has_none_case() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
     let with = |a: Option<&str>| {
@@ -733,7 +820,6 @@ fn a_device_manifest_records_the_management_address_and_an_older_manifest_has_no
     );
 }
 
-#[test]
 fn a_device_manifest_records_the_ssh_host_key_and_an_older_manifest_has_none() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
@@ -769,7 +855,6 @@ fn a_device_manifest_records_the_ssh_host_key_and_an_older_manifest_has_none() {
     assert!(!serde_json::to_string(&m).unwrap().contains("ssh_host_key"));
 }
 
-#[test]
 fn a_device_manifest_records_the_other_names_and_an_older_manifest_has_none() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
@@ -799,7 +884,6 @@ fn a_device_manifest_records_the_other_names_and_an_older_manifest_has_none() {
     assert!(!serde_json::to_string(&m).unwrap().contains("other_names"));
 }
 
-#[test]
 fn a_device_manifest_records_the_ha_setting_and_an_older_manifest_has_none() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
@@ -890,12 +974,19 @@ fn the_cycle_of_a_second_is_on_the_parents_of_the_newest_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), keys()).unwrap();
     assert_eq!(store.cycle_at(1).unwrap(), None);
-    for (second, config) in [(10, "a"), (20, "b"), (30, "c")] {
+    commit(&store, 10, vec![update(&store, "r1", "a", None)]).unwrap();
+    let mut skipped = store.begin(15_000).unwrap();
+    skipped.add(update(&store, "r1", "orphan", None)).unwrap();
+    assert_eq!(skipped.number(), 1);
+    drop(skipped.prepare().unwrap().unwrap());
+    assert_eq!(store.cycle_at(15).unwrap(), None);
+    for (second, config) in [(20, "b"), (30, "c")] {
         commit(&store, second, vec![update(&store, "r1", config, None)]).unwrap();
     }
     assert_eq!(store.cycle_at(10).unwrap(), Some(0));
-    assert_eq!(store.cycle_at(20).unwrap(), Some(1));
-    assert_eq!(store.cycle_at(30).unwrap(), Some(2));
+    assert_eq!(store.cycle_at(20).unwrap(), Some(2));
+    assert_eq!(store.cycle_at(30).unwrap(), Some(3));
+    assert_eq!(store.snapshot(2).unwrap().manifest.parent, Some(0));
     for second in [0, 15, 31] {
         assert_eq!(store.cycle_at(second).unwrap(), None, "{second}");
     }
@@ -997,8 +1088,10 @@ fn a_prune_keeps_the_newest_snapshots_and_makes_the_oldest_kept_a_checkpoint() {
     assert_eq!(files(&dir.path().join("devices")).len(), 4);
 
     // A second prune with the same cutoff changes nothing.
+    let original = contents(dir.path());
     let after = files(dir.path());
     assert_eq!(store.prune(3_000).unwrap(), Pruned::default());
+    assert_eq!(contents(dir.path()), original);
     assert_eq!(files(dir.path()), after);
 }
 
@@ -1351,6 +1444,13 @@ fn bgp_readers_keep_one_complete_cycle_across_competing_publications() {
     let check = |snapshot: &Snapshot, version: &str| {
         for name in ["r1", "r2"] {
             let rows = &snapshot.devices[name].sections;
+            let mut names: Vec<_> = rows.iter().map(|s| s.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                ["bgp_routes", "bgp_sessions", "config"],
+                "{name} {version}"
+            );
             assert_eq!(rows.len(), 3);
             for row in rows {
                 let text = if row.name == "config" {
@@ -1556,7 +1656,13 @@ fn active_cycles_prevent_pruning_until_publication_or_abandonment() {
         reopened.read_blob(&keys().hash(b"third")).unwrap(),
         b"third"
     );
-    assert_eq!(speeds(&reopened, &third).len(), 1);
+    assert_eq!(
+        speeds(&reopened, &third),
+        [("r1".to_string(), vec!["eth0".to_string()])]
+    );
+    let rows = reopened.read_table(&checkpoint, &LINK_SPEEDS).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(speed_cells(&rows[0].1), [("r1", "eth0", 10)]);
 }
 
 #[test]
@@ -1569,9 +1675,21 @@ fn an_unreferenced_blob_pruned_before_begin_cannot_reach_head() {
     store.prune(u64::MAX).unwrap();
     let before = store.latest().unwrap();
     let mut cycle = store.begin(3000).unwrap();
-    cycle.add(orphan).unwrap();
-    assert!(cycle.prepare().unwrap().unwrap().publish().is_err());
+    let old_head = store.head().unwrap();
+    let hash = keys().hash(b"orphan");
+    cycle.add(orphan.clone()).unwrap();
+    let result = cycle.prepare().unwrap().unwrap().publish();
+    assert!(
+        matches!(result,Err(StoreError::NotFound(ref missing)) if missing==&hash.to_string()),
+        "{result:?}"
+    );
     assert_eq!(store.latest().unwrap(), before);
+    assert_eq!(store.head().unwrap(), old_head);
+    assert_eq!(store.put_blob(b"orphan").unwrap(), hash);
+    let next = commit(&store, 3, vec![orphan]).unwrap();
+    assert_eq!(next.manifest.parent, old_head);
+    assert_eq!(store.latest().unwrap(), Some(next));
+    assert_eq!(store.read_blob(&hash).unwrap(), b"orphan");
 }
 
 #[test]
@@ -1598,8 +1716,12 @@ fn sparse_table_selection_orders_devices_across_cycles_and_drops_unused_rows() {
         rows.iter().map(|(d, _)| d.as_str()).collect::<Vec<_>>(),
         ["r0", "r1", "r2", "r3", "r4"]
     );
-    for (_, batch) in rows {
+    for (i, (device, batch)) in rows.into_iter().enumerate() {
         assert_eq!(batch.num_rows(), 1);
+        assert_eq!(
+            speed_cells(&batch),
+            [(device.as_str(), "eth0", 10 + i as u64)]
+        );
         assert!(batch.get_array_memory_size() < 64 * 1024);
     }
 }
@@ -1684,3 +1806,6 @@ fn sparse_table_reads_reopen_and_report_a_missing_or_damaged_required_file() {
     fs::write(&path, bytes).unwrap();
     assert_eq!(read().unwrap(), batches);
 }
+
+#[path = "../../../tests/cases.rs"]
+mod cases;

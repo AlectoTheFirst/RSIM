@@ -926,9 +926,9 @@ impl<'a> Builder<'a> {
     }
 
     /// The processes whose area instance of `area` gets a gap of the process
-    /// `pi`: the process `pi` and, when no interface of `pi` in `area` has a
-    /// neighbour, each process of the same VRF and version in an area with
-    /// that ID.
+    /// that process and, when an eligible interface lacks a known
+    /// neighbour, other processes in the same VRF, version and area.
+    /// Passive interfaces and loopbacks cannot form an adjacency.
     fn gap_procs(&self, pi: usize, area: AreaId) -> BTreeSet<usize> {
         let p = &self.procs[pi];
         let linked = p
@@ -936,7 +936,14 @@ impl<'a> Builder<'a> {
             .iter()
             .any(|f| f.cfg.area == area && !matches!(f.link, Link::Stub));
         let mut out = BTreeSet::from([pi]);
-        if !linked {
+        let eligible = p.cfg.interfaces.iter().any(|f| {
+            f.area == area
+                && f.up
+                && !f.passive
+                && !f.loopback
+                && f.network != NetworkType::Loopback
+        });
+        if !linked && eligible {
             out.extend(
                 self.nodes
                     .keys()
@@ -1853,7 +1860,7 @@ impl<'a> Builder<'a> {
                 direct_pairs.push([a, b]);
             }
         }
-        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
         enum Segment {
             Subnet,
             Direct(usize),
@@ -1895,49 +1902,62 @@ impl<'a> Builder<'a> {
             }
         }
         // An unplaced interface might share any of the validated islands.
-        // Keep adjacencies within each island and record the missing edges
-        // across the whole affected segment.
-        let mut mixed = BTreeMap::<_, Vec<Ref>>::new();
+        // Preserve existing adjacencies and model one possible join per island.
+        // An unmapped port cannot directly join two disjoint islands.
+        let mut mixed = BTreeMap::<_, BTreeMap<_, Vec<Ref>>>::new();
         for ((_, version, prefix, segment), members) in &segments {
             if matches!(segment, Segment::Island(..)) {
                 for &r in members {
                     mixed
                         .entry((self.procs[r.0].cfg.vrf.clone(), *version, *prefix))
                         .or_default()
+                        .entry(segment.clone())
+                        .or_default()
                         .push(r);
                 }
             }
         }
-        for ((vrf, version, prefix), mut placed) in mixed {
+        let mut uncertain = Vec::new();
+        for ((vrf, version, prefix), islands) in mixed {
             let Some(unplaced) = segments.remove(&(vrf, version, prefix, Segment::Subnet)) else {
                 continue;
             };
-            placed.extend(&unplaced);
-            let mut possible = BTreeMap::new();
-            for r in placed {
-                let f = self.iface(r);
-                let key = (
-                    f.cfg.area,
-                    f.cfg.network,
-                    self.procs[r.0].area_type(f.cfg.area),
-                );
-                possible.entry(key).or_insert_with(Vec::new).push(r);
-            }
-            for ((area, _, _), refs) in possible {
-                if refs.len() > 1 && refs.iter().any(|r| unplaced.contains(r)) {
-                    self.unsettled.push(Unsettled {
-                        ends: refs
-                            .into_iter()
-                            .filter_map(|r| Some((r.0, self.procs[r.0].rid?, self.iface(r).cost)))
-                            .collect(),
-                        area,
-                        detail: format!(
-                            "no proven bridge path for an unmapped interface in {prefix}"
-                        ),
-                    });
+            // Several islands can have no compatible placed endpoint
+            // for the same pair of unplaced ports. Emit that gap once.
+            let mut reported = BTreeSet::new();
+            for placed in islands.values() {
+                let mut possible = BTreeMap::new();
+                for &r in placed.iter().chain(&unplaced) {
+                    let f = self.iface(r);
+                    let key = (
+                        f.cfg.area,
+                        f.cfg.network,
+                        self.procs[r.0].area_type(f.cfg.area),
+                    );
+                    possible.entry(key).or_insert_with(Vec::new).push(r);
+                }
+                for ((area, _, _), refs) in possible {
+                    if refs.len() > 1
+                        && refs.iter().any(|r| unplaced.contains(r))
+                        && reported.insert(refs.clone())
+                    {
+                        uncertain.push(Unsettled {
+                            ends: refs
+                                .into_iter()
+                                .filter_map(|r| {
+                                    Some((r.0, self.procs[r.0].rid?, self.iface(r).cost))
+                                })
+                                .collect(),
+                            area,
+                            detail: format!(
+                                "no proven bridge path for an unmapped interface in {prefix}"
+                            ),
+                        });
+                    }
                 }
             }
         }
+        self.unsettled.extend(uncertain);
         let mut next_seg = 0usize;
         for pair in direct_pairs {
             let p = &self.procs[pair[0].0];
@@ -2894,10 +2914,19 @@ impl<'a> Builder<'a> {
                     "ospf-default-unknown",
                     "the default route of the route table is not known, and its external LSA is left out".to_string(),
                 ));
-                left.push((
-                    GapReach::Prefixes(vec![default_prefix(version)]),
-                    format!("the external LSA of the default route by {rid} is left out"),
-                ));
+                left.push((GapReach::Prefixes(vec![default_prefix(version)]), {
+                    let cause = if p.input.default_route_unknown.contains(&key) {
+                        "the route table is incomplete"
+                    } else if bgp.is_some_and(|b| b.unknown.contains(&prefix)) {
+                        "the BGP default route is unknown"
+                    } else {
+                        bgp.and_then(|b| b.imports.iter().find(|range| range.includes(prefix)))
+                            .map_or("the BGP import is unknown", |range| range.reason.as_ref())
+                    };
+                    format!(
+                        "the external LSA of the default route by {rid} is left out because {cause}"
+                    )
+                }));
             } else if let (None, Some(_), Platform::Nxos, true, Some((metric, kind, c))) = (
                 configured,
                 &d.route_map,
@@ -3326,7 +3355,7 @@ impl<'a> Builder<'a> {
                         LsaType::NssaExternal,
                         GapReach::Prefixes(fa_unknown),
                         format!(
-                            "the next hops of the static and default routes of {rid} are not known, and the forwarding addresses of their NSSA LSAs are not known"
+                            "the forwarding addresses of the NSSA LSAs for non-connected routes of {rid} are not known"
                         ),
                     );
                 }
@@ -4796,6 +4825,64 @@ mod tests {
                 .chain(abr_db.gaps.iter())
                 .any(|g| matches!(&g.reach, GapReach::Prefixes(ps) if ps.contains(&ext_pfx)))
         );
+
+        let body = |address: &str, bit| Body::External {
+            prefix: ext_pfx,
+            metric: 20,
+            metric_type: Some(2),
+            forwarding: Some(IpAddr::V4(v4(address))),
+            tag: Some(0),
+            p_bit: bit,
+        };
+        for (area, origin, addr) in [
+            (area1, "10.0.0.2", "192.0.2.2"),
+            (area2, "10.0.0.3", "192.0.2.6"),
+        ] {
+            let rows = abr_db
+                .iter_lsas()
+                .filter(|l| {
+                    l.lsa_type == LsaType::NssaExternal
+                        && l.area == Some(area)
+                        && l.adv_router == v4(origin)
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].body, body(addr, true));
+        }
+        assert_eq!(ext_lsas[0].adv_router, v4("10.0.0.1"));
+        assert_eq!(ext_lsas[0].body, body("192.0.2.2", false));
+        let [g] = abr_db.own_gaps.as_slice() else {
+            panic!("{:?}", abr_db.own_gaps)
+        };
+        assert_eq!(
+            (g.lsa_type, g.lsid, g.area, &g.reach),
+            (
+                LsaType::External,
+                v4("10.0.0.1"),
+                None,
+                &GapReach::Prefixes(vec![ext_pfx])
+            )
+        );
+        assert!(g.detail.contains("translation") && g.detail.contains("0.0.0.2"));
+        for (withdrawn, remaining) in [("asbr1", "192.0.2.6"), ("asbr2", "192.0.2.2")] {
+            let mut retry = routers.clone();
+            retry.get_mut(withdrawn).unwrap().connected.clear();
+            let healthy = build(&retry);
+            let d = &healthy.databases[&key("abr")];
+            assert!(
+                d.own_gaps.is_empty() && d.gaps.is_empty(),
+                "{:?} {:?}",
+                d.own_gaps,
+                d.gaps
+            );
+            assert_eq!(
+                d.iter_lsas()
+                    .filter(|l| l.lsa_type == LsaType::External)
+                    .map(|l| l.body.clone())
+                    .collect::<Vec<_>>(),
+                [body(remaining, false)]
+            );
+        }
     }
 
     #[test]
@@ -4848,13 +4935,41 @@ mod tests {
             l.lsa_type == LsaType::External
                 && matches!(l.body, Body::External { prefix, .. } if prefix == pfx)
         }));
+
+        assert_eq!(
+            db.iter_lsas()
+                .filter(|l| l.lsa_type == LsaType::External)
+                .map(|l| l.body.clone())
+                .collect::<Vec<_>>(),
+            [Body::External {
+                prefix: pfx,
+                metric: 20,
+                metric_type: Some(2),
+                tag: Some(0),
+                forwarding: None,
+                p_bit: false
+            }]
+        );
+        // The connected route wins installation once the interface comes up.
+        let mut live = routers;
+        let input = live.get_mut("r1").unwrap();
+        input.config.processes[0].interfaces[1].up = true;
+        input.statics.clear();
+        input.connected.insert("default".into(), vec![pfx]);
+        let mut connected = input.config.processes[0].redistribute[0].clone();
+        connected.source = Source::Connected;
+        input.config.processes[0].redistribute.push(connected);
+        let control = build(&live);
+        let d = &control.databases[&key("r1")];
+        assert!(!d.iter_lsas().any(|l| l.lsa_type == LsaType::External));
+        assert!(d.iter_lsas().any(|l|matches!(&l.body,Body::Router{links} if links.iter().any(|link|link.kind==LinkKind::Stub&&link.id==v4("198.51.100.0")))));
     }
 
     /// 2 routers r1 and r2 with a point-to-point adjacency on `eth0`, with
     /// the far device of the link of `eth0` of r1 in `direct`.
     fn linked_pair(direct: Option<&str>) -> Built {
         let input = |rid: &str, addr: &str| {
-            let p = make_proc(
+            let mut p = make_proc(
                 rid,
                 BTreeMap::new(),
                 vec![iface(
@@ -4867,6 +4982,15 @@ mod tests {
                     true,
                 )],
             );
+            p.interfaces.push(iface(
+                "lo0",
+                BACKBONE,
+                rid,
+                32,
+                NetworkType::Loopback,
+                false,
+                true,
+            ));
             RouterInput::new(RouterConfig { processes: vec![p] }, Platform::Iosxe)
         };
         let mut r1 = input("203.0.113.1", "192.0.2.1");
@@ -4874,7 +4998,16 @@ mod tests {
             r1.direct.insert("eth0".to_string(), far.to_string());
         }
         let r2 = input("203.0.113.2", "192.0.2.2");
+        let independent = |id, addr| {
+            let mut x = input(id, addr);
+            for link in &mut x.config.processes[0].interfaces {
+                link.area = v4("0.0.0.1");
+            }
+            x
+        };
         build(&BTreeMap::from([
+            ("r4".to_string(), independent("203.0.113.4", "192.0.2.9")),
+            ("r5".to_string(), independent("203.0.113.5", "192.0.2.10")),
             ("r1".to_string(), r1),
             ("r2".to_string(), r2),
         ]))
@@ -4904,6 +5037,11 @@ mod tests {
         let area = |s: &SharedLsas| s.index(Version::V2).area(BACKBONE).cloned().unwrap();
         assert!(!Arc::ptr_eq(&area(&held), &area(&changed)));
         assert!(Arc::ptr_eq(&area(&held), &index("r2")));
+
+        assert_eq!(first.lsa_type, LsaType::Router);
+        assert!(area(&changed).router_vertex(first.adv_router).is_none());
+        assert!(index("r2").router_vertex(first.adv_router).is_some());
+        assert!(held.lsas().contains_key(&first) && !changed.lsas().contains_key(&first));
     }
 
     #[test]
@@ -4915,6 +5053,30 @@ mod tests {
             .find(|l| l.lsa_type == LsaType::Router && l.adv_router == v4("203.0.113.2"))
             .cloned()
             .unwrap();
+        let edge = |kind, id, data, metric| RouterLink {
+            kind,
+            id: v4(id),
+            data: Some(v4(data)),
+            metric,
+            interface_id: None,
+            neighbor_interface_id: None,
+        };
+        let Body::Router { links } =
+            &mut db.shared[0].lsas_mut().get_mut(&extra.key()).unwrap().body
+        else {
+            unreachable!()
+        };
+        links.extend([
+            edge(LinkKind::PointToPoint, "203.0.113.3", "192.0.2.5", 10),
+            edge(LinkKind::Stub, "192.0.2.4", "255.255.255.252", 10),
+        ]);
+        extra.body = Body::Router {
+            links: vec![
+                edge(LinkKind::PointToPoint, "203.0.113.2", "192.0.2.6", 10),
+                edge(LinkKind::Stub, "192.0.2.4", "255.255.255.252", 10),
+                edge(LinkKind::Stub, "203.0.113.3", "255.255.255.255", 1),
+            ],
+        };
         extra.lsid = v4("203.0.113.3");
         extra.adv_router = v4("203.0.113.3");
         db.insert(extra);
@@ -4931,10 +5093,26 @@ mod tests {
         let store = &built.databases[&key("r1")].shared[0];
         assert_eq!(store.index(Version::V2).version(), Version::V2);
         assert_eq!(store.index(Version::V3).version(), Version::V3);
+
+        for d in [&db, &materialized] {
+            let result = compute(d, rid, &profile);
+            let r = result.route("203.0.113.3/32".parse().unwrap()).unwrap();
+            assert_eq!(r.known_metric(), Some(21));
+            assert_eq!(r.next_hops.len(), 1);
+            assert_eq!(r.next_hops[0].gateway, IpAddr::V4(v4("192.0.2.2")));
+        }
     }
 
     #[test]
     fn an_adjacency_to_another_device_than_the_far_end_of_the_link_is_a_router_gap_of_both_ends() {
+        crate::cases::check!(
+        an_adjacency_to_another_device_than_the_far_end_of_the_link_is_a_router_gap_of_both_ends_case,
+        an_adjacency_to_the_far_end_of_the_link_or_on_a_port_with_no_link_is_no_gap,
+        );
+    }
+
+    fn an_adjacency_to_another_device_than_the_far_end_of_the_link_is_a_router_gap_of_both_ends_case()
+     {
         let built = linked_pair(Some("r3"));
         let all = |gaps: &[Gap]| -> Vec<Ipv4Addr> {
             gaps.iter()
@@ -4950,29 +5128,61 @@ mod tests {
             assert_eq!(all(&db.gaps), [v4(other)], "{dev}");
             assert_eq!(all(&db.own_gaps), [v4(own)], "{dev}");
             assert!(
+                db.gaps
+                    .iter()
+                    .chain(&db.own_gaps)
+                    .all(|g| g.area == Some(BACKBONE))
+            );
+            assert!(
                 db.iter_lsas().any(|l| l.lsa_type == LsaType::Router),
                 "{dev}: the router LSAs stay"
             );
         }
-        let detail = "the twin makes 203.0.113.2 of r2 a neighbour of 203.0.113.1 on eth0, and the link join links eth0 of r1 only to r3, and each route of the area is not known";
+        let identities = ["203.0.113.2", "203.0.113.1", "eth0", "r1", "r2", "r3"];
         for dev in ["r1", "r2"] {
             assert!(
                 built.notes.iter().any(|(d, n)| d == dev
                     && n.kind == "ospf-adjacency-contradicted-by-link"
-                    && n.detail == detail),
+                    && identities.iter().all(|word| n.detail.contains(word))),
                 "{dev}: {:#?}",
                 built.notes
             );
         }
+
+        let outside = compute(
+            &built.databases[&key("r4")],
+            v4("203.0.113.4"),
+            &OspfProfile::of(Platform::Iosxe),
+        );
+        assert!(outside.gaps.is_empty());
+        assert_eq!(
+            outside
+                .route("203.0.113.5/32".parse().unwrap())
+                .unwrap()
+                .known_metric(),
+            Some(20)
+        );
     }
 
-    #[test]
     fn an_adjacency_to_the_far_end_of_the_link_or_on_a_port_with_no_link_is_no_gap() {
         for built in [linked_pair(Some("r2")), linked_pair(None)] {
             for dev in ["r1", "r2"] {
                 let db = &built.databases[&key(dev)];
                 assert!(db.gaps.is_empty(), "{dev}: {:#?}", db.gaps);
                 assert!(db.own_gaps.is_empty(), "{dev}: {:#?}", db.own_gaps);
+                let (own, peer, addr) = if dev == "r1" {
+                    ("203.0.113.1", "203.0.113.2", "192.0.2.2")
+                } else {
+                    ("203.0.113.2", "203.0.113.1", "192.0.2.1")
+                };
+                for (a, b) in [(own, peer), (peer, own)] {
+                    assert!(db.iter_lsas().any(|l|l.adv_router==v4(a)&&matches!(&l.body,Body::Router{links} if links.iter().any(|link|link.kind==LinkKind::PointToPoint&&link.id==v4(b)))));
+                }
+                let c = compute(db, v4(own), &OspfProfile::of(Platform::Iosxe));
+                let r = c.route(format!("{peer}/32").parse().unwrap()).unwrap();
+                assert_eq!(r.known_metric(), Some(20));
+                assert_eq!(r.next_hops.len(), 1);
+                assert_eq!(r.next_hops[0].gateway, IpAddr::V4(v4(addr)));
             }
             assert!(
                 !built
@@ -5014,7 +5224,7 @@ mod tests {
             Platform::Iosxe,
         );
         in1.static_gaps.insert("default".to_string(), vec![pfx]);
-        let built = build(&BTreeMap::from([("r1".to_string(), in1)]));
+        let built = build(&BTreeMap::from([("r1".to_string(), in1.clone())]));
         let db = &built.databases[&key("r1")];
         assert!(!db.iter_lsas().any(|l| l.lsa_type == LsaType::External));
         assert!(
@@ -5024,5 +5234,42 @@ mod tests {
             "{:#?}",
             db.own_gaps
         );
+
+        assert_eq!(db.own_gaps.len(), 1);
+        let g = &db.own_gaps[0];
+        assert_eq!(
+            (g.lsa_type, g.lsid, g.area),
+            (LsaType::External, v4("10.0.0.1"), None)
+        );
+        assert!(g.detail.contains("static") && g.detail.contains("install"));
+        let other = "198.51.100.0/24".parse().unwrap();
+        for fixed in [false, true] {
+            let installed = if fixed {
+                in1.static_gaps.clear();
+                vec![other, pfx]
+            } else {
+                vec![other]
+            };
+            in1.statics.insert("default".into(), installed.clone());
+            let b = build(&BTreeMap::from([("r1".to_string(), in1.clone())]));
+            let d = &b.databases[&key("r1")];
+            assert_eq!(d.own_gaps.len(), usize::from(!fixed));
+            let rows = d
+                .iter_lsas()
+                .filter(|l| l.lsa_type == LsaType::External)
+                .map(|l| l.body.clone())
+                .collect::<Vec<_>>();
+            assert_eq!(rows.len(), installed.len());
+            for prefix in installed {
+                assert!(rows.contains(&Body::External {
+                    prefix,
+                    metric: 20,
+                    metric_type: Some(2),
+                    forwarding: None,
+                    tag: Some(0),
+                    p_bit: false
+                }));
+            }
+        }
     }
 }

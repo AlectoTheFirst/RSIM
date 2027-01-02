@@ -223,10 +223,17 @@ mod tests {
                 )
             };
             let mut ids = RouterIds::new();
-            read_text(&(block(one) + &block(two)), &mut ids);
+            read_text(&(block(one) + &block(two) + &block(one)), &mut ids);
             assert_eq!(
-                ids.contains_key(&("default".into(), "192.0.2.1".parse().unwrap())),
-                one == two
+                ids,
+                if one == two {
+                    RouterIds::from([(
+                        ("default".into(), "192.0.2.1".parse().unwrap()),
+                        Ipv4Addr::new(198, 51, 100, 1),
+                    )])
+                } else {
+                    RouterIds::new()
+                }
             );
         }
     }
@@ -293,7 +300,7 @@ BGP neighbor is 2001:db8::1\n  BGP version 4, remote router ID 198.51.100.6\n";
             (("RED".to_string(), ip("192.0.2.5")), v4("198.51.100.5")),
         ]);
         assert_eq!(router_ids("iosxr", &s), want);
-        assert_eq!(router_ids("iosxe", &s).len(), 2);
+        assert_eq!(router_ids("iosxe", &s), want);
         assert!(router_ids("nxos", &s).is_empty());
     }
 }

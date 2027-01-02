@@ -1,3 +1,5 @@
+import { tint } from "./styles";
+import { checkCases } from "./cases";
 import { describe, expect, it, vi } from "vitest";
 import { COLOURS, type ColourToken, DEFAULT_PREFS, SCHEMES, SIZE, type Scheme, loadPrefs, prefsOf, properties, savePrefs } from "../src/theme";
 
@@ -39,7 +41,13 @@ describe.each(SCHEMES)("the colours of the scheme %s", (name: Scheme) => {
   });
 
   it("each tinted colour has 4.5:1 on its tint", () => {
-    for (const t of TINTED) expect(contrast(c[t], mix(c[t], c.surface, 0.14)), t).toBeGreaterThanOrEqual(4.5);
+    for (const t of TINTED) {
+      const key = "--" + t.replace(/-alt$/, "");
+      const p = properties(name, { ...DEFAULT_PREFS, colours: t.endsWith("-alt") ? "blue-orange" : "standard" });
+      expect(p[key], t).toBe(c[t]);
+      expect(tint(p[key + "-tint"]), t).toEqual([key, 14, "--surface"]);
+      expect(contrast(p[key]!, mix(p[key]!, p["--surface"]!, 0.14)), t).toBeGreaterThanOrEqual(4.5);
+    }
   });
 
   it("the control border has 3:1 on the ground and on a surface", () => {
@@ -55,10 +63,14 @@ describe.each(SCHEMES)("the colours of the scheme %s", (name: Scheme) => {
 
 describe("the properties of a scheme", () => {
   it("sets each colour token and the scheme of the browser controls", () => {
-    const p = properties("darcula", DEFAULT_PREFS);
-    expect(p["--surface"]).toBe(COLOURS.darcula.surface);
-    expect(p["color-scheme"]).toBe("dark");
-    expect(properties("mono", DEFAULT_PREFS)["color-scheme"]).toBe("light");
+    expect(SCHEMES).toEqual(["light", "dark", "darcula", "mono"]);
+    const keys = Object.keys(properties("light", DEFAULT_PREFS)).sort();
+    for (const scheme of SCHEMES) {
+      const p = properties(scheme, DEFAULT_PREFS);
+      expect(Object.keys(p).sort(), scheme).toEqual(keys);
+      for (const [token, value] of Object.entries(COLOURS[scheme])) expect(p["--" + token], token).toBe(value);
+      expect(p["color-scheme"], scheme).toBe(["dark", "darcula"].includes(scheme) ? "dark" : "light");
+    }
   });
 
   it("gives deliver and drop their second colours with the colours blue and orange", () => {
@@ -79,16 +91,18 @@ describe("the properties of a scheme", () => {
 });
 
 describe("the stored preferences", () => {
-  it("keeps each scheme and the theme system", () => {
-    expect(prefsOf({ theme: "darcula" }).theme).toBe("darcula");
-    expect(prefsOf({ theme: "mono" }).theme).toBe("mono");
-    expect(prefsOf({ theme: "system" }).theme).toBe("system");
-  });
 
-  it("gives the default for a value that is not a preference", () => {
-    expect(prefsOf({ theme: "sepia" as never, row: 18 as never, colours: "red" as never })).toEqual(DEFAULT_PREFS);
-    expect(prefsOf({})).toEqual(DEFAULT_PREFS);
-  });
+  it("gives the default for a value that is not a preference", checkCases([
+    ["gives the default for a value that is not a preference", () => {
+      expect(prefsOf({ theme: "sepia" as never, row: 18 as never, colours: "red" as never })).toEqual(DEFAULT_PREFS);
+      expect(prefsOf({})).toEqual(DEFAULT_PREFS);
+    }],
+    ["keeps each scheme and the theme system", () => {
+      expect(prefsOf({ theme: "darcula" }).theme).toBe("darcula");
+      expect(prefsOf({ theme: "mono" }).theme).toBe("mono");
+      expect(prefsOf({ theme: "system" }).theme).toBe("system");
+    }],
+  ]));
 });
 
 describe("the store of the preferences", () => {

@@ -64,6 +64,8 @@ describe("coverage report", () => {
     const s = { cursor: "o200", limit: 200, device: "r1" };
     const search = writeCoverage(s, { view: "coverage", twin: "snapshot-2026-11-22-140503" });
     expect(readCoverage(search)).toEqual(s);
+    expect(search).toBe("?view=coverage&twin=snapshot-2026-11-22-140503&at=o200&device=r1");
+    expect(writeCoverage({ ...s, limit: 500 })).toBe("?limit=500&at=o200&device=r1");
     expect(viewOf(search)).toBe("Coverage");
     expect(writeCoverage({ cursor: null, limit: 200, device: null })).toBe("");
   });
@@ -126,14 +128,10 @@ describe("views in the URL", () => {
     expect(viewSearch("Trace", "t1")).toBe("?twin=t1");
   });
 
-  it("keeps the query of the shown answer only for the Trace view", () => {
-    expect(viewSearch("Trace", "t1", "?view=tables&twin=t1", "qabc")).toBe("?twin=t1&q=qabc");
-    expect(viewSearch("Tables", "t1", "", "qabc")).toBe("?view=tables&twin=t1");
-  });
-
   it("drops the query, the page and the opened device for another twin", () => {
     expect(withTwin("?view=tables&twin=a&table=fib&f.device=r1&at=o200", "b")).toBe("?view=tables&twin=b&table=fib&f.device=r1");
     expect(withTwin("?view=coverage&twin=a&device=r1", "b")).toBe("?view=coverage&twin=b");
+    expect(withTwin("?twin=a&q=qabc", "b")).toBe("?twin=b");
   });
 });
 
@@ -183,6 +181,8 @@ describe("unhandled paths of a device", () => {
     expect(pageWords(s.shown!.at, s.shown!.out.rows.length, 450)).toBe("rows 1 to 200 of 450");
     s = pathsStep(s, { kind: "failed", at: p2, problem: "The server is down." });
     expect(s.problem).toBe("The server is down.");
+    expect(s.shown!.at).toBe(p1);
+    expect(s.shown!.out).toEqual(page(0, 200, 450, "o200"));
     const back = previousPage(s.want, 200);
     expect(back.cursor).toBeNull();
     s = pathsStep(s, { kind: "go", to: back });

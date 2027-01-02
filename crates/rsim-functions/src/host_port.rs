@@ -236,6 +236,15 @@ mod tests {
 
     #[test]
     fn an_up_port_sends_a_packet_to_the_host_with_the_context_unchanged() {
+        crate::cases::check!(
+            an_up_port_sends_a_packet_to_the_host_with_the_context_unchanged_case,
+            an_up_port_makes_a_packet_to_another_address_unknown,
+            a_down_port_drops_each_packet_with_its_reason,
+            a_port_that_is_not_lowered_makes_each_packet_unknown,
+        );
+    }
+
+    fn an_up_port_sends_a_packet_to_the_host_with_the_context_unchanged_case() {
         let out = port(PortState::Up).apply(&to("192.0.2.101"), &ctx(), &FlowState::default());
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -245,9 +254,20 @@ mod tests {
         assert_eq!(out[0].ctx, ctx());
     }
 
-    #[test]
     fn an_up_port_makes_a_packet_to_another_address_unknown() {
-        let out = port(PortState::Up).apply(&to("192.0.2.102"), &ctx(), &FlowState::default());
+        let mut f = port(PortState::Up);
+        let input = to("192.0.2.102");
+        let out = f.apply(&input, &ctx(), &FlowState::new());
+        assert_eq!(out[0].reason.code, ReasonCode::UnknownAttribute);
+        assert_eq!(out[0].packets, input);
+        f.addresses.push("192.0.2.102/32".parse().unwrap());
+        let matched = f.apply(&input, &ctx(), &FlowState::new());
+        assert_eq!(matched.len(), 1);
+        assert_eq!(
+            matched[0].outcome,
+            Outcome::Forward(FunctionId::new("n1/tap101i0/out"))
+        );
+        assert_eq!(matched[0].packets, input);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].outcome, Outcome::Unknown);
         assert_eq!(
@@ -273,6 +293,16 @@ mod tests {
             forward[0].packets.witness().unwrap().current.dst_ip,
             FieldValue::Known(ip("192.0.2.101"))
         );
+        let hit = input.in_prefix(AddrField::Dst, &"192.0.2.101/32".parse().unwrap());
+        assert_eq!(out.len(), 2);
+        assert_eq!(forward[0].packets, hit);
+        assert_eq!(
+            forward[0].outcome,
+            Outcome::Forward(FunctionId::new("n1/tap101i0/out"))
+        );
+        let residual = out.iter().find(|b| b.outcome == Outcome::Unknown).unwrap();
+        assert_eq!(residual.packets, input.difference(&hit));
+        assert_eq!(residual.reason.code, ReasonCode::UnknownAttribute);
         assert!(
             out.iter()
                 .any(|b| b.reason.detail
@@ -289,11 +319,41 @@ mod tests {
             ..SetSpec::default()
         };
         let input = PacketSet::from_spec(&SetArena::standalone(), &spec);
+        assert!(f.table.get().is_none());
         let first = f.apply(&input, &ctx(), &FlowState::default());
+        let table = f.table.get().unwrap();
         let again = f.apply(&input, &ctx(), &FlowState::default());
         let fresh = f.clone().apply(&input, &ctx(), &FlowState::default());
         assert_eq!(first, again);
         assert_eq!(first, fresh);
+        let mut cold = port(PortState::Up);
+        cold.addresses.push("2001:db8::101/128".parse().unwrap());
+        assert!(cold.table.get().is_none());
+        let v6 = PacketSet::from_spec(
+            input.arena(),
+            &SetSpec {
+                dst_ip: Some(vec!["2001:db8::100/127".parse().unwrap()]),
+                ..Default::default()
+            },
+        );
+        let both = input.union(&v6);
+        let results = f.apply(&both, &ctx(), &FlowState::default());
+        assert!(std::ptr::eq(table, f.table.get().unwrap()));
+        assert_eq!(results, cold.apply(&both, &ctx(), &FlowState::default()));
+        assert_eq!(results.len(), 3);
+        let mut missing = both.clone();
+        for host in ["192.0.2.101/32", "2001:db8::101/128"] {
+            let one = both.in_prefix(AddrField::Dst, &host.parse().unwrap());
+            assert!(!one.is_empty());
+            assert!(results.iter().any(|b| b.packets == one
+                && b.outcome == Outcome::Forward(FunctionId::new("n1/tap101i0/out"))));
+            missing = missing.difference(&one);
+        }
+        assert!(
+            results
+                .iter()
+                .any(|b| b.packets == missing && b.outcome == Outcome::Unknown)
+        );
         let forward: Vec<_> = first
             .iter()
             .filter(|b| matches!(b.outcome, Outcome::Forward(_)))
@@ -305,7 +365,6 @@ mod tests {
         );
     }
 
-    #[test]
     fn a_down_port_drops_each_packet_with_its_reason() {
         let f = port(PortState::Down("guest 110 stopped".into()));
         let out = f.apply(&to("192.0.2.101"), &ctx(), &FlowState::default());
@@ -315,7 +374,6 @@ mod tests {
         assert_eq!(out[0].reason.detail, "guest 110 stopped");
     }
 
-    #[test]
     fn a_port_that_is_not_lowered_makes_each_packet_unknown() {
         let f = port(PortState::NotLowered(
             "layer 3 of node n1 not lowered".into(),
@@ -343,5 +401,19 @@ mod tests {
             out[0].reason.detail,
             "2 VLAN tags, device behaviour not known"
         );
+        let single = PacketSet::from_spec(
+            input.arena(),
+            &SetSpec {
+                inner_vlan: None,
+                ..spec
+            },
+        );
+        let both = port(PortState::Up).apply(&single.union(&input), &ctx(), &FlowState::default());
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().any(|b| b.packets == single
+            && b.outcome == Outcome::Forward(FunctionId::new("n1/tap101i0/out"))));
+        assert!(both.iter().any(|b| b.packets == input
+            && b.outcome == Outcome::Unknown
+            && b.reason.code == ReasonCode::UnknownAttribute));
     }
 }

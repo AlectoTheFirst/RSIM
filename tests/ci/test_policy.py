@@ -45,10 +45,10 @@ class Scope(unittest.TestCase):
                         changes.check_scope({**jobs, "changes": {"outputs": {
                             **flags, key: "true" if key == "sweep" else "false"}}})
 
-    def test_documentation_needs_no_workspace_step(self):
-        flags = changes.plan(["docs/guide.md", "README.md"], "base")
-        self.assertFalse(any(flags.values()))
-        changes.check_scope({"changes": {"outputs": dict.fromkeys(flags, "false")}})
+        with self.subTest(case="documentation_needs_no_workspace_step"):
+            flags = changes.plan(["docs/guide.md", "README.md"], "base")
+            self.assertEqual(flags, dict(code=False, sweep=False, image=False, chart=False, version=False))
+            changes.check_scope({"changes": {"outputs": dict.fromkeys(flags, "false")}})
 
 
 class DependencyWorkspace(unittest.TestCase):
@@ -66,6 +66,7 @@ class DependencyWorkspace(unittest.TestCase):
                 targets.append({"src_path": str(package / name), "kind": [kind]})
             dependencies.prepare(root, out, [{"manifest_path": str(package / "Cargo.toml"),
                                                "targets": targets}])
+            self.assertEqual((out / "Cargo.toml").read_text(), "Cargo.toml")
             self.assertEqual((out / "Cargo.lock").read_text(), "Cargo.lock")
             self.assertEqual((out / "crates/example/Cargo.toml").read_text(), "crates/example/Cargo.toml")
             for target in targets:

@@ -190,6 +190,20 @@ fn rejected_igp_candidates_cannot_supply_a_different_vni_on_an_unknown_route() {
     let base = compute(&input, &view).unwrap();
     let baseline = remote_macs(&base, &input.processes);
     assert_eq!(baseline["l2"].len(), 2);
+    for seed in &input.seeds {
+        let row = baseline["l2"]
+            .iter()
+            .find(|r| Some(r.vni) == seed.path.mac_vni)
+            .unwrap();
+        assert_eq!(row.spans, seed.path.spans);
+        assert!(
+            row.tunnel_end
+                .as_ref()
+                .unwrap_err()
+                .contains("not in the test view"),
+            "{row:?}"
+        );
+    }
     for own in [false, true] {
         let mut next = view.clone();
         next.unknown.remove(&b);
@@ -214,6 +228,13 @@ fn rejected_igp_candidates_cannot_supply_a_different_vni_on_an_unknown_route() {
             let bindings = remote_macs(result, &input.processes);
             assert_eq!(bindings["l2"].len(), 1, "{own} {bindings:?}");
             assert_eq!(bindings["l2"][0].vni, 10010);
+            assert!(
+                bindings["l2"][0]
+                    .tunnel_end
+                    .as_ref()
+                    .unwrap_err()
+                    .contains("not in the test view")
+            );
             assert_eq!(bindings["l2"][0].spans, input.seeds[0].path.spans);
         }
     }
@@ -265,6 +286,15 @@ fn outer_uncertainty_preserves_only_the_current_binding_of_each_shared_row() {
             .iter()
             .all(|m| m.tunnel_end.is_ok())
     );
+    let restored = remote_macs(&result, &input.processes);
+    assert_eq!(restored, remote_macs(&initial, &input.processes));
+    assert_eq!(restored["l2"].len(), 2);
+    for (row, seed) in restored["l2"].iter().zip(&input.seeds) {
+        assert_eq!(row.tunnel_end, Ok(ip("203.0.113.1")));
+        assert_eq!(row.mac, seed.key.binding.unwrap().1);
+        assert_eq!(row.vni, 10010);
+        assert_eq!(row.spans, seed.path.spans);
+    }
 }
 
 fn reflected_lab() -> Lab {

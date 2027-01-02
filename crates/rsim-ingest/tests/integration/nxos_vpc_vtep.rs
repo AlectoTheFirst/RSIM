@@ -499,6 +499,24 @@ fn the_pair_lines_are_handled_and_read() {
         assert!(unhandled.is_empty(), "{leaf}: {unhandled:?}");
         assert!(e.unread[leaf].is_empty(), "{leaf}: {:?}", e.unread[leaf]);
     }
+    use rsim_ingest::{State, nxos, route_tables::RouteTables};
+    for (name, addr, svi, uplink) in [
+        ("vpca", "192.0.2.11", "198.51.100.2", "172.16.1.0"),
+        ("vpcb", "192.0.2.12", "198.51.100.3", "172.16.2.0"),
+    ] {
+        let config = pair(name, addr, svi, uplink, true, None);
+        let doc = nxos::read_text(config.as_bytes());
+        let table = nxos::table(&RouteTables::uniform(true, nxos::dynamic_vrfs(&doc)));
+        let cfg = nxos::read(&doc, &table);
+        for path in [
+            ["interface loopback1", "ip address 192.0.2.10/32 secondary"],
+            ["interface port-channel1", "vpc peer-link"],
+        ] {
+            let line = doc.root.at(&path).unwrap().first_line;
+            assert_eq!(table.state(&path), State::Handled, "{name}: {path:?}");
+            assert!(cfg.read.contains(&line), "{name}: {path:?}");
+        }
+    }
 }
 
 #[test]
@@ -534,16 +552,30 @@ fn the_shared_tunnel_end_is_reached_through_either_switch_of_the_pair() {
         has(&branches[1].1, "on port port-channel1"),
         "{branches:#?}"
     );
-    let reply = a.reply_of(0).expect("the reply ran");
-    let rb = show(reply);
-    assert_eq!(rb[0].0, VerdictKind::Deliver, "{rb:#?}");
-    assert!(
-        has(
-            &rb[0].1,
-            "vpca/vxlan/encap/192.0.2.3 VXLAN VNI 10010 from 192.0.2.10 to 192.0.2.3"
-        ),
-        "{rb:#?}"
-    );
+    assert_eq!(a.replies.len(), 2);
+    for i in 0..2 {
+        let reply = a.reply_of(i).expect("the reply ran");
+        let rb = show(reply);
+        assert_eq!(rb.len(), 1, "{i}: {rb:?}");
+        let branch = reply.branches().next().unwrap();
+        assert_eq!(
+            reply.runs[branch.run].return_target(branch.end),
+            rsim_engine::ReturnTarget::Sender
+        );
+        assert!(
+            has(&rb[0].1, "leaf3/vxlan-decap VXLAN VNI 10010")
+                && has(&rb[0].1, "leaf3/vlan10/00:00:5e:00:53:30"),
+            "{i}: {rb:?}"
+        );
+        assert_eq!(rb[0].0, VerdictKind::Deliver, "{rb:#?}");
+        assert!(
+            has(
+                &rb[0].1,
+                "vpca/vxlan/encap/192.0.2.3 VXLAN VNI 10010 from 192.0.2.10 to 192.0.2.3"
+            ),
+            "{rb:#?}"
+        );
+    }
 }
 
 #[test]
@@ -552,6 +584,15 @@ fn a_secondary_source_address_with_no_vpc_domain_is_unknown() {
     let t = e.builder.build().expect("the twin builds");
     let a = run(&t, "198.51.100.20", "198.51.100.30");
     let branches = show(&a);
+    assert_eq!(branches.len(), 1, "{branches:?}");
+    assert!(
+        branches[0]
+            .1
+            .last()
+            .unwrap()
+            .contains("with a secondary address, no lowered vPC domain"),
+        "{branches:?}"
+    );
     assert_eq!(branches[0].0, VerdictKind::Unknown, "{branches:#?}");
     assert!(
         has(
@@ -620,6 +661,27 @@ fn a_vpc_tunnel_end_with_peer_gateway_takes_the_router_macs_of_both_switches() {
     );
     let b = decap_l3(&t, &[RMAC_A, RMAC_B, "00:00:5e:00:53:99"]);
     assert_eq!(b.len(), 2, "{b:#?}");
+    for (mac, action) in [
+        (
+            RMAC_A,
+            Outcome::Forward(FunctionId::new("vpca/in/Vlan3001")),
+        ),
+        (
+            RMAC_B,
+            Outcome::Forward(FunctionId::new("vpca/in/Vlan3001")),
+        ),
+        ("00:00:5e:00:53:99", Outcome::Drop),
+    ] {
+        let only = decap_l3(&t, &[mac]);
+        let actual = b.iter().find(|br| br.outcome == action).unwrap();
+        assert!(
+            only[0]
+                .packets
+                .copy_to(actual.packets.arena())
+                .is_subset(&actual.packets),
+            "{mac}: {b:?}"
+        );
+    }
 }
 
 #[test]

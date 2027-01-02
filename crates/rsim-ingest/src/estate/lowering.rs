@@ -21,7 +21,7 @@ pub(super) struct GatewayReads {
 #[derive(PartialEq, Eq)]
 pub(super) struct Address {
     pub member: bool,
-    pub cause: Option<String>,
+    pub cause: Option<rsim_functions::GatewayGap>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -57,7 +57,7 @@ impl GatewayReads {
         &mut self,
         ip: IpAddr,
         addresses: &BTreeSet<IpAddr>,
-        causes: &BTreeMap<IpAddr, String>,
+        causes: &BTreeMap<IpAddr, rsim_functions::GatewayGap>,
     ) -> &Address {
         self.addresses.entry(ip).or_insert_with(|| Address {
             member: addresses.contains(&ip),
@@ -85,7 +85,7 @@ impl GatewayReads {
     fn matches(
         &self,
         addresses: &BTreeSet<IpAddr>,
-        causes: &BTreeMap<IpAddr, String>,
+        causes: &BTreeMap<IpAddr, rsim_functions::GatewayGap>,
         peers: Option<&BTreeMap<String, &'static str>>,
         ext: Option<&External>,
     ) -> bool {
@@ -112,7 +112,9 @@ impl GatewayReads {
                         .addresses
                         .values()
                         .filter_map(|a| a.cause.as_ref())
-                        .map(String::capacity)
+                        .map(|gap| {
+                            gap.detail.capacity() + gap.spans.capacity() * size_of::<SourceSpan>()
+                        })
                         .sum::<usize>();
             }
         });
@@ -201,7 +203,7 @@ impl Stage<'_> {
         device: &str,
         inputs: Inputs<'_>,
         addresses: &BTreeSet<IpAddr>,
-        causes: &BTreeMap<IpAddr, String>,
+        causes: &BTreeMap<IpAddr, rsim_functions::GatewayGap>,
     ) -> bool {
         let Some(held) = self.held.and_then(|m| m.get(device)) else {
             return false;
@@ -353,13 +355,13 @@ mod gateway_tests {
         assert!(!reads.address(ip, &addresses, &causes).member);
         assert!(reads.internal("eth0.10", None, Some(&ext)).is_none());
         addresses.insert(other);
-        causes.insert(other, "unrelated".to_owned());
+        causes.insert(other, "unrelated".to_owned().into());
         ext.bridge_links.insert("eth1".to_owned());
         assert!(reads.matches(&addresses, &causes, None, Some(&ext)));
         addresses.insert(ip);
         assert!(!reads.matches(&addresses, &causes, None, Some(&ext)));
         addresses.remove(&ip);
-        causes.insert(ip, "address was not read".into());
+        causes.insert(ip, "address was not read".to_string().into());
         assert!(!reads.matches(&addresses, &causes, None, Some(&ext)));
         causes.remove(&ip);
         for name in ["eth0", "eth0.10"] {

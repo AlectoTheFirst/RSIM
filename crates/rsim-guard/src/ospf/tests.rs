@@ -116,6 +116,13 @@ const R3: &str = "198.51.100.3";
 
 #[test]
 fn a_router_lsa_with_the_same_links_matches_with_a_different_age_and_sequence() {
+    crate::cases::check!(
+        a_router_lsa_with_the_same_links_matches_with_a_different_age_and_sequence_case,
+        a_router_lsa_with_another_metric_differs_in_its_links,
+    );
+}
+
+fn a_router_lsa_with_the_same_links_matches_with_a_different_age_and_sequence_case() {
     let links = || {
         vec![
             link(LinkKind::Stub, "203.0.113.0", Some("255.255.255.0"), 10),
@@ -238,7 +245,6 @@ fn a_transit_link_with_no_network_lsa_maps_by_the_link_data_or_keeps_the_designa
     assert_eq!(rows[1].category, Category::OnlyBuilt);
 }
 
-#[test]
 fn a_router_lsa_with_another_metric_differs_in_its_links() {
     let built = db(
         Version::V2,
@@ -537,6 +543,13 @@ fn v3_segment(dr: &str, id: u32, metric: u32, link_prefix: &str) -> Database {
 
 #[test]
 fn ospfv3_lsas_match_with_a_different_designated_router_and_interface_ids() {
+    crate::cases::check!(
+    ospfv3_lsas_match_with_a_different_designated_router_and_interface_ids_case,
+    an_ospfv3_network_with_another_designated_router_and_the_same_prefixes_compares_the_attached_routers,
+    );
+}
+
+fn ospfv3_lsas_match_with_a_different_designated_router_and_interface_ids_case() {
     let built = v3_segment(R1, 3, 10, "2001:db8:1::/64");
     let collected = v3_segment(R2, 4, 10, "2001:db8:1::/64");
     let rows = compare_databases(&built, &collected);
@@ -636,7 +649,6 @@ fn an_ospfv3_network_with_another_designated_router_and_other_prefixes_shows_in_
     );
 }
 
-#[test]
 fn an_ospfv3_network_with_another_designated_router_and_the_same_prefixes_compares_the_attached_routers()
  {
     let built = v3_segment(R1, 3, 10, "2001:db8:1::/64");
@@ -685,6 +697,28 @@ fn two_ospfv3_networks_with_the_same_prefixes_do_not_map_to_another_designated_r
         .filter(|r| r.lsa_type == LsaType::Network)
         .map(|r| (r.key.as_str(), r.category))
         .collect();
+    let prefixes: Vec<_> = rows
+        .iter()
+        .filter(|r| r.lsa_type == LsaType::IntraAreaPrefix)
+        .map(|r| (r.key.as_str(), r.category))
+        .collect();
+    assert_eq!(
+        prefixes,
+        [
+            (R1, Category::Match),
+            ("dr 198.51.100.1 interface 3", Category::OnlyBuilt),
+            ("dr 198.51.100.2 interface 4", Category::OnlyCollected),
+            ("dr 198.51.100.3 interface 9", Category::OnlyBuilt)
+        ]
+    );
+    assert_eq!(rows.len(), 10);
+    for (row, key) in rows[..2].iter().zip([R1, R2]) {
+        assert_eq!(
+            (row.key.as_str(), row.lsa_type, row.category),
+            (key, LsaType::Router, Category::Differ)
+        );
+        assert_eq!(row.fields, ["links"]);
+    }
     assert_eq!(
         networks,
         vec![
@@ -718,6 +752,21 @@ fn parallel_ospfv3_links_stay_apart_by_the_interface_id_where_both_databases_hav
         )
     );
 
+    for links in [
+        vec![p2p(Some(5)), p2p(Some(7))],
+        vec![
+            p2p(None),
+            RouterLink {
+                metric: 11,
+                ..p2p(None)
+            },
+        ],
+    ] {
+        let changed = db(Version::V3, vec![router(A0, R1, links, 1)]);
+        let rows = compare_databases(&built, &changed);
+        assert_eq!(categories(&rows), [(R1, Category::Differ)]);
+        assert_eq!(rows[0].fields, ["links"]);
+    }
     let collected = db(Version::V3, vec![router(A0, R1, vec![p2p(None)], 1)]);
     let rows = compare_databases(&built, &collected);
     assert_eq!(categories(&rows), vec![(R1, Category::Match)]);
@@ -732,6 +781,27 @@ fn ospfv3_lsas_differ_in_the_router_metric_and_the_link_prefixes() {
     let built = v3_segment(R1, 3, 10, "2001:db8:1::/64");
     let collected = v3_segment(R1, 3, 20, "2001:db8:2::/64");
     let rows = compare_databases(&built, &collected);
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.key.as_str(), r.lsa_type, r.category))
+            .collect::<Vec<_>>(),
+        [
+            (R1, LsaType::Router, Category::Differ),
+            (R2, LsaType::Router, Category::Match),
+            (
+                "dr 198.51.100.1 interface 3",
+                LsaType::Network,
+                Category::Match
+            ),
+            ("198.51.100.2 on eth0", LsaType::Link, Category::Differ),
+            (R1, LsaType::IntraAreaPrefix, Category::Match),
+            (
+                "dr 198.51.100.1 interface 3",
+                LsaType::IntraAreaPrefix,
+                Category::Match
+            )
+        ]
+    );
     let differ: Vec<(&str, LsaType, &[&str])> = rows
         .iter()
         .filter(|r| r.category == Category::Differ)
@@ -762,7 +832,10 @@ fn an_ospfv3_intra_area_prefix_lsa_compares_the_prefixes_with_their_metrics() {
         Version::V3,
         vec![
             iap(Reference::Router, R1, R1, 0, &[("2001:db8:ff::1/128", 1)]),
-            iap(Reference::Router, R1, R1, 1, &[("2001:db8:fe::/64", 10)]),
+            Lsa {
+                span: SourceSpan::line("r1/ospf", 41),
+                ..iap(Reference::Router, R1, R1, 1, &[("2001:db8:fe::/64", 10)])
+            },
         ],
     );
     let rows = compare_databases(&built, &collected);
@@ -772,7 +845,14 @@ fn an_ospfv3_intra_area_prefix_lsa_compares_the_prefixes_with_their_metrics() {
         rows[0].collected.as_deref(),
         Some("prefixes 2001:db8:fe::/64 metric 10, 2001:db8:ff::1/128 metric 1")
     );
-    assert_eq!(rows[0].collected_spans.len(), 2);
+    assert_eq!(rows[0].built_spans, [SourceSpan::line("r1/ospf", 40)]);
+    assert_eq!(
+        rows[0].collected_spans,
+        [
+            SourceSpan::line("r1/ospf", 40),
+            SourceSpan::line("r1/ospf", 41)
+        ]
+    );
 }
 
 fn gap(lsa_type: LsaType, area: Option<&str>, router: &str, reach: GapReach) -> Gap {
@@ -883,6 +963,13 @@ fn a_prefix_gap_reaches_only_its_prefixes_and_a_differing_built_lsa_under_it_is_
 
 #[test]
 fn a_router_lsa_with_a_link_that_a_gap_of_its_router_leaves_out_is_not_computed() {
+    crate::cases::check!(
+        a_router_lsa_with_a_link_that_a_gap_of_its_router_leaves_out_is_not_computed_case,
+        a_stub_gap_of_a_router_leaves_its_differing_point_to_point_link_compared,
+    );
+}
+
+fn a_router_lsa_with_a_link_that_a_gap_of_its_router_leaves_out_is_not_computed_case() {
     let p2p = link(LinkKind::PointToPoint, R2, Some("192.0.2.1"), 10);
     let stub = link(LinkKind::Stub, "192.0.2.0", Some("255.255.255.252"), 10);
     let mut built = db(
@@ -957,6 +1044,16 @@ fn a_gap_of_another_area_or_another_type_does_not_reach_an_lsa() {
         ],
     );
     let rows = compare_databases(&built, &collected);
+    assert_eq!(
+        categories(&rows),
+        [
+            ("192.0.2.0/24 from 198.51.100.1", Category::OnlyCollected),
+            ("203.0.113.0/24 from 198.51.100.1", Category::OnlyCollected)
+        ]
+    );
+    assert_eq!(rows[0].lsa_type, LsaType::Summary);
+    assert_eq!(rows[1].lsa_type, LsaType::External);
+    assert!(rows.iter().all(|r| r.reason.is_none()));
     assert!(
         rows.iter().all(|r| r.category == Category::OnlyCollected),
         "{:?}",
@@ -1011,24 +1108,45 @@ fn an_own_gap_of_the_built_database_makes_an_lsa_of_its_router_not_computed() {
         .push(gap(LsaType::External, None, R1, GapReach::External));
     let collected = db(
         Version::V2,
-        vec![external(
-            LsaType::External,
-            None,
-            "203.0.113.0/24",
-            R1,
-            20,
-            2,
-            None,
-        )],
+        [R1, R2]
+            .map(|router| {
+                external(
+                    LsaType::External,
+                    None,
+                    "203.0.113.0/24",
+                    router,
+                    20,
+                    2,
+                    None,
+                )
+            })
+            .into(),
     );
     let rows = compare_databases(&built, &collected);
     assert_eq!(
         categories(&rows),
-        vec![("203.0.113.0/24 from 198.51.100.1", Category::NotComputed)]
+        [
+            ("203.0.113.0/24 from 198.51.100.1", Category::NotComputed),
+            ("203.0.113.0/24 from 198.51.100.2", Category::OnlyCollected)
+        ]
     );
+    assert_eq!(
+        rows[0].reason.as_deref(),
+        Some("the LSAs of 198.51.100.1 are left out")
+    );
+    assert!(rows[1].reason.is_none());
+    built.own_gaps.clear();
+    let rows = compare_databases(&built, &collected);
+    assert_eq!(
+        categories(&rows),
+        [
+            ("203.0.113.0/24 from 198.51.100.1", Category::OnlyCollected),
+            ("203.0.113.0/24 from 198.51.100.2", Category::OnlyCollected)
+        ]
+    );
+    assert!(rows.iter().all(|r| r.reason.is_none()));
 }
 
-#[test]
 fn a_stub_gap_of_a_router_leaves_its_differing_point_to_point_link_compared() {
     let mut built = db(
         Version::V2,
@@ -1100,18 +1218,34 @@ fn equally_recent_conflicting_bodies_do_not_certify_the_first_row() {
         *metric = 20;
     }
     let built = db(Version::V2, vec![a.clone()]);
-    for rows in [vec![a.clone(), b.clone()], vec![b, a]] {
+    for rows in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
         let comparison = compare_databases(&built, &db(Version::V2, rows));
         assert_eq!(comparison.len(), 1);
         assert_eq!(comparison[0].category, Category::NotComputed);
-        assert_eq!(comparison[0].collected_spans.len(), 2);
-        assert!(
-            comparison[0]
-                .reason
-                .as_ref()
-                .unwrap()
-                .contains("conflicting")
+        assert_eq!(
+            comparison[0].collected_spans,
+            [
+                SourceSpan::line("observed", 40),
+                SourceSpan::line("r1/ospf", 30)
+            ]
         );
+        assert_eq!(
+            comparison[0].reason.as_deref(),
+            Some("conflicting LSA instances")
+        );
+    }
+    for (mut newer, older, expected) in [
+        (a.clone(), b.clone(), Category::Match),
+        (b, a, Category::Differ),
+    ] {
+        newer.seq = Some(newer.seq.unwrap() + 1);
+        let rows = compare_databases(&built, &db(Version::V2, vec![older, newer]));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, expected);
+        assert!(rows[0].reason.is_none());
+        if expected == Category::Differ {
+            assert_eq!(rows[0].fields, ["metric"]);
+        }
     }
 }
 
@@ -1162,21 +1296,50 @@ fn the_guard_preserves_external_tags_nssa_propagation_and_link_local_addresses()
 
 #[test]
 fn unavailable_metric_type_is_not_a_match_even_when_both_copies_omit_it() {
+    crate::cases::check!(
+        unavailable_metric_type_is_not_a_match_even_when_both_copies_omit_it_case,
+        the_guard_preserves_both_reports_when_the_peer_copy_supplies_the_type,
+    );
+}
+
+fn unavailable_metric_type_is_not_a_match_even_when_both_copies_omit_it_case() {
     let mut lsa = external(LsaType::External, None, "203.0.113.0/24", R1, 10, 1, None);
     let known = db(Version::V2, vec![lsa.clone()]);
     if let Body::External { metric_type, .. } = &mut lsa.body {
         *metric_type = None;
     }
     let missing = db(Version::V2, vec![lsa]);
-    for built in [&missing, &known] {
-        let rows = compare_databases(built, &missing);
+    for (built, collected) in [(&missing, &known), (&missing, &missing), (&known, &missing)] {
+        let rows = compare_databases(built, collected);
+        assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].category, Category::NotComputed);
         assert_eq!(rows[0].fields, ["metric_type"]);
-        assert!(rows[0].reason.as_ref().unwrap().contains("metric_type"));
+        assert_eq!(
+            rows[0].reason.as_deref(),
+            Some("unavailable LSA fields metric_type")
+        );
+    }
+    let changed = db(
+        Version::V2,
+        vec![external(
+            LsaType::External,
+            None,
+            "203.0.113.0/24",
+            R1,
+            11,
+            1,
+            None,
+        )],
+    );
+    for (built, collected) in [(&missing, &changed), (&changed, &missing)] {
+        let rows = compare_databases(built, collected);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].category, Category::Differ);
+        assert_eq!(rows[0].fields, ["metric"]);
+        assert!(rows[0].reason.is_none());
     }
 }
 
-#[test]
 fn the_guard_preserves_both_reports_when_the_peer_copy_supplies_the_type() {
     let lsa = external(LsaType::External, None, "203.0.113.0/24", R1, 10, 1, None);
     let known = db(Version::V2, vec![lsa.clone()]);

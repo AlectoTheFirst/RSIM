@@ -219,6 +219,13 @@ fn all_paths() -> Vec<AsPath> {
 
 #[test]
 fn the_pattern_matcher_agrees_with_the_backtracking_matcher_on_each_short_path() {
+    crate::cases::check!(
+        the_pattern_matcher_agrees_with_the_backtracking_matcher_on_each_short_path_case,
+        the_text_form_of_each_segment_kind,
+    );
+}
+
+fn the_pattern_matcher_agrees_with_the_backtracking_matcher_on_each_short_path_case() {
     let paths = all_paths();
     assert_eq!(paths.len(), 1 + 3 + 9 + 27 + 81 + 4);
     let mut matched = 0;
@@ -243,7 +250,6 @@ fn a_pattern_outside_the_subset_gives_an_unhandled_line() {
     }
 }
 
-#[test]
 fn the_text_form_of_each_segment_kind() {
     let paths = all_paths();
     let texts: Vec<String> = paths[paths.len() - 4..]

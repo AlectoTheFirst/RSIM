@@ -1877,6 +1877,23 @@ fn impact_text_keeps_the_schedule_evidence_of_a_stable_result() {
         after: Some("converged".into()),
         detail: detail.into(),
     });
+    report.confirmed.convergence.push(ConvergenceChange {
+        change: RowChange::Added,
+        scope: "bgp group of 198.51.100.0/24".into(),
+        before: None,
+        after: Some("converged".into()),
+        detail: String::new(),
+    });
     let text = impact_text(&report);
-    assert!(text.contains(detail), "{text}");
+    let lines: Vec<_> = text.lines().collect();
+    let first = lines
+        .iter()
+        .position(|l| *l == "  convergence bgp group of 192.0.2.0/24: converged, before none")
+        .expect("stable group");
+    assert_eq!(lines[first + 1], format!("    {detail}"));
+    assert_eq!(
+        lines[first + 2],
+        "  convergence bgp group of 198.51.100.0/24: converged, before none"
+    );
+    assert_eq!(text.matches(detail).count(), 1, "{text}");
 }

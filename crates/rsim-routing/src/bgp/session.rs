@@ -1402,6 +1402,13 @@ mod tests {
 
     #[test]
     fn reflected_preference_changes_the_winner_only_when_the_profile_allows_it() {
+        crate::cases::check!(
+            reflected_preference_changes_the_winner_only_when_the_profile_allows_it_case,
+            frr_reflected_sets_require_explicit_permission,
+        );
+    }
+
+    fn reflected_preference_changes_the_winner_only_when_the_profile_allows_it_case() {
         use crate::bgp::{Decision, LocalOrigin, decide};
         let path = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
         let mut other = learned(SessionKind::Ibgp, "192.0.2.12", "192.0.2.12", &[]);
@@ -1450,7 +1457,6 @@ mod tests {
             }
         }
     }
-    #[test]
     fn frr_reflected_sets_require_explicit_permission() {
         let best = learned(SessionKind::Ibgp, "192.0.2.10", "192.0.2.10", &[]);
         for platform in [Platform::FrrTraditional, Platform::FrrDatacenter] {
@@ -1524,7 +1530,19 @@ mod tests {
                 let evidence = wire.community_evidence();
                 assert_eq!(wire.route_targets().any(|t| t == rt), extended);
                 assert_eq!(evidence.extended.resolved(), !extended);
-                assert_eq!(wire.large_communities.is_empty(), !send);
+                assert_eq!(
+                    wire.large_communities,
+                    if send {
+                        [LargeCommunity(64500, 1, 2)].into()
+                    } else {
+                        Default::default()
+                    }
+                );
+                assert!(wire.communities.is_empty());
+                assert_eq!(
+                    wire.route_targets().collect::<Vec<_>>(),
+                    if extended { vec![rt] } else { vec![] }
+                );
                 assert_eq!(evidence.large.resolved(), !send);
                 assert!(wire.communities_known);
             }

@@ -136,21 +136,42 @@ mod tests {
     use crate::mask::check;
     use rsim_store::Format;
 
+    fn secret_words() -> impl Iterator<Item = &'static str> {
+        check::CISCO.iter().copied().chain([
+            "encrypted-password",
+            "hex-key",
+            "localizedkey",
+            "plaintext-password",
+        ])
+    }
+
     #[test]
     fn each_secret_word_masks_the_rest_of_the_line() {
-        for w in SECRET_WORDS {
-            for line in [
-                format!("x {w} FAKESECRET"),
-                format!("x {} 7 FAKESECRET", w.to_uppercase()),
-            ] {
-                let got = mask(&line);
-                assert!(!got.contains("FAKESECRET"), "{w}: {got}");
-            }
+        for w in secret_words() {
+            assert_eq!(
+                mask(&format!("x {w} FAKESECRET")),
+                format!("x {w} <secret>")
+            );
+            let upper = w.to_uppercase();
+            assert_eq!(
+                mask(&format!("x {upper} 7 FAKESECRET")),
+                format!("x {upper} <secret>")
+            );
+            let visible = format!("x {w}-counter 23");
+            assert_eq!(mask(&visible), visible);
         }
     }
 
     #[test]
     fn a_secret_word_masks_the_rest_of_the_line() {
+        crate::cases::check!(
+            a_secret_word_masks_the_rest_of_the_line_case,
+            the_new_secret_words_mask_the_rest_of_the_line,
+            a_line_with_no_secret_word_stays,
+        );
+    }
+
+    fn a_secret_word_masks_the_rest_of_the_line_case() {
         let cases = [
             (
                 "username admin password 5 $5$abc$def role network-admin",
@@ -192,7 +213,6 @@ mod tests {
         }
     }
 
-    #[test]
     fn the_new_secret_words_mask_the_rest_of_the_line() {
         let cases = [
             (
@@ -258,10 +278,10 @@ event manager applet MAIL
     #[test]
     fn every_listed_place_of_an_nxos_config_is_masked() {
         let mut config = CONFIG.to_string();
-        for (i, w) in SECRET_WORDS.iter().enumerate() {
+        for (i, w) in secret_words().enumerate() {
             config.push_str(&format!("x {w} FAKEWORD{i}\n"));
         }
-        check::masked(
+        let got = check::masked(
             "nxos",
             Format::Text,
             config.as_bytes(),
@@ -275,6 +295,12 @@ event manager applet MAIL
                 "  action 1.0 mail server \"<secret>@192.0.2.25\" to a@example.com",
             ],
         );
+        for (i, word) in secret_words().enumerate() {
+            assert_eq!(
+                got[CONFIG.lines().count() + i],
+                format!("x {word} <secret>")
+            );
+        }
     }
 
     /// The `hsrp` and `vrrp` sections with groups with an authentication text.
@@ -296,7 +322,6 @@ event manager applet MAIL
         })
     }
 
-    #[test]
     fn the_authentication_text_of_an_nxos_group_is_masked() {
         let bytes = groups().to_string();
         check::masked(
@@ -310,12 +335,19 @@ event manager applet MAIL
 
     #[test]
     fn every_listed_place_of_an_nxos_json_section_is_masked() {
+        crate::cases::check!(
+            every_listed_place_of_an_nxos_json_section_is_masked_case,
+            the_authentication_text_of_an_nxos_group_is_masked,
+        );
+    }
+
+    fn every_listed_place_of_an_nxos_json_section_is_masked_case() {
         let mut v = groups();
         let mut listed = serde_json::Map::new();
-        for (i, w) in crate::mask::SECRET_KEYS.iter().enumerate() {
+        for (i, w) in check::KEYS.iter().enumerate() {
             listed.insert(w.to_string(), serde_json::json!(format!("FAKEK{i}")));
         }
-        for (i, w) in crate::mask::SECRET_WORDS.iter().enumerate() {
+        for (i, w) in check::WORDS.iter().enumerate() {
             listed.insert(format!("sh_{w}_x"), serde_json::json!(format!("FAKEW{i}")));
         }
         listed.insert("snmp_community".into(), serde_json::json!("FAKECOMM"));
@@ -334,7 +366,6 @@ event manager applet MAIL
         );
     }
 
-    #[test]
     fn a_line_with_no_secret_word_stays() {
         assert_eq!(mask("interface  Ethernet1/1"), "interface Ethernet1/1");
         assert_eq!(
@@ -362,8 +393,17 @@ event manager applet MAIL
             "activate type docker source tg docker-run-opts \"-itd --net=host -e PASSWORD=FAKEPW\"",
             "activate type docker source tg docker-run-cmd \"/bin/app --pw FAKECMD\"",
         ] {
-            let got = mask(line);
-            assert!(!got.contains("FAKE"), "{line}: {got}");
+            let key = line
+                .split_whitespace()
+                .find(|word| {
+                    matches!(
+                        *word,
+                        "run-opts" | "prepend-pkg-opts" | "docker-run-opts" | "docker-run-cmd"
+                    )
+                })
+                .unwrap();
+            let prefix = line.split_once(key).unwrap().0;
+            assert_eq!(mask(line), format!("{prefix}{key} <secret>"));
         }
         assert_eq!(mask("run-opts 1 \"-e A=FAKE\""), "run-opts <secret>");
     }

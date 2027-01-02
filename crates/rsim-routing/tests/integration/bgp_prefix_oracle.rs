@@ -175,6 +175,26 @@ fn ipv4_prefix_lists_with_ge_le_and_eq_agree_with_the_bit_string_matcher() {
             pfx("2001:db8::/32"),
         ],
     );
+    let l = PrefixList::new(vec![PrefixListEntry::new(
+        5,
+        true,
+        pfx("192.0.2.0/24"),
+        None,
+        None,
+        None,
+    )]);
+    assert!(l.permits(pfx("192.0.2.0/24")));
+    assert!(!l.permits(pfx("192.0.2.0/25")));
+    let l = PrefixList::new(vec![PrefixListEntry::new(
+        5,
+        true,
+        pfx("0.0.0.0/0"),
+        None,
+        Some(32),
+        None,
+    )]);
+    assert!(l.permits(pfx("192.0.2.0/24")));
+    assert!(!l.permits(pfx("2001:db8::/32")));
 }
 
 #[test]
@@ -198,19 +218,5 @@ fn ge_alone_runs_to_128_on_an_ipv6_line() {
     )]);
     assert!(l.permits(pfx("2001:db8:1::/48")));
     assert!(l.permits(pfx("2001:db8:1::1/128")));
-    assert!(!l.permits(pfx("2001:db8::/32")));
-}
-
-#[test]
-fn an_ipv4_line_matches_no_ipv6_prefix() {
-    let l = PrefixList::new(vec![PrefixListEntry::new(
-        5,
-        true,
-        pfx("0.0.0.0/0"),
-        None,
-        Some(32),
-        None,
-    )]);
-    assert!(l.permits(pfx("192.0.2.0/24")));
     assert!(!l.permits(pfx("2001:db8::/32")));
 }

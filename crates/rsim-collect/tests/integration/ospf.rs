@@ -321,6 +321,47 @@ async fn vyos_publishes_instance_changes_and_suppresses_live_clock_ticks() {
     tokio::time::advance(Duration::from_secs(60)).await;
     assert_eq!(e.c.run_cycle().await.unwrap().snapshot, None);
     assert_eq!(latest(&e).manifest.cycle, first);
+    for (name, sequence, checksum) in [
+        (
+            "ospf_lsdb_external",
+            (
+                r#""lsaSeqNumber": "80000001""#,
+                r#""lsaSeqNumber": "80000003""#,
+            ),
+            (r#""checksum": "1a2b""#, r#""checksum": "3d4e""#),
+        ),
+        (
+            "ospfv3_lsdb_external",
+            (
+                r#""lsSequenceNumber": 2147483649"#,
+                r#""lsSequenceNumber": 2147483651"#,
+            ),
+            (r#""checksum": 6699"#, r#""checksum": 7001"#),
+        ),
+    ] {
+        for edits in [vec![sequence], vec![sequence, checksum]] {
+            let changed = swap("vyos", name, &edits);
+            set(&e.t, Vendor::Vyos, name, &changed);
+            tokio::time::advance(Duration::from_secs(60)).await;
+            assert!(
+                e.c.run_cycle().await.unwrap().snapshot.is_some(),
+                "{name} {edits:?}"
+            );
+            let digest = latest(&e).devices["r1"]
+                .section(name)
+                .unwrap()
+                .blob
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(
+                    &e.c.store().read_blob(&digest).unwrap()
+                )
+                .unwrap(),
+                serde_json::from_str::<serde_json::Value>(&changed).unwrap(),
+                "{name} {edits:?}"
+            );
+        }
+    }
     for n in rsim_collect::ospf::V2 {
         if n.contains("_lsdb_") {
             let t = swap(
@@ -521,16 +562,24 @@ async fn ordinary_collection_publishes_external_expiry_and_recovery() {
         let target = routes.route("203.0.113.64/26".parse().unwrap());
         assert_eq!(target.is_some(), age != 3600);
         if let Some(target) = target {
-            assert_eq!(target.next_hops[0].gateway.to_string(), "192.0.2.2");
+            assert_eq!(
+                target
+                    .next_hops
+                    .iter()
+                    .map(|h| h.gateway.to_string())
+                    .collect::<Vec<_>>(),
+                ["192.0.2.2"]
+            );
         }
         assert_eq!(
             routes
                 .route("203.0.113.0/26".parse().unwrap())
                 .unwrap()
-                .next_hops[0]
-                .gateway
-                .to_string(),
-            "192.0.2.10"
+                .next_hops
+                .iter()
+                .map(|h| h.gateway.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.10"]
         );
     }
 }
@@ -569,8 +618,25 @@ async fn checksum_change_replaces_the_winner_without_rewriting_the_other_section
         let routes = compute(db, db.router_id.unwrap(), &OspfProfile::of(Platform::Iosxe));
         let target = routes.route("203.0.113.64/26".parse().unwrap()).unwrap();
         assert_eq!(target.known_metric(), Some(expected_cost));
-        assert_eq!(target.next_hops[0].gateway.to_string(), "192.0.2.2");
-        assert!(target.spans.iter().any(|s| s.file.contains(section)));
+        assert_eq!(
+            target
+                .next_hops
+                .iter()
+                .map(|h| h.gateway.to_string())
+                .collect::<Vec<_>>(),
+            ["192.0.2.2"]
+        );
+        let ranges = target
+            .spans
+            .iter()
+            .filter(|s| s.file.contains(section))
+            .map(|s| (s.first_line, s.last_line))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ranges,
+            [if sum == "ffff" { (26, 39) } else { (6, 19) }],
+            "{sum}"
+        );
     }
 }
 

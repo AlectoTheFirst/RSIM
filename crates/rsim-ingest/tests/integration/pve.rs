@@ -210,7 +210,7 @@ fn firewall_defaults_require_an_options_object() {
 
 #[test]
 fn invalid_bridge_vids_leave_tagged_membership_unknown_in_both_directions() {
-    use rsim_core::{Context, FieldValue, FlowState, Outcome, PacketSet};
+    use rsim_core::Outcome;
     use serde_json::{Value, json};
 
     for (list, expected) in [
@@ -248,54 +248,26 @@ fn invalid_bridge_vids_leave_tagged_membership_unknown_in_both_directions() {
         .build()
         .unwrap();
         let walk = |start: &str, dst: &str, mac: &str, tagged: bool| {
-            let mut h = Header::request(ip("198.51.100.149"), ip(dst), PROTO_TCP);
-            h.dst_mac = FieldValue::Known(mac.parse().unwrap());
-            h.inner_vlan = FieldValue::Absent;
-            h.inner_vlan_tpid = FieldValue::Absent;
-            h.inner_l2_priority = FieldValue::Absent;
-            h.vlan = if tagged {
-                FieldValue::Known(110)
-            } else {
-                FieldValue::Absent
-            };
-            h.vlan_tpid = if tagged {
-                FieldValue::Known(0x8100)
-            } else {
-                FieldValue::Absent
-            };
-            h.l2_priority = if tagged {
-                FieldValue::Known(0)
-            } else {
-                FieldValue::Absent
-            };
-            let mut packets = PacketSet::single(&t.arena(None), &h);
-            let mut ctx = Context::default();
-            let mut state = FlowState::new();
-            let mut next = FunctionId::new(format!("{N}/{start}/in"));
-            for _ in 0..6 {
-                let branches = t.function(&next).unwrap().apply(&packets, &ctx, &state);
-                let b = branches
-                    .into_iter()
-                    .find(|b| {
-                        b.flood_copy
-                            .as_ref()
-                            .is_none_or(|copy| copy.port.as_str() == "tap106i0")
+            let mut out = bridge_frame(&t, start, dst, mac, tagged.then_some(110));
+            if start == "tap107i0" && list == Some("10,bad") {
+                assert_eq!(out.len(), 2, "{out:?}");
+                let idx = out
+                    .iter()
+                    .position(|(o, r, id)| {
+                        *o == Outcome::Unknown
+                            && id == &format!("{N}/nic1/vids")
+                            && r.contains("bridge_vids")
                     })
-                    .unwrap();
-                match b.outcome {
-                    Outcome::Forward(id) => next = id,
-                    outcome => {
-                        if outcome == Outcome::Unknown {
-                            assert!(b.reason.detail.contains("bridge_vids"));
-                        }
-                        return outcome;
-                    }
-                }
-                packets = b.packets;
-                ctx = b.ctx;
-                state = b.state;
+                    .unwrap_or_else(|| panic!("{list:?} {start} {out:?}"));
+                out.remove(idx);
+                assert_eq!(out[0].2, format!("{N}/tap106i0/vids"));
             }
-            panic!("frame did not terminate")
+            assert_eq!(out.len(), 1, "{list:?} {start} {out:?}");
+            let (outcome, reason, _) = out.pop().unwrap();
+            if outcome == Outcome::Unknown {
+                assert!(reason.contains("bridge_vids"), "{reason}");
+            }
+            outcome
         };
         for port in ["nic1", "tap106i0"] {
             assert_eq!(
@@ -484,12 +456,50 @@ fn the_node_has_its_facts_its_vendor_and_its_mtu() {
 
 #[test]
 fn each_section_has_a_mask() {
-    for (name, (bytes, _)) in sections() {
-        let lines =
-            rsim_ingest::mask::section_lines("pve", &name, rsim_store::Format::Json, &bytes)
-                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        assert!(!lines.is_empty(), "{name}");
+    use serde_json::{Value, json};
+    let mut fixtures = sections();
+    for (name, key) in [
+        ("version", "meta"),
+        ("cluster_status", "description"),
+        ("resources", "vmgenid"),
+        ("network", "hookscript"),
+        ("guest_config", "cipassword"),
+        ("guest_interfaces", "sshkeys"),
+        ("firewall", "args"),
+        ("sdn", "cicustom"),
+    ] {
+        let (bytes, _) = fixtures.remove(name).unwrap();
+        let mut fixture: Value = serde_json::from_slice(&bytes).unwrap();
+        let row = if fixture.is_array() {
+            &mut fixture[0]
+        } else {
+            &mut fixture
+        };
+        row[key] = json!(format!("FAKE-{name}"));
+        row["visible"] = json!(name);
+        let got = rsim_ingest::mask::section_lines(
+            "pve",
+            name,
+            rsim_store::Format::Json,
+            &serde_json::to_vec(&fixture).unwrap(),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let row = if fixture.is_array() {
+            &mut fixture[0]
+        } else {
+            &mut fixture
+        };
+        row[key] = json!("<secret>");
+        assert_eq!(
+            got,
+            serde_json::to_string_pretty(&fixture)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            "{name}"
+        );
     }
+    assert!(fixtures.is_empty());
 }
 
 #[test]
@@ -497,7 +507,21 @@ fn the_function_ids_are_the_same_from_2_runs() {
     let ids = |l: pve::Lowered| -> Vec<FunctionId> {
         l.functions.iter().map(|f| f.id().clone()).collect()
     };
-    assert_eq!(ids(lowered()), ids(lowered()));
+    let first = ids(lowered());
+    for id in [
+        "host/tap101i0",
+        "nic0/in",
+        "mac",
+        "flood",
+        "tap102i0/check",
+        "tap102i0/out",
+    ] {
+        assert!(
+            first.contains(&FunctionId::new(format!("{N}/{id}"))),
+            "{id} {first:?}"
+        );
+    }
+    assert_eq!(first, ids(lowered()));
 }
 
 #[test]
@@ -651,7 +675,7 @@ fn bridge_frame(
     dst: &str,
     mac: &str,
     tag: Option<u16>,
-) -> Vec<(rsim_core::Outcome, String)> {
+) -> Vec<(rsim_core::Outcome, String, String)> {
     use rsim_core::{Context, FieldValue, FlowState, Outcome, PacketSet};
     let mut h = Header::request(ip("198.51.100.149"), ip(dst), PROTO_TCP);
     h.dst_mac = FieldValue::Known(mac.parse().unwrap());
@@ -669,10 +693,19 @@ fn bridge_frame(
     )];
     let mut result = Vec::new();
     while let Some((id, packets, ctx, state)) = pending.pop() {
-        for b in t.function(&id).unwrap().apply(&packets, &ctx, &state) {
+        let branches = t.function(&id).unwrap().apply(&packets, &ctx, &state);
+        rsim_engine::check_partition(&packets, &branches).unwrap();
+        for b in branches {
+            if tag == Some(30) && start != "nic1" {
+                assert_eq!(
+                    b.packets.witness().unwrap().current.vlan,
+                    FieldValue::Known(30),
+                    "{id}"
+                );
+            }
             match b.outcome {
                 Outcome::Forward(next) => pending.push((next, b.packets, b.ctx, b.state)),
-                outcome => result.push((outcome, b.reason.detail.clone())),
+                outcome => result.push((outcome, b.reason.detail.clone(), id.to_string())),
             }
         }
     }
@@ -700,10 +733,36 @@ fn a_guest_with_an_unread_config_keeps_its_row_and_makes_an_unmatched_mac_unknow
     assert!(row.unknown.as_ref().is_some_and(|s| s.contains("config")));
     let t = e.builder.build().unwrap();
     let missing = bridge_frame(&t, "nic0", "198.51.100.143", "00:00:5e:00:53:e3", None);
+    let mut targets = missing
+        .iter()
+        .map(|(_, _, id)| id.strip_prefix(&format!("{N}/")).unwrap())
+        .collect::<Vec<_>>();
+    targets.sort_unstable();
+    assert_eq!(
+        targets,
+        [
+            "tap101i0/check",
+            "tap102i0/check",
+            "tap105i0/check",
+            "tap110i0/check",
+            "tap111i0/check",
+            "unread-guests"
+        ],
+        "{missing:?}"
+    );
     assert!(
         missing
             .iter()
-            .any(|(o, r)| *o == rsim_core::Outcome::Unknown && r.contains("103")),
+            .all(|(o, _, _)| *o == rsim_core::Outcome::Unknown)
+    );
+    assert_eq!(
+        missing
+            .iter()
+            .filter(|(o, r, id)| *o == rsim_core::Outcome::Unknown
+                && r.contains("guest 103: config not read")
+                && id == &format!("{N}/unread-guests"))
+            .count(),
+        1,
         "{missing:?}"
     );
     assert!(matches!(
@@ -773,6 +832,7 @@ fn a_bridge_without_vlan_filtering_transports_unconfigured_tags() {
         );
     }
     let out = bridge_frame(&t, "nic1", "198.51.100.141", "00:00:5e:00:53:e1", Some(30));
+    assert_eq!(out.len(), 1, "{out:?}");
     assert_eq!(out[0].0, Outcome::Drop);
 }
 
@@ -797,13 +857,20 @@ fn the_node_address_of_a_vlan_has_its_own_subinterface() {
             .any(|a| a.address == ip("192.0.2.2") && a.interface.as_str() == "vmbr1.5")
     );
     let out = bridge_frame(&t, "nic1", "192.0.2.2", "00:00:5e:00:53:f2", Some(5));
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(out[0].2, format!("{N}/mac"));
     assert!(
-        out.iter()
-            .any(|(o, r)| *o == rsim_core::Outcome::Unknown && r.contains("node")),
+        out.iter().any(
+            |(o, r, _)| *o == rsim_core::Outcome::Unknown && r.contains("layer 3 of node pve1")
+        ),
         "{out:?}"
     );
     let other = bridge_frame(&t, "nic1", "192.0.2.3", "00:00:5e:00:53:f3", Some(5));
+    assert_eq!(other.len(), 1, "{other:?}");
     assert_eq!(other[0].0, rsim_core::Outcome::Drop);
+    let from_node = run(&t, "192.0.2.2", "192.0.2.1");
+    assert_eq!(from_node.branch_count(), 1);
+    assert_eq!(last_step(&from_node).0, format!("{N}/host/vmbr1.5"));
     assert!(matches!(
         run(&t, "192.0.2.2", "192.0.2.1").verdict(),
         Some(Verdict::Unknown(_))
@@ -834,10 +901,36 @@ fn an_unread_guest_identity_preserves_known_unicasts_and_an_unresolved_flood_cop
         }]);
         let t = e.builder.build().unwrap();
         let missing = bridge_frame(&t, "nic0", "198.51.100.143", "00:00:5e:00:53:e3", None);
+        let mut targets = missing
+            .iter()
+            .map(|(_, _, id)| id.strip_prefix(&format!("{N}/")).unwrap())
+            .collect::<Vec<_>>();
+        targets.sort_unstable();
+        assert_eq!(
+            targets,
+            [
+                "tap101i0/check",
+                "tap102i0/check",
+                "tap105i0/check",
+                "tap110i0/check",
+                "tap111i0/check",
+                "unread-guests"
+            ],
+            "{missing:?}"
+        );
         assert!(
             missing
                 .iter()
-                .any(|(o, r)| *o == rsim_core::Outcome::Unknown && r.contains("resources")),
+                .all(|(o, _, _)| *o == rsim_core::Outcome::Unknown)
+        );
+        assert_eq!(
+            missing
+                .iter()
+                .filter(|(o, r, id)| *o == rsim_core::Outcome::Unknown
+                    && r.contains("resources: unread guest identity")
+                    && id == &format!("{N}/unread-guests"))
+                .count(),
+            1,
             "{missing:?}"
         );
         assert!(matches!(

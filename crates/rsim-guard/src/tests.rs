@@ -345,6 +345,14 @@ fn the_computed_local_routes_are_left_out_when_the_collected_table_lists_no_loca
 
 #[test]
 fn a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_both_sides_know() {
+    crate::cases::check!(
+    a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_both_sides_know_case,
+    a_computed_static_route_differs_in_the_kind_from_a_collected_ospf_route_with_the_same_next_hop,
+    );
+}
+
+fn a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_both_sides_know_case()
+ {
     let r = route(
         RouteKind::Learned(rsim_functions::RouteProtocol::Ospf),
         vec![hop("eth0", Some("192.0.2.9"))],
@@ -373,11 +381,24 @@ fn a_route_with_the_same_next_hops_differs_in_the_metric_and_the_distance_that_b
     };
     let rows = compare_with("default", &fib, &fib, &routes, &sides);
     assert_eq!(rows[0].category, Category::Differ);
+    assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].fields, ["distance", "metric"]);
     assert_eq!(rows[1].category, Category::Match);
+    let mut sides = sides;
+    for (distance, metric, expected) in [(120, 20, "distance"), (110, 30, "metric")] {
+        sides
+            .collected
+            .insert(p("198.51.100.0/24"), attrs(distance, Some(metric)));
+        let rows = compare_with("default", &fib, &fib, &routes, &sides);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].prefix, p("198.51.100.0/24"));
+        assert_eq!(rows[0].category, Category::Differ, "{expected}");
+        assert_eq!(rows[0].fields, [expected]);
+        assert_eq!(rows[1].category, Category::Match);
+        assert!(rows[1].fields.is_empty());
+    }
 }
 
-#[test]
 fn a_computed_static_route_differs_in_the_kind_from_a_collected_ospf_route_with_the_same_next_hop()
 {
     let hops = vec![hop("eth0", Some("192.0.2.9"))];
@@ -549,18 +570,41 @@ fn a_computed_only_prefix_flags_its_destinations_even_without_a_default() {
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].rib_guard, expected, "{prefix}, default {default}");
         }
-        let result = apply("198.51.100.0/24");
+        let input = PacketSet::from_spec(
+            &SetArena::standalone(),
+            &SetSpec {
+                dst_ip: Some(vec![p("198.51.100.0/24")]),
+                ..SetSpec::default()
+            },
+        );
+        let result = lookup.apply(&input, &ctx, &FlowState::default());
         assert_eq!(result.len(), 2);
-        assert!(
-            result
+        for (prefix, flag, forwards) in [
+            (
+                "198.51.100.0/25",
+                RibGuardFlag::DiffersFromCollected,
+                default,
+            ),
+            ("198.51.100.128/25", RibGuardFlag::MatchesCollected, true),
+        ] {
+            let packets = input.in_prefix(rsim_core::AddrField::Dst, &p(prefix));
+            let branch = result
                 .iter()
-                .any(|b| b.rib_guard == Some(RibGuardFlag::MatchesCollected))
-        );
-        assert!(
-            result
-                .iter()
-                .any(|b| b.rib_guard == Some(RibGuardFlag::DiffersFromCollected))
-        );
+                .find(|b| b.packets == packets)
+                .unwrap_or_else(|| panic!("{prefix} default {default}"));
+            assert_eq!(branch.rib_guard, Some(flag), "{prefix} default {default}");
+            if forwards {
+                assert_eq!(
+                    branch.outcome,
+                    rsim_core::Outcome::Forward(FunctionId::new("r/next"))
+                );
+                assert_eq!(branch.spans, [SourceSpan::line("r/config", 1)]);
+            } else {
+                assert_eq!(branch.outcome, rsim_core::Outcome::Drop);
+                assert_eq!(branch.reason.code, rsim_core::ReasonCode::NoRoute);
+                assert!(branch.spans.is_empty());
+            }
+        }
     }
 }
 
@@ -684,7 +728,18 @@ fn the_ordered_merge_keeps_observation_boundaries_protocols_and_evidence() {
     );
     let owned = View::of(&built.get(&mixed).unwrap());
     assert_eq!(owned.kind, "bgp");
-    assert_eq!(owned.next_hops.len(), 3);
+    assert_eq!(owned.next_hops, ["e1", "192.0.2.55@e2", "discard"]);
+    let counts = Counts {
+        matched: 1,
+        differ: 0,
+        only_computed: 2,
+        only_collected: 1,
+        not_computed: 1,
+        seeded: 0,
+    };
+    assert_eq!(Counts::of(&rows), counts);
+    assert_eq!(counts.compared(), 4);
+    assert_eq!(counts.rate(), Some(25.0));
     assert_eq!(rows[3].computed.as_ref(), Some(&owned));
     assert_eq!(rows[3].collected.as_ref(), Some(&owned));
     assert_eq!(rows[4].reason, "collected route unknown: missing route");
@@ -704,6 +759,19 @@ fn the_ordered_merge_keeps_observation_boundaries_protocols_and_evidence() {
         routes.get_mut(&unknown).unwrap().class = class;
         let after = compare("blue", &built, &observed, &routes);
         assert_eq!(after[..4], rows[..4]);
+        let actual = Counts::of(&after);
+        let expected = if category == Category::Seeded {
+            Counts {
+                seeded: 1,
+                not_computed: 0,
+                ..counts
+            }
+        } else {
+            counts
+        };
+        assert_eq!(actual, expected);
+        assert_eq!(actual.compared(), 4);
+        assert_eq!(actual.rate(), Some(25.0));
         assert_eq!(
             (after[4].category, after[4].reason.as_str()),
             (category, reason)

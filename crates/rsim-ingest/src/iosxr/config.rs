@@ -51,6 +51,8 @@ pub struct Interface {
     pub dot1q: Option<(u16, Lines)>,
     /// The inner VLAN of `encapsulation dot1q <outer> second-dot1q <inner>`.
     pub second_dot1q: Option<u16>,
+    /// A known outer tag requiring an unspecified inner tag.
+    pub stacked_outer: Option<u16>,
     /// The bundle of a member port, from `bundle id`.
     pub bundle: Option<(u32, Lines)>,
     /// Configured `bundle minimum-active links <N>` on a bundle interface.
@@ -112,11 +114,22 @@ pub struct FhrpGroup {
     pub addresses: Vec<(std::net::Ipv4Addr, Lines)>,
     pub priority: Option<(u32, Lines)>,
     pub preempt: Option<Lines>,
+    /// The interface's `hsrp use-bia` instruction.
+    pub use_bia: Option<Lines>,
     /// The virtual MAC of `mac-address`, an HSRP line.
     pub mac: Option<(rsim_core::Mac, Lines)>,
     /// The masked lines of the group, its interface and its router stanza
     /// that the handlers do not read.
     pub unhandled: Vec<String>,
+    pub lines: Lines,
+}
+
+/// Only the MAC ownership of a VRRPv3 group is used at the handoff.
+#[derive(Clone, Debug)]
+pub struct Vrrp6 {
+    pub interface: String,
+    pub group: u8,
+    pub address: Option<std::net::Ipv6Addr>,
     pub lines: Lines,
 }
 
@@ -141,6 +154,7 @@ pub struct Config {
     pub hsrp: Vec<FhrpGroup>,
     /// The IPv4 VRRP groups.
     pub vrrp: Vec<FhrpGroup>,
+    pub vrrp6: Vec<Vrrp6>,
     /// The interfaces of `router hsrp` with an IPv6 address family or with
     /// no IPv4 group that the reader reads, with the lines of their stanza.
     pub hsrp_other: Vec<(String, Lines)>,
@@ -234,26 +248,34 @@ pub fn read(doc: &Document, table: &Table) -> Config {
                 r.mark(s);
                 cfg.vrfs.insert((*name).to_string(), lines_of(s));
             }
+            ["object-group", "network", "ipv4", _] => {
+                r.mark(s);
+                for child in s.children() {
+                    if matches!(words(&child.key).as_slice(), ["host", _]) {
+                        r.mark(child);
+                    }
+                }
+            }
             ["ipv4", "access-list", name] => {
                 r.mark(s);
-                let acl = access_list(&mut r, s, name, false);
+                let acl = access_list(&mut r, &doc.root, s, name, false);
                 cfg.acls.insert((*name).to_string(), acl);
             }
             ["ipv6", "access-list", name] => {
                 r.mark(s);
-                let acl = access_list(&mut r, s, name, true);
+                let acl = access_list(&mut r, &doc.root, s, name, true);
                 cfg.acls6.insert((*name).to_string(), acl);
             }
             ["router", "hsrp"] => {
                 r.mark(s);
-                let (groups, other, top) = router_groups(&mut r, s, "hsrp");
+                let (groups, other, top) = router_groups(&mut r, s, "hsrp", &mut cfg.vrrp6);
                 cfg.hsrp.extend(groups);
                 cfg.hsrp_other.extend(other);
                 cfg.hsrp_top.extend(top);
             }
             ["router", "vrrp"] => {
                 r.mark(s);
-                let (groups, other, top) = router_groups(&mut r, s, "vrrp");
+                let (groups, other, top) = router_groups(&mut r, s, "vrrp", &mut cfg.vrrp6);
                 cfg.vrrp.extend(groups);
                 cfg.vrrp_other.extend(other);
                 cfg.vrrp_top.extend(top);
@@ -372,6 +394,11 @@ fn static_line(vrf: &str, w: &[&str], lines: Lines) -> crate::nxos::config::Stat
                 }
             }
             "description" => break,
+            // A numeric track object is not an administrative distance.
+            "track" if rest.get(i + 1).is_some_and(|s| s.parse::<u32>().is_ok()) => {
+                i += 1;
+                r.unhandled.push(format!("track {}", rest[i]));
+            }
             a if a.parse::<std::net::IpAddr>().is_ok() && r.next_hop.is_none() => {
                 r.next_hop = Some(a.to_string());
             }
@@ -552,6 +579,10 @@ fn interface(r: &mut R, s: &Stanza, name: &str) -> Interface {
                         Some(v) => i.dot1q = Some((v, lines)),
                         None => unreadable = true,
                     },
+                    [v, "second-dot1q", "any"] => {
+                        i.stacked_outer = vlan(v);
+                        unreadable = true;
+                    }
                     [v, "second-dot1q", c] => match (vlan(v), vlan(c)) {
                         (Some(v), Some(c)) => {
                             i.dot1q = Some((v, lines));
@@ -652,7 +683,7 @@ type Groups = (Vec<FhrpGroup>, Vec<(String, Lines)>, Vec<(String, Lines)>);
 /// stanza outside an interface. An unhandled line of a group, of its
 /// interface or of the router stanza goes to the unhandled lines of the
 /// groups that it can change.
-fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
+fn router_groups(r: &mut R, s: &Stanza, word: &str, vrrp6: &mut Vec<Vrrp6>) -> Groups {
     let mut out = Vec::new();
     let mut other = Vec::new();
     let mut top: Vec<(String, Lines)> = Vec::new();
@@ -673,10 +704,58 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
         let mut groups = Vec::new();
         let mut af_version: Option<(Option<u8>, Lines)> = None;
         let mut ipv6 = false;
+        let mut use_bia = None;
+        let before = vrrp6.len();
         for af in c.children() {
             path.push(af.key.clone());
             let keys: Vec<&str> = path.iter().map(String::as_str).collect();
             let state = r.table.state(&keys);
+            if word == "hsrp" && af.key == "hsrp use-bia" {
+                r.mark(af);
+                use_bia = Some(lines_of(af));
+                path.pop();
+                continue;
+            }
+            if word == "vrrp" && af.key == "address-family ipv6" {
+                r.mark(af);
+                for group in af.children() {
+                    let parts = words(&group.key);
+                    let ["vrrp", id] = parts.as_slice() else {
+                        ipv6 = true;
+                        continue;
+                    };
+                    r.mark(group);
+                    let Some(group_id) = id.parse::<u8>().ok().filter(|n| *n > 0) else {
+                        ipv6 = true;
+                        continue;
+                    };
+                    let mut addresses = Vec::new();
+                    for c in group.children() {
+                        if let ["address", "linklocal", address] = words(&c.key).as_slice() {
+                            r.mark(c);
+                            if *address == "autoconfig" {
+                                addresses.push(None);
+                            } else if let Ok(ip) = address.parse::<std::net::Ipv6Addr>()
+                                && ip.is_unicast_link_local()
+                            {
+                                addresses.push(Some(ip));
+                            }
+                        }
+                    }
+                    if let [address] = addresses.as_slice() {
+                        vrrp6.push(Vrrp6 {
+                            interface: name.clone(),
+                            group: group_id,
+                            address: *address,
+                            lines: lines_of(group),
+                        });
+                    } else {
+                        ipv6 = true;
+                    }
+                }
+                path.pop();
+                continue;
+            }
             ipv6 |= words(&af.key).starts_with(&["address-family", "ipv6"]);
             if words(&af.key).as_slice() != ["address-family", "ipv4"] || state != State::Handled {
                 if state == State::Unhandled {
@@ -735,10 +814,11 @@ fn router_groups(r: &mut R, s: &Stanza, word: &str) -> Groups {
             }
             path.pop();
         }
-        if ipv6 || groups.is_empty() || !iface_lines.is_empty() {
+        if ipv6 || (groups.is_empty() && before == vrrp6.len()) || !iface_lines.is_empty() {
             other.push((name.clone(), lines_of(c)));
         }
         for mut g in groups {
+            g.use_bia = use_bia;
             if g.version.is_none() {
                 g.version = af_version;
             }
@@ -809,7 +889,29 @@ fn group(
     g
 }
 
-fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
+/// Resolve a complete list of IPv4 hosts only. Any other member, including
+/// a nested group or a second definition, leaves membership uncertain.
+fn host_group<'a>(root: &'a Stanza, name: &str) -> Option<Vec<&'a str>> {
+    let key = format!("object-group network ipv4 {name}");
+    let mut groups = root.children().iter().filter(|s| s.key == key);
+    let group = groups.next()?;
+    if groups.next().is_some() || group.children().is_empty() {
+        return None;
+    }
+    group
+        .children()
+        .iter()
+        .map(|member| {
+            let w = words(&member.key);
+            match w.as_slice() {
+                ["host", a] if a.parse::<std::net::Ipv4Addr>().is_ok() => Some(*a),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+fn access_list(r: &mut R, root: &Stanza, s: &Stanza, name: &str, v6: bool) -> Acl {
     let mut acl = Acl {
         name: name.to_string(),
         entries: Vec::new(),
@@ -817,7 +919,7 @@ fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
         unreadable: Vec::new(),
         lines: lines_of(s),
     };
-    for c in s.children() {
+    for (i, c) in s.children().iter().enumerate() {
         r.mark(c);
         let w = words(&c.key);
         match w.as_slice() {
@@ -833,6 +935,36 @@ fn access_list(r: &mut R, s: &Stanza, name: &str, v6: bool) -> Acl {
                 } else {
                     crate::nxos::config::ace
                 };
+                if !v6 && let ["ipv4", "any", "net-group", group] = rest {
+                    if let Some(hosts) = host_group(root, group) {
+                        let entries = hosts
+                            .into_iter()
+                            .map(|host| {
+                                read(
+                                    seq,
+                                    action,
+                                    &["ipv4", "any", "host", host],
+                                    lines_of(c),
+                                    &super::profile::ACE_WORDS,
+                                )
+                            })
+                            .collect::<Option<Vec<_>>>();
+                        if let Some(entries) = entries {
+                            acl.entries.extend(entries);
+                            continue;
+                        }
+                    }
+                    // If the next rule unconditionally takes this action,
+                    // neither possible group membership can change admission.
+                    if let Some(next) = s.children().get(i + 1) {
+                        let nw = words(&next.key);
+                        if matches!(nw.as_slice(), [n,a,"ipv4","any","any"]
+                            if *a==w[1] && seq.parse::<u64>().ok().zip(n.parse::<u64>().ok()).is_some_and(|(x,y)|x<y))
+                        {
+                            continue;
+                        }
+                    }
+                }
                 match read(seq, action, rest, lines_of(c), &super::profile::ACE_WORDS) {
                     Some(e) => acl.entries.push(e),
                     None => acl.unreadable.push(r.table.report_key(&c.key)),

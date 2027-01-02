@@ -70,6 +70,13 @@ fn sent(o: &Offer) -> &rsim_routing::bgp::BgpPath {
 
 #[test]
 fn an_ebgp_export_prepends_the_as_sets_the_next_hop_and_drops_the_internal_attributes() {
+    crate::cases::check!(
+        an_ebgp_export_prepends_the_as_sets_the_next_hop_and_drops_the_internal_attributes_case,
+        a_local_path_keeps_its_med_to_an_ebgp_peer,
+    );
+}
+
+fn an_ebgp_export_prepends_the_as_sets_the_next_hop_and_drops_the_internal_attributes_case() {
     let lab = pair(65002);
     let mut p = ibgp("10.9.9.9", &[65010]);
     p.local_pref = Some(200);
@@ -132,20 +139,25 @@ fn a_path_whose_next_hop_is_an_address_of_the_receiver_is_not_a_candidate() {
 
 #[test]
 fn an_ebgp_path_with_the_as_of_the_receiver_is_rejected() {
+    crate::cases::check!(
+        an_ebgp_path_with_the_as_of_the_receiver_is_rejected_case,
+        a_path_is_not_sent_back_to_its_peer,
+    );
+}
+
+fn an_ebgp_path_with_the_as_of_the_receiver_is_rejected_case() {
     let lab = pair(65002);
     let (out, accepted) = transfer(&lab, &ibgp("10.9.9.9", &[65020, 65002]));
     assert!(matches!(out, Offer::Path(_)));
     assert_eq!(accepted, Offer::None);
 }
 
-#[test]
 fn a_path_is_not_sent_back_to_its_peer() {
     let lab = pair(65002);
     let p = ebgp("10.0.0.2", &[65002]);
     assert_eq!(transfer(&lab, &p).0, Offer::None);
 }
 
-#[test]
 fn a_local_path_keeps_its_med_to_an_ebgp_peer() {
     let lab = pair(65002);
     let mut path = rsim_routing::bgp::BgpPath::new(
@@ -191,6 +203,30 @@ fn the_communities_are_sent_only_with_send_community() {
     let out = transfer(&lab, &p).0;
     assert!(sent(&out).communities.is_empty());
     assert!(sent(&out).ext_communities.is_empty());
+    for standard in [true, false] {
+        for extended in [true, false] {
+            let n = lab.neighbor_mut("r1", "10.0.0.2");
+            n.send_community = standard;
+            n.send_community_extended = extended;
+            let (out, _) = transfer(&lab, &p);
+            assert_eq!(
+                sent(&out).communities,
+                if standard {
+                    [Community::new(65010, 1)].into()
+                } else {
+                    BTreeSet::new()
+                }
+            );
+            assert_eq!(
+                sent(&out).ext_communities,
+                if extended {
+                    [ExtCommunity::RouteTarget("65010:7".parse().unwrap())].into()
+                } else {
+                    BTreeSet::new()
+                }
+            );
+        }
+    }
 }
 
 #[test]
@@ -247,6 +283,9 @@ fn a_reflected_path_needs_a_known_originator_id_and_cluster_id() {
         receive(&r2, n, Some(v4("10.255.0.1")), &key(P), &q),
         Offer::Unknown(u) if u.reason == Reason::RouterIdNotKnown
     ));
+    let (out, _) = transfer(&lab, &p);
+    assert_eq!(sent(&out).originator_id, Some(v4("10.9.9.9")));
+    assert_eq!(sent(&out).cluster_list, [v4("10.255.0.100")]);
 }
 
 #[test]
@@ -336,16 +375,27 @@ fn a_seed_of_a_neighbour_that_is_shut_down_or_not_active_in_the_family_gives_no_
     lab.input.seeds[0].received = false;
     assert!(best(&lab.run(), "r1", P).is_some());
     lab.neighbor_mut("r1", "192.0.2.1").shutdown = true;
-    assert!(best(&lab.run(), "r1", P).is_none());
+    assert_eq!(state(&lab.run(), "r1", P), None);
     let n = lab.neighbor_mut("r1", "192.0.2.1");
     n.shutdown = false;
     n.activated.clear();
     n.deactivated.insert(rsim_routing::bgp::Family::Ipv4Unicast);
-    assert!(best(&lab.run(), "r1", P).is_none());
+    assert_eq!(state(&lab.run(), "r1", P), None);
+    let n = lab.neighbor_mut("r1", "192.0.2.1");
+    n.deactivated.clear();
+    n.activated.insert(Family::Ipv4Unicast);
+    assert_eq!(as_path_of(&lab.run(), "r1", P), Some(vec![64500]));
 }
 
 #[test]
 fn a_confederation_export_prepends_the_member_as_and_keeps_the_med_and_the_next_hop() {
+    crate::cases::check!(
+        a_confederation_export_prepends_the_member_as_and_keeps_the_med_and_the_next_hop_case,
+        next_hop_self_sets_the_next_hop_on_a_confederation_ebgp_session,
+    );
+}
+
+fn a_confederation_export_prepends_the_member_as_and_keeps_the_med_and_the_next_hop_case() {
     let mut lab = pair(65102);
     for (d, own, other) in [("r1", 65101, 65102), ("r2", 65102, 65101)] {
         let p = lab.proc(d);
@@ -386,7 +436,6 @@ fn confederation_pair() -> Lab {
     lab
 }
 
-#[test]
 fn next_hop_self_sets_the_next_hop_on_a_confederation_ebgp_session() {
     let mut lab = confederation_pair();
     let p = ebgp("192.0.2.1", &[64500]);
@@ -432,7 +481,9 @@ fn a_leaked_path_to_an_ibgp_peer_is_not_known_on_cisco_and_gets_the_local_addres
     lab.proc("r1").platform = Some(Platform::FrrDatacenter);
     assert_eq!(sent(&transfer(&lab, &p).0).next_hop, Some(ip("10.0.0.1")));
     lab.neighbor_mut("r1", "10.0.0.2").next_hop_self = NextHopSelf::On;
-    assert!(matches!(transfer(&lab, &p).0, Offer::Unknown(_)));
+    assert!(
+        matches!(transfer(&lab, &p).0, Offer::Unknown(u) if u.reason==Reason::VendorRuleNotKnown && u.details.contains("advertisement of a leaked path to neighbor 10.0.0.2 at r1"))
+    );
 }
 
 /// r1 of `platform` with an export policy to r2 that prepends `prepend`
@@ -462,7 +513,6 @@ fn private_lab(platform: Platform, prepend: &[u32]) -> Lab {
     lab
 }
 
-#[test]
 fn the_order_of_remove_private_as_and_the_export_policy_is_not_known_on_iosxr_and_iosxe() {
     for platform in [Platform::Iosxr, Platform::Iosxe] {
         let lab = private_lab(platform, &[65020]);
@@ -480,26 +530,6 @@ fn the_order_of_remove_private_as_and_the_export_policy_is_not_known_on_iosxr_an
     }
 }
 
-#[test]
-fn remove_private_as_on_a_path_with_public_and_private_as_numbers_is_not_known_on_iosxr_and_iosxe()
-{
-    for platform in [Platform::Iosxr, Platform::Iosxe] {
-        let lab = private_lab(platform, &[]);
-        match transfer_between(
-            &lab,
-            &ibgp("192.0.2.9", &[65010, 64500]),
-            "198.51.100.2",
-            "198.51.100.1",
-        )
-        .0
-        {
-            Offer::Unknown(u) => assert_eq!(u.reason, Reason::VendorRuleNotKnown, "{u}"),
-            o => panic!("{platform:?}: {o:?}"),
-        }
-    }
-}
-
-#[test]
 fn an_iosxe_sender_in_graceful_shutdown_with_no_send_community_is_not_known() {
     let mut lab = pair(65002);
     let n = lab.neighbor_mut("r1", "10.0.0.2");
@@ -545,6 +575,19 @@ fn replace_as_of_nxos_puts_the_local_as_once_into_an_as_set() {
             kind: SegmentKind::Set,
             asns: vec![Asn(64496), Asn(64501)],
         })
+    );
+    assert_eq!(
+        sent(&out).as_path.segments,
+        [
+            AsSegment {
+                kind: SegmentKind::Sequence,
+                asns: vec![Asn(64496), Asn(64500)]
+            },
+            AsSegment {
+                kind: SegmentKind::Set,
+                asns: vec![Asn(64496), Asn(64501)]
+            },
+        ]
     );
 }
 
@@ -847,7 +890,6 @@ fn a_dual_homed_ebgp_prefix_under_maximum_paths_converges_with_2_paths() {
     assert_eq!(gws, BTreeSet::from([ip("192.0.2.1"), ip("192.0.2.5")]));
 }
 
-#[test]
 fn a_tie_with_one_installed_path_gives_one_outcome_for_each_tied_path() {
     let r = dual_homed(Some(1)).run();
     let Convergence::MultipleStableOutcomes { outcomes } = &r.groups[0].convergence else {
@@ -877,6 +919,17 @@ fn a_tie_with_a_collected_best_flag_of_1_tied_path_gives_that_path() {
         best(&r, "r1", P).unwrap().best.next_hop,
         Some(ip("192.0.2.1"))
     );
+    for peer in ["192.0.2.1", "192.0.2.5"] {
+        lab.input.observed[0].peers = [ip(peer)].into();
+        for _ in 0..2 {
+            lab.input.seeds.reverse();
+            let chosen = lab.run();
+            assert!(chosen.groups[0].used_observed);
+            let s = best(&chosen, "r1", P).unwrap();
+            assert_eq!(s.best.peer.address, Some(ip(peer)));
+            assert_eq!(s.best.next_hop, Some(ip(peer)));
+        }
+    }
 }
 
 #[test]
@@ -898,6 +951,13 @@ fn a_tie_with_a_collected_next_hop_of_1_tied_path_gives_that_path() {
 
 #[test]
 fn a_tie_with_no_collected_next_hop_of_a_tied_path_keeps_each_outcome() {
+    crate::cases::check!(
+        a_tie_with_no_collected_next_hop_of_a_tied_path_keeps_each_outcome_case,
+        a_tie_with_the_collected_next_hops_of_2_tied_paths_keeps_each_outcome,
+    );
+}
+
+fn a_tie_with_no_collected_next_hop_of_a_tied_path_keeps_each_outcome_case() {
     let mut lab = dual_homed(Some(1));
     observe(&mut lab, "r1", &["198.51.100.9"]);
     let r = lab.run();
@@ -908,7 +968,6 @@ fn a_tie_with_no_collected_next_hop_of_a_tied_path_keeps_each_outcome() {
     assert!(r.groups[0].parts[0].observed.is_empty());
 }
 
-#[test]
 fn a_tie_with_the_collected_next_hops_of_2_tied_paths_keeps_each_outcome() {
     let mut lab = dual_homed(Some(1));
     observe(&mut lab, "r1", &["192.0.2.1", "192.0.2.5"]);
@@ -931,6 +990,13 @@ fn dual_homed_with_a_preferred_path() -> Lab {
 
 #[test]
 fn a_fixed_point_that_the_collected_selection_confirms_gives_the_collected_state() {
+    crate::cases::check!(
+        a_fixed_point_that_the_collected_selection_confirms_gives_the_collected_state_case,
+        a_fixed_point_that_the_collected_selection_does_not_mark_gives_no_collected_state,
+    );
+}
+
+fn a_fixed_point_that_the_collected_selection_confirms_gives_the_collected_state_case() {
     let mut lab = dual_homed_with_a_preferred_path();
     observe(&mut lab, "r1", &[]);
     lab.input.observed[0].peers.insert(ip("192.0.2.9"));
@@ -951,7 +1017,6 @@ fn a_fixed_point_that_the_collected_selection_confirms_gives_the_collected_state
     );
 }
 
-#[test]
 fn a_fixed_point_that_the_collected_selection_does_not_mark_gives_no_collected_state() {
     let mut lab = dual_homed_with_a_preferred_path();
     observe(&mut lab, "r1", &[]);
@@ -1014,6 +1079,16 @@ fn a_scenario_reuses_a_base_group_that_the_collected_selection_does_not_decide()
         p.convergence.kind(),
         ConvergenceKind::MultipleStableOutcomes
     );
+    let original = lab.run();
+    let real = BaseBgp {
+        input: &lab.input,
+        igp: &lab.igp,
+        result: &original,
+    };
+    assert_eq!(
+        compute_on(&scenario, &lab.igp, &real).unwrap(),
+        compute(&scenario, &lab.igp).unwrap()
+    );
 }
 
 #[test]
@@ -1040,6 +1115,13 @@ fn a_collected_selection_that_decides_nothing_leaves_the_group_reusable() {
 
 #[test]
 fn a_med_pair_of_candidates_of_1_neighbour_as_gives_the_uniqueness_check() {
+    crate::cases::check!(
+        a_med_pair_of_candidates_of_1_neighbour_as_gives_the_uniqueness_check_case,
+        a_med_pair_of_candidates_of_2_neighbour_ases_gives_no_uniqueness_check,
+    );
+}
+
+fn a_med_pair_of_candidates_of_1_neighbour_as_gives_the_uniqueness_check_case() {
     let mut lab = Lab::default();
     lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
     lab.seed("r1", "192.0.2.1", 64500, P, &[64500], Some(20));
@@ -1052,7 +1134,6 @@ fn a_med_pair_of_candidates_of_1_neighbour_as_gives_the_uniqueness_check() {
     );
 }
 
-#[test]
 fn a_med_pair_of_candidates_of_2_neighbour_ases_gives_no_uniqueness_check() {
     let mut lab = Lab::default();
     lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
@@ -1085,6 +1166,9 @@ fn a_summary_only_aggregate_holds_its_contributors_back() {
     assert_eq!(r1[0].prefix, pfx("192.0.2.0/24"));
     assert_eq!(r1[0].route.kind, RouteKind::Null);
     assert_eq!(r1[0].distance, 200);
+    assert!(best(&r, "r1", "192.0.2.128/25").is_some());
+    assert_eq!(state(&r, "r2", "192.0.2.128/25"), None);
+    assert!(r1[0].gateways.is_empty() && r1[0].route.next_hops().is_empty());
 }
 
 #[test]
@@ -1100,10 +1184,43 @@ fn an_as_set_aggregate_holds_the_ases_and_the_worst_origin_of_its_contributors()
         as_set: true,
         spans: Vec::new(),
     });
-    let r = lab.run();
-    let agg = best(&r, "r2", "192.0.2.0/24").unwrap();
-    assert_eq!(agg.best.as_path.to_string(), "65001 {64500}");
-    assert!(best(&r, "r2", "192.0.2.0/25").is_some());
+    use rsim_routing::bgp::BgpOrigin::{Egp, Igp, Incomplete};
+    for (remote, local, worst) in [
+        (Igp, Igp, Igp),
+        (Egp, Igp, Egp),
+        (Egp, Incomplete, Incomplete),
+    ] {
+        for (router, origin) in [("r0", remote), ("r1", local)] {
+            if origin == Igp {
+                continue;
+            }
+            let process = lab.proc(router);
+            let mut clause = Clause::new(10, true);
+            clause.sets.push(SetAction::Origin(origin));
+            process.policy.policies.insert(
+                "ORIGIN".into(),
+                RoutePolicy {
+                    name: "ORIGIN".into(),
+                    body: PolicyBody::RouteMap(vec![clause]),
+                    spans: vec![],
+                },
+            );
+            process.networks[0].policy = Some("ORIGIN".into());
+        }
+        let r = lab.run();
+        let agg = best(&r, "r2", "192.0.2.0/24").unwrap();
+        assert_eq!(agg.best.as_path.to_string(), "65001 {64500}");
+        assert_eq!(agg.best.origin, worst);
+        assert!(agg.best.scalars().origin.resolved());
+        for (prefix, origin, path) in [
+            ("192.0.2.0/25", remote, "65001 64500"),
+            ("192.0.2.128/25", local, "65001"),
+        ] {
+            let contributor = best(&r, "r2", prefix).unwrap();
+            assert_eq!(contributor.best.origin, origin);
+            assert_eq!(contributor.best.as_path.to_string(), path);
+        }
+    }
 }
 
 #[test]
@@ -1268,6 +1385,11 @@ fn a_next_hop_that_does_not_resolve_gives_no_candidate_and_an_unknown_one_an_unk
         panic!("{:?}", state(&r, "r1", P));
     };
     assert_cause(&u, Reason::NextHopNotResolved);
+    lab.igp.unknown.clear();
+    assert_eq!(
+        best(&lab.run(), "r1", P).unwrap().best.next_hop,
+        Some(ip("192.0.2.1"))
+    );
 }
 
 #[test]
@@ -1299,22 +1421,38 @@ fn each_round_of_a_chain_records_the_routes_that_it_changes() {
     assert_eq!(rounds[..3], [vec!["r0"], vec!["r1"], vec!["r2"]]);
     assert!(rounds[3..].iter().all(|r| r.is_empty()));
     assert_eq!(as_path_of(&r, "r2", P), Some(vec![65001, 65000]));
+    assert!(rounds.len() >= 4 && rounds.last().unwrap().is_empty());
+    assert_eq!(rounds.len(), r.groups[0].rounds);
 }
 
 #[test]
 fn a_session_to_a_process_that_the_input_does_not_hold_is_an_input_error() {
+    use rsim_routing::bgp::InputError;
+    pair(65002).run();
     let mut lab = pair(65002);
     lab.input.sessions.push(Session {
         a: end("r1", "10.0.0.2"),
         b: end("r9", "10.0.0.1"),
     });
-    assert!(compute(&lab.input, &lab.igp).is_err());
+    assert_eq!(
+        compute(&lab.input, &lab.igp).unwrap_err(),
+        InputError::MissingProcess {
+            device: "r9".into(),
+            vrf: "default".into()
+        }
+    );
     let mut lab = pair(65002);
     lab.input.sessions[0].a.neighbor = ip("10.0.0.99");
-    assert!(compute(&lab.input, &lab.igp).is_err());
+    assert_eq!(
+        compute(&lab.input, &lab.igp).unwrap_err(),
+        InputError::MissingNeighbor {
+            device: "r1".into(),
+            vrf: "default".into(),
+            neighbor: ip("10.0.0.99")
+        }
+    );
 }
 
-#[test]
 fn an_export_from_a_process_with_no_profile_is_unknown() {
     let lab = pair(65002);
     let mut r1 = lab.get("r1").clone();
@@ -1379,11 +1517,26 @@ fn a_key_that_holds_a_session_address_stays_in_its_own_prefix_group() {
     let mut lab = pair(65002);
     lab.originate("r1", P);
     lab.originate("r1", "198.51.100.0/24");
-    assert_eq!(lab.run().groups.len(), 2);
+    let check = |r: &rsim_routing::bgp::BgpResult, ps: &[&str]| {
+        assert_eq!(r.groups.len(), ps.len());
+        assert_eq!(
+            r.groups
+                .iter()
+                .flat_map(|g| g.keys.iter().copied())
+                .collect::<BTreeSet<_>>(),
+            ps.iter().map(|p| key(p)).collect()
+        );
+        for p in ps {
+            assert_eq!(as_path_of(r, "r1", p), Some(vec![]));
+            assert_eq!(as_path_of(r, "r2", p), Some(vec![65001]));
+        }
+    };
+    check(&lab.run(), &[P, "198.51.100.0/24"]);
     lab.originate("r1", "10.0.0.0/24");
     let r = lab.run();
     assert_eq!(r.groups.len(), 3);
     assert!(r.groups.iter().all(|g| g.keys.len() == 1));
+    check(&r, &[P, "198.51.100.0/24", "10.0.0.0/24"]);
 }
 
 #[test]
@@ -1472,7 +1625,10 @@ fn the_path_of_a_network_has_the_med_0_on_frr_and_the_igp_metric_on_the_cisco_pl
     let mut lab = Lab::default();
     lab.router("r1", Platform::Iosxe, 65001, "10.255.0.1");
     let out = network_offer(lab.get("r1"), &n, NetworkRoute::Present { metric: None });
-    assert!(matches!(out, Offer::Unknown(_)), "{out:?}");
+    assert!(
+        matches!(&out,Offer::Unknown(u) if u.reason==Reason::OriginationNotKnown && u.details.iter().any(|d| d.contains(P))),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -1488,6 +1644,15 @@ fn a_network_with_no_import_check_is_originated_with_no_route_of_its_prefix() {
     for (check, originated) in [(Some(false), true), (Some(true), false), (None, false)] {
         lab.proc("r1").options.network_import_check = check;
         let out = network_offer(lab.get("r1"), &n, NetworkRoute::Absent);
+        if originated {
+            assert!(matches!(
+                sent(&out).peer.kind,
+                SessionKind::Local(rsim_routing::bgp::LocalOrigin::Network)
+            ));
+            assert!(sent(&out).as_path.segments.is_empty());
+        } else {
+            assert_eq!(out, Offer::None);
+        }
         assert_eq!(
             matches!(out, Offer::Path(_)),
             originated,
@@ -1530,6 +1695,28 @@ fn unknown_best_path_respects_shutdown_and_address_families() {
     assert!(matches!(state(&r, "r1", P), Some(RouteState::Unknown(_))));
     assert!(state(&r, "r2", P).is_none());
     assert!(state(&r, "r3", P).is_none());
+    let Some(RouteState::Unknown(u)) = state(&r, "r1", P) else {
+        unreachable!()
+    };
+    assert_cause(&u, Reason::PathAttributesNotCollected);
+    for endpoint in ["r2", "r3"] {
+        let mut open = lab.clone();
+        let other = if endpoint == "r2" {
+            open.neighbor_mut("r1", "10.0.12.2").shutdown = false;
+            "r3"
+        } else {
+            let neighbor = open.neighbor_mut("r1", "10.0.13.3");
+            neighbor.deactivated.clear();
+            neighbor.activated.insert(Family::Ipv4Unicast);
+            "r2"
+        };
+        let result = open.run();
+        assert_eq!(state(&result, other, P), None);
+        let Some(RouteState::Unknown(cause)) = state(&result, endpoint, P) else {
+            panic!("{endpoint}: {result:?}")
+        };
+        assert_cause(&cause, Reason::PathAttributesNotCollected);
+    }
 }
 
 #[test]
@@ -1612,10 +1799,37 @@ fn external_evpn_seed_imports_into_vrf_and_shared_rd_works_across_disconnected_i
         );
     }
     let _ = LocalOrigin::Network;
+    let check = |r: &rsim_routing::bgp::BgpResult, d: &str, hop: &str| {
+        let state = r.routes.route(d, "A", &key(P)).unwrap();
+        assert!(
+            matches!(state.as_ref(),RouteState::Selected(s) if s.best.next_hop==Some(ip(hop))),
+            "{d}: {state:?}"
+        );
+    };
+    check(&res, "a2", "10.1.0.1");
+    check(&res, "b2", "10.2.0.1");
+    islands
+        .input
+        .processes
+        .iter_mut()
+        .find(|p| p.device == "a1" && p.vrf == "A")
+        .unwrap()
+        .networks
+        .clear();
+    let withdrawn = islands.run();
+    assert!(!withdrawn.routes.contains("a2", "A", &key(P)));
+    check(&withdrawn, "b2", "10.2.0.1");
 }
 
 #[test]
 fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform() {
+    crate::cases::check!(
+        the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform_case,
+        the_order_of_remove_private_as_and_the_export_policy_is_not_known_on_iosxr_and_iosxe,
+    );
+}
+
+fn the_plain_remove_private_as_follows_the_rule_and_the_order_of_each_platform_case() {
     use rsim_routing::bgp::Reason;
     let lab_of = |platform: Platform, prepend: bool| {
         let mut lab = Lab::default();
@@ -1808,6 +2022,14 @@ fn a_graceful_shutdown_path_of_nxos_ranks_below_each_other_path_unless_not_aware
 
 #[test]
 fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform() {
+    crate::cases::check!(
+        a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform_case,
+        an_iosxe_sender_in_graceful_shutdown_with_no_send_community_is_not_known,
+        the_path_that_a_cisco_sender_in_graceful_shutdown_sends_follows_its_platform,
+    );
+}
+
+fn a_sender_in_graceful_shutdown_sends_the_community_by_the_rule_of_its_platform_case() {
     let tagged = |sender: Platform, r2_as: u32, send_community: bool| {
         let mut lab = Lab::default();
         lab.router("r1", sender, 65001, "10.255.0.1");
@@ -1868,7 +2090,6 @@ fn an_frr_sender_in_graceful_shutdown_lowers_the_local_preference_to_an_ibgp_pee
     assert_eq!(sent_by(64497), (None, true));
 }
 
-#[test]
 fn the_path_that_a_cisco_sender_in_graceful_shutdown_sends_follows_its_platform() {
     let sent_by = |sender: Platform, r2_as: u32| {
         let mut lab = Lab::default();
@@ -1974,6 +2195,7 @@ fn the_receipt_from_a_neighbour_in_graceful_shutdown_follows_the_platform_of_the
             "{platform:?} {r2_as}"
         );
     }
+    assert_eq!(ibgp_path, Ok((Some(100), false)));
 }
 
 #[test]
@@ -2021,6 +2243,8 @@ fn the_local_preference_that_nxos_sends_to_an_ibgp_peer_for_a_graceful_shutdown_
     assert_eq!(sent_by(64496, Some(true)), Err(Reason::VendorRuleNotKnown));
     assert!(sent_by(64496, Some(false)).is_ok());
     assert_eq!(sent_by(64497, None), Ok(None));
+    assert_eq!(sent_by(64496, Some(false)), Ok(Some(100)));
+    assert_eq!(sent_by(64497, Some(false)), Ok(None));
 }
 
 #[test]
@@ -2359,7 +2583,17 @@ fn the_observed_advertisement_and_gateway_membership_expire_independently() {
                     state(&result, "r1", P),
                     Some(RouteState::Unknown(_))
                 ));
-                assert!(row.route.unknown_reason().is_some());
+                let Some(RouteState::Unknown(why)) = state(&result, "r1", P) else {
+                    unreachable!()
+                };
+                assert_cause(&why, Reason::PathAttributesNotCollected);
+                assert!(
+                    row.route
+                        .unknown_reason()
+                        .unwrap()
+                        .contains("path attributes not collected")
+                );
+                assert!(row.gateways.is_empty());
                 continue;
             }
             let selected = best(&result, "r1", P).unwrap();
@@ -2487,6 +2721,13 @@ fn frr_reflection_edits_preserve_failures_and_local_advertisements() {
 
 #[test]
 fn a_missing_profile_does_not_reactivate_a_disabled_neighbor_or_family() {
+    crate::cases::check!(
+        a_missing_profile_does_not_reactivate_a_disabled_neighbor_or_family_case,
+        an_export_from_a_process_with_no_profile_is_unknown,
+    );
+}
+
+fn a_missing_profile_does_not_reactivate_a_disabled_neighbor_or_family_case() {
     let lab = pair(65002);
     let mut device = lab.get("r1").clone();
     device.platform = None;
@@ -2552,11 +2793,11 @@ fn unknown_private_as_rewrite_still_respects_definite_session_exclusions() {
             } else {
                 assert!(
                     matches!(&sent,Offer::Unknown(u) if u.reason==Reason::VendorRuleNotKnown),
-                    "{sent:?}"
+                    "{platform:?}, {exclusion}: {sent:?}"
                 );
             }
             if exclusion == "none" {
-                assert_eq!(accepted, sent);
+                assert_eq!(accepted, sent, "{platform:?}, {exclusion}");
             } else {
                 assert_eq!(accepted, Offer::None, "{platform:?}, {exclusion}");
             }
@@ -2566,6 +2807,13 @@ fn unknown_private_as_rewrite_still_respects_definite_session_exclusions() {
 
 #[test]
 fn changed_observation_duplicates_cannot_break_a_tie_by_input_order() {
+    crate::cases::check!(
+        changed_observation_duplicates_cannot_break_a_tie_by_input_order_case,
+        a_tie_with_one_installed_path_gives_one_outcome_for_each_tied_path,
+    );
+}
+
+fn changed_observation_duplicates_cannot_break_a_tie_by_input_order_case() {
     for peer_marker in [false, true] {
         let marker = |address: &str| {
             let mut observed = Observed {
@@ -2847,9 +3095,13 @@ fn an_unread_contributor_cannot_prove_an_as_set_is_loop_free() {
         let local = best(&r, "r1", P).unwrap_or_else(|| panic!("{:?}", state(&r, "r1", P)));
         assert_eq!(local.best.as_path_known, !as_set);
         if as_set {
+            let Some(RouteState::Unknown(u)) = state(&r, "r2", P) else {
+                panic!()
+            };
+            assert_cause(&u, Reason::PathAttributesNotCollected);
             assert!(matches!(state(&r, "r2", P), Some(RouteState::Unknown(_))));
         } else {
-            assert!(best(&r, "r2", P).is_some());
+            assert_eq!(as_path_of(&r, "r2", P), Some(vec![65001]));
         }
     }
 }
@@ -2947,6 +3199,16 @@ fn unread_reflector_fields_need_an_unambiguous_receipt_witness() {
             }
         }
         let full = compute(&next, &lab.igp).unwrap();
+        assert!(!full.groups[0].used_observed, "proof edit {edit}");
+        let Some(RouteState::Unknown(u)) = state(&full, "r1", P) else {
+            panic!("edit {edit}")
+        };
+        assert!(
+            u.details.iter().any(|d| d.contains("ORIGINATOR_ID")
+                || d.contains("reflection")
+                || d.contains("CLUSTER_LIST")),
+            "{edit} {u}"
+        );
         assert_eq!(compute_on(&next, &lab.igp, &held).unwrap(), full);
         assert!(
             matches!(state(&full, "r1", P), Some(RouteState::Unknown(_))),
@@ -2994,11 +3256,22 @@ fn an_installed_fallback_with_unread_communities_needs_its_own_export_witness() 
                 Some(RouteState::Unknown(_))
             ));
         }
+        let marked = lab.input.observed.clone();
         lab.input.observed.clear();
         assert!(matches!(
             state(&lab.run(), "r2", P),
             Some(RouteState::Unknown(_))
         ));
+        let Some(RouteState::Unknown(cause)) = state(&lab.run(), "r2", P) else {
+            unreachable!()
+        };
+        assert_cause(&cause, Reason::PathAttributesNotCollected);
+        assert!(
+            cause.details.iter().any(|d| d.contains("communit")),
+            "{cause}"
+        );
+        lab.input.observed = marked;
+        assert_eq!(lab.run(), base);
     }
 }
 
@@ -3032,7 +3305,7 @@ fn fallback_peer_table_witness_cannot_move_between_paths_or_sessions() {
         result: &base,
         igp: &lab.igp,
     };
-    for edit in 0..10 {
+    for edit in 0..11 {
         let mut next = lab.input.clone();
         let row = &mut next.seeds[0].path;
         let proof = Arc::make_mut(row.export_witness.as_mut().unwrap());
@@ -3046,9 +3319,17 @@ fn fallback_peer_table_witness_cannot_move_between_paths_or_sessions() {
             6 => proof.receiver.device = "r3".into(),
             7 => proof.receiver_as = Asn(65003),
             8 => proof.wire_path = AsPath::sequence(&[65001, 64501]),
+            9 => proof.sender.device = "r0".into(),
             _ => row.export_witness = None,
         }
         let full = compute(&next, &lab.igp).unwrap();
+        let Some(RouteState::Unknown(cause)) = state(&full, "r2", P) else {
+            panic!("proof edit {edit}")
+        };
+        assert_cause(&cause, Reason::PathAttributesNotCollected);
+        let source = best(&full, "r1", P).unwrap();
+        assert_eq!(source.best.peer.address, Some(ip("192.0.2.1")));
+        assert!(!source.best.communities_known);
         assert_eq!(compute_on(&next, &lab.igp, &held).unwrap(), full);
         assert!(
             matches!(state(&full, "r2", P), Some(RouteState::Unknown(_))),
@@ -3079,8 +3360,14 @@ fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
         });
         let result = lab.run();
         if accepted {
-            assert!(best(&result, "r2", P).is_some());
+            let s = best(&result, "r2", P).unwrap();
+            assert_eq!(s.best.peer.address, Some(ip("10.0.0.1")));
+            assert_eq!(s.best.next_hop, Some(ip("10.0.0.1")));
         } else {
+            let Some(RouteState::Unknown(u)) = state(&result, "r2", P) else {
+                panic!("{result:?}")
+            };
+            assert_cause(&u, Reason::PathAttributesNotCollected);
             assert!(
                 matches!(state(&result, "r2", P), Some(RouteState::Unknown(_))),
                 "{:?}",
@@ -3090,7 +3377,6 @@ fn an_ambiguous_observation_cannot_bypass_an_unread_as_loop_check() {
     }
 }
 
-#[test]
 fn a_known_frr_build_limit_allows_the_two_eligible_next_hops() {
     let mut lab = dual_homed(None);
     let p = lab.proc("r1");
@@ -3104,6 +3390,13 @@ fn a_known_frr_build_limit_allows_the_two_eligible_next_hops() {
 
 #[test]
 fn unknown_build_capacity_does_not_certify_all_eligible_paths() {
+    crate::cases::check!(
+        unknown_build_capacity_does_not_certify_all_eligible_paths_case,
+        a_known_frr_build_limit_allows_the_two_eligible_next_hops,
+    );
+}
+
+fn unknown_build_capacity_does_not_certify_all_eligible_paths_case() {
     for reverse in [false, true] {
         for limit in [None, Some(2)] {
             let mut lab = dual_homed(limit);
@@ -3114,6 +3407,13 @@ fn unknown_build_capacity_does_not_certify_all_eligible_paths() {
             let r = lab.run();
             let sel = best(&r, "r1", P).unwrap();
             assert_eq!(sel.multipath().len(), 2);
+            let expected = BTreeSet::from([ip("192.0.2.1"), ip("192.0.2.5")]);
+            assert_eq!(
+                sel.multipath()
+                    .map(|p| p.next_hop.unwrap())
+                    .collect::<BTreeSet<_>>(),
+                expected
+            );
             let inst = install_candidates(&r, &lab.input.processes);
             let c = &inst[&("r1".to_string(), "default".to_string())][0];
             if limit.is_some() {
@@ -3121,6 +3421,18 @@ fn unknown_build_capacity_does_not_certify_all_eligible_paths() {
             } else {
                 assert!(c.route.unknown_reason().is_some(), "{c:?}");
                 assert!(c.gateways.is_empty());
+                assert_eq!(
+                    c.route.unknown_reason(),
+                    Some("BGP multipath installation limit unknown")
+                );
+                lab.proc("r1").options.frr_build_limit = Some(2);
+                let recovered = install_candidates(&lab.run(), &lab.input.processes);
+                let ok = &recovered[&("r1".into(), "default".into())][0];
+                assert_eq!(
+                    ok.gateways.iter().copied().collect::<BTreeSet<_>>(),
+                    expected
+                );
+                assert_eq!(ok.route.unknown_reason(), None);
             }
         }
     }
@@ -3286,7 +3598,17 @@ fn observed_age_tie_ignores_unread_losing_communities() {
         changed.observed.clear();
         let fresh = compute(&changed, &lab.igp).unwrap();
         assert_eq!(fresh, compute_on(&changed, &lab.igp, &base).unwrap());
-        assert!(best(&fresh, "r1", P).is_none());
+        assert_eq!(fresh.groups[0].outcome_count(), Some(2));
+        let Some(RouteState::Unknown(u)) = state(&fresh, "r1", P) else {
+            panic!("{fresh:?}")
+        };
+        assert_eq!(u.reason, Reason::MultipleStableOutcomes);
+        assert!(
+            install_candidates(&fresh, &changed.processes)[&("r1".into(), "default".into())][0]
+                .route
+                .unknown_reason()
+                .is_some()
+        );
         lab.input.seeds.reverse();
     }
 }

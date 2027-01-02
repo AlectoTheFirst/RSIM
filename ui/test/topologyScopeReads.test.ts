@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { guestsOfNode } from "../src/topology/TopologyView";
-import { enrichment, mapSites, routingLayers, scopeApi } from "../src/topology/scope";
+import { enrichment, mapSites, routingLayers, scopeApi, sitePages } from "../src/topology/scope";
 import type { TopologyOut } from "../src/topology/graph";
 
 const twin = "snapshot-2026-12-30-010000";
@@ -12,24 +12,42 @@ it("skips inventory on a small map and keeps only site names and selected assign
     name: "device-" + i, site: i < 2 ? "lab" : "branch", address: "192.0.2.1",
   }));
   const inventory = { devices, sites: [{ name: "branch", display_name: "Branch", source: "manual" }] };
-  const fetch = vi.fn(async () => Response.json(inventory));
+  const bytes: number[] = [];
+  const fetch = vi.fn(async (path: string) => {
+    const out = path === "/v1/inventory/site-names?q=&offset=0"
+      ? { version: "1", sites: inventory.sites, names: ["branch", "lab"], more: false }
+      : path === "/v1/inventory/site-members?site=lab"
+        ? { version: "1", total: 2, devices: devices.slice(0, 2).map(({ name, site }) => ({ name, site })) }
+        : null;
+    if (!out) throw new Error("Unexpected inventory read " + path);
+    const response = Response.json(out);
+    bytes.push((await response.clone().arrayBuffer()).byteLength);
+    return response;
+  });
   vi.stubGlobal("fetch", fetch);
   expect(await mapSites(null, false, true, signal)).toBeNull();
   expect(await mapSites("lab", true, false, signal)).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
-  const picker = await mapSites(null, true, true, signal);
-  expect(picker?.devices).toEqual([]);
+  const pages = sitePages("", signal);
+  const picker = (await pages.next()).value;
+  expect((await pages.next()).done).toBe(true);
+  expect((await mapSites(null, true, true, signal))?.devices).toEqual([]);
   expect(picker?.names).toEqual(["branch", "lab"]);
   expect(picker?.records.get("branch")?.display_name).toBe("Branch");
   const selected = await mapSites("lab", false, true, signal);
   expect(selected?.devices).toEqual([{ name: "device-0", site: "lab" }, { name: "device-1", site: "lab" }]);
   expect(JSON.stringify({ ...selected, records: [...selected!.records] }).length).toBeLessThan(300);
   expect(JSON.stringify(inventory).length).toBeGreaterThan(500_000);
+  expect(fetch.mock.calls.map(([url]) => url)).toEqual([
+    "/v1/inventory/site-names?q=&offset=0", "/v1/inventory/site-names?q=&offset=0", "/v1/inventory/site-members?site=lab",
+  ]);
+  expect(bytes.reduce((a, b) => a + b)).toBeLessThan(500);
 });
 
 it("limits table and routing enrichment to visible devices and keeps boundary links", async () => {
   const fetch = vi.fn(async (path: string) => {
     const url = new URL(path, "https://example.test");
+    expect(url.pathname.startsWith("/v1/twins/" + twin + "/")).toBe(true);
     expect(url.searchParams.get("device")).toBe("edge,host");
     if (path.includes("/neighbours/rows")) {
       expect(url.searchParams.get("columns")).toBe("device,port,neighbour,remote_port");
@@ -42,7 +60,7 @@ it("limits table and routing enrichment to visible devices and keeps boundary li
     }
     if (path.includes("/topology")) {
       expect(url.searchParams.get("layer")).toBe("overlay,underlay");
-      return Response.json({ twin: { id: twin }, nodes: [], edges: [], layers: ["overlay", "underlay"] });
+      return Response.json({ twin: { id: twin }, nodes: [{ id: "edge", kind: "device" }, { id: "peer", kind: "peer" }], edges: [], layers: ["overlay", "underlay"] });
     }
     expect(path).toContain("/attachments/unique");
     expect(url.searchParams.get("columns")).toBe("device");
@@ -50,7 +68,7 @@ it("limits table and routing enrichment to visible devices and keeps boundary li
   });
   vi.stubGlobal("fetch", fetch);
   const api = scopeApi(twin, signal);
-  const topology = { twin: { id: twin }, nodes: [], edges: [], layers: ["physical"] } as unknown as TopologyOut;
+  const topology = { twin: { id: twin }, nodes: [{ id: "edge", kind: "device" }], edges: [], layers: ["physical"] } as unknown as TopologyOut;
   expect(await api.endpointCounts([])).toEqual(new Map());
   expect(await api.outside([])).toEqual([]);
   expect(await routingLayers(topology, [], signal)).toBe(topology);
@@ -61,7 +79,9 @@ it("limits table and routing enrichment to visible devices and keeps boundary li
     { device: "edge", port: "eth0", neighbour: "outside", remotePort: "port2" },
     { device: "host", port: "eth0", neighbour: "outside", remotePort: "port1" },
   ]);
-  expect((await routingLayers(topology, devices, signal)).layers).toEqual(["physical", "overlay", "underlay"]);
+  const merged = await routingLayers(topology, devices, signal);
+  expect(merged.layers).toEqual(["physical", "overlay", "underlay"]);
+  expect(merged.nodes.map((n) => n.id)).toEqual(["edge", "peer"]);
   expect(fetch).toHaveBeenCalledTimes(4);
 });
 
@@ -84,9 +104,14 @@ it("projects every guest page and distinguishes denied, incomplete and expired r
   expect(fetch).not.toHaveBeenCalled();
   const guests = await read();
   expect(guests).toHaveLength(10_000);
-  expect(guests.at(-1)?.label).toBe("guest-9999");
+  expect(guests.map((g) => g.label)).toEqual(Array.from({ length: 10_000 }, (_, i) => "guest-" + i));
+  expect(fetch.mock.calls.map(([path]) => {
+    const url = new URL(path, "https://example.test");
+    expect(url.pathname).toBe("/v1/twins/" + twin + "/tables/guests/rows");
+    return url.searchParams.get("cursor");
+  })).toEqual([null, "1", "2", "3", "4", "5", "6", "7", "8", "9"]);
   expect(fetch).toHaveBeenCalledTimes(10);
-  fetch.mockResolvedValueOnce(Response.json({ twin: { id: twin }, columns: [], rows: [], next_cursor: "more" }))
+  fetch.mockResolvedValueOnce(Response.json({ twin: { id: twin }, columns: ["device", "endpoint", "port"], rows: [["host", "partial", "eth0"]], next_cursor: "more" }))
     .mockResolvedValueOnce(Response.json({ detail: "Read failed" }, { status: 502 }));
   expect(await enrichment("Guests", true, read, [])).toEqual({ value: [], gap: "Guests unavailable. Read failed" });
   fetch.mockResolvedValueOnce(Response.json({ twin: { id: "other" }, columns: [], rows: [] }));

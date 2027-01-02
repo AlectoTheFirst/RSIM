@@ -115,6 +115,8 @@ const ENTRIES: &[Entry] = &[
     ),
     e("vrf *", Handled, Node),
     e("vrf */description ..", Irrelevant, Subtree),
+    e("object-group network ipv4 *", Handled, Node),
+    e("object-group network ipv4 */host *", Handled, Node),
     e("ipv4 access-list *", Handled, Node),
     e("ipv4 access-list */*", Handled, Subtree),
     e("ipv6 access-list *", Handled, Node),
@@ -154,11 +156,14 @@ const VRRP_GROUP: &[(&str, State)] = &[
     ("bfd ..", Irrelevant),
 ];
 
-/// The entries of `router hsrp` and `router vrrp`. The lines of the IPv6
-/// groups are known-irrelevant. The interface of such a group is in
-/// `Config::hsrp_other` or `Config::vrrp_other`. The line `hsrp version *`
-/// of the IPv4 address family of an HSRP interface is read.
+/// Read IPv4 elections and IPv6 VRRP link-local ownership separately.
 fn push_groups(t: &mut Table) {
+    t.push_levels(&["router vrrp", "message state disable"], Irrelevant, Node);
+    t.push_levels(
+        &["router hsrp", "interface *", "hsrp use-bia"],
+        Handled,
+        Node,
+    );
     for (router, word, delay, lines) in [
         ("router hsrp", "hsrp", "hsrp delay ..", HSRP_GROUP),
         ("router vrrp", "vrrp", "delay ..", VRRP_GROUP),
@@ -188,11 +193,24 @@ fn push_router_groups(
     t.push_levels(&base[..1], Handled, Node);
     t.push_levels(&base, Handled, Node);
     t.push_levels(&[base[0], base[1], delay], Irrelevant, Subtree);
-    t.push_levels(
-        &[base[0], base[1], "address-family ipv6 .."],
-        Irrelevant,
-        Subtree,
-    );
+    if word == "vrrp" {
+        let v6 = [
+            base[0],
+            base[1],
+            "address-family ipv6",
+            "vrrp *",
+            "address linklocal *",
+        ];
+        for i in 3..=5 {
+            t.push_levels(&v6[..i], Handled, Node);
+        }
+    } else {
+        t.push_levels(
+            &[base[0], base[1], "address-family ipv6 .."],
+            Irrelevant,
+            Subtree,
+        );
+    }
     let af = [base[0], base[1], "address-family ipv4"];
     t.push_levels(&af, Handled, Node);
     for group in [format!("{word} *"), format!("{word} * version *")] {

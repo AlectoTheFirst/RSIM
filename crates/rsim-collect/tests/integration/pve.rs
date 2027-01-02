@@ -314,7 +314,20 @@ async fn a_connect_error_fails_each_section_and_sends_nothing_more() {
         s.iter()
             .all(|x| matches!(x.result, Err(TransportError::Connect(_))))
     );
-    assert_eq!(t.log().len(), 1);
+    assert_eq!(
+        s.iter().map(|x| x.spec.name).collect::<Vec<_>>(),
+        [
+            "version",
+            "cluster_status",
+            "resources",
+            "network",
+            "guest_config",
+            "guest_interfaces",
+            "firewall",
+            "sdn"
+        ]
+    );
+    assert_eq!(t.log(), [(ID.to_string(), format!("{BASE}/version"))]);
 }
 
 #[tokio::test]

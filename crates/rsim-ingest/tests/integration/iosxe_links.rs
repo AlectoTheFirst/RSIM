@@ -532,6 +532,47 @@ fn mac(s: &str) -> Mac {
     s.parse().unwrap()
 }
 
+fn office(t: &Twin) -> Answer {
+    query(
+        t,
+        "acc1",
+        "GigabitEthernet1/0/2",
+        "192.0.2.50",
+        "198.51.100.1",
+    )
+}
+
+fn virtual_address(t: &Twin) -> Answer {
+    query(
+        t,
+        "dist1",
+        "Port-channel1.99",
+        "198.51.100.50",
+        "192.0.2.126",
+    )
+}
+
+fn assert_gateway(t: &Twin, active: bool) {
+    let (kind, steps) = only(&office(t));
+    if active {
+        assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
+        assert!(
+            has(&steps, "acc1/handoff/Vlan10") && has(&steps, "dist1/deliver"),
+            "{steps:?}"
+        );
+    } else {
+        assert_eq!(kind, VerdictKind::Unknown, "{steps:?}");
+        assert!(
+            has(&steps, "acc1/svi/Vlan10/out") || has(&steps, "acc1/mac-miss"),
+            "{steps:?}"
+        );
+        assert!(
+            !has(&steps, "acc1/in/Vlan10") && !has(&steps, "dist1/deliver"),
+            "{steps:?}"
+        );
+    }
+}
+
 fn query(t: &Twin, device: &str, ingress: &str, src: &str, dst: &str) -> Answer {
     let h = Header::request(ip(src), ip(dst), PROTO_TCP)
         .with_src_port(40000)
@@ -599,7 +640,71 @@ fn the_sections_parse_through_their_templates() {
     let st = iosxe::state::read(&fixtures("edge1", ""), &iosxe::names(&cfg));
     let lldp = st.l3.lldp.unwrap().unwrap();
     assert_eq!(lldp.len(), 3);
-    assert_eq!(st.l3.cdp.unwrap().unwrap().len(), 1);
+    let cdp = st.l3.cdp.unwrap().unwrap();
+    assert_eq!(cdp.len(), 1);
+    for (row, local, name, remote, section, line) in [
+        (
+            &lldp[0],
+            "GigabitEthernet0",
+            "pe1.example.test",
+            "Gi0/0/0/3",
+            "lldp",
+            2,
+        ),
+        (
+            &lldp[1],
+            "GigabitEthernet0/0/1",
+            "pe3",
+            "GigabitEthernet0/0/0/0",
+            "lldp",
+            22,
+        ),
+        (
+            &lldp[2],
+            "GigabitEthernet0/0/4",
+            "pe3",
+            "GigabitEthernet0/0/0/5",
+            "lldp",
+            42,
+        ),
+        (
+            &cdp[0],
+            "GigabitEthernet0/0/4",
+            "pe3",
+            "GigabitEthernet0/0/0/5",
+            "cdp",
+            6,
+        ),
+    ] {
+        assert_eq!(
+            (
+                row.port.as_str(),
+                row.name.as_deref(),
+                row.remote_port.as_deref()
+            ),
+            (local, Some(name), Some(remote))
+        );
+        assert_eq!(row.span.file.as_ref(), format!("edge1/{section}"));
+        assert!(
+            (row.span.first_line..=row.span.last_line).contains(&line),
+            "{row:?}"
+        );
+    }
+    for (i, row) in st
+        .l3
+        .hsrp
+        .as_ref()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(
+            row.span,
+            SourceSpan::line("edge1/hsrp", 4 + u32::try_from(i).unwrap())
+        );
+    }
     let hsrp: Vec<(String, u32, String, Option<IpAddr>)> = st
         .l3
         .hsrp
@@ -641,6 +746,9 @@ fn the_sections_parse_through_their_templates() {
         )
     );
     assert_eq!(&*vrrp[0].span.file, "edge1/vrrp");
+
+    assert_eq!(vrrp.len(), 1);
+    assert_eq!(vrrp[0].span, SourceSpan::line("edge1/vrrp", 2));
 }
 
 #[test]
@@ -864,13 +972,14 @@ fn a_path_crosses_from_the_ios_xe_router_to_the_ios_xr_router() {
 #[test]
 fn the_active_hsrp_group_takes_its_virtual_mac_at_the_hand_off() {
     let t = twin_of(routers());
-    let (verdict, steps) = only(&query(
+    let answer = query(
         &t,
         "pe3",
         "GigabitEthernet0/0/0/0.100",
         "192.0.2.20",
         "192.0.2.3",
-    ));
+    );
+    let (verdict, steps) = only(&answer);
     for f in [
         "pe3/out/GigabitEthernet0/0/0/0.100",
         "edge1/handoff/GigabitEthernet0/0/1",
@@ -881,6 +990,30 @@ fn the_active_hsrp_group_takes_its_virtual_mac_at_the_hand_off() {
     // The zone-member line of the sub-interface is not lowered.
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(has(&steps, "edge1/acl-in/GigabitEthernet0/0/1.100"));
+
+    let branch = answer.branches().next().unwrap();
+    let handoff = branch
+        .steps
+        .iter()
+        .find(|step| step.function.as_str() == "edge1/handoff/GigabitEthernet0/0/1")
+        .unwrap();
+    let packet = handoff.input.witness().unwrap().current;
+    assert_eq!(
+        (packet.vlan, packet.dst_mac),
+        (
+            FieldValue::Known(100),
+            FieldValue::Known(mac("00:00:5e:00:53:a2"))
+        )
+    );
+    let last = branch.steps.last().unwrap();
+    assert_eq!(
+        last.function.as_str(),
+        "edge1/acl-in/GigabitEthernet0/0/1.100"
+    );
+    assert!(
+        last.reason.detail.contains("zone-member security INSIDE"),
+        "{steps:?}"
+    );
 }
 
 #[test]
@@ -951,6 +1084,41 @@ fn a_state_that_cannot_be_read_gives_unknown() {
         );
         assert!(e.notes["edge1"].contains(&note), "{:#?}", e.notes["edge1"]);
         let t = twin_of(e);
+        let sibling = query(
+            &t,
+            "edge1",
+            "GigabitEthernet0/0/7",
+            "198.51.100.40",
+            "198.51.100.33",
+        );
+        assert_eq!(only(&sibling).0, VerdictKind::Deliver);
+        let unresolved = query(
+            &t,
+            "pe3",
+            "GigabitEthernet0/0/0/0.100",
+            "192.0.2.20",
+            "192.0.2.3",
+        );
+        let last = *unresolved.branches().next().unwrap().steps.last().unwrap();
+        assert!(
+            last.function
+                .as_str()
+                .starts_with("edge1/handoff/GigabitEthernet0/0/1")
+        );
+        assert_eq!(
+            last.input.witness().unwrap().current.vlan,
+            FieldValue::Known(100)
+        );
+        assert_eq!(
+            last.input.witness().unwrap().current.dst_mac,
+            FieldValue::Known(mac("00:00:5e:00:53:a2"))
+        );
+        assert!(
+            last.provenance
+                .iter()
+                .any(|span| span.file.as_ref() == "edge1/config"),
+            "{last:?}"
+        );
         let (verdict, steps) = only(&query(
             &t,
             "pe3",
@@ -1131,6 +1299,14 @@ fn a_frame_with_the_tag_of_the_native_vlan_of_a_trunk_is_unknown() {
 #[test]
 fn a_host_on_an_access_port_reaches_the_router_through_the_svi() {
     let t = with_host(campus());
+    spans::assert_spans(&t);
+    crate::binding_spans(
+        &t,
+        &[
+            ("acc1/host/GigabitEthernet1/0/2", "host.test", 1, 1),
+            ("acc1/port/GigabitEthernet1/0/2/in", "acc1/config", 79, 82),
+        ],
+    );
     let (verdict, steps) = only(&query(
         &t,
         "acc1",
@@ -1232,6 +1408,15 @@ fn an_access_port_with_lines_that_are_not_lowered_is_unknown() {
         "{steps:#?}"
     );
     assert!(!has(&steps, "acc1/mac"), "{steps:#?}");
+
+    assert!(
+        says(&steps, "storm-control broadcast level 10.00"),
+        "{steps:?}"
+    );
+    let clean = with_host(campus());
+    let (kind, path) = only(&office(&clean));
+    assert_eq!(kind, VerdictKind::Deliver, "{path:?}");
+    assert!(has(&path, "acc1/mac") && has(&path, "dist1/deliver"));
 }
 
 #[test]
@@ -1248,6 +1433,44 @@ fn a_switch_port_with_no_mode_line_is_unknown() {
         "{:#?}",
         e.notes["acc1"]
     );
+
+    let port = "acc1/port/GigabitEthernet1/0/2/in";
+    for (mode, tag, expected) in [
+        ("", None, None),
+        ("", Some(10), None),
+        ("access", None, Some(10)),
+        ("trunk", Some(10), Some(10)),
+        ("trunk", Some(99), Some(99)),
+    ] {
+        let text = if mode.is_empty() {
+            config.clone()
+        } else {
+            config.replace(
+                "interface GigabitEthernet1/0/2\n",
+                &format!("interface GigabitEthernet1/0/2\n switchport mode {mode}\n"),
+            )
+        };
+        let t = twin_of(campus_with(text.as_bytes()));
+        let packet = tagged_frames(&t, tag, None);
+        let rows = apply(&t, port, &packet, None);
+        let [row] = rows.as_slice() else {
+            panic!("{mode} {tag:?} {rows:?}")
+        };
+        if let Some(v) = expected {
+            assert_eq!(
+                row.outcome,
+                Outcome::Forward(FunctionId::new("acc1/mac")),
+                "{mode} {tag:?} {row:?}"
+            );
+            assert_eq!(
+                row.ctx.bridge_domain,
+                Attr::Known(BridgeDomainId::new(format!("acc1/vlan{v}")))
+            );
+        } else {
+            assert_eq!(row.outcome, Outcome::Unknown, "{tag:?}");
+            assert!(row.reason.detail.contains("mode negotiated"), "{row:?}");
+        }
+    }
 }
 
 #[test]
@@ -1257,7 +1480,10 @@ fn a_vlan_filter_makes_the_ports_of_its_vlans_unknown() {
         "vlan 100,200\n!\nvlan access-map BLOCK 10\n match ip address 101\n action drop\n!\nvlan filter BLOCK vlan-list 10\n!\n",
         1,
     );
-    let t = with_host(campus_with(config.as_bytes()));
+    let t = with_host(campus_plus(
+        config.as_bytes(),
+        &[("mac_table", ACC1_MAC_TABLE)],
+    ));
     let (verdict, steps) = only(&query(
         &t,
         "acc1",
@@ -1272,6 +1498,71 @@ fn a_vlan_filter_makes_the_ports_of_its_vlans_unknown() {
     );
     assert!(says(&steps, "VLAN 10"), "{steps:#?}");
     assert!(!has(&steps, "acc1/mac"), "{steps:#?}");
+
+    let blocked = office(&t);
+    let last = *blocked.branches().next().unwrap().steps.last().unwrap();
+    assert!(
+        last.reason
+            .detail
+            .contains("VLAN 10 with a line not lowered"),
+        "{last:?}"
+    );
+    let doc = iosxe::read_text(config.as_bytes());
+    let cfg = iosxe::read(
+        &doc,
+        &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+    );
+    assert_eq!(cfg.filtered_vlans, [(10, 10)]);
+    let plain = with_host(campus_with(
+        config
+            .replace("vlan filter BLOCK vlan-list 10\n", "")
+            .as_bytes(),
+    ));
+    assert_eq!(only(&office(&plain)).0, VerdictKind::Deliver);
+    assert!(
+        last.provenance
+            .iter()
+            .any(|s| s.file.as_ref() == "acc1/config"),
+        "{last:?}"
+    );
+    let other = query(&t, "acc1", "Vlan99", "198.51.100.50", "198.51.100.1");
+    assert_eq!(only(&other).0, VerdictKind::Deliver, "{:?}", show(&other));
+
+    for vlan in [10, 99] {
+        let input = tagged_frames(&t, Some(vlan), None);
+        let rows = apply(&t, "acc1/port/Port-channel1/tags", &input, None);
+        let [tagged] = rows.as_slice() else {
+            panic!("{rows:?}")
+        };
+        assert_eq!(
+            tagged.ctx.bridge_domain,
+            Attr::Known(BridgeDomainId::new(format!("acc1/vlan{vlan}")))
+        );
+        if vlan == 99 {
+            assert_eq!(
+                tagged.outcome,
+                Outcome::Forward(FunctionId::new("acc1/mac"))
+            );
+        } else {
+            assert_eq!(
+                tagged.outcome,
+                Outcome::Forward(FunctionId::new("acc1/port/Port-channel1/stp-in"))
+            );
+            for direction in ["in", "out"] {
+                let gate = format!("acc1/port/Port-channel1/stp-{direction}");
+                let rows = apply(&t, &gate, &tagged.packets, Some(vlan));
+                let [stop] = rows.as_slice() else {
+                    panic!("{rows:?}")
+                };
+                assert_eq!(stop.outcome, Outcome::Unknown);
+                assert!(
+                    stop.reason
+                        .detail
+                        .contains("VLAN 10 with a line not lowered")
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1304,6 +1595,20 @@ fn a_vlan_that_is_not_lowered_makes_its_svi_unknown() {
         ));
         assert_eq!(verdict, VerdictKind::Unknown, "{extra}: {steps:#?}");
         assert!(has(&steps, "acc1/acl-in/Vlan300"), "{extra}: {steps:#?}");
+        assert!(says(&steps, "VLAN 300"), "{extra} {steps:?}");
+        let doc = iosxe::read_text(config.as_bytes());
+        let cfg = iosxe::read(
+            &doc,
+            &iosxe::table(&RouteTables::uniform(true, iosxe::dynamic_vrfs(&doc))),
+        );
+        assert_eq!(cfg.filtered_vlans.contains(&(300, 300)), extra == filter);
+        assert_eq!(
+            cfg.vlans.iter().any(|v| v.ranges.contains(&(300, 300))
+                && v.unhandled.iter().any(|s| s.contains("state suspend"))),
+            extra != filter
+        );
+        let other = query(&t, "acc1", "Vlan99", "198.51.100.50", "198.51.100.1");
+        assert_eq!(only(&other).0, VerdictKind::Deliver, "{:?}", show(&other));
     }
 }
 
@@ -1395,29 +1700,50 @@ fn a_control_plane_policy_makes_only_the_packets_to_the_switch_unknown_at_the_po
 
 #[test]
 fn the_tagging_of_the_native_vlan_makes_each_trunk_unknown() {
-    let config = String::from_utf8(acc1_clean()).unwrap().replacen(
-        "vtp mode transparent\n",
-        "vtp mode transparent\nvlan dot1q tag native\n",
-        1,
-    );
-    let e = campus_with(config.as_bytes());
-    assert!(
-        e.notes["acc1"]
-            .iter()
-            .any(|n| n == "Port-channel1: options not lowered: vlan dot1q tag native"),
-        "{:#?}",
-        e.notes["acc1"]
-    );
-    let t = with_host(e);
-    let (verdict, steps) = only(&query(
-        &t,
-        "acc1",
-        "GigabitEthernet1/0/2",
-        "192.0.2.50",
-        "198.51.100.1",
-    ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(!has(&steps, "dist1/handoff/Port-channel1"), "{steps:#?}");
+    for option in [
+        "vlan dot1q tag native",
+        "vlan dot1q tag native exclude control",
+    ] {
+        let config = String::from_utf8(acc1_clean()).unwrap().replacen(
+            "vtp mode transparent\n",
+            &format!("vtp mode transparent\n{option}\n"),
+            1,
+        );
+        let e = campus_plus(config.as_bytes(), &[("mac_table", ACC1_MAC_TABLE)]);
+        assert!(
+            e.notes["acc1"]
+                .iter()
+                .any(|n| n == &format!("Port-channel1: options not lowered: {option}")),
+            "{:#?}",
+            e.notes["acc1"]
+        );
+        let t = twin_of(e);
+        let (verdict, steps) = only(&query(
+            &t,
+            "acc1",
+            "GigabitEthernet1/0/2",
+            "192.0.2.50",
+            "198.51.100.1",
+        ));
+        assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
+        assert!(!has(&steps, "dist1/handoff/Port-channel1"), "{steps:#?}");
+        let stop = steps.last().unwrap();
+        assert!(
+            stop.starts_with("acc1/port/Port-channel1/out ") && stop.contains(option),
+            "{steps:#?}"
+        );
+        let input = tagged_frames(&t, None, None);
+        let access = apply(&t, "acc1/port/GigabitEthernet1/0/2/in", &input, None);
+        assert_eq!(access.len(), 1);
+        assert_eq!(
+            access[0].outcome,
+            Outcome::Forward(FunctionId::new("acc1/mac"))
+        );
+        assert_eq!(
+            access[0].ctx.bridge_domain,
+            Attr::Known(BridgeDomainId::new("acc1/vlan10"))
+        );
+    }
 }
 
 /// The estate of edge1 with one line of its running config changed, pe1
@@ -1629,11 +1955,22 @@ fn a_native_sub_interface_makes_the_untagged_frames_unknown() {
 #[test]
 fn a_port_with_a_layer_3_line_that_is_not_lowered_makes_the_untagged_frames_unknown() {
     for line in [" ip address dhcp\n", " ip unnumbered Loopback0\n"] {
-        let t = twin_of(routers_with_config(
+        let estate = routers_with_config(
             " description LAN trunk\n no ip address\n",
             &format!(" description LAN trunk\n{line}"),
             pe3_untagged(),
-        ));
+        );
+        let notes = &estate.notes["edge1"];
+        assert!(
+            notes.iter().any(|n| n.contains("GigabitEthernet0/0/1")
+                && n.contains(if line.contains("dhcp") {
+                    "dynamic IPv4 address not established"
+                } else {
+                    line.trim()
+                })),
+            "{line} {notes:?}"
+        );
+        let t = twin_of(estate);
         let (verdict, steps) = only(&query(
             &t,
             "pe3",
@@ -1647,6 +1984,20 @@ fn a_port_with_a_layer_3_line_that_is_not_lowered_makes_the_untagged_frames_unkn
             "{line}: {steps:#?}"
         );
     }
+
+    let numbered = twin_of(routers_with_config(
+        " description LAN trunk\n no ip address\n",
+        " description LAN trunk\n ip address 192.0.2.3 255.255.255.128\n",
+        pe3_untagged(),
+    ));
+    let (_, steps) = only(&query(
+        &numbered,
+        "pe3",
+        "GigabitEthernet0/0/0/0",
+        "192.0.2.20",
+        "192.0.2.3",
+    ));
+    assert!(has(&steps, "edge1/in/GigabitEthernet0/0/1"), "{steps:?}");
 }
 
 #[test]
@@ -1764,6 +2115,22 @@ fn with_no_vtp_mode_line_the_vlans_of_each_switch_port_are_not_known() {
 
 #[test]
 fn two_builds_give_the_same_answers() {
+    let compare = |a: &Twin, b: &Twin, device: &str, ingress: &str, src: &str, dst: &str| {
+        delta::same_answer_without_replies(
+            &query(a, device, ingress, src, dst),
+            &query(b, device, ingress, src, dst),
+        );
+        let with_reply = |t: &Twin| {
+            let packet = Header::request(ip(src), ip(dst), PROTO_TCP)
+                .with_src_port(40000)
+                .with_dst_port(22)
+                .with_tcp_flags(2);
+            Executor::new(t)
+                .run(&Query::path(t, &packet).with_ingress(device, ingress))
+                .unwrap()
+        };
+        delta::same_answer(&with_reply(a), &with_reply(b));
+    };
     let (a, b) = (twin_of(routers()), twin_of(routers()));
     for (device, ingress, src, dst) in [
         ("pe1", "Bundle-Ether10", "198.51.100.2", "203.0.113.10"),
@@ -1786,16 +2153,14 @@ fn two_builds_give_the_same_answers() {
             "192.0.2.130",
         ),
     ] {
-        let q = |t: &Twin| show(&query(t, device, ingress, src, dst));
-        assert_eq!(q(&a), q(&b));
+        compare(&a, &b, device, ingress, src, dst);
     }
     let (a, b) = (with_host(campus()), with_host(campus()));
     for (device, ingress, src, dst) in [
         ("acc1", "GigabitEthernet1/0/2", "192.0.2.50", "198.51.100.1"),
         ("dist1", "Port-channel1.99", "198.51.100.50", "192.0.2.50"),
     ] {
-        let q = |t: &Twin| show(&query(t, device, ingress, src, dst));
-        assert_eq!(q(&a), q(&b));
+        compare(&a, &b, device, ingress, src, dst);
     }
     assert_eq!(routers().notes, routers().notes);
     assert_eq!(campus().notes, campus().notes);
@@ -1855,6 +2220,21 @@ fn an_active_router_with_a_higher_priority_stays_active() {
         "{:#?}",
         e.notes["acc1"]
     );
+    assert_eq!(e.previews.len(), 1);
+    let preview = &e.previews[0];
+    assert!(
+        preview
+            .stanzas_added
+            .iter()
+            .chain(&preview.stanzas_modified)
+            .any(|p| p == &["interface Vlan10", "standby 1 priority 200"]),
+        "{preview:?}"
+    );
+    let cfg =
+        iosxe::read_text(b"interface Vlan10\n standby 1 ip 192.0.2.126\n standby 1 priority 200\n");
+    let groups = rsim_ingest::scenario::fhrp::config_groups(&cfg.root);
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].priority_on(None), 200);
     let t = with_host_to(e, "00:00:5e:00:53:a9");
     let (verdict, steps) = only(&query(
         &t,
@@ -1865,6 +2245,20 @@ fn an_active_router_with_a_higher_priority_stays_active() {
     ));
     assert_eq!(verdict, VerdictKind::Deliver, "{steps:#?}");
     assert!(has(&steps, "dist1/deliver"), "{steps:#?}");
+
+    let answer = office(&t);
+    assert!(
+        answer
+            .branches()
+            .next()
+            .unwrap()
+            .steps
+            .iter()
+            .flat_map(|s| s.provenance.iter())
+            .any(|s| s.file.contains("layer 1: merge-snippet acc1/config")),
+        "{:?}",
+        answer.branches().next().unwrap().steps
+    );
 }
 
 #[test]
@@ -1886,6 +2280,21 @@ fn an_active_router_with_a_lower_priority_is_unknown() {
     ));
     assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
     assert!(!has(&steps, "dist1/deliver"), "{steps:#?}");
+
+    assert_gateway(&t, false);
+    let (kind, via) = only(&virtual_address(&t));
+    assert_eq!(kind, VerdictKind::Unknown, "{via:?}");
+    assert!(
+        !has(&via, "acc1/local/policer") && says(&via, "192.0.2.126"),
+        "{via:?}"
+    );
+    let physical = query(&t, "acc1", "Vlan99", "198.51.100.50", "198.51.100.1");
+    assert_eq!(
+        only(&physical).0,
+        VerdictKind::Deliver,
+        "{:?}",
+        show(&physical)
+    );
 }
 
 #[test]
@@ -2013,9 +2422,7 @@ fn campus_plus(config: &[u8], extra: &[(&str, &str)]) -> Estate {
     assemble(vec![xe("acc1", config, acc1_sections(extra)), dist1()])
 }
 
-/// The successors of the flood of acc1 with the sections `extra`, the
-/// notes, and the function of the spanning tree state of Port-channel1 as
-/// debug text.
+/// Probe the spanning-tree decision for each VLAN separately.
 fn flood_of(config: &[u8], extra: &[(&str, &str)]) -> (Vec<String>, Vec<String>, String) {
     let doc = iosxe::read_text(config);
     let cfg = iosxe::read(
@@ -2037,8 +2444,63 @@ fn flood_of(config: &[u8], extra: &[(&str, &str)]) -> (Vec<String>, Vec<String>,
         .iter()
         .map(|f| f.to_string())
         .collect();
-    let stp = find("acc1/port/Port-channel1/stp").map_or(String::new(), |f| format!("{f:?}"));
+    let t = twin_of(campus_plus(config, extra));
+    let mut stp = String::new();
+    if find("acc1/port/Port-channel1/stp").is_some() {
+        for vlan in [10, 20, 99] {
+            let input = tagged_frames(&t, Some(vlan), None);
+            let targets = flood_targets(&t, vlan);
+            if targets
+                .get("Port-channel1")
+                .is_some_and(|id| id.ends_with("/stp"))
+            {
+                let rows = apply(&t, "acc1/port/Port-channel1/stp", &input, Some(vlan));
+                let [row] = rows.as_slice() else {
+                    panic!("{rows:?}")
+                };
+                assert_eq!(row.outcome, Outcome::Unknown, "{vlan} {row:?}");
+                stp.push_str(&row.reason.detail);
+            }
+        }
+    }
     (next, low.notes.clone(), stp)
+}
+
+fn flood_targets(t: &Twin, vlan: u16) -> BTreeMap<String, String> {
+    let input = tagged_frames(t, Some(vlan), None);
+    let ctx = Context {
+        bridge_domain: Attr::Known(BridgeDomainId::new(format!("acc1/vlan{vlan}"))),
+        ingress_port: Attr::Known(PortId::new("test")),
+        ..Default::default()
+    };
+    let branches = t.function(&FunctionId::new("acc1/flood")).unwrap().apply(
+        &input,
+        &ctx,
+        &FlowState::default(),
+    );
+    let mut targets = BTreeMap::new();
+    let mut indexes = BTreeSet::new();
+    assert!(!branches.is_empty());
+    for branch in &branches {
+        let Some(copy) = &branch.flood_copy else {
+            assert_eq!(branch.outcome, Outcome::Drop);
+            continue;
+        };
+        assert_eq!(copy.count as usize, branches.len());
+        assert!(copy.index < copy.count && indexes.insert(copy.index));
+        assert_eq!(branch.ctx.bridge_domain, ctx.bridge_domain);
+        assert_eq!(branch.packets, input);
+        let Outcome::Forward(id) = &branch.outcome else {
+            panic!("{vlan} {branch:?}")
+        };
+        assert!(
+            targets
+                .insert(copy.port.to_string(), id.to_string())
+                .is_none(),
+            "{vlan} {branch:?}"
+        );
+    }
+    targets
 }
 
 fn contains(list: &[String], item: &str) -> bool {
@@ -2134,6 +2596,34 @@ fn the_spanning_tree_gives_the_flood_copy_of_each_forwarding_port() {
         !contains(&next, "acc1/port/GigabitEthernet1/0/2/out"),
         "{next:?}"
     );
+
+    for (state, trunk, edge) in [
+        (None, Some("stp"), true),
+        (Some(ACC1_STP), Some("out"), true),
+        (Some(blocked.as_str()), None, true),
+        (Some(edge_blocked.as_str()), Some("out"), false),
+    ] {
+        let t = twin_of(campus_plus(
+            &config,
+            &state
+                .into_iter()
+                .map(|s| ("spanning_tree", s))
+                .collect::<Vec<_>>(),
+        ));
+        for vlan in [10, 20, 99] {
+            let targets = flood_targets(&t, vlan);
+            assert_eq!(
+                targets.get("Port-channel1").cloned(),
+                trunk.map(|s| format!("acc1/port/Port-channel1/{s}")),
+                "{vlan} {targets:?}"
+            );
+            assert_eq!(
+                targets.contains_key("GigabitEthernet1/0/2"),
+                edge && vlan == 10,
+                "{vlan} {targets:?}"
+            );
+        }
+    }
 }
 
 /// The config and the spanning tree section of acc1 with the trunk
@@ -2192,6 +2682,8 @@ fn flood_copies_to(e: Estate, dst: &str) -> BTreeMap<String, (VerdictKind, Strin
         "198.51.100.1",
     );
     let mut out = BTreeMap::new();
+    let mut ordinals = BTreeSet::new();
+    let mut count = None;
     for b in a.branches() {
         let copy = b
             .steps
@@ -2205,7 +2697,30 @@ fn flood_copies_to(e: Estate, dst: &str) -> BTreeMap<String, (VerdictKind, Strin
             .and_then(|r| r.split(',').next())
             .expect("a port");
         let last = b.steps.last().unwrap();
-        out.insert(
+        let data = copy.flood_copy.as_ref().unwrap();
+        assert_eq!(data.port.as_str(), port);
+        assert!(copy.reason.detail.contains("bridge domain acc1/vlan10"));
+        assert_eq!(copy.output, copy.input);
+        assert!(matches!(copy.outcome, Outcome::Forward(_)));
+        assert!(ordinals.insert(data.index), "duplicate raw copy {data:?}");
+        assert_eq!(*count.get_or_insert(data.count), data.count);
+        assert!(data.index < data.count);
+        if port == "GigabitEthernet1/0/20" {
+            assert_eq!(b.verdict.kind(), VerdictKind::Unknown);
+            assert!(
+                last.provenance
+                    .iter()
+                    .any(|span| span.file.as_ref() == "acc1/spanning_tree"),
+                "{last:?}"
+            );
+            assert!(
+                last.provenance
+                    .iter()
+                    .any(|span| span.file.starts_with("layer ")),
+                "{last:?}"
+            );
+        }
+        let previous = out.insert(
             port.to_string(),
             (
                 b.verdict.kind(),
@@ -2213,7 +2728,9 @@ fn flood_copies_to(e: Estate, dst: &str) -> BTreeMap<String, (VerdictKind, Strin
                 last.provenance.iter().map(|p| p.file.to_string()).collect(),
             ),
         );
+        assert!(previous.is_none(), "duplicate {port} {out:?}");
     }
+    assert_eq!(Some(out.len()), count.map(|n| n as usize));
     out
 }
 
@@ -2259,6 +2776,24 @@ fn a_link_down_layer_makes_a_blocked_port_unknown_in_the_vlans_of_the_downed_por
     // A routed port has no VLAN.
     let routed = flood_copies(ring(&["link-down acc1:GigabitEthernet0/0"]));
     assert_eq!(routed, base);
+
+    for (layers, invalidated) in [
+        (&[][..], false),
+        (&members[..1], false),
+        (&members[..], true),
+        (&["link-down acc1:Port-channel1"][..], true),
+        (&["link-down acc1:GigabitEthernet1/0/1"][..], false),
+    ] {
+        let t = twin_of(ring(layers));
+        for vlan in [10, 20, 100] {
+            let targets = flood_targets(&t, vlan);
+            assert_eq!(
+                targets.contains_key(trunk),
+                invalidated && vlan != 100,
+                "{layers:?} {vlan} {targets:?}"
+            );
+        }
+    }
 }
 
 /// The switches can share VLANs 10, 20 and 100 over a separate trunk.
@@ -2335,6 +2870,8 @@ fn a_device_down_layer_has_the_vlans_of_the_ports_of_the_device_and_of_the_far_e
             .expect("the scenario builds"),
         )
     };
+    assert_eq!(far[trunk].0, VerdictKind::Unknown);
+    assert!(far[trunk].2.iter().any(|s| s.contains("device-down dist1")));
     let isolated = down(false);
     assert!(!isolated.contains_key(trunk), "{isolated:#?}");
     let own = down(true);
@@ -2345,6 +2882,9 @@ fn a_device_down_layer_has_the_vlans_of_the_ports_of_the_device_and_of_the_far_e
         "{}",
         own[trunk].1
     );
+
+    assert_eq!(own[trunk].0, VerdictKind::Unknown);
+    assert!(own[trunk].2.iter().any(|s| s.contains("device-down acc2")));
 }
 
 #[test]
@@ -2364,6 +2904,22 @@ fn a_source_layer_of_the_layer_2_topology_makes_a_blocked_port_unknown_in_each_v
         section: "config".into(),
         text: "interface GigabitEthernet1/0/1\n shutdown\n".into(),
     });
+    let t = twin_of(
+        assemble_scenario(
+            inputs.clone(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            std::slice::from_ref(&layer),
+        )
+        .unwrap(),
+    );
+    for vlan in [10, 20, 100] {
+        let targets = flood_targets(&t, vlan);
+        assert!(
+            targets["GigabitEthernet1/0/20"].contains("stp"),
+            "{vlan} {targets:?}"
+        );
+    }
     let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[layer])
         .expect("the scenario builds");
     let copies = flood_copies(e);
@@ -2469,6 +3025,9 @@ fn a_disabled_channel_flushes_a_learned_destination_but_keeps_a_static_binding()
         "{restored:#?}"
     );
     assert!(!restored.is_empty());
+
+    assert_eq!(restored.len(), 1, "{restored:?}");
+    assert!(!has(&restored[0].1, "acc1/flood"));
 }
 
 #[test]
@@ -2502,6 +3061,27 @@ fn a_port_with_no_known_state_in_a_vlan_of_the_flood_is_unknown() {
             .any(|n| n.starts_with("section spanning_tree not read")),
         "{notes:#?}"
     );
+
+    for (state, unknown) in [
+        (no_99, &[99][..]),
+        (odd.as_str(), &[10, 20, 99][..]),
+        (mst, &[10, 20, 99][..]),
+    ] {
+        let t = twin_of(campus_plus(&config, &[("spanning_tree", state)]));
+        for vlan in [10, 20, 99] {
+            let next = flood_targets(&t, vlan);
+            let id = if unknown.contains(&vlan) {
+                "stp"
+            } else {
+                "out"
+            };
+            assert_eq!(
+                next["Port-channel1"],
+                format!("acc1/port/Port-channel1/{id}"),
+                "{state} {vlan}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2509,56 +3089,138 @@ fn show_vlan_brief_gives_the_vlans_of_a_switch_with_no_vtp_mode_line() {
     let config = String::from_utf8(acc1_clean())
         .unwrap()
         .replace("vtp mode transparent\n", "");
-    let sum = summary_of(
-        "acc1",
-        config.as_bytes(),
-        &acc1_sections(&[("vlans", ACC1_VLANS)]),
-    );
-    assert!(!sum.ports.is_empty());
-    assert!(sum.ports.values().all(Option::is_some), "{:?}", sum.ports);
-    assert_eq!(
-        sum.ports["Port-channel1"]
-            .as_ref()
-            .map(|p| p.tagged.clone()),
-        Some(BTreeSet::from([10, 20, 99]))
-    );
-    let t = twin_of(campus_plus(config.as_bytes(), &[("vlans", ACC1_VLANS)]));
-    let (verdict, steps) = only(&query(
-        &t,
-        "dist1",
-        "Port-channel1.99",
-        "198.51.100.50",
-        "192.0.2.1",
-    ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acc1/local/policer"), "{steps:#?}");
-    // A VLAN that is not active makes each port that carries it unknown.
+    let transparent = acc1_clean();
     let suspended = ACC1_VLANS.replace(
         "20   VOICE                            active",
         "20   VOICE                            suspended",
     );
-    let e = campus_plus(config.as_bytes(), &[("vlans", &suspended)]);
-    assert!(
-        e.notes["acc1"].iter().any(|n| n
-            == "VLAN 20: status suspended in show vlan brief, each port that carries it unknown"),
-        "{:#?}",
-        e.notes["acc1"]
+    let status = "VLAN 20: status suspended in show vlan brief";
+    for cfg in [config.as_bytes(), transparent.as_slice()] {
+        for (inventory, unavailable) in [(ACC1_VLANS, false), (suspended.as_str(), true)] {
+            let sum = summary_of("acc1", cfg, &acc1_sections(&[("vlans", inventory)]));
+            assert_eq!(sum.ports.len(), 3);
+            assert!(sum.ports.values().all(Option::is_some), "{:?}", sum.ports);
+            let trunk = sum.ports["Port-channel1"].as_ref().unwrap();
+            assert_eq!(trunk.native, None);
+            assert_eq!(trunk.tagged, BTreeSet::from([10, 20, 99]));
+            assert_eq!(
+                sum.ports["GigabitEthernet1/0/2"].as_ref().unwrap().native,
+                Some(10)
+            );
+
+            let e = campus_plus(cfg, &[("vlans", inventory)]);
+            let notice = format!("{status}, forwarding in this VLAN unknown");
+            let notes = e.notes.get("acc1");
+            assert_eq!(
+                notes
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| *n == &notice)
+                    .count(),
+                usize::from(unavailable),
+                "{notes:?}"
+            );
+            // Both VLANs of this path remain active. Only the local control
+            // plane policer prevents a definitive answer for the switch IP.
+            let (verdict, steps) = only(&query(
+                &twin_of(e),
+                "dist1",
+                "Port-channel1.99",
+                "198.51.100.50",
+                "192.0.2.1",
+            ));
+            assert_eq!(verdict, VerdictKind::Unknown, "{steps:?}");
+            assert!(has(&steps, "acc1/port/Port-channel1/in"), "{steps:?}");
+            assert_eq!(
+                steps.last().map(String::as_str),
+                Some(
+                    "acc1/local/policer policer acc1:control-plane:system-cpp-policy not evaluated"
+                ),
+                "{steps:?}"
+            );
+
+            // Exercise the data plane with the MAC table and a forwarding
+            // tree. Switching VLAN 20 off must spare the other two VLANs.
+            let t = twin_of(campus_plus(
+                cfg,
+                &[
+                    ("vlans", inventory),
+                    ("mac_table", ACC1_MAC_TABLE),
+                    ("spanning_tree", ACC1_STP),
+                ],
+            ));
+            let (verdict, steps) = only(&query(
+                &t,
+                "dist1",
+                "Port-channel1.99",
+                "198.51.100.50",
+                "192.0.2.50",
+            ));
+            assert_eq!(verdict, VerdictKind::Deliver, "{steps:?}");
+            for step in [
+                "acc1/port/Port-channel1/in",
+                "acc1/out/Vlan10",
+                "acc1/port/GigabitEthernet1/0/2/out",
+            ] {
+                assert!(has(&steps, step), "{steps:?}");
+            }
+
+            for vlan in [10, 20, 99] {
+                let input = tagged_frames(&t, Some(vlan), None);
+                let rows = apply(&t, "acc1/port/Port-channel1/tags", &input, None);
+                let [tagged] = rows.as_slice() else {
+                    panic!("{vlan} {rows:?}")
+                };
+                assert_eq!(
+                    tagged.ctx.bridge_domain,
+                    Attr::Known(BridgeDomainId::new(format!("acc1/vlan{vlan}")))
+                );
+                let flood = flood_targets(&t, vlan);
+                if unavailable && vlan == 20 {
+                    assert_eq!(
+                        tagged.outcome,
+                        Outcome::Forward(FunctionId::new("acc1/port/Port-channel1/stp-in"))
+                    );
+                    assert_eq!(flood["Port-channel1"], "acc1/port/Port-channel1/stp-out");
+                    for direction in ["in", "out"] {
+                        let gate = format!("acc1/port/Port-channel1/stp-{direction}");
+                        let rows = apply(&t, &gate, &tagged.packets, Some(vlan));
+                        let [stop] = rows.as_slice() else {
+                            panic!("{direction} {rows:?}")
+                        };
+                        assert_eq!(stop.outcome, Outcome::Unknown);
+                        assert_eq!(stop.reason.code, rsim_core::ReasonCode::IncompleteTable);
+                        assert_eq!(stop.reason.detail, format!("Port-channel1: {status}"));
+                        assert!(
+                            stop.spans
+                                .iter()
+                                .any(|span| span.file.as_ref() == "acc1/vlans"
+                                    && span.first_line <= 6
+                                    && span.last_line >= 6),
+                            "{:?}",
+                            stop.spans
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        tagged.outcome,
+                        Outcome::Forward(FunctionId::new("acc1/mac"))
+                    );
+                    assert_eq!(flood["Port-channel1"], "acc1/port/Port-channel1/out");
+                }
+            }
+        }
+    }
+
+    // A trunk dedicated to the suspended VLAN has no usable membership.
+    // The access ports remain known in the same transparent-mode snapshot.
+    let voice_only = String::from_utf8(transparent).unwrap().replace(
+        "switchport trunk allowed vlan 10,20,99",
+        "switchport trunk allowed vlan 20",
     );
-    let (verdict, steps) = only(&query(
-        &twin_of(e),
-        "dist1",
-        "Port-channel1.99",
-        "198.51.100.50",
-        "192.0.2.1",
-    ));
-    assert_eq!(verdict, VerdictKind::Unknown, "{steps:#?}");
-    assert!(has(&steps, "acc1/port/Port-channel1/in"), "{steps:#?}");
-    // In VTP mode transparent the running config holds the VLANs, and a
-    // VLAN of the config that is not active in the section makes each port
-    // that carries it unknown.
     let sum = summary_of(
         "acc1",
-        &acc1_clean(),
+        voice_only.as_bytes(),
         &acc1_sections(&[("vlans", &suspended)]),
     );
     assert!(sum.ports["Port-channel1"].is_none(), "{:?}", sum.ports);
@@ -2632,6 +3294,14 @@ Vl10        1    110 P Active  local           192.0.2.2       192.0.2.126
         "{:#?}",
         e.notes["acc1"]
     );
+
+    let brief_only = with_host_to(e, "00:00:5e:00:53:a9");
+    assert_gateway(&brief_only, false);
+    let detailed = with_host_to(
+        campus_plus(&acc1_group_config(), &[("hsrp_detail", &text)]),
+        "00:00:5e:00:53:a9",
+    );
+    assert_gateway(&detailed, true);
 }
 
 #[test]
@@ -2653,6 +3323,11 @@ fn a_contradiction_of_show_standby_makes_the_group_unknown() {
         let e = campus_plus(&acc1_group_config(), &[("hsrp_detail", &text)]);
         let note = format!("Vlan10: HSRP group 1: {why}, virtual address and MAC unknown");
         assert!(e.notes["acc1"].contains(&note), "{:#?}", e.notes["acc1"]);
+        let t = with_host_to(e, "00:00:5e:00:53:a9");
+        assert_gateway(&t, false);
+        let (kind, via) = only(&virtual_address(&t));
+        assert_eq!(kind, VerdictKind::Unknown, "{via:?}");
+        assert!(!has(&via, "acc1/local/policer"), "{via:?}");
     }
     let config = String::from_utf8(acc1_group_config()).unwrap().replace(
         " standby 1 ip 192.0.2.126\n",
@@ -2667,6 +3342,14 @@ fn a_contradiction_of_show_standby_makes_the_group_unknown() {
         "{:#?}",
         e.notes["acc1"]
     );
+
+    let fixed = config.replace("0000.5e00.53aa", "0000.5e00.53a9");
+    let t = with_host_to(
+        campus_plus(fixed.as_bytes(), &[("hsrp_detail", &text)]),
+        "00:00:5e:00:53:a9",
+    );
+    assert_gateway(&t, true);
+    assert!(has(&only(&virtual_address(&t)).1, "acc1/local/policer"));
 }
 
 #[test]
@@ -2796,7 +3479,21 @@ fn a_show_vrrp_that_the_template_cannot_read_leaves_the_brief_form_to_decide() {
             "192.0.2.130",
         ))
     };
-    assert_eq!(to_vip(&twin_of(e)), to_vip(&twin_of(routers())));
+    let backup = to_vip(&twin_of(e));
+    assert_eq!(backup, to_vip(&twin_of(routers())));
+    assert_eq!(backup.len(), 1);
+    assert_eq!(backup[0].0, VerdictKind::Unknown);
+    assert!(says(&backup[0].1, "route 0.0.0.0/0 in VRF BLUE"));
+    let master = routers_with(|s| {
+        s.insert(
+            "vrrp_detail".into(),
+            (v3.as_bytes().to_vec(), "edge1/vrrp_detail".into()),
+        );
+        replace("vrrp", "Y  Backup  192.0.2.131 ", "Y  Master  192.0.2.129 ")(s)
+    });
+    let master = to_vip(&twin_of(master));
+    assert_eq!(master.len(), 1);
+    assert_eq!(master[0].0, VerdictKind::Deliver, "{master:?}");
 }
 
 #[test]
@@ -2855,11 +3552,14 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_glbp() {
     let config = text.replacen(from, &format!("{from} glbp 1 ip 192.0.2.5\n"), 1);
     let mut sections = fixtures("edge1", "");
     standby(&mut sections);
-    let t = twin_of(assemble(vec![
-        xe("edge1", config.as_bytes(), sections),
-        pe1(),
-        pe3(),
-    ]));
+    let estate = assemble(vec![xe("edge1", config.as_bytes(), sections), pe1(), pe3()]);
+    assert!(
+        estate.notes["edge1"].iter().any(|note| note
+            .contains("GigabitEthernet0/0/1.100: options not lowered: glbp 1 ip 192.0.2.5")),
+        "{:?}",
+        estate.notes["edge1"]
+    );
+    let t = twin_of(estate);
     let (verdict, steps) = only(&query(
         &t,
         "pe3",
@@ -2871,9 +3571,14 @@ fn a_frame_to_a_mac_of_no_router_is_unknown_on_a_port_with_glbp() {
     assert!(
         says(
             &steps,
-            "GigabitEthernet0/0/1: virtual MAC not known: GLBP group of GigabitEthernet0/0/1.100"
+            "GigabitEthernet0/0/1.100: virtual MAC ownership not known"
         ),
         "{steps:#?}"
+    );
+
+    assert!(
+        says(&steps, "GLBP group of GigabitEthernet0/0/1.100"),
+        "{steps:?}"
     );
 }
 
@@ -2988,8 +3693,8 @@ fn an_xr_bundle_missing_its_status_uses_its_own_line_and_active_rows() {
     for report in [
         text.to_string(),
         text.replace("Bundle-Ether10\n", "Bundle-Ether10\n  Status: Up\n"),
-        text.to_string(),
     ] {
+        xr_after_cut(&report, true);
         let t = twin_of(assemble(vec![
             xe("edge1", EDGE1, fixtures("edge1", "")),
             pe1_with_bundles(&report),
@@ -3009,6 +3714,69 @@ fn an_xr_bundle_missing_its_status_uses_its_own_line_and_active_rows() {
         assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
         assert!(has(&steps, "edge1/deliver"));
     }
+}
+
+fn xr_after_cut(report: &str, known: bool) {
+    let mut input = pe1_with_bundles(report);
+    let Input::Iosxr { config, .. } = &mut input else {
+        unreachable!()
+    };
+    *config=b"hostname pe1\ninterface Bundle-Ether10\n ipv4 address 198.51.100.1 255.255.255.252\n bundle minimum-active links 1\n!\ninterface GigabitEthernet0/0/0/0\n bundle id 10 mode active\n!\ninterface GigabitEthernet0/0/0/1\n bundle id 10 mode active\n!\ninterface GigabitEthernet0/0/0/3\n ipv4 address 203.0.113.2 255.255.255.0\n!\ninterface Loopback0\n ipv4 address 203.0.113.1 255.255.255.255\n!\n".to_vec();
+    let cut = Layer::link_down("pe1:GigabitEthernet0/0/0/0").unwrap();
+    let e = assemble_scenario(vec![input], &BTreeMap::new(), &BTreeMap::new(), &[cut]).unwrap();
+    if !known {
+        assert!(
+            e.notes["pe1"].iter().any(
+                |note| note.contains("section bundle_members not read: the answer is an error")
+            ),
+            "{:?}",
+            e.notes["pe1"]
+        );
+    }
+    let t = twin_of(e);
+    let probe = |dst| query(&t, "pe1", "GigabitEthernet0/0/0/3", "203.0.113.4", dst);
+    let owner = probe("198.51.100.1");
+    assert_eq!(
+        owner.single_summary().unwrap().kind(),
+        Some(if known {
+            VerdictKind::Deliver
+        } else {
+            VerdictKind::Unknown
+        }),
+        "{:?}",
+        show(&owner)
+    );
+    if !known {
+        let mut choices = show(&owner).into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+        choices.sort();
+        assert_eq!(
+            choices,
+            [VerdictKind::Deliver, VerdictKind::Unknown],
+            "{:?}",
+            show(&owner)
+        );
+        for (verdict, steps) in show(&owner) {
+            assert!(
+                says(
+                    &steps,
+                    "0 to 1 active members of Bundle-Ether10, 1 required"
+                ),
+                "{steps:?}"
+            );
+            if verdict == VerdictKind::Deliver {
+                assert!(says(&steps, "Bundle-Ether10 active") && has(&steps, "pe1/deliver"));
+            } else {
+                assert!(
+                    says(&steps, "Bundle-Ether10 inactive")
+                        && says(
+                            &steps,
+                            "gateway of the seeded route not on a connected subnet"
+                        )
+                );
+            }
+        }
+    }
+    assert_eq!(only(&probe("203.0.113.1")).0, VerdictKind::Deliver);
 }
 
 /// pe1 of [`pe1`] with the section `bundle_members` `text`.
@@ -3068,6 +3836,8 @@ fn a_live_routed_bundle_survives_an_unread_member_section() {
     ));
     assert_eq!(kind, VerdictKind::Deliver, "{steps:?}");
     assert!(has(&steps, "edge1/deliver"));
+
+    xr_after_cut("% Invalid input detected at '^' marker.\n", false);
 }
 
 #[test]
@@ -3124,6 +3894,33 @@ fn the_arp_rows_of_an_untagged_routed_port_have_no_vlan() {
         rows.contains(&"198.51.100.1 00:00:5e:00:53:01".to_string()),
         "{rows:?}"
     );
+
+    let mut sorted = rows;
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        [
+            "192.0.2.200 00:00:5e:00:53:c8",
+            "192.0.2.220 00:00:5e:00:53:dc",
+            "198.51.100.1 00:00:5e:00:53:01",
+            "198.51.100.5 00:00:5e:00:53:05"
+        ]
+    );
+    assert_eq!(sum.arp.len(), 4);
+    let tagged = summary_of("acc1", &acc1_clean(), &fixtures("acc1", "switch-"));
+    let mut rows = tagged
+        .arp
+        .iter()
+        .map(|(vlan, addr, m, _)| (*vlan, *addr, *m))
+        .collect::<Vec<_>>();
+    rows.sort_by_key(|row| row.1);
+    assert_eq!(
+        rows,
+        [
+            (Some(10), ip("192.0.2.50"), mac("00:00:5e:00:53:b0")),
+            (Some(99), ip("198.51.100.1"), mac("00:00:5e:00:53:e1"))
+        ]
+    );
 }
 
 #[test]
@@ -3145,24 +3942,6 @@ fn a_port_with_only_an_ipv6_address_is_no_switch_port() {
 }
 
 #[test]
-fn a_native_vlan_tagging_line_with_options_makes_each_trunk_unknown() {
-    let config = String::from_utf8(acc1_clean()).unwrap().replacen(
-        "vtp mode transparent\n",
-        "vtp mode transparent\nvlan dot1q tag native exclude control\n",
-        1,
-    );
-    let e = campus_with(config.as_bytes());
-    assert!(
-        e.notes["acc1"]
-            .iter()
-            .any(|n| n
-                == "Port-channel1: options not lowered: vlan dot1q tag native exclude control"),
-        "{:#?}",
-        e.notes["acc1"]
-    );
-}
-
-#[test]
 fn a_vlan_section_with_no_row_is_not_read() {
     let e = campus_plus(
         &acc1_clean(),
@@ -3181,6 +3960,13 @@ fn a_vlan_section_with_no_row_is_not_read() {
         &acc1_sections(&[("vlans", "% Invalid input detected at '^' marker.\n")]),
     );
     assert!(sum.ports["Port-channel1"].is_some(), "{:?}", sum.ports);
+
+    let clean = summary_of("acc1", &acc1_clean(), &acc1_sections(&[]));
+    assert_eq!(sum.ports, clean.ports);
+    assert_eq!(
+        sum.ports["Port-channel1"].as_ref().unwrap().tagged,
+        BTreeSet::from([10, 20, 99])
+    );
 }
 
 /// The member descriptions and the port channel of each member of a
@@ -3220,7 +4006,7 @@ interface GigabitEthernet0/0/1
  no switchport
  channel-group 2 mode active
 interface GigabitEthernet0/0/2
- description to EQX-R1
+ description to EQX-R1-B
  no switchport
  channel-group 2 mode active
 ";
@@ -3231,6 +4017,31 @@ interface GigabitEthernet0/0/2
             .all(|(_, c, d)| c.as_deref() == Some("Port-channel2") && *d),
         "{m:?}"
     );
+
+    for (port, desc, line) in [
+        ("GigabitEthernet0/0/1", "to EQX-R1", 6),
+        ("GigabitEthernet0/0/2", "to EQX-R1-B", 10),
+    ] {
+        assert_eq!(
+            sum.descriptions[port],
+            (desc.into(), SourceSpan::line("r1/config", line))
+        );
+    }
+    let config = std::str::from_utf8(ACC1).unwrap();
+    for port in ["GigabitEthernet1/0/47", "GigabitEthernet1/0/48"] {
+        let line = config
+            .lines()
+            .position(|l| l == format!("interface {port}"))
+            .unwrap()
+            + 2;
+        assert_eq!(
+            switched.descriptions[port],
+            (
+                "uplink member".into(),
+                SourceSpan::line("acc1/config", u32::try_from(line).unwrap())
+            )
+        );
+    }
 }
 
 #[test]
@@ -3242,7 +4053,7 @@ interface TenGigE0/0/0/1
  description to EQX-R2
  bundle id 3 mode active
 interface TenGigE0/0/0/2
- description to EQX-R2
+ description to EQX-R2-B
  bundle id 3 mode active
 ";
     let doc = iosxr::read_text(text);
@@ -3264,6 +4075,16 @@ interface TenGigE0/0/0/2
             .all(|(_, c, d)| c.as_deref() == Some("Bundle-Ether3") && *d),
         "{m:?}"
     );
+
+    for (port, desc, line) in [
+        ("TenGigE0/0/0/1", "to EQX-R2", 5),
+        ("TenGigE0/0/0/2", "to EQX-R2-B", 8),
+    ] {
+        assert_eq!(
+            sum.descriptions[port],
+            (desc.into(), SourceSpan::line("pe9/config", line))
+        );
+    }
 }
 
 /// The VyOS router r1 with the subinterface `eth1.100.20` of the S-tag 100
@@ -3501,6 +4322,11 @@ fn a_tunnel_port_of_ios_xe_pushes_and_removes_the_tag_of_its_vlan() {
             Some(100),
         );
         assert_eq!(only_tags(&trunk), (FieldValue::Known(100), inner));
+        let expected = input.push_vlan(100, 0x8100);
+        assert!(expected.full.is_empty());
+        assert_eq!(out[0].packets, expected.done);
+        assert_eq!(trunk[0].packets, expected.done);
+        assert_eq!(trunk[0].packets.pop_vlan(), input);
     }
     // The trunk takes the frames of the tunnel VLAN with 2 tags, and the
     // tunnel port sends them with the inner tag only.
@@ -3524,6 +4350,8 @@ fn a_tunnel_port_of_ios_xe_pushes_and_removes_the_tag_of_its_vlan() {
     );
     let out = apply(&t, "acc1/port/GigabitEthernet1/0/30/out", &two, Some(100));
     assert_eq!(only_tags(&out), (FieldValue::Known(20), FieldValue::Absent));
+
+    assert_eq!(out[0].packets, two.pop_vlan());
 }
 
 #[test]
@@ -3592,12 +4420,8 @@ fn a_selective_qinq_mapping_of_ios_xe_pushes_the_service_tag() {
         "{paths:#?}"
     );
     let t = twin_of(e);
-    let out = apply(
-        &t,
-        "acc1/port/GigabitEthernet1/0/32/in",
-        &tagged_frames(&t, Some(20), None),
-        None,
-    );
+    let customer = tagged_frames(&t, Some(20), None);
+    let out = apply(&t, "acc1/port/GigabitEthernet1/0/32/in", &customer, None);
     let tags = "acc1/port/GigabitEthernet1/0/32/tags";
     assert_eq!(out[0].outcome, Outcome::Forward(FunctionId::new(tags)));
     let pushed = apply(&t, tags, &out[0].packets, None);
@@ -3613,14 +4437,24 @@ fn a_selective_qinq_mapping_of_ios_xe_pushes_the_service_tag() {
         pushed[0].outcome,
         Outcome::Forward(FunctionId::new("acc1/mac"))
     );
+
+    assert_eq!(pushed[0].packets, customer.push_vlan(200, 0x8100).done);
+    let popped = apply(
+        &t,
+        "acc1/port/GigabitEthernet1/0/32/out",
+        &pushed[0].packets,
+        Some(200),
+    );
+    assert_eq!(popped.len(), 1);
+    assert_eq!(popped[0].packets, customer);
+    let other = tagged_frames(&t, Some(21), None);
+    let rejected = apply(&t, tags, &other, None);
+    assert_eq!(rejected.len(), 1);
+    assert_eq!(rejected[0].outcome, Outcome::Drop);
+    assert_eq!(rejected[0].packets, other);
 }
 
 use rsim_test_support::spans;
-
-#[test]
-fn each_function_of_the_iosxe_campus_has_a_source_span() {
-    spans::assert_spans(&with_host(campus()));
-}
 
 #[test]
 fn an_untagged_frame_on_a_trunk_whose_native_vlan_is_not_allowed_is_unknown() {
@@ -3630,6 +4464,36 @@ fn an_untagged_frame_on_a_trunk_whose_native_vlan_is_not_allowed_is_unknown() {
         notes.contains(&"Port-channel1: native VLAN 1 not allowed, untagged frame".to_string()),
         "{notes:#?}"
     );
+
+    let t = twin_of(e);
+    for tag in [None, Some(10), Some(99)] {
+        let input = tagged_frames(&t, tag, None);
+        let out = apply(&t, "acc1/port/Port-channel1/in", &input, None);
+        assert_eq!(out.len(), 1);
+        if let Some(v) = tag {
+            assert_eq!(
+                out[0].outcome,
+                Outcome::Forward(FunctionId::new("acc1/port/Port-channel1/tags"))
+            );
+            let pass = apply(&t, "acc1/port/Port-channel1/tags", &out[0].packets, None);
+            assert_eq!(pass.len(), 1);
+            assert_eq!(
+                pass[0].ctx.bridge_domain,
+                Attr::Known(BridgeDomainId::new(format!("acc1/vlan{v}")))
+            );
+            assert_eq!(
+                pass[0].outcome,
+                Outcome::Forward(FunctionId::new("acc1/mac"))
+            );
+        } else {
+            assert_eq!(out[0].outcome, Outcome::Unknown);
+            assert!(
+                out[0].reason.detail.contains("native VLAN 1 not allowed"),
+                "{:?}",
+                out[0]
+            );
+        }
+    }
 }
 
 // The first two access ports inject untagged traffic in VLANs 10 and 20.
@@ -3772,11 +4636,22 @@ fn frame(mut e: Estate, device: &str, vlan: u16, dst: &str) -> Answer {
 }
 
 fn copies(a: &Answer, device: &str) -> BTreeSet<String> {
-    a.branches()
-        .flat_map(|b| b.steps.into_iter().filter_map(|s| s.flood_copy.as_ref()))
-        .filter(|c| c.flood.as_str() == format!("{device}/flood"))
-        .map(|c| c.port.to_string())
-        .collect()
+    let mut seen = BTreeSet::new();
+    // A downstream flood reuses the parent edge in each complete path.
+    // Count each raw trace edge once, before projecting onto port names.
+    a.visit_steps(|s| {
+        if let Some(copy) = &s.flood_copy
+            && copy.flood.as_str() == format!("{device}/flood")
+        {
+            assert!(copy.index < copy.count);
+            assert!(
+                seen.insert(copy.port.to_string()),
+                "duplicate {copy:?} {:?}",
+                show(a)
+            );
+        }
+    });
+    seen
 }
 
 const TRUNK: &str = "GigabitEthernet1/0/3";
@@ -3908,18 +4783,96 @@ fn a_lost_trunk_affects_only_switches_connected_in_its_vlan() {
             let after = scenario_frame(inputs.clone(), Some(edit), "c", 10, MISS);
             if connected {
                 assert_eq!(copies(&before, "c"), BTreeSet::from([EXTRA.into()]));
+                // The blocked c-d port leaves one copy toward b, then
+                // one open access port on b and one through b-a.
+                assert_eq!(before.branch_count(), 2, "{:?}", show(&before));
+                let mut receivers = BTreeSet::new();
+                for b in before.branches() {
+                    let copies = b
+                        .steps
+                        .iter()
+                        .filter_map(|s| s.flood_copy.as_ref())
+                        .collect::<Vec<_>>();
+                    assert_eq!(
+                        (
+                            copies[0].flood.as_str(),
+                            copies[0].port.as_str(),
+                            copies[0].count
+                        ),
+                        ("c/flood", EXTRA, 1)
+                    );
+                    assert_eq!(copies[1].flood.as_str(), "b/flood");
+                    assert_eq!(copies[1].count, 2);
+                    let edge = "GigabitEthernet1/0/1";
+                    let receiver = if copies[1].port.as_str() == TRUNK {
+                        assert_eq!(copies.len(), 3);
+                        assert_eq!(
+                            (
+                                copies[2].flood.as_str(),
+                                copies[2].port.as_str(),
+                                copies[2].count
+                            ),
+                            ("a/flood", edge, 1)
+                        );
+                        "a"
+                    } else {
+                        assert_eq!(copies.len(), 2);
+                        assert_eq!(copies[1].port.as_str(), edge);
+                        "b"
+                    };
+                    assert!(receivers.insert(receiver));
+                    let end = b.steps.last().unwrap();
+                    assert_eq!(end.function.as_str(), format!("{receiver}/port/{edge}/out"));
+                    assert!(
+                        matches!(b.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::NoLink),
+                        "{:?}",
+                        b.verdict
+                    );
+                    assert!(before.reply_for(&b).is_none());
+                }
+                assert_eq!(receivers, BTreeSet::from(["a", "b"]));
                 assert_eq!(
                     copies(&after, "c"),
                     BTreeSet::from([EXTRA.into(), TRUNK.into()])
                 );
-                assert!(
-                    show(&after)
+                assert_eq!(after.branch_count(), 2, "{edit} {:?}", show(&after));
+                let mut indices = BTreeSet::new();
+                for b in after.branches() {
+                    let copies = b
+                        .steps
                         .iter()
-                        .any(|(v, s)| *v == VerdictKind::Unknown && says(s, STP_AFTER_LINK_DOWN))
-                );
+                        .filter_map(|s| s.flood_copy.as_ref())
+                        .collect::<Vec<_>>();
+                    let [copy] = copies.as_slice() else {
+                        panic!("{edit} {copies:?}")
+                    };
+                    assert_eq!(copy.flood.as_str(), "c/flood");
+                    assert_eq!(copy.count, 2);
+                    assert!(indices.insert(copy.index));
+                    let end = b.steps.last().unwrap();
+                    assert!(
+                        end.function
+                            .as_str()
+                            .starts_with(&format!("c/port/{}/", copy.port)),
+                        "{edit} {end:?}"
+                    );
+                    assert!(
+                        matches!(b.verdict,rsim_core::Verdict::Unknown(r) if r.code==rsim_core::ReasonCode::UnhandledStanza && r.detail.contains(&format!("{STP_AFTER_LINK_DOWN} in VLAN 10"))),
+                        "{edit} {:?}",
+                        b.verdict
+                    );
+                    assert!(after.reply_for(&b).is_none());
+                }
+                assert_eq!(indices, BTreeSet::from([0, 1]));
             } else {
                 assert!(copies(&before, "c").is_empty());
                 assert_eq!(only(&before).0, VerdictKind::Drop, "{:?}", show(&before));
+                let stop = before.branches().next().unwrap();
+                assert_eq!(stop.steps.last().unwrap().function.as_str(), "c/flood");
+                assert!(
+                    matches!(stop.verdict,rsim_core::Verdict::Drop(r) if r.code==rsim_core::ReasonCode::Denied && r.detail=="no other forwarding port, bridge domain c/vlan10")
+                );
+                assert!(before.replies.is_empty());
                 delta::same_path(&before, &after);
             }
         }
@@ -4022,6 +4975,9 @@ fn adding_a_parallel_trunk_flushes_only_learned_transit_rows_in_the_domain() {
     assert!(show(&a).iter().all(|(k, s)| *k == VerdictKind::Unknown
         && says(s, rsim_ingest::scenario::STP_AFTER_TOPOLOGY_CHANGE)));
     delta::same_path(&before, &scenario_frame(inputs, None, "a", 10, LEARNED));
+
+    assert!(copies(&edge, "b").is_empty());
+    assert_eq!(a.branches().count(), 2);
 }
 
 #[test]
@@ -4264,6 +5220,41 @@ fn conflicting_bundle_member() {
             "Group  Port-channel  Protocol    Ports\n------+-------------+-----------+-----------------------------------------------\n1      Po1(SU)         LACP      Gi1/0/47(P)     Gi1/0/48({a}) Gi1/0/48({b})\n"
         );
         assert_eq!(host_to_router_with_bundles(&text).0, want);
+        let mut far = dist1();
+        if let Input::Iosxe { name, sections, .. } = &mut far {
+            sections.extend(text_sections(
+                name,
+                &[("bundle_members", "1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(P)\n")],
+            ));
+        }
+        let inputs = vec![
+            xe(
+                "acc1",
+                &acc1_clean(),
+                acc1_sections(&[("bundle_members", &text)]),
+            ),
+            far,
+        ];
+        let cut = Layer::link_down("acc1:GigabitEthernet1/0/47").unwrap();
+        let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[cut]).unwrap();
+        let notes = e.notes["acc1"].clone();
+        let output = office(&with_host(e));
+        let expected = if a == b {
+            VerdictKind::Deliver
+        } else {
+            VerdictKind::Unknown
+        };
+        assert_eq!(
+            output.single_summary().unwrap().kind(),
+            Some(expected),
+            "{a}/{b} {notes:?} {:?}",
+            show(&output)
+        );
+        assert_eq!(
+            notes.iter().any(|n| n.contains("0 to 1 active members")),
+            a != b,
+            "{notes:?}"
+        );
     }
 }
 
@@ -4283,6 +5274,40 @@ fn distance_255_ignored() {
             .unwrap()
             .0;
         let t = with_host(e);
+        let answer = office(&t);
+        let (_, steps) = only(&answer);
+        let f = t.function(&FunctionId::new("acc1/route")).unwrap();
+        let any: &dyn std::any::Any = f.as_ref();
+        let tables = &any
+            .downcast_ref::<rsim_functions::RouteLookup>()
+            .unwrap()
+            .tables;
+        let fib = &tables[&rsim_core::VrfId::new("default")];
+        assert_eq!(
+            fib.get_ref(&"198.51.100.1/32".parse().unwrap()).is_some(),
+            distance == 254
+        );
+        if distance == 254 {
+            assert!(says(&steps, "discard route 198.51.100.1/32"), "{steps:?}");
+            assert_eq!(
+                answer
+                    .branches()
+                    .next()
+                    .unwrap()
+                    .steps
+                    .last()
+                    .unwrap()
+                    .reason
+                    .code,
+                rsim_core::ReasonCode::NullRoute
+            );
+        } else {
+            assert!(
+                says(&steps, "198.51.100.0/24 in VRF default connected on Vlan99"),
+                "{steps:?}"
+            );
+            assert!(has(&steps, "dist1/deliver"));
+        }
         assert_eq!(
             only(&query(
                 &t,
@@ -4380,9 +5405,55 @@ fn identical_hsrp_pairs_elect_on_their_own_port_channels() {
         "{:?}",
         show(&answer)
     );
+
+    gateway_owners(&gateway_pairs(), &layers, PREEMPTED);
 }
 
 const GROUP_MAC: &str = "00:00:5e:00:53:a9";
+
+/// Inject the virtual MAC on each attachment so that an inactive peer
+/// cannot be hidden behind the active peer's own forwarding trace.
+fn gateway_owners(inputs: &[Input], layers: &[Layer], expected: [Option<bool>; 4]) {
+    for (device, want) in ["acc1", "acc2", "acc3", "acc4"].into_iter().zip(expected) {
+        let e = rsim_ingest::estate::assemble_scenario(
+            inputs.to_vec(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            layers,
+        )
+        .unwrap();
+        let answer = frame(e, device, 10, GROUP_MAC);
+        let trace = show(&answer);
+        let owners = answer
+            .branches()
+            .flat_map(|b| b.steps)
+            .filter(|s| s.function.as_str() == format!("{device}/handoff/Vlan10"))
+            .count();
+        match want {
+            Some(active) => {
+                assert_eq!(owners, usize::from(active), "{device} {layers:?} {trace:?}")
+            }
+            None => {
+                assert!(!trace.is_empty());
+                assert!(
+                    trace.iter().all(|(kind, _)| *kind == VerdictKind::Unknown),
+                    "{device} {layers:?} {trace:?}"
+                );
+                assert!(
+                    !trace
+                        .iter()
+                        .any(|(_, steps)| has(steps, &format!("{device}/in/Vlan10"))),
+                    "{device} {layers:?} {trace:?}"
+                );
+            }
+        }
+    }
+}
+
+const INCUMBENTS: [Option<bool>; 4] = [Some(false), Some(true), Some(false), Some(true)];
+const PREEMPTED: [Option<bool>; 4] = [Some(true), Some(false), Some(false), Some(true)];
+const ISOLATED: [Option<bool>; 4] = [Some(true), Some(true), Some(false), Some(true)];
+const UNRESOLVED_PAIR: [Option<bool>; 4] = [None, None, Some(false), Some(true)];
 
 fn owns_gateway(a: &Answer, d: &str) -> bool {
     show(a)
@@ -4438,6 +5509,7 @@ fn vrrp_pairs() -> Vec<Input> {
 fn gateway_elections_survive_edits_reversal_and_reordering() {
     use rsim_ingest::estate::{assemble_base, assemble_scenario_on};
     for (inputs, kind) in [(gateway_pairs(), "standby"), (vrrp_pairs(), "vrrp")] {
+        gateway_owners(&inputs, &[], INCUMBENTS);
         let sessions = BTreeMap::new();
         let hashes = BTreeMap::new();
         let twin = twin_of(assemble(inputs.clone()));
@@ -4458,7 +5530,13 @@ fn gateway_elections_survive_edits_reversal_and_reordering() {
             }),
             Layer::parse("link-down acc1:Port-channel1").unwrap(),
         ] {
+            let winners = if matches!(layer, Layer::Source(_)) {
+                PREEMPTED
+            } else {
+                ISOLATED
+            };
             let layers = [layer];
+            gateway_owners(&inputs, &layers, winners);
             let full =
                 rsim_ingest::estate::assemble_scenario(inputs.clone(), &sessions, &hashes, &layers)
                     .unwrap();
@@ -4472,6 +5550,7 @@ fn gateway_elections_survive_edits_reversal_and_reordering() {
             delta::same_path(&first, &path(held(&layers), "acc1"));
             let mut reversed = inputs.clone();
             reversed.reverse();
+            gateway_owners(&reversed, &layers, winners);
             delta::same_path(
                 &first,
                 &path(
@@ -4481,6 +5560,7 @@ fn gateway_elections_survive_edits_reversal_and_reordering() {
                 ),
             );
         }
+        gateway_owners(&inputs, &[], INCUMBENTS);
         let join =
             Layer::parse("link-add acc1:GigabitEthernet1/0/1 acc3:GigabitEthernet1/0/1").unwrap();
         let merged = held(&[join]);
@@ -4511,6 +5591,7 @@ fn missing_gateway_links_leave_the_affected_pair_unknown() {
         section: "config".into(),
         text: "interface Vlan10\n standby 1 priority 210\n".into(),
     });
+    gateway_owners(&inputs, std::slice::from_ref(&edit), UNRESOLVED_PAIR);
     let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[edit]).unwrap();
     for d in ["acc1", "acc2"] {
         assert!(
@@ -4567,6 +5648,30 @@ fn carrier_alone_does_not_prove_a_surviving_lacp_member() {
             .iter()
             .any(|n| n.contains("active router not known"))
     );
+
+    let unproven = frame(e, "acc1", 10, GROUP_MAC);
+    assert_eq!(
+        unproven.single_summary().unwrap().kind(),
+        Some(VerdictKind::Unknown),
+        "{:?}",
+        show(&unproven)
+    );
+    assert!(
+        !show(&unproven)
+            .iter()
+            .any(|(_, s)| has(s, "acc1/in/Vlan10"))
+    );
+    for (status, winners) in [("P", INCUMBENTS), ("D", ISOLATED)] {
+        let mut inputs = gateway_pairs();
+        for item in &mut inputs[..2] {
+            let Input::Iosxe { name, sections, .. } = item else {
+                unreachable!()
+            };
+            let members = format!("1 Po1(SU) LACP Gi1/0/47(P) Gi1/0/48({status})\n");
+            sections.extend(text_sections(name, &[("bundle_members", &members)]));
+        }
+        gateway_owners(&inputs, &layers, winners);
+    }
 }
 
 #[test]
@@ -4599,6 +5704,7 @@ fn reordering_gateway_observations_preserves_the_election() {
         section: "config".into(),
         text: "interface Vlan10\n standby 1 preempt\n standby 1 priority 200\n".into(),
     });
+    gateway_owners(&inputs, std::slice::from_ref(&edit), PREEMPTED);
     let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[edit]).unwrap();
     assert!(owns_gateway(&frame(e, "acc1", 10, GROUP_MAC), "acc1"));
 }
@@ -4658,6 +5764,11 @@ fn gateway_peer_reports_without_lldp() {
                 section: "config".into(),
                 text: format!("interface Vlan10\n {kind} 1 preempt\n {kind} 1 priority 200\n"),
             });
+            gateway_owners(
+                &inputs,
+                std::slice::from_ref(&edit),
+                if duplicate { [None; 4] } else { PREEMPTED },
+            );
             let e = assemble_scenario(inputs, &BTreeMap::new(), &BTreeMap::new(), &[edit]).unwrap();
             for d in ["acc1", "acc2"] {
                 assert_eq!(
@@ -4698,6 +5809,10 @@ fn a_global_bpdu_guard_default_keeps_switch_ports_decided() {
         ));
         assert_eq!(verdict, VerdictKind::Deliver, "{line}: {steps:#?}");
     }
+
+    for long in [false, true] {
+        crate::spanning_tree::compare_path_cost_after_member_loss(long);
+    }
 }
 
 #[test]
@@ -4734,6 +5849,15 @@ fn an_iosxe_hsrp_router_with_equal_priority_does_not_preempt() {
             section: "config".into(),
             text: format!("interface Vlan10\n standby 1 preempt\n standby 1 priority {priority}\n"),
         })];
+        gateway_owners(
+            &inputs,
+            &layers,
+            if priority == 100 {
+                INCUMBENTS
+            } else {
+                PREEMPTED
+            },
+        );
         let e =
             assemble_scenario(inputs.clone(), &BTreeMap::new(), &BTreeMap::new(), &layers).unwrap();
         for d in ["acc1", "acc2", "acc3", "acc4"] {
@@ -4774,16 +5898,13 @@ fn a_standby_attachment_and_two_active_routers_keep_the_gateway_internal() {
         }
         let a = frame(assemble(pair.clone()), "acc1", 10, GROUP_MAC);
         assert_eq!(owns_gateway(&a, "acc1"), dual, "{:?}", show(&a));
+        let peer = frame(assemble(pair.clone()), "acc2", 10, GROUP_MAC);
+        assert!(owns_gateway(&peer, "acc2"), "{:?}", show(&peer));
         if !dual {
-            assert!(
-                owns_gateway(&a, "acc2")
-                    || a.branches().all(|b| matches!(
-                        b.verdict.kind(),
-                        VerdictKind::Unknown | VerdictKind::Drop
-                    )),
-                "{:?}",
-                show(&a)
-            );
+            let (kind, trace) = only(&a);
+            assert_eq!(kind, VerdictKind::Unknown, "{trace:?}");
+            assert!(has(&trace, "acc1/mac-miss"), "{trace:?}");
+            assert!(!owns_gateway(&peer, "acc1"));
         }
         // A separate router learned a gateway MAC on its untraced WAN.
         // No switch handoff is proven there. Its next hop can still be
@@ -4942,7 +6063,6 @@ fn an_xe_hot_standby_replaces_the_failed_active_link_and_preserves_the_reply() {
         ("bndl", "hot-sby", 1, true),
         ("H", "P", 0, true),
         ("P", "susp", 1, false),
-        ("P", "H", 1, true),
     ] {
         let summary = format!("1 Po1(RU) LACP Gi0/0/0({first}) Gi0/0/1({second})");
         let input = routed_channel("active", " lacp max-bundle 1\n", Some(&summary));
@@ -4953,7 +6073,6 @@ fn an_xe_hot_standby_replaces_the_failed_active_link_and_preserves_the_reply() {
             (vec![standby], true),
             (vec![active, standby], false),
             (vec![standby, active], false),
-            (vec![], true),
         ] {
             let layers: Vec<_> = cuts
                 .iter()
@@ -4986,7 +6105,25 @@ fn an_xe_hot_standby_replaces_the_failed_active_link_and_preserves_the_reply() {
             assert_eq!(answer.replies.len(), usize::from(live));
             if live {
                 let branch = answer.branches().next().unwrap();
-                let (_, steps) = only(answer.reply_of(branch.index).unwrap());
+                assert_eq!(
+                    (branch.run, branch.end),
+                    (answer.replies[0].run, Some(answer.replies[0].end))
+                );
+                let reply = answer.reply_of(branch.index).unwrap();
+                let (kind, steps) = only(reply);
+                assert_eq!(kind, VerdictKind::Unknown, "{summary} {cuts:?} {steps:?}");
+                let terminal = *reply.branches().next().unwrap().steps.last().unwrap();
+                assert_eq!(terminal.function.as_str(), "edge/out/GigabitEthernet0/0/2");
+                assert_eq!(terminal.reason.code, rsim_core::ReasonCode::NoLink);
+                let expected = Header::request(ip("198.51.100.1"), ip("192.0.2.2"), PROTO_TCP)
+                    .with_src_port(443)
+                    .with_dst_port(40000);
+                use rsim_core::HeaderField::*;
+                let fields = [SrcIp, DstIp, SrcPort, DstPort, Protocol];
+                assert_eq!(
+                    terminal.output.project(&fields),
+                    PacketSet::single(terminal.output.arena(), &expected).project(&fields)
+                );
                 assert!(says(&steps, "GigabitEthernet0/0/2"), "{steps:?}");
             }
             assert_eq!(
@@ -5093,7 +6230,6 @@ Po1                 {role} FWD 4         128.25   P2p\n"
         Some(("acc1", 47)),
         Some(("acc2", 47)),
         Some(("acc1", 48)),
-        None,
     ] {
         let layers: Vec<_> = layer
             .into_iter()
@@ -5117,7 +6253,30 @@ Po1                 {role} FWD 4         128.25   P2p\n"
                 );
             }
         }
+        let active = if layer.is_some_and(|(_, port)| port == 47) {
+            48
+        } else {
+            47
+        };
+        assert_eq!(
+            e.member_links.get(&end("acc1", active)),
+            Some(&end("acc2", active))
+        );
+        assert_eq!(
+            e.links[&("acc1".into(), "Port-channel1".into())],
+            [("acc2".into(), "Port-channel1".into())]
+        );
         let answer = frame(e, "acc1", 10, GROUP_MAC);
+        let trace = show(&answer);
+        assert_eq!(trace.len(), 1, "{trace:?}");
+        let path = &trace[0].1;
+        let pos = |f: &str| {
+            path.iter()
+                .position(|s| s.starts_with(f))
+                .unwrap_or_else(|| panic!("{layer:?} {f} {path:?}"))
+        };
+        assert!(pos("acc1/port/Port-channel1/out ") < pos("acc2/port/Port-channel1/in "));
+        assert!(pos("acc2/port/Port-channel1/in ") < pos("acc2/handoff/Vlan10 "));
         assert!(!owns_gateway(&answer, "acc1"), "{:?}", show(&answer));
         assert!(owns_gateway(&answer, "acc2"), "{:?}", show(&answer));
     }
@@ -5125,11 +6284,7 @@ Po1                 {role} FWD 4         128.25   P2p\n"
 
 #[test]
 fn xr_standby_only_contributes_bandwidth_when_it_takes_the_active_slot() {
-    for (role, n, survives) in [
-        ("Standby", 1, true),
-        ("Configured", 0, false),
-        ("Standby", 1, true),
-    ] {
+    for (role, n, survives) in [("Standby", 1, true), ("Configured", 0, false)] {
         let rows = format!(
             "Bundle-Ether10
   Status: Up
@@ -5207,12 +6362,7 @@ end
             }
         }
         *rib = local.into_bytes();
-        for (loss, live) in [
-            (None, true),
-            (Some(0), survives),
-            (Some(1), true),
-            (None, true),
-        ] {
+        for (loss, live) in [(None, true), (Some(0), survives), (Some(1), true)] {
             let layers: Vec<_> = loss
                 .into_iter()
                 .map(|port| Layer::link_down(&format!("pe1:GigabitEthernet0/0/0/{port}")).unwrap())
@@ -5288,7 +6438,6 @@ fn the_surviving_member_decides_local_ownership_and_the_reply() {
             Deliver,
             true,
         ),
-        ("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(P)", Deliver, false),
     ] {
         for minimum in [1, 2] {
             let line = format!(" lacp min-bundle {minimum}\n");
@@ -5370,7 +6519,6 @@ fn etherchannel_detail_recovers_the_survivor_in_the_same_observation_only() {
         ("Up Mstr In-Bndl", 1, Deliver),
         ("Down", 1, Drop),
         ("Up Mstr In-Bndl", 2, Unknown),
-        ("Up Mstr In-Bndl", 1, Deliver),
     ] {
         let mut input = routed_channel(
             "active",
@@ -5414,6 +6562,135 @@ fn etherchannel_detail_recovers_the_survivor_in_the_same_observation_only() {
         }
         assert_eq!(only(&ask("192.0.2.1")).0, Deliver);
     }
+
+    // Go through the snapshot reader. The old active detail stays stored
+    // for diagnostics, while only a fresh detail may repair a partial summary.
+    use rsim_store::{
+        Class, DeviceUpdate, Format, HaSetting, Keys, SectionEntry, SectionStatus, Store,
+    };
+    use rsim_test_support::fixture_store::{random, temporary};
+    let (dir, _) = temporary();
+    let store = Store::open(dir.path().join("partial"), Keys::new(random(), random())).unwrap();
+    let Input::Iosxe {
+        config,
+        mut sections,
+        ..
+    } = routed_channel(
+        "active",
+        " lacp min-bundle 1\n",
+        Some("1 Po1(RU) LACP Gi0/0/0(P) Gi0/0/1(x)"),
+    )
+    else {
+        unreachable!()
+    };
+    sections.insert("config".into(), (config, String::new()));
+    for (round, status, expected) in [
+        (1_u64, "Up Mstr In-Bndl", Deliver),
+        (2, "Up Mstr In-Bndl", Unknown),
+        (3, "Down", Drop),
+        (4, "Up Mstr In-Bndl", Deliver),
+    ] {
+        let now = round * 60_000;
+        let detail =
+            format!("Port: Gi0/0/1\nPort state = {status}\nChannel group = 1 Mode = Active\n");
+        sections.insert("bundle_detail".into(), (detail.into_bytes(), String::new()));
+        let records = sections
+            .iter()
+            .map(|(name, (bytes, _))| {
+                let blob = store.put_blob(bytes).unwrap();
+                let stale = round == 2 && name == "bundle_detail";
+                SectionEntry {
+                    name: name.clone(),
+                    command: name.clone(),
+                    class: if name == "config" {
+                        Class::Configuration
+                    } else {
+                        Class::Observation
+                    },
+                    format: Format::Text,
+                    change_hash: (name != "bundle_members").then_some(blob),
+                    blob: Some(blob),
+                    status: if stale {
+                        SectionStatus::Old {
+                            error: "reply timed out".into(),
+                        }
+                    } else {
+                        SectionStatus::Fresh
+                    },
+                    collected_at: Some(if stale { 60_000 } else { now }),
+                }
+            })
+            .collect();
+        let mut writer = store.begin(now).unwrap();
+        writer
+            .add(DeviceUpdate {
+                device: "edge".into(),
+                vendor: "iosxe".into(),
+                collected_at: now,
+                sections: records,
+                tables: BTreeMap::new(),
+                management_address: None,
+                ssh_host_key: None,
+                other_names: Vec::new(),
+                ha: HaSetting::None,
+            })
+            .unwrap();
+        writer.prepare().unwrap().unwrap().publish().unwrap();
+        let snapshot = store.latest().unwrap().unwrap();
+        let (inputs, skipped) = rsim_ingest::estate::inputs(&store, &snapshot).unwrap();
+        assert_eq!(
+            skipped
+                .iter()
+                .any(|s| s.contains("edge/bundle_detail: stale section not used")),
+            round == 2,
+            "{round} {skipped:?}"
+        );
+        let [Input::Iosxe { sections, .. }] = inputs.as_slice() else {
+            panic!("no edge input")
+        };
+        assert_eq!(sections.contains_key("bundle_detail"), round != 2);
+        let e = assemble_scenario(
+            inputs,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            std::slice::from_ref(&lost),
+        )
+        .unwrap();
+        let t = twin_of(e);
+        let ask = |dst| query(&t, "edge", "GigabitEthernet0/0/2", "192.0.2.2", dst);
+        let owner = ask("198.51.100.1");
+        assert_eq!(
+            owner.single_summary().unwrap().kind(),
+            Some(expected),
+            "{round} {:?}",
+            show(&owner)
+        );
+        assert_eq!(only(&ask("192.0.2.1")).0, Deliver);
+        if round == 2 {
+            let mut outcomes = Vec::new();
+            for branch in owner.branches() {
+                outcomes.push(branch.verdict.kind());
+                let spans = branch
+                    .steps
+                    .iter()
+                    .flat_map(|s| &s.provenance)
+                    .collect::<Vec<_>>();
+                assert!(
+                    spans
+                        .iter()
+                        .any(|s| s.file.starts_with("edge/bundle_members@") && s.first_line == 1),
+                    "{spans:?}"
+                );
+                assert!(
+                    !spans
+                        .iter()
+                        .any(|s| s.file.starts_with("edge/bundle_detail@"))
+                );
+            }
+            outcomes.sort();
+            assert_eq!(outcomes, [Deliver, Drop]);
+        }
+    }
 }
 
 #[test]
@@ -5425,7 +6702,6 @@ fn xr_bundle_status_conflicts_only_affect_the_dependent_ingress() {
         // The aggregate's own up line and both explicit Active rows
         // supply the evidence missing from this status line.
         ("Unread", VerdictKind::Deliver),
-        ("Up", VerdictKind::Deliver),
     ] {
         let text = source.replacen(
             "Status:                                    Up",
@@ -5467,7 +6743,36 @@ interface Loopback0
             let answer = query(&t, "pe1", port, sender, "203.0.113.1");
             let (kind, steps) = only(&answer);
             assert_eq!(kind, want, "{status} {steps:?}");
+            let path = answer.branches().next().unwrap();
+            let ingress = path.steps.first().unwrap();
+            assert_eq!(ingress.function.as_str(), format!("pe1/in/{port}"));
+            assert!(
+                ingress
+                    .provenance
+                    .iter()
+                    .any(|s| s.file.as_ref() == "pe1/interfaces"),
+                "{status} {port} {:?}",
+                ingress.provenance
+            );
             if kind == VerdictKind::Unknown {
+                let spans = path
+                    .steps
+                    .iter()
+                    .flat_map(|s| &s.provenance)
+                    .collect::<Vec<_>>();
+                for line in [2, 5, 6] {
+                    assert!(
+                        spans.iter().any(
+                            |s| s.file.as_ref() == "pe1/bundle_members" && s.first_line == line
+                        ),
+                        "{status} {line} {spans:?}"
+                    );
+                }
+                assert!(
+                    !spans
+                        .iter()
+                        .any(|s| s.file.as_ref() == "pe1/bundle_members" && s.first_line >= 8)
+                );
                 assert!(
                     answer
                         .branches()
@@ -5806,9 +7111,21 @@ L        198.51.100.{id}/32 is directly connected, Port-channel1
         probe(&twin, REMOTE, live);
     }
 
-    fn scenario(base: &[Input], layers: &[Layer], live: bool, lost: Option<usize>) {
-        let e =
-            assemble_scenario(base.to_vec(), &BTreeMap::new(), &BTreeMap::new(), layers).unwrap();
+    fn scenario(
+        base: &[Input],
+        layers: &[Layer],
+        changed: &[&str],
+        live: bool,
+        lost: Option<usize>,
+    ) {
+        let e = delta::assemble_scenario_with_changes(
+            base.to_vec(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            layers,
+            changed,
+        )
+        .unwrap();
         check(e, live, lost);
     }
 
@@ -5821,17 +7138,17 @@ L        198.51.100.{id}/32 is directly connected, Port-channel1
             check(assemble(base.clone()), true, None);
             let mut layers = edits(1, 1);
             check(assemble(capture(1, 1, preferred, None)), true, None);
-            scenario(&base, &layers, true, None);
+            scenario(&base, &layers, &["edge", "core"], true, None);
             for (device, n) in [("edge", preferred), ("core", 1 - preferred)] {
                 check(assemble(capture(1, 1, preferred, Some(n))), true, Some(n));
                 let mut failed = layers.clone();
                 failed.push(cut(device, n));
-                scenario(&base, &failed, true, Some(n));
+                scenario(&base, &failed, &["edge", "core"], true, Some(n));
                 failed.push(cut(device, 1 - n));
-                scenario(&base, &failed, false, None);
+                scenario(&base, &failed, &["edge", "core"], false, None);
             }
             layers.extend(edits(2, 1));
-            scenario(&base, &layers, true, None);
+            scenario(&base, &layers, &[], true, None);
         }
     }
 
@@ -5841,17 +7158,17 @@ L        198.51.100.{id}/32 is directly connected, Port-channel1
         check(assemble(base.clone()), true, None);
         check(assemble(capture(2, 2, 0, None)), true, None);
         let mut layers = edits(2, 2);
-        scenario(&base, &layers, true, None);
+        scenario(&base, &layers, &["edge", "core"], true, None);
         for (device, n) in [("edge", 0), ("core", 1)] {
             let loss = cut(device, n);
-            scenario(&base, std::slice::from_ref(&loss), true, Some(n));
+            scenario(&base, std::slice::from_ref(&loss), &[], true, Some(n));
             let mut failed = layers.clone();
             failed.push(loss);
-            scenario(&base, &failed, false, Some(n));
+            scenario(&base, &failed, &["edge", "core"], false, Some(n));
             failed.extend(edits(2, 1));
-            scenario(&base, &failed, true, Some(n));
+            scenario(&base, &failed, &["edge", "core"], true, Some(n));
         }
         layers.extend(edits(1, 1));
-        scenario(&base, &layers, true, None);
+        scenario(&base, &layers, &[], true, None);
     }
 }

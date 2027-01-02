@@ -504,6 +504,7 @@ impl Network {
         let mut bridges = BTreeMap::new();
         let mut ends = BTreeMap::new();
         let mut unknown_costs = BTreeSet::new();
+        let mut unobserved = BTreeMap::new();
         let mut mode = None;
         for key @ (vlan, device) in keys {
             let obs = self.observation(key)?;
@@ -545,7 +546,23 @@ impl Network {
             }
             bridges.insert(device.clone(), obs.bridge);
             for (name, (far, link)) in &node.links {
-                let mut row = self.observations[device].port(*vlan, name)?;
+                let mut row = match self.observations[device].port(*vlan, name) {
+                    Err(issue)
+                        if scenario.is_some()
+                            && !obs.mode.common()
+                            && issue.kind == Kind::Missing
+                            && issue.detail == cisco::MISSING_PORT =>
+                    {
+                        let mut spans = obs.spans.clone();
+                        spans.extend_from_slice(link);
+                        if let Some(change) = scenario.and_then(|d| d.get(device)) {
+                            spans.extend(change.stp.causes(*vlan).map(|i| change.spans[i].clone()));
+                        }
+                        unobserved.insert((device.clone(), name.clone()), (far, spans));
+                        continue;
+                    }
+                    row => row?,
+                };
                 if row.edge || (!row.observed && scenario.is_none()) {
                     return Err(gap(
                         Kind::Missing,
@@ -615,7 +632,30 @@ impl Network {
                 links.push((local.clone(), remote.clone()));
             }
         }
-        let mut tree = solver::solve(&bridges, &links).map_err(|why| match why {
+        let solved = if unobserved.is_empty() {
+            solver::solve(&bridges, &links)
+        } else {
+            let mut missing = unobserved.iter();
+            let (port, (other, spans)) = missing.next().unwrap();
+            let Some((far, (back, remote))) = missing.next() else {
+                return Err(gap(Kind::Missing, cisco::MISSING_PORT, spans));
+            };
+            if !unknown_costs.is_empty()
+                || missing.next().is_some()
+                || *other != far
+                || *back != port
+                || keys.iter().any(|key| !self.nodes[key].proxies.is_empty())
+            {
+                return Err(gap(Kind::Missing, cisco::MISSING_PORT, spans));
+            }
+            solver::with_unobserved_link(
+                &bridges,
+                &links,
+                &[port.clone(), far.clone()],
+                [spans.as_slice(), remote.as_slice()].concat(),
+            )
+        };
+        let mut tree = solved.map_err(|why| match why {
             Failure::Missing => gap(Kind::Missing, "incomplete spanning tree instance", &[]),
             Failure::Contradiction => gap(
                 Kind::Contradiction,
@@ -829,7 +869,7 @@ impl Network {
             match &result {
                 Ok(t) => {
                     counts.calculated += 1;
-                    counts.ports += t.ports.len();
+                    counts.ports += t.ports.len() + t.fixed.len();
                 }
                 Err(_) => counts.unresolved += 1,
             }
@@ -915,6 +955,29 @@ impl Tree {
             return Some(rsim_functions::layer2::BridgePortDecision {
                 forwarding: Some(true),
                 reason: format!("designated port {port} forwards to a routed peer in VLAN {vlan}"),
+                spans: spans.clone(),
+            });
+        }
+        if let Some((role, spans)) = self.fixed.get(&key) {
+            let role = if *role == Role::Root {
+                "only root"
+            } else {
+                "designated root bridge"
+            };
+            return Some(rsim_functions::layer2::BridgePortDecision {
+                forwarding: Some(true),
+                reason: format!(
+                    "{role} port {port} forwards in VLAN {vlan} independently of the unobserved port vector"
+                ),
+                spans: spans.clone(),
+            });
+        }
+        if let Some(spans) = self.uncertain.get(&key) {
+            return Some(rsim_functions::layer2::BridgePortDecision {
+                forwarding: None,
+                reason: format!(
+                    "spanning tree on {port} in VLAN {vlan} depends on the missing path cost and sender port ID of the new link"
+                ),
                 spans: spans.clone(),
             });
         }

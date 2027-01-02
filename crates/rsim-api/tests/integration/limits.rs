@@ -56,20 +56,74 @@ fn parallel_requests_above_the_query_limit_get_no_503() {
                 .unwrap();
                 let mut out = Vec::new();
                 c.read_to_end(&mut out).unwrap();
-                let head = String::from_utf8_lossy(&out)
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .to_string();
-                (path, head)
+                (path, out)
             })
         })
         .collect();
     for c in clients {
-        let (path, head) = c.join().unwrap();
-        assert!(!head.contains(" 503"), "{path}: {head}");
-        if path.starts_with("/v1/twins") {
-            assert!(head.starts_with("HTTP/1.1 200"), "{path}: {head}");
+        let (path, bytes) = c.join().unwrap();
+        let sep = bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("complete response headers");
+        let head = std::str::from_utf8(&bytes[..sep]).unwrap();
+        let body = &bytes[sep + 4..];
+        let mut line = head.lines().next().unwrap().split_whitespace();
+        assert_eq!(line.next(), Some("HTTP/1.1"), "{path}");
+        let status = line.next().unwrap();
+        assert_ne!(status, "503", "{path}");
+        let length = head
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .unwrap()
+            .1;
+        assert_eq!(
+            length.trim().parse::<usize>().unwrap(),
+            body.len(),
+            "{path}"
+        );
+        let missing_app = path == "/assets/app.js" && !rsim_api::ui::built();
+        assert_eq!(
+            status,
+            if path == "/v1/auth/me" || missing_app {
+                "404"
+            } else {
+                "200"
+            },
+            "{path}: {head}"
+        );
+        if path == "/" || (path == "/assets/app.js" && !missing_app) {
+            assert!(!body.is_empty());
+            assert_eq!(body, rsim_api::ui::get(path).unwrap().body, "{path}");
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+        match path {
+            "/assets/app.js" => assert_eq!(v["code"], "not_found"),
+            "/v1/auth/me" => assert_eq!(v["code"], "no_inventory"),
+            "/v1/twins" => {
+                assert_eq!(v["kind"], "twins");
+                assert!(
+                    v["twins"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["id"] == "builtin.mini-enterprise")
+                );
+            }
+            "/v1/twins/builtin.mini-enterprise/tables/devices/rows" => {
+                assert_eq!(v["kind"], "table_rows");
+                assert_eq!(v["twin"]["id"], "builtin.mini-enterprise");
+                assert_eq!(v["table"], "devices");
+                assert!(!v["rows"].as_array().unwrap().is_empty());
+            }
+            "/v1/twins/builtin.mini-enterprise/topology" => {
+                assert_eq!(v["kind"], "topology");
+                assert_eq!(v["twin"]["id"], "builtin.mini-enterprise");
+                assert!(!v["nodes"].as_array().unwrap().is_empty());
+            }
+            _ => panic!("unverified route {path}"),
         }
     }
     rt.shutdown_background();
